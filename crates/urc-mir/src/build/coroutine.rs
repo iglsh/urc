@@ -1,0 +1,739 @@
+//! Stackless async lowering. Captures and suspended MIR locals live in the
+//! pinned future value; poll's Context is supplied anew on every invocation.
+use super::*;
+
+#[derive(Clone)]
+pub struct CoroutineBody {
+    pub body: Arc<Body>,
+    /// Captures, state, saved locals, then one initialization flag per value.
+    pub fields: Vec<Ty>,
+    pub captures: usize,
+    pub saved: usize,
+    pub drops: Vec<super::coroutine_drop::DropNode>,
+}
+pub struct Suspensions {
+    pub pending: Vec<(BasicBlock, BasicBlock)>,
+}
+
+pub fn poll_method(tcx: &TyCtxt<'_>) -> Option<hir::DefId> {
+    tcx.assoc_item(
+        tcx.lang_item("future_trait")?,
+        urc_span::Symbol::intern("poll"),
+        true,
+    )
+}
+pub(super) fn future_ty(tcx: &TyCtxt<'_>, c: ClosureRef) -> Ty {
+    if c.index == u32::MAX {
+        tcx.fn_sig(c.owner).output()
+    } else {
+        tcx.typeck(BodyId(c.body)).closures[c.index as usize]
+            .as_ref()
+            .unwrap()
+            .ty
+    }
+}
+fn captures(ty: Ty) -> Vec<Ty> {
+    let TyKind::Coroutine(_, args) = *ty.kind() else {
+        return Vec::new();
+    };
+    urc_ty::traits::closure_upvars_from_args(args).unwrap_or_default()
+}
+fn scalar(ty: Ty, value: u128) -> Operand {
+    Operand::constant(ty, ConstValue::Scalar(value))
+}
+fn env(ty: Ty) -> Place {
+    // Future::poll receives Pin<&mut Self>, a transparent wrapper around its pointer.
+    Place::local(Local(1))
+        .field(0, Ty::reference(ty, Mutability::Mut))
+        .deref()
+}
+
+pub fn constructor(tcx: &TyCtxt<'_>, body_id: BodyId) -> Body {
+    let hb = tcx.hir.body(body_id);
+    let sig = tcx.fn_sig(hb.owner);
+    let TyKind::Coroutine(c, args) = *sig.output().kind() else {
+        unreachable!()
+    };
+    let mut locals = vec![LocalDecl {
+        ty: sig.output(),
+        mutable: true,
+        name: None,
+        span: hb.span,
+    }];
+    locals.extend(sig.inputs().iter().map(|ty| LocalDecl {
+        ty: *ty,
+        mutable: true,
+        name: None,
+        span: hb.span,
+    }));
+    let operands = (1..locals.len())
+        .map(|i| Operand::Move(Place::local(Local(i as u32))))
+        .collect();
+    Body {
+        source: MirSource::Item(hb.owner),
+        arg_count: sig.inputs().len(),
+        locals,
+        span: hb.span,
+        c_variadic: false,
+        blocks: vec![BasicBlockData {
+            stmts: vec![Statement {
+                kind: StatementKind::Assign(
+                    Place::ret(),
+                    Rvalue::Aggregate(AggregateKind::Coroutine(c, args), operands),
+                ),
+                span: hb.span,
+            }],
+            terminator: Some(Terminator {
+                kind: TerminatorKind::Return,
+                span: hb.span,
+            }),
+        }],
+    }
+}
+
+pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> CoroutineBody {
+    if c.body == u32::MAX {
+        let span = tcx
+            .hir
+            .get_item(c.owner)
+            .map_or(Span::DUMMY, |item| item.span);
+        tcx.emit(
+            urc_span::Diag::error("an abstract async trait method has no concrete future body")
+                .span(span, ""),
+        );
+        return CoroutineBody {
+            body: Arc::new(super::failed_body(MirSource::Closure(c), span)),
+            fields: vec![Ty::ERROR],
+            captures: 0,
+            saved: 0,
+            drops: Vec::new(),
+        };
+    }
+    let hb = tcx.hir.body(BodyId(c.body));
+    let tr = tcx.typeck(BodyId(c.body));
+    if tcx.dcx.has_errors() {
+        return CoroutineBody {
+            body: Arc::new(super::failed_body(MirSource::Closure(c), hb.span)),
+            fields: vec![Ty::ERROR],
+            captures: 0,
+            saved: 0,
+            drops: Vec::new(),
+        };
+    }
+    let ty = future_ty(tcx, c);
+    let cap = captures(ty);
+    let poll = poll_method(tcx).expect("Future::poll lang item");
+    let sig = tcx.fn_sig(poll).subst(Args::from_tys(&[ty]));
+    let poll_ty = crate::normalize_in(tcx, c.owner, sig.output());
+    let output = if c.index == u32::MAX {
+        let TyKind::Coroutine(_, args) = *ty.kind() else {
+            unreachable!()
+        };
+        urc_ty::traits::closure_sig_from_args(args)
+            .unwrap()
+            .output()
+    } else {
+        tr.closures[c.index as usize].as_ref().unwrap().sig.output()
+    };
+    let mut b = Builder::new(tcx, hb, BodyId(c.body), tr.clone(), overflow_checks);
+    b.new_local(b.norm(output), None, hb.span, true);
+    b.new_local(b.norm(sig.inputs()[0]), None, hb.span, false);
+    b.new_local(b.norm(sig.inputs()[1]), None, hb.span, false);
+    b.coroutine = Some(Suspensions {
+        pending: Vec::new(),
+    });
+    // bb0 is the state dispatch, bb1 the initial execution path.
+    b.new_block();
+    let mut block = b.new_block();
+    let value;
+    if c.index == u32::MAX {
+        let params = hb.params.clone();
+        let inputs = tcx.fn_sig(c.owner).inputs().to_vec();
+        let args = b.declare_params(&params, &inputs);
+        for (i, arg) in args.iter().enumerate() {
+            b.assign(
+                block,
+                Place::local(*arg),
+                Rvalue::Use(Operand::Move(env(ty).field(i as u32, inputs[i]))),
+                hb.span,
+            );
+        }
+        block = b.bind_params(block, &params, &args);
+        value = hb.value;
+    } else {
+        let data = &hb.closures[c.index as usize];
+        b.closure = Some((ClosureId(c.index), c));
+        let result = tr.closures[c.index as usize].as_ref().unwrap();
+        for (i, up) in result.upvars.iter().enumerate() {
+            let p = env(ty).field(i as u32, cap[i]);
+            b.var_map.insert(
+                up.local,
+                match up.kind {
+                    CaptureKind::ByValue => p,
+                    CaptureKind::ByRef(_) => p.deref(),
+                },
+            );
+        }
+        if !data.params.is_empty() {
+            tcx.emit(
+                urc_span::Diag::error("async closure calls with parameters aren't supported yet")
+                    .span(data.span, ""),
+            );
+        }
+        value = data.body;
+    }
+    let end = b.expr_into(Place::ret(), block, value);
+    b.terminate(end, TerminatorKind::Return, hb.span);
+    let pending = b.coroutine.take().unwrap().pending;
+    let mut body = b.finish(MirSource::Closure(c), 2, false);
+    let raw_tys: Vec<_> = body.locals.iter().map(|local| local.ty).collect();
+    let saved_locals = super::coroutine_liveness::saved_locals(tcx, &body, &pending);
+    let saved = saved_locals.len();
+    let mut fields = cap.clone();
+    fields.push(Ty::U32);
+    let mut saved_map = vec![None; raw_tys.len()];
+    for local in saved_locals {
+        saved_map[local.index()] = Some(fields.len());
+        fields.push(raw_tys[local.index()]);
+    }
+    let base = env(ty);
+    let saved_field = |local: Local| saved_map[local.index()];
+    let state = base.field(cap.len() as u32, Ty::U32);
+    let root_path = |place: &Place| -> Option<(usize, Vec<PlaceElem>)> {
+        if place.local.0 == 0 || place.local.0 >= 3 {
+            saved_field(place.local).map(|field| (field - 1, place.projection.clone()))
+        } else if place.local.0 == 1 && place.projection.len() >= 3 {
+            if let PlaceElem::Field(i, _) = place.projection[2]
+                && (i as usize) < cap.len()
+            {
+                return Some((i as usize, place.projection[3..].to_vec()));
+            }
+            None
+        } else {
+            None
+        }
+    };
+    let roots: Vec<_> = fields
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != cap.len())
+        .map(|(i, ty)| (base.field(i as u32, *ty), *ty))
+        .collect();
+    let mut paths =
+        super::coroutine_drop::MovePaths::new(tcx, roots, base.clone(), cap.len() + 1 + saved);
+    // Discover all partial paths before generating initialization statements:
+    // a whole-value assignment must reset even paths moved later in the body.
+    for bb in &body.blocks {
+        for stmt in &bb.stmts {
+            if let StatementKind::Assign(place, _) = &stmt.kind
+                && let Some((root, path)) = root_path(place)
+            {
+                paths.route(root, &path);
+            }
+            let mut stmt = stmt.clone();
+            visit_statement(&mut stmt, &mut |place, moved| {
+                if moved && let Some((root, path)) = root_path(place) {
+                    paths.route(root, &path);
+                }
+            });
+        }
+        if let Some(term) = &bb.terminator {
+            if let TerminatorKind::Call { destination, .. } = &term.kind
+                && let Some((root, path)) = root_path(destination)
+            {
+                paths.route(root, &path);
+            }
+            if let TerminatorKind::Drop { place, .. } = &term.kind
+                && let Some((root, path)) = root_path(place)
+            {
+                paths.route(root, &path);
+            }
+            let mut term = term.clone();
+            visit_terminator(&mut term, &mut |place, moved| {
+                if moved && let Some((root, path)) = root_path(place) {
+                    paths.route(root, &path);
+                }
+            });
+        }
+    }
+    let mut initializations: Vec<(BasicBlock, usize, Span)> = Vec::new();
+    let mut indices = urc_span::FxHashSet::default();
+    for bb in &mut body.blocks {
+        let mut rewritten = Vec::new();
+        for mut stmt in std::mem::take(&mut bb.stmts) {
+            let mut before = Vec::new();
+            let write = match &stmt.kind {
+                StatementKind::Assign(p, _) => root_path(p)
+                    .and_then(|(root, path)| paths.route(root, &path))
+                    .and_then(|route| route.last().copied()),
+                _ => None,
+            };
+            let span = stmt.span;
+            visit_statement(&mut stmt, &mut |place, moved| {
+                if moved && let Some((root, path)) = root_path(place) {
+                    paths.consume(root, &path, &mut before, span);
+                }
+                promote(
+                    place,
+                    &base,
+                    &raw_tys,
+                    &saved_field,
+                    &mut before,
+                    &mut indices,
+                    span,
+                );
+            });
+            rewritten.extend(before);
+            rewritten.push(stmt.clone());
+            if let Some(index) = write {
+                paths.initialize(index, &mut rewritten, stmt.span);
+            }
+        }
+        if let Some(term) = &mut bb.terminator {
+            let mut before = Vec::new();
+            match &term.kind {
+                TerminatorKind::Call {
+                    destination,
+                    target: Some(target),
+                    ..
+                } => {
+                    if let Some(route) =
+                        root_path(destination).and_then(|(root, path)| paths.route(root, &path))
+                    {
+                        initializations.push((*target, *route.last().unwrap(), term.span));
+                    }
+                }
+                TerminatorKind::Drop { place, .. } => {
+                    if let Some((root, path)) = root_path(place) {
+                        paths.consume(root, &path, &mut before, term.span);
+                    }
+                }
+                _ => {}
+            }
+            let span = term.span;
+            visit_terminator(term, &mut |place, moved| {
+                if moved && let Some((root, path)) = root_path(place) {
+                    paths.consume(root, &path, &mut before, span);
+                }
+                promote(
+                    place,
+                    &base,
+                    &raw_tys,
+                    &saved_field,
+                    &mut before,
+                    &mut indices,
+                    span,
+                );
+            });
+            rewritten.extend(before);
+        }
+        bb.stmts = rewritten;
+    }
+    for (bb, index, span) in initializations {
+        let mut initialized = Vec::new();
+        paths.initialize(index, &mut initialized, span);
+        body.blocks[bb.index()].stmts.splice(0..0, initialized);
+    }
+    let TyKind::Adt(poll_def, poll_args) = *poll_ty.kind() else {
+        panic!("poll must return Poll")
+    };
+    let adt = tcx.adt_def(poll_def);
+    let ready = adt
+        .variants
+        .iter()
+        .position(|v| tcx.hir.name(v.def).as_str() == "Ready")
+        .unwrap() as u32;
+    let waiting = adt
+        .variants
+        .iter()
+        .position(|v| tcx.hir.name(v.def).as_str() == "Pending")
+        .unwrap() as u32;
+    let pending_blocks: urc_span::FxHashSet<_> = pending.iter().map(|p| p.0).collect();
+    let completed_return = BasicBlock(body.blocks.len() as u32);
+    for (i, bb) in body.blocks.iter_mut().enumerate() {
+        if !pending_blocks.contains(&BasicBlock(i as u32))
+            && matches!(
+                bb.terminator.as_ref().map(|t| &t.kind),
+                Some(TerminatorKind::Return)
+            )
+        {
+            bb.stmts.push(Statement {
+                kind: StatementKind::Assign(
+                    Place::ret(),
+                    Rvalue::Aggregate(
+                        AggregateKind::Adt(poll_def, ready, poll_args, None),
+                        vec![Operand::Move(
+                            base.field(saved_field(Local(0)).unwrap() as u32, raw_tys[0]),
+                        )],
+                    ),
+                ),
+                span: hb.span,
+            });
+            paths.clear(cap.len(), &mut bb.stmts, hb.span);
+            bb.stmts.push(Statement {
+                kind: StatementKind::Assign(
+                    state.clone(),
+                    Rvalue::Use(scalar(Ty::U32, u32::MAX as u128)),
+                ),
+                span: hb.span,
+            });
+            // Completion moves out the result, then destroys all remaining
+            // owned frame values now, even if the executor retains the future.
+            bb.terminator = Some(Terminator {
+                kind: TerminatorKind::Drop {
+                    place: base.clone(),
+                    target: completed_return,
+                    shallow: false,
+                },
+                span: hb.span,
+            });
+        }
+    }
+    body.blocks.push(BasicBlockData {
+        stmts: Vec::new(),
+        terminator: Some(Terminator {
+            kind: TerminatorKind::Return,
+            span: hb.span,
+        }),
+    });
+    let mut targets = vec![(0, BasicBlock(1))];
+    for (i, (bb, resume)) in pending.into_iter().enumerate() {
+        let state_id = (i + 1) as u128;
+        targets.push((state_id, resume));
+        let block = &mut body.blocks[bb.index()];
+        block.stmts.push(Statement {
+            kind: StatementKind::Assign(state.clone(), Rvalue::Use(scalar(Ty::U32, state_id))),
+            span: hb.span,
+        });
+        block.stmts.push(Statement {
+            kind: StatementKind::Assign(
+                Place::ret(),
+                Rvalue::Aggregate(
+                    AggregateKind::Adt(poll_def, waiting, poll_args, None),
+                    vec![],
+                ),
+            ),
+            span: hb.span,
+        });
+        block.terminator = Some(Terminator {
+            kind: TerminatorKind::Return,
+            span: hb.span,
+        });
+    }
+    let invalid = BasicBlock(body.blocks.len() as u32);
+    body.blocks.push(BasicBlockData {
+        stmts: Vec::new(),
+        terminator: Some(Terminator {
+            kind: TerminatorKind::Unreachable,
+            span: hb.span,
+        }),
+    });
+    body.blocks[0].terminator = Some(Terminator {
+        kind: TerminatorKind::SwitchInt {
+            discr: Operand::Copy(state),
+            targets,
+            otherwise: invalid,
+        },
+        span: hb.span,
+    });
+    elaborate_scoped_drops(
+        &mut body,
+        &super::coroutine_drop::Cleanup {
+            nodes: &paths.nodes,
+            frame: base,
+            flag_base: cap.len() + 1 + saved,
+        },
+        &saved_map,
+        tcx,
+    );
+    body.locals[0].ty = poll_ty;
+    for i in 3..body.locals.len() {
+        if saved_map[i].is_some() && !indices.contains(&Local(i as u32)) {
+            body.locals[i].ty = Ty::UNIT;
+        }
+    }
+    CoroutineBody {
+        body: Arc::new(body),
+        fields: {
+            fields.extend(std::iter::repeat_n(Ty::BOOL, paths.nodes.len()));
+            fields
+        },
+        drops: paths.nodes,
+        captures: cap.len(),
+        saved,
+    }
+}
+
+fn elaborate_scoped_drops(
+    body: &mut Body,
+    cleanup: &super::coroutine_drop::Cleanup<'_>,
+    saved_map: &[Option<usize>],
+    tcx: &TyCtxt<'_>,
+) {
+    let layout = crate::layout::LayoutCx::for_frame_drop_analysis(tcx);
+    let root = |statement: &Statement| match statement.kind {
+        StatementKind::StorageDead(local) => saved_map[local.index()]
+            .map(|field| field - 1)
+            .filter(|&root| layout.needs_drop(cleanup.nodes[root].ty)),
+        _ => None,
+    };
+    for i in 0..body.blocks.len() {
+        if !body.blocks[i].stmts.iter().any(|statement| root(statement).is_some()) {
+            continue;
+        }
+        let statements = std::mem::take(&mut body.blocks[i].stmts);
+        let terminator = body.blocks[i].terminator.take();
+        let mut current = BasicBlock(i as u32);
+        for statement in statements {
+            if let Some(root) = root(&statement) {
+                let next = BasicBlock(body.blocks.len() as u32);
+                body.blocks.push(BasicBlockData { stmts: Vec::new(), terminator: None });
+                let first = cleanup.node(body, root, next, statement.span, &|ty| layout.needs_drop(ty));
+                body.blocks[current.index()].terminator = Some(Terminator {
+                    kind: TerminatorKind::Goto(first),
+                    span: statement.span,
+                });
+                current = next;
+            } else {
+                body.blocks[current.index()].stmts.push(statement);
+            }
+        }
+        body.blocks[current.index()].terminator = terminator;
+    }
+}
+
+fn promote(
+    p: &mut Place,
+    base: &Place,
+    tys: &[Ty],
+    field: &impl Fn(Local) -> Option<usize>,
+    before: &mut Vec<Statement>,
+    indices: &mut urc_span::FxHashSet<Local>,
+    span: Span,
+) {
+    for projection in &p.projection {
+        if let PlaceElem::Index(index) = projection
+            && let Some(field) = field(*index)
+        {
+            indices.insert(*index);
+            before.push(Statement {
+                kind: StatementKind::Assign(
+                    Place::local(*index),
+                    Rvalue::Use(Operand::Copy(base.field(field as u32, tys[index.index()]))),
+                ),
+                span,
+            });
+        }
+    }
+    if let Some(field) = field(p.local) {
+        let mut mapped = base.field(field as u32, tys[p.local.index()]);
+        mapped.projection.append(&mut p.projection);
+        *p = mapped;
+    }
+}
+fn operand(op: &mut Operand, f: &mut impl FnMut(&mut Place, bool)) {
+    match op {
+        Operand::Copy(p) => f(p, false),
+        Operand::Move(p) => f(p, true),
+        _ => {}
+    }
+}
+fn visit_statement(s: &mut Statement, f: &mut impl FnMut(&mut Place, bool)) {
+    match &mut s.kind {
+        StatementKind::Assign(p, r) => {
+            match r {
+                Rvalue::Use(a)
+                | Rvalue::Repeat(a, _)
+                | Rvalue::Cast(_, a, _)
+                | Rvalue::UnaryOp(_, a) => operand(a, f),
+                Rvalue::BinaryOp(_, a, b)
+                | Rvalue::CheckedBinaryOp(_, a, b)
+                | Rvalue::BytesEq(a, b) => {
+                    operand(a, f);
+                    operand(b, f);
+                }
+                Rvalue::Ref(_, p)
+                | Rvalue::RawPtr(_, p)
+                | Rvalue::Len(p)
+                | Rvalue::Discriminant(p)
+                | Rvalue::CopyForDeref(p) => f(p, false),
+                Rvalue::Aggregate(_, ops) => {
+                    for op in ops {
+                        operand(op, f)
+                    }
+                }
+                _ => {}
+            }
+            f(p, false);
+        }
+        StatementKind::SetDiscriminant(p, _) => f(p, false),
+        StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
+    }
+}
+fn visit_terminator(t: &mut Terminator, f: &mut impl FnMut(&mut Place, bool)) {
+    match &mut t.kind {
+        TerminatorKind::SwitchInt { discr, .. } => operand(discr, f),
+        TerminatorKind::Call {
+            func,
+            args,
+            destination,
+            ..
+        } => {
+            operand(func, f);
+            for arg in args {
+                operand(arg, f)
+            }
+            f(destination, false);
+        }
+        TerminatorKind::Drop { place, .. } => f(place, false),
+        TerminatorKind::Assert { cond, msg, .. } => {
+            operand(cond, f);
+            if let AssertKind::BoundsCheck { len, index } = msg {
+                operand(len, f);
+                operand(index, f);
+            }
+        }
+        TerminatorKind::InlineAsm { operands, output, .. } => {
+            for op in operands {
+                operand(op, f)
+            }
+            if let Some(output) = output {
+                f(output, false);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl Builder<'_, '_> {
+    pub(crate) fn await_into(
+        &mut self,
+        dest: Place,
+        block: BasicBlock,
+        expr: ExprId,
+        span: Span,
+    ) -> BasicBlock {
+        if self.coroutine.is_none() {
+            self.tcx
+                .emit(urc_span::Diag::error("`.await` outside an async body").span(span, ""));
+            return block;
+        }
+        let (block, value) = self.as_operand(block, expr);
+        let input_ty = self.expr_ty_adjusted(expr);
+        let into = self
+            .tcx
+            .lang_item("into_future")
+            .expect("IntoFuture::into_future");
+        let args = Args::from_tys(&[input_ty]);
+        let future_ty = self.norm(self.tcx.fn_sig(into).subst(args).output());
+        let future = self.temp(future_ty, span);
+        let block = self.emit_call(
+            block,
+            Place::local(future),
+            Operand::constant(Ty::fn_def(into, args), ConstValue::ZeroSized),
+            vec![value],
+            span,
+        );
+        let head = self.new_block();
+        self.goto(block, head, span);
+        let poll = poll_method(self.tcx).expect("Future::poll");
+        let args = Args::from_tys(&[future_ty]);
+        let sig = self.tcx.fn_sig(poll).subst(args);
+        let pin_ty = self.norm(sig.inputs()[0]);
+        let pin = self.temp(pin_ty, span);
+        let reference_ty = Ty::reference(future_ty, Mutability::Mut);
+        let reference = self.temp(reference_ty, span);
+        self.assign(
+            head,
+            Place::local(reference),
+            Rvalue::Ref(Mutability::Mut, Place::local(future)),
+            span,
+        );
+        let TyKind::Adt(pin_def, pin_args) = *pin_ty.kind() else {
+            panic!("poll receiver must be Pin")
+        };
+        self.assign(
+            head,
+            Place::local(pin),
+            Rvalue::Aggregate(
+                AggregateKind::Adt(pin_def, 0, pin_args, None),
+                vec![Operand::Move(Place::local(reference))],
+            ),
+            span,
+        );
+        let result_ty = self.norm(sig.output());
+        let result = self.temp(result_ty, span);
+        let after = self.emit_call(
+            head,
+            Place::local(result),
+            Operand::constant(Ty::fn_def(poll, args), ConstValue::ZeroSized),
+            vec![
+                Operand::Move(Place::local(pin)),
+                Operand::Copy(Place::local(Local(2))),
+            ],
+            span,
+        );
+        let TyKind::Adt(def, _) = *result_ty.kind() else {
+            panic!("poll result must be Poll")
+        };
+        let adt = self.tcx.adt_def(def);
+        let ready = adt
+            .variants
+            .iter()
+            .position(|v| self.tcx.hir.name(v.def).as_str() == "Ready")
+            .unwrap() as u32;
+        let ready_bb = self.new_block();
+        let pending = self.new_block();
+        let discriminant = self.temp(Ty::ISIZE, span);
+        self.assign(
+            after,
+            Place::local(discriminant),
+            Rvalue::Discriminant(Place::local(result)),
+            span,
+        );
+        self.terminate(
+            after,
+            TerminatorKind::SwitchInt {
+                discr: Operand::Copy(Place::local(discriminant)),
+                targets: vec![(ready as u128, ready_bb)],
+                otherwise: pending,
+            },
+            span,
+        );
+        self.coroutine
+            .as_mut()
+            .unwrap()
+            .pending
+            .push((pending, head));
+        self.terminate(pending, TerminatorKind::Unreachable, span);
+        let output = self.norm(
+            self.tcx.adt_def(def).variants[ready as usize].fields[0]
+                .ty
+                .subst(match *result_ty.kind() {
+                    TyKind::Adt(_, a) => a,
+                    _ => Args::EMPTY,
+                }),
+        );
+        self.assign(
+            ready_bb,
+            dest,
+            Rvalue::Use(Operand::Move(
+                Place::local(result)
+                    .project(PlaceElem::Downcast(ready))
+                    .field(0, output),
+            )),
+            span,
+        );
+        let next = self.new_block();
+        self.terminate(
+            ready_bb,
+            TerminatorKind::Drop {
+                place: Place::local(future),
+                target: next,
+                shallow: false,
+            },
+            span,
+        );
+        next
+    }
+}

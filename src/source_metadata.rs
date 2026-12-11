@@ -1,0 +1,233 @@
+//! Source interfaces can be consumed while their producer is still being checked.
+//! Publication is scheduling information, never a successful compilation result.
+use urc_span::session::{CrateType, EmitKind, Session};
+use std::path::{Path, PathBuf};
+
+pub(crate) fn enabled(session: &Session) -> bool {
+    std::env::var("URC_PIPELINED_INTERFACE").is_ok_and(|value| value == "1")
+        && session.opts.json_artifacts
+        && !session.opts.crate_types.is_empty()
+        && session
+            .opts
+            .crate_types
+            .iter()
+            .all(|ty| matches!(ty, CrateType::Lib | CrateType::Rlib))
+        && session
+            .opts
+            .emit
+            .iter()
+            .any(|(kind, _)| *kind == EmitKind::Metadata)
+        && !session
+            .opts
+            .emit
+            .iter()
+            .any(|(kind, _)| *kind == EmitKind::Obj)
+}
+
+pub(crate) fn path(session: &Session, name: &str) -> PathBuf {
+    session
+        .opts
+        .out_dir
+        .as_deref()
+        .unwrap_or(Path::new("."))
+        .join(format!("lib{name}{}.rmeta", session.opts.extra_filename))
+}
+
+fn absolute(path: &Path) -> PathBuf {
+    // The spelling must be identical before/after a dependency finishes writing
+    // its archive. Canonicalization of a not-yet-existing .rlib is not stable.
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+}
+
+pub(crate) fn write(session: &Session, name: &str, input: &Path) -> std::io::Result<PathBuf> {
+    let path = path(session, name);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut content = format!(
+        "URC_META\ncrate-name={name}\nsource={}\nedition={}\n",
+        absolute(input).display(),
+        session.opts.edition.as_str()
+    );
+    // These producer inputs must not be inherited from a downstream crate
+    // when its compiler re-reads our source to instantiate generic code.
+    let directory = std::env::current_dir()?;
+    let mut environment: Vec<_> = std::env::vars_os()
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            if !key.starts_with("CARGO_")
+                && !matches!(key.as_str(), "OUT_DIR" | "HOST" | "TARGET" | "STD_ENV_ARCH")
+            {
+                return None;
+            }
+            Some((key, value.into_string().ok()?))
+        })
+        .collect();
+    environment.sort();
+    for (key, value) in [
+        ("directory", serde_json::to_string(&directory)),
+        ("input", serde_json::to_string(input)),
+        ("environment", serde_json::to_string(&environment)),
+    ] {
+        content.push_str(&format!(
+            "{key}={}\n",
+            value.map_err(std::io::Error::other)?
+        ));
+    }
+    // Symbol IDs depend on interning order, including other batch producers.
+    // Serialize semantic cfg names, never the hash-table iteration order.
+    let mut cfgs: Vec<_> = session
+        .cfg
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.map(|value| value.as_str())))
+        .collect();
+    cfgs.sort_unstable();
+    for (name, value) in cfgs {
+        if let Some(value) = value {
+            content.push_str(&format!("cfg={name}=\"{value}\"\n"));
+        } else {
+            content.push_str(&format!("cfg={name}\n"));
+        }
+    }
+    for dependency in &session.opts.externs {
+        if let Some(path) = &dependency.path {
+            content.push_str(&format!(
+                "extern={}={}\n",
+                dependency.name,
+                absolute(path).display()
+            ));
+        }
+    }
+    for (kind, name) in &session.opts.link_libs {
+        content.push_str(&format!("native-lib={kind}={name}\n"));
+    }
+    for (kind, path) in &session.opts.search_paths {
+        if matches!(kind.as_str(), "native" | "all" | "framework") {
+            content.push_str(&format!(
+                "native-search={kind}={}\n",
+                absolute(path).display()
+            ));
+        }
+    }
+    let temporary = path.with_extension(format!("rmeta.tmp.{}", std::process::id()));
+    std::fs::write(&temporary, content)?;
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(temporary);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+pub(crate) struct Published {
+    files: Vec<PathBuf>,
+    validated: bool,
+}
+
+/// rustc-compatible dependency information. Early interfaces deliberately do
+/// not claim a read set: only expansion knows the selected modules/includes.
+pub(crate) fn write_dep_info(
+    session: &Session,
+    name: &str,
+    reads: &[PathBuf],
+    env: &[String],
+) -> std::io::Result<()> {
+    use std::fmt::Write;
+    let out = session.opts.out_dir.as_deref().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(out)?;
+    let file = out.join(format!("{name}{}.d", session.opts.extra_filename));
+    let mut content = String::new();
+    let output = session
+        .opts
+        .output
+        .clone()
+        .unwrap_or_else(|| out.join(format!("{name}{}", session.opts.extra_filename)));
+    write!(content, "{}:", output.to_string_lossy().replace(' ', "\\ ")).unwrap();
+    for path in reads {
+        write!(content, " {}", path.to_string_lossy().replace(' ', "\\ ")).unwrap();
+    }
+    content.push('\n');
+    for path in reads {
+        let escaped = path.to_string_lossy().replace(' ', "\\ ");
+        writeln!(content, "{escaped}:").unwrap();
+    }
+    for name in env {
+        write!(content, "# env-dep:{name}").unwrap();
+        if let Ok(value) = std::env::var(name) {
+            write!(
+                content,
+                "={}",
+                value.replace('\n', "\\n").replace('\r', "\\r")
+            )
+            .unwrap();
+        }
+        content.push('\n');
+    }
+    std::fs::write(&file, content)?;
+    if session.opts.json_artifacts {
+        super::emit_json_artifact(&file, "dep-info");
+    }
+    Ok(())
+}
+
+impl Published {
+    pub fn publish(session: &Session, name: &str, input: &Path) -> std::io::Result<Self> {
+        let mut published = Self {
+            files: Vec::new(),
+            validated: false,
+        };
+        let out = session.opts.out_dir.as_deref().unwrap_or(Path::new("."));
+        std::fs::create_dir_all(out)?;
+        // Expansion has already emitted a complete read set. It is still a
+        // provisional artifact and must disappear with a failed interface.
+        let dependency_file = out.join(format!("{name}{}.d", session.opts.extra_filename));
+        if session
+            .opts
+            .emit
+            .iter()
+            .any(|(kind, _)| *kind == EmitKind::DepInfo)
+            && dependency_file.is_file()
+        {
+            published.files.push(dependency_file);
+        }
+        let interface = write(session, name, input)?;
+        super::emit_json_artifact(&interface, "metadata");
+        published.files.push(interface.clone());
+        if session
+            .opts
+            .emit
+            .iter()
+            .any(|(kind, _)| *kind == EmitKind::Link)
+            && session
+                .opts
+                .crate_types
+                .iter()
+                .any(|kind| matches!(kind, CrateType::Lib | CrateType::Rlib))
+        {
+            let archive = session
+                .opts
+                .output
+                .clone()
+                .filter(|_| session.opts.crate_types.len() == 1)
+                .unwrap_or_else(|| out.join(format!("lib{name}{}.rlib", session.opts.extra_filename)));
+            published.files.push(archive.clone());
+            let bytes = std::fs::read(&interface)?;
+            super::write_ar_archive(&archive, &[("lib.rmeta", &bytes)])?;
+            super::emit_json_artifact(&archive, "link");
+        }
+        Ok(published)
+    }
+
+    pub fn validate(&mut self) {
+        self.validated = true;
+    }
+}
+
+impl Drop for Published {
+    fn drop(&mut self) {
+        if !self.validated {
+            for path in &self.files {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}

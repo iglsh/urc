@@ -1,0 +1,376 @@
+//! Types, item signatures, trait solving and type checking.
+//!
+//! [`TyCtxt`] holds the HIR and answers questions about items ("queries": the generics of
+//! an item, its type, its where-clauses, an ADT's fields, an impl's trait). Answers are
+//! computed on first use and cached per definition, from any thread: type checking runs
+//! on all cores, each body independently.
+
+pub mod collect;
+pub mod consteval;
+pub mod fold;
+pub mod infer;
+pub mod intern;
+pub mod lower_ty;
+pub mod print;
+pub mod traits;
+pub mod ty;
+pub mod typeck;
+
+pub use ty::*;
+
+use urc_hir as hir;
+use urc_hir::{BodyId, DefId};
+use urc_span::{Diag, DiagCtxt, FxHashMap, Symbol};
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock, RwLock};
+
+#[derive(Clone, Copy, Default)]
+pub struct CommonLangItems {
+    pub sized: Option<DefId>,
+    pub copy: Option<DefId>,
+    pub clone: Option<DefId>,
+    pub trivial_clone: Option<DefId>,
+    pub meta_sized: Option<DefId>,
+    pub pointee_sized: Option<DefId>,
+    pub tuple_trait: Option<DefId>,
+    pub pointee_trait: Option<DefId>,
+    pub discriminant_kind: Option<DefId>,
+    pub destruct: Option<DefId>,
+    pub fn_ptr_trait: Option<DefId>,
+    pub unsize: Option<DefId>,
+    pub coerce_unsized: Option<DefId>,
+    pub freeze: Option<DefId>,
+    pub unpin: Option<DefId>,
+    pub bikeshed_guaranteed_no_drop: Option<DefId>,
+    pub future_trait: Option<DefId>,
+    pub fn_trait: Option<DefId>,
+    pub fn_mut: Option<DefId>,
+    pub fn_once: Option<DefId>,
+    pub fn_once_output: Option<DefId>,
+    pub future_output: Option<DefId>,
+    pub metadata_type: Option<DefId>,
+    pub dyn_metadata: Option<DefId>,
+    pub discriminant_type: Option<DefId>,
+    pub deref: Option<DefId>,
+    pub deref_mut: Option<DefId>,
+    pub deref_target: Option<DefId>,
+    pub drop: Option<DefId>,
+    pub pin: Option<DefId>,
+    pub owned_box: Option<DefId>,
+}
+
+/// The type-level view of a crate, shared by all threads.
+pub struct TyCtxt<'h> {
+    paths: Arc<hir::DefinitionPaths>,
+    pub hir: &'h hir::Crate,
+    pub dcx: &'h DiagCtxt,
+    pub pointer_width: u32,
+    pub overflow_checks: bool,
+    pub common_lang: CommonLangItems,
+    q: collect::Queries,
+    typeck: Vec<OnceLock<Arc<typeck::TypeckResults>>>,
+    named_opaque_bodies: FxHashMap<DefId, Vec<BodyId>>,
+    const_values: RwLock<FxHashMap<(BodyId, Ty, Args, bool), Const>>,
+    closed_evaluations: RwLock<urc_span::FxHashSet<ty::TraitRef>>,
+}
+
+thread_local! {
+    /// Queries being computed on this thread, to catch cycles (`type A = A;`).
+    static ACTIVE: RefCell<Vec<(u8, DefId)>> = const { RefCell::new(Vec::new()) };
+}
+
+impl<'h> TyCtxt<'h> {
+    pub fn new(hir: &'h hir::Crate, dcx: &'h DiagCtxt, pointer_width: u32) -> TyCtxt<'h> {
+        let n = hir.items.len();
+        let paths = Arc::new(hir.definition_paths());
+        let mut named_opaque_bodies: FxHashMap<DefId, Vec<BodyId>> = FxHashMap::default();
+        for item in hir.items.iter().flatten() {
+            if let hir::ItemKind::Fn(f) = &item.kind
+                && let Some(body) = f.body
+            {
+                for &alias in &item.attrs.define_opaque {
+                    named_opaque_bodies.entry(alias).or_default().push(body);
+                }
+            }
+        }
+        let namer = paths.clone();
+        print::set_namer(Arc::new(move |def| namer.get(def)));
+        let get = |s: &str| hir.lang_items.get(&Symbol::intern(s)).copied();
+        let common_lang = CommonLangItems {
+            sized: get("sized"),
+            copy: get("copy"),
+            clone: get("clone"),
+            trivial_clone: get("trivial_clone"),
+            meta_sized: get("meta_sized"),
+            pointee_sized: get("pointee_sized"),
+            tuple_trait: get("tuple_trait"),
+            pointee_trait: get("pointee_trait"),
+            discriminant_kind: get("discriminant_kind"),
+            destruct: get("destruct"),
+            fn_ptr_trait: get("fn_ptr_trait"),
+            unsize: get("unsize"),
+            coerce_unsized: get("coerce_unsized"),
+            freeze: get("freeze"),
+            unpin: get("unpin"),
+            bikeshed_guaranteed_no_drop: get("bikeshed_guaranteed_no_drop"),
+            future_trait: get("future_trait"),
+            fn_trait: get("fn"),
+            fn_mut: get("fn_mut"),
+            fn_once: get("fn_once"),
+            fn_once_output: get("fn_once_output"),
+            future_output: get("future_output"),
+            metadata_type: get("metadata_type"),
+            dyn_metadata: get("dyn_metadata"),
+            discriminant_type: get("discriminant_type"),
+            deref: get("deref"),
+            deref_mut: get("deref_mut"),
+            deref_target: get("deref_target"),
+            drop: get("drop"),
+            pin: get("pin"),
+            owned_box: get("owned_box"),
+        };
+        TyCtxt {
+            paths,
+            hir,
+            dcx,
+            pointer_width,
+            overflow_checks: true,
+            common_lang,
+            q: collect::Queries::new(n),
+            typeck: (0..hir.bodies.len()).map(|_| OnceLock::new()).collect(),
+            named_opaque_bodies,
+            const_values: RwLock::new(FxHashMap::default()),
+            closed_evaluations: RwLock::new(urc_span::FxHashSet::default()),
+        }
+    }
+
+    pub fn emit(&self, d: Diag) {
+        self.dcx.emit(d);
+    }
+
+    #[inline(always)]
+    pub fn lang_item(&self, name: &str) -> Option<DefId> {
+        match name {
+            "sized" => self.common_lang.sized,
+            "copy" => self.common_lang.copy,
+            "clone" => self.common_lang.clone,
+            "trivial_clone" => self.common_lang.trivial_clone,
+            "meta_sized" => self.common_lang.meta_sized,
+            "pointee_sized" => self.common_lang.pointee_sized,
+            "tuple_trait" => self.common_lang.tuple_trait,
+            "pointee_trait" => self.common_lang.pointee_trait,
+            "discriminant_kind" => self.common_lang.discriminant_kind,
+            "destruct" => self.common_lang.destruct,
+            "fn_ptr_trait" => self.common_lang.fn_ptr_trait,
+            "unsize" => self.common_lang.unsize,
+            "coerce_unsized" => self.common_lang.coerce_unsized,
+            "freeze" => self.common_lang.freeze,
+            "unpin" => self.common_lang.unpin,
+            "bikeshed_guaranteed_no_drop" => self.common_lang.bikeshed_guaranteed_no_drop,
+            "future_trait" => self.common_lang.future_trait,
+            "fn" => self.common_lang.fn_trait,
+            "fn_mut" => self.common_lang.fn_mut,
+            "fn_once" => self.common_lang.fn_once,
+            "fn_once_output" => self.common_lang.fn_once_output,
+            "future_output" => self.common_lang.future_output,
+            "metadata_type" => self.common_lang.metadata_type,
+            "dyn_metadata" => self.common_lang.dyn_metadata,
+            "discriminant_type" => self.common_lang.discriminant_type,
+            "deref" => self.common_lang.deref,
+            "deref_mut" => self.common_lang.deref_mut,
+            "deref_target" => self.common_lang.deref_target,
+            "drop" => self.common_lang.drop,
+            "pin" => self.common_lang.pin,
+            "owned_box" => self.common_lang.owned_box,
+            _ => self.hir.lang_item(name),
+        }
+    }
+
+    pub fn lang_items(&self) -> &FxHashMap<Symbol, DefId> {
+        &self.hir.lang_items
+    }
+
+    pub fn def_path(&self, def: DefId) -> String {
+        self.paths.get(def)
+    }
+
+    /// Runs `f` as query `kind` for `def`, unless that query is already running for it on
+    /// this thread (a cycle): then `on_cycle` is the answer.
+    pub(crate) fn guarded<T>(
+        &self,
+        kind: u8,
+        def: DefId,
+        on_cycle: impl FnOnce() -> T,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        let cyclic = ACTIVE.with(|a| a.borrow().contains(&(kind, def)));
+        if cyclic {
+            return on_cycle();
+        }
+        ACTIVE.with(|a| a.borrow_mut().push((kind, def)));
+        let r = f();
+        ACTIVE.with(|a| a.borrow_mut().pop());
+        r
+    }
+
+    /// The type-check results of a body (computed on first use).
+    pub fn typeck(&self, body: BodyId) -> Arc<typeck::TypeckResults> {
+        self.typeck[body.index()]
+            .get_or_init(|| {
+                // `URC_SLOW_TYPECK=<ms>`: report bodies that take longer (finding blowups).
+                static SLOW: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
+                let slow = *SLOW.get_or_init(|| {
+                    std::env::var("URC_SLOW_TYPECK")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                });
+                let start = slow.map(|_| std::time::Instant::now());
+                if slow == Some(0) {
+                    eprintln!(
+                        "urc: type checking `{}` (body {})",
+                        self.def_path(self.hir.body(body).owner),
+                        body.0
+                    );
+                }
+                let r = Arc::new(typeck::check_body(self, body));
+                if let (Some(ms), Some(start)) = (slow, start) {
+                    let took = start.elapsed().as_millis();
+                    if took >= ms {
+                        let owner = self.hir.body(body).owner;
+                        eprintln!(
+                            "urc: type checking `{}` took {took} ms",
+                            self.def_path(owner)
+                        );
+                    }
+                }
+                r
+            })
+            .clone()
+    }
+
+    /// Type-checks every local crate body, on all cores.
+    pub fn typeck_all(&self) {
+        use rayon::prelude::*;
+        (0..self.hir.bodies.len()).into_par_iter().for_each(|i| {
+            let body = self.hir.body(BodyId(i as u32));
+            if self.hir.is_checked(body.owner) {
+                let _ = self.typeck(BodyId(i as u32));
+            }
+        });
+        self.validate_named_opaques();
+    }
+
+    /// Every defining use of a named opaque alias must agree on one hidden type.
+    /// Run after parallel body checking to avoid cross-body query cycles.
+    fn validate_named_opaques(&self) {
+        let mut hidden_types = FxHashMap::default();
+        let mut bodies: Vec<_> = self
+            .named_opaque_bodies
+            .values()
+            .flatten()
+            .copied()
+            .collect();
+        bodies.sort_unstable_by_key(|b| b.0);
+        bodies.dedup();
+        for body_id in bodies {
+            let Some(results) = self.typeck[body_id.index()].get() else {
+                continue;
+            };
+            let body = self.hir.body(body_id);
+            if !self.hir.is_checked(body.owner) || results.tainted_by_errors {
+                continue;
+            }
+            for &(key, ty) in &results.opaque_hidden {
+                if key.0 == body.owner || ty.has_errors() {
+                    continue;
+                }
+                if let Some(previous) = hidden_types.insert(key, ty) {
+                    if previous != ty {
+                        self.emit(
+                            Diag::error(
+                                "concrete type differs from previous defining opaque type use",
+                            )
+                            .code("E0308")
+                            .span(body.span, "conflicting hidden types for this alias"),
+                        );
+                    }
+                }
+            }
+        }
+        // A -> B -> A has no concrete hidden type. Reject it before native
+        // normalization needs a concrete layout.
+        struct Dependencies(Vec<(DefId, u32)>);
+        impl fold::TypeFolder for Dependencies {
+            fn fold_ty(&mut self, ty: Ty) -> Ty {
+                if let TyKind::Alias(AliasKind::Opaque, alias) = *ty.kind() {
+                    self.0.push((alias.def, alias.index));
+                }
+                if ty.has_aliases() {
+                    fold::super_fold_ty(ty, self)
+                } else {
+                    ty
+                }
+            }
+        }
+        let mut dependencies = FxHashMap::default();
+        for (&key, &hidden) in &hidden_types {
+            let mut collector = Dependencies(Vec::new());
+            fold::TypeFolder::fold_ty(&mut collector, hidden);
+            dependencies.insert(key, collector.0);
+        }
+        for &(owner, index) in hidden_types.keys() {
+            let key = (owner, index);
+            let mut frontier = dependencies[&key].clone();
+            let mut visited = urc_span::FxHashSet::default();
+            while let Some(dependency) = frontier.pop() {
+                if dependency == key {
+                    self.emit(
+                        Diag::error("cannot resolve opaque type")
+                            .code("E0720")
+                            .span(self.hir.def_spans[owner.0 as usize], "cyclic hidden type"),
+                    );
+                    break;
+                }
+                if visited.insert(dependency)
+                    && let Some(nested) = dependencies.get(&dependency)
+                {
+                    frontier.extend_from_slice(nested);
+                }
+            }
+        }
+    }
+
+    /// Observe a producer after every one of its bodies has been checked, while
+    /// retaining body-level parallelism for large producers.
+    pub fn typeck_all_with_progress(&self, checked: impl Fn(u32, bool) + Sync) {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let mut counts = vec![0; self.hir.checked_crates.len()];
+        for body in &self.hir.bodies {
+            if self.hir.is_checked(body.owner) {
+                counts[self.hir.def_krates[body.owner.0 as usize] as usize] += 1;
+            }
+        }
+        for (owner, &count) in counts.iter().enumerate() {
+            if count == 0 && self.hir.checked_crates[owner] {
+                checked(owner as u32, true);
+            }
+        }
+        let remaining: Vec<_> = counts.into_iter().map(AtomicUsize::new).collect();
+        let started: Vec<_> = remaining.iter().map(|_| AtomicBool::new(false)).collect();
+        (0..self.hir.bodies.len()).into_par_iter().for_each(|i| {
+            let body = self.hir.body(BodyId(i as u32));
+            if self.hir.is_checked(body.owner) {
+                let owner = self.hir.def_krates[body.owner.0 as usize];
+                if !started[owner as usize].swap(true, Ordering::Relaxed) {
+                    checked(owner, false);
+                }
+                let _ = self.typeck(BodyId(i as u32));
+                if remaining[owner as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
+                    checked(owner, true);
+                }
+            }
+        });
+        self.validate_named_opaques();
+    }
+}

@@ -1,15 +1,20 @@
-//! `hyprc`: the fast Rust compiler for the Igel build system.
+//! URC (Ultra Rust Compiler): the native Rust compiler for the Igel build system.
 
 pub mod args;
+mod batch;
+mod native_link;
+mod runtime;
+mod source_metadata;
 
 use args::{Command, DevFlags};
-use hyprc_span::session::{Options, Session};
+use urc_span::session::{Options, Session};
 use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Run hyprc on a full command line (like `rustc`) and return the exit code.
+/// Run urc on a full command line (like `rustc`) and return the exit code.
 pub fn main_with_args<I, T>(args: I) -> i32
 where
     I: IntoIterator<Item = T>,
@@ -22,9 +27,27 @@ where
     if !raw_args.is_empty() {
         raw_args.remove(0);
     }
+    if let Some(position) = raw_args
+        .iter()
+        .position(|arg| matches!(arg.as_str(), "--urc-check-batch" | "--urc-build-batch"))
+    {
+        if raw_args.len() != position + 2
+            || position % 2 != 0
+            || !raw_args[..position]
+                .chunks_exact(2)
+                .all(|pair| pair[0] == "--sysroot")
+        {
+            eprintln!("error: --urc-check-batch requires one manifest path");
+            return 1;
+        }
+        return batch::run(
+            std::path::Path::new(&raw_args[position + 1]),
+            raw_args[position] == "--urc-build-batch",
+        );
+    }
 
-    if std::env::var_os("HYPRC_DEBUG_LOG").is_some() {
-        eprintln!("HYPRC_DEBUG: {:?}", raw_args);
+    if std::env::var_os("URC_DEBUG_LOG").is_some() {
+        eprintln!("URC_DEBUG: {:?}", raw_args);
     }
 
     match args::parse(raw_args) {
@@ -33,19 +56,23 @@ where
             0
         }
         Ok(Command::Version { verbose }) => {
-            println!("rustc 1.85.0 (hyprc {VERSION})");
+            println!("rustc 1.85.0 (urc {VERSION})");
             if verbose {
                 println!(
                     "binary: rustc\ncommit-hash: unknown\ncommit-date: unknown\nhost: {}\nrelease: 1.85.0",
-                    hyprc_span::target::Target::host().triple
+                    urc_span::target::Target::host().triple
                 );
             }
             0
         }
         Ok(Command::Print(what, opts)) => print_info(&what, &opts),
         Ok(Command::Compile(opts, dev)) => {
+            if dev.interface_only {
+                return compile(*opts, dev);
+            }
             let pool = rayon::ThreadPoolBuilder::new()
-                .stack_size(hyprc_syntax::PARSER_STACK_SIZE)
+                .stack_size(urc_syntax::PARSER_STACK_SIZE)
+                .start_handler(urc_syntax::parser_thread_start)
                 .num_threads(opts.threads)
                 .build()
                 .expect("thread pool");
@@ -56,6 +83,18 @@ where
             1
         }
     }
+}
+
+fn active_sysroot() -> Option<PathBuf> {
+    let output = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = std::str::from_utf8(&output.stdout).ok()?.trim();
+    (!stdout.is_empty()).then(|| PathBuf::from(stdout))
 }
 
 pub fn print_info(what: &[String], opts: &Options) -> i32 {
@@ -86,23 +125,65 @@ pub fn print_info(what: &[String], opts: &Options) -> i32 {
                 }
             }
             "sysroot" => {
-                let sys = opts
-                    .sysroot
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .or_else(|| {
-                        std::process::Command::new("rustc")
-                            .args(["--print", "sysroot"])
-                            .output()
-                            .ok()
-                            .and_then(|o| String::from_utf8(o.stdout).ok())
-                            .map(|s| s.trim().to_string())
-                    })
-                    .unwrap_or_default();
-                println!("{sys}");
+                let sysroot = opts.sysroot.clone().or_else(active_sysroot);
+                if let Some(root) = sysroot {
+                    println!("{}", root.display());
+                } else {
+                    println!();
+                }
+            }
+            "urc-capabilities" => {
+                println!("batch-check-v1\nbatch-native-v1\ncomplete-dep-info-v1")
+            }
+            "urc-library-roots" => {
+                if let Some(sysroot) = &opts.sysroot {
+                    let interfaces = sysroot
+                        .join("lib/rustlib")
+                        .join(&opts.target.triple)
+                        .join("lib");
+                    if let Ok(entries) = std::fs::read_dir(&interfaces) {
+                        println!("{}", interfaces.display());
+                        for entry in entries.flatten() {
+                            if entry
+                                .path()
+                                .extension()
+                                .is_none_or(|extension| extension != "rmeta")
+                            {
+                                continue;
+                            }
+                            if let Ok(metadata) = std::fs::read_to_string(entry.path())
+                                && metadata.starts_with("URC_META")
+                                && let Some(source) = metadata
+                                    .lines()
+                                    .find_map(|line| line.strip_prefix("source="))
+                                && let Some(package) =
+                                    Path::new(source).parent().and_then(Path::parent)
+                            {
+                                // core's out-of-tree modules also use stdarch
+                                // and portable-simd within the library tree.
+                                let root = if package.file_name().is_some_and(|name| name == "core")
+                                {
+                                    package.parent().unwrap_or(package)
+                                } else {
+                                    package
+                                };
+                                println!("{}", root.display());
+                            }
+                        }
+                    }
+                }
+                for path in [
+                    PathBuf::from("urc/library"),
+                    PathBuf::from("library"),
+                    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("library"),
+                ] {
+                    if let Ok(path) = path.canonicalize() {
+                        println!("{}", path.display());
+                    }
+                }
             }
             other => {
-                eprintln!("error: `--print {other}` isn't supported by hyprc");
+                eprintln!("error: `--print {other}` isn't supported by urc");
                 return 1;
             }
         }
@@ -129,6 +210,15 @@ impl Timer {
 }
 
 pub fn compile(opts: Options, dev: DevFlags) -> i32 {
+    compile_jobs(opts, dev, &[], &mut Vec::new())
+}
+
+pub(crate) fn compile_jobs(
+    mut opts: Options,
+    dev: DevFlags,
+    jobs: &[batch::NativeJob],
+    results: &mut Vec<serde_json::Value>,
+) -> i32 {
     let Some(input) = opts.input.clone() else {
         eprintln!("error: no input filename given");
         return 1;
@@ -143,8 +233,63 @@ pub fn compile(opts: Options, dev: DevFlags) -> i32 {
         on: opts.time_passes,
         last: Instant::now(),
     };
+    if opts.sysroot.is_none() && !dev.interface_only {
+        opts.sysroot = active_sysroot();
+    }
     let sess = Session::new(opts);
-    let resolver = hyprc_resolve::resolve_crate(&sess, &crate_name, &input);
+    if sess
+        .opts
+        .emit
+        .iter()
+        .any(|(kind, _)| *kind == urc_span::session::EmitKind::Link)
+        && sess.opts.crate_types.iter().any(|kind| {
+            matches!(
+                kind,
+                urc_span::session::CrateType::Dylib | urc_span::session::CrateType::ProcMacro
+            )
+        })
+    {
+        eprintln!(
+            "error: native Rust dylib and proc-macro artifacts are not implemented; host procedural macros must use the host toolchain"
+        );
+        return 1;
+    }
+    if dev.interface_only {
+        // This is a preparation phase, not a successful check. Igel must run
+        // the workspace checker before committing any resulting artifacts.
+        if !input.is_file()
+            || !sess.opts.emit.iter().any(|(kind, _)| {
+                matches!(
+                    kind,
+                    urc_span::session::EmitKind::Metadata | urc_span::session::EmitKind::Link
+                )
+            })
+            || sess.opts.emit.iter().any(|(kind, _)| {
+                !matches!(
+                    kind,
+                    urc_span::session::EmitKind::Metadata
+                        | urc_span::session::EmitKind::DepInfo
+                        | urc_span::session::EmitKind::Link
+                )
+            })
+        {
+            eprintln!(
+                "error: interface publication requires existing source and metadata/link outputs without object emission"
+            );
+            return 1;
+        }
+        return match source_metadata::Published::publish(&sess, &crate_name, &input) {
+            Ok(mut interface) => {
+                interface.validate();
+                0
+            }
+            Err(error) => {
+                eprintln!("error: cannot publish source interface: {error}");
+                1
+            }
+        };
+    }
+    let resolver = urc_resolve::resolve_crate(&sess, &crate_name, &input);
     timer.stage("parse, expand, resolve");
     if dev.dump.iter().any(|d| d == "defs") {
         dump_defs(&resolver);
@@ -152,82 +297,326 @@ pub fn compile(opts: Options, dev: DevFlags) -> i32 {
     if sess.dcx.has_errors() {
         return abort(&sess);
     }
-    let krate = hyprc_hir::lower_crate(&resolver);
-    timer.stage("lower to HIR");
-    if dev.dump.iter().any(|d| d == "hir") {
-        dump_hir(&krate);
-    }
-    if sess.dcx.has_errors() {
-        return abort(&sess);
-    }
-    let tcx = hyprc_ty::TyCtxt::new(&krate, &sess.dcx, sess.target().pointer_width);
-    tcx.typeck_all();
-    timer.stage("type check");
-    if dev.dump.iter().any(|d| d == "types") {
-        dump_types(&tcx);
-    }
-    if sess.dcx.has_errors() {
-        return abort(&sess);
-    }
-    let wants_obj = sess
-        .opts
-        .emit
-        .iter()
-        .any(|(k, _)| *k == hyprc_span::session::EmitKind::Obj);
-    let wants_link = sess
-        .opts
-        .emit
-        .iter()
-        .any(|(k, _)| *k == hyprc_span::session::EmitKind::Link);
-    let wants_metadata = sess
-        .opts
-        .emit
-        .iter()
-        .any(|(k, _)| *k == hyprc_span::session::EmitKind::Metadata);
-    let wants_dep_info = sess
-        .opts
-        .emit
-        .iter()
-        .any(|(k, _)| *k == hyprc_span::session::EmitKind::DepInfo);
-    let is_bin = sess.opts.crate_types.iter().any(|t| {
-        matches!(
-            t,
-            hyprc_span::session::CrateType::Bin | hyprc_span::session::CrateType::Cdylib
-        )
-    });
-
-    // Metadata and dependency discovery need parsing and type checking, but no MIR or machine
-    // code. Besides avoiding unsupported codegen in unreachable generic bodies, this makes
-    // `igl check --compiler hyprc` and dependency scans substantially cheaper.
-    let object = if wants_obj || (wants_link && is_bin) {
-        let mcx = hyprc_mir::mono::MonoCtxt::new(&tcx, sess.opts.overflow_checks);
-        let roots = hyprc_mir::mono::roots(&tcx, &mcx);
-        let (instances, statics) = mcx.collect(roots);
-        timer.stage("build MIR, collect instances");
-        if dev.dump.iter().any(|d| d == "mir") {
-            for inst in &instances {
-                println!("// {inst:?}");
-                if let Some(body) = mcx.instance_mir(*inst) {
-                    println!("{}", hyprc_mir::print::body_to_string(&body));
-                }
+    if sess.opts.batch_check {
+        for (interface, owner) in resolver.source_crates() {
+            let owner = urc_resolve::CrateNum(owner);
+            if !resolver.checked_crates.contains(&owner) {
+                continue;
             }
-            println!("// statics: {statics:?}");
+            let mut reads: Vec<_> = resolver
+                .source_files
+                .get(&owner)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            reads.sort();
+            let mut env: Vec<_> = resolver
+                .source_env
+                .get(&owner)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .collect();
+            env.sort();
+            results.push(serde_json::json!({"interface":interface,"reads":reads,"env":env}));
+        }
+    } else if sess
+        .opts
+        .emit
+        .iter()
+        .any(|(kind, _)| *kind == urc_span::session::EmitKind::DepInfo)
+    {
+        let mut reads: Vec<_> = resolver
+            .source_files
+            .get(&urc_resolve::CrateNum::LOCAL)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        reads.sort();
+        let mut env: Vec<_> = resolver
+            .source_env
+            .get(&urc_resolve::CrateNum::LOCAL)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        env.sort();
+        if let Err(error) = source_metadata::write_dep_info(&sess, &crate_name, &reads, &env) {
+            eprintln!("error: cannot write dependency information: {error}");
+            return 1;
+        }
+    }
+    let mut published = if source_metadata::enabled(&sess) && input.is_file() {
+        match source_metadata::Published::publish(&sess, &crate_name, &input) {
+            Ok(interface) => Some(interface),
+            Err(error) => {
+                eprintln!("error: could not publish source interface: {error}");
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let krate = urc_hir::lower_crate(&resolver);
+    timer.stage("lower to HIR");
+    // Reclaim the expanded AST alongside checking/codegen/linking when an
+    // idle worker can do it. A single-worker compilation frees it immediately
+    // so it cannot retain both representations until the end of the build.
+    let resolver = if rayon::current_num_threads() == 1 {
+        drop(resolver);
+        timer.stage("release AST");
+        None
+    } else {
+        Some(resolver)
+    };
+    rayon::scope(|scope| {
+        let timings = sess.opts.time_passes;
+        if let Some(resolver) = resolver {
+            scope.spawn(move |_| {
+                let start = Instant::now();
+                drop(resolver);
+                if timings {
+                    eprintln!(
+                        "time: {:>8.2}ms  release AST (overlapped)",
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            });
+        }
+        if dev.dump.iter().any(|d| d == "hir") {
+            dump_hir(&krate);
         }
         if sess.dcx.has_errors() {
             return abort(&sess);
         }
-        let cx = hyprc_codegen::CodegenCx::new(&tcx, &mcx);
-        let c_main = if !tcx.hir.no_main {
-            tcx.hir
-                .entry
-                .map(|d| hyprc_mir::mono::Instance::item(d, hyprc_ty::Args::EMPTY))
+        if sess.opts.batch_check {
+            let expected = sess
+                .opts
+                .source_contexts
+                .iter()
+                .filter(|context| context.check)
+                .count();
+            let loaded = krate
+                .checked_crates
+                .iter()
+                .filter(|checked| **checked)
+                .count()
+                .saturating_sub(1);
+            if expected != loaded {
+                eprintln!(
+                    "error: workspace check loaded {loaded} of {expected} requested source crates"
+                );
+                return 1;
+            }
+        }
+        let mut tcx = urc_ty::TyCtxt::new(&krate, &sess.dcx, sess.target().pointer_width);
+        tcx.overflow_checks = sess.opts.overflow_checks;
+        if let Some(progress) = sess.opts.progress {
+            let mut interfaces = vec![None; krate.checked_crates.len()];
+            for (interface, &owner) in &krate.source_crates {
+                interfaces[owner as usize] = Some(interface);
+            }
+            tcx.typeck_all_with_progress(|owner, finished| {
+                if let Some(interface) = interfaces[owner as usize] {
+                    let native = jobs.iter().any(|job| &job.interface == interface);
+                    progress(
+                        interface,
+                        if finished { "checked" } else { "checking" },
+                        finished && !native,
+                    );
+                }
+            });
+        } else {
+            tcx.typeck_all();
+        }
+        timer.stage("type check");
+        if dev.dump.iter().any(|d| d == "types") {
+            dump_types(&tcx);
+        }
+        if sess.dcx.has_errors() {
+            return abort(&sess);
+        }
+        if sess.opts.batch_check {
+            for job in jobs {
+                if let Some(progress) = sess.opts.progress {
+                    progress(&job.interface, "building", false);
+                }
+                let Some(&owner) = krate.source_crates.get(&job.interface) else {
+                    eprintln!(
+                        "error: native workspace source was not loaded: {}",
+                        job.interface.display()
+                    );
+                    return 1;
+                };
+                let _directory = match batch::Directory::enter(&job.directory) {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        eprintln!("error: cannot enter source directory: {error}");
+                        return 1;
+                    }
+                };
+                tcx.overflow_checks = job.options.overflow_checks;
+                let session = Session::new(job.options.clone());
+                ARTIFACT_CAPTURE.with(|capture| *capture.borrow_mut() = Some(Vec::new()));
+                let input = session.opts.input.as_ref().unwrap();
+                let name = session.opts.crate_name.as_deref().unwrap();
+                let code = finish_compile(
+                    &session,
+                    &dev,
+                    &tcx,
+                    name,
+                    input,
+                    Some(owner),
+                    &job.environment,
+                    &mut timer,
+                    &mut None,
+                );
+                let artifacts =
+                    ARTIFACT_CAPTURE.with(|capture| capture.borrow_mut().take().unwrap());
+                if code != 0 {
+                    return code;
+                }
+                if let Some(progress) = sess.opts.progress {
+                    progress(&job.interface, "compiled", true);
+                }
+                let files: Vec<_> = artifacts
+                    .into_iter()
+                    .map(|input| {
+                        let name = input.file_name().unwrap();
+                        let output = if job.options.output.as_ref().is_some_and(|p| p == &input) {
+                            job.output.clone().unwrap()
+                        } else {
+                            job.out_dir.join(name)
+                        };
+                        serde_json::json!({"input":input,"output":output})
+                    })
+                    .collect();
+                results.push(serde_json::json!({"interface":job.interface,"files":files}));
+            }
+            return 0;
+        }
+        finish_compile(
+            &sess,
+            &dev,
+            &tcx,
+            &crate_name,
+            &input,
+            None,
+            &[],
+            &mut timer,
+            &mut published,
+        )
+    })
+}
+
+fn finish_compile(
+    sess: &Session,
+    dev: &DevFlags,
+    tcx: &urc_ty::TyCtxt<'_>,
+    crate_name: &str,
+    input: &std::path::Path,
+    owner: Option<u32>,
+    environment: &[(String, String)],
+    timer: &mut Timer,
+    published: &mut Option<source_metadata::Published>,
+) -> i32 {
+    let krate = tcx.hir;
+    let wants_obj = sess
+        .opts
+        .emit
+        .iter()
+        .any(|(k, _)| *k == urc_span::session::EmitKind::Obj);
+    let wants_link = sess
+        .opts
+        .emit
+        .iter()
+        .any(|(k, _)| *k == urc_span::session::EmitKind::Link);
+    let wants_metadata = sess
+        .opts
+        .emit
+        .iter()
+        .any(|(k, _)| *k == urc_span::session::EmitKind::Metadata);
+    let is_bin = sess.opts.crate_types.iter().any(|t| {
+        matches!(
+            t,
+            urc_span::session::CrateType::Bin | urc_span::session::CrateType::Cdylib
+        )
+    });
+    let shared = sess
+        .opts
+        .crate_types
+        .contains(&urc_span::session::CrateType::Cdylib);
+    let staticlib = sess
+        .opts
+        .crate_types
+        .contains(&urc_span::session::CrateType::Staticlib);
+    let rlib = sess.opts.crate_types.iter().any(|kind| {
+        matches!(kind, urc_span::session::CrateType::Lib | urc_span::session::CrateType::Rlib)
+    });
+    let needs_native = wants_obj || (wants_link && (is_bin || staticlib));
+
+    if needs_native && !urc_codegen::supports_target(sess.target()) {
+        sess.dcx.emit(urc_span::Diag::error(format!(
+            "native code generation for `{}` is not implemented; supported targets are x86-64 Linux and Apple arm64/x86-64 macOS",
+            sess.target().triple,
+        )).help("metadata checking is available with --emit=metadata (igl check --compiler urc)"));
+        return abort(&sess);
+    }
+
+    // Metadata and dependency discovery need parsing and type checking, but no MIR or machine
+    // code. Besides avoiding unsupported codegen in unreachable generic bodies, this makes
+    // `igl check --compiler urc` and dependency scans substantially cheaper.
+    let object = if needs_native {
+        let mcx = urc_mir::mono::MonoCtxt::new(&tcx, sess.opts.overflow_checks).with_crate(owner);
+        let roots = urc_mir::mono::roots_for_crate(&tcx, &mcx, owner);
+        // Normal builds start emitting roots immediately. Eager collection is
+        // only an inspection tool now, never a prerequisite to machine code.
+        if dev.dump.iter().any(|d| d == "mir") {
+            let (instances, statics) = mcx.collect(roots.clone());
+            for inst in &instances {
+                println!("// {inst:?}");
+                if let Some(body) = mcx.instance_mir(*inst) {
+                    println!("{}", urc_mir::print::body_to_string(&body));
+                }
+            }
+            println!("// statics: {statics:?}");
+        }
+        if tcx.dcx.has_errors() {
+            return 1;
+        }
+        if sess.dcx.has_errors() {
+            return abort(&sess);
+        }
+        let cx = urc_codegen::CodegenCx::new(&tcx, &mcx, sess.target())
+            .with_opt_level(&sess.opts.opt_level)
+            .with_panic_abort(sess.opts.panic == urc_span::session::PanicStrategy::Abort);
+        let no_main = owner.map_or(tcx.hir.no_main, |id| tcx.hir.crate_no_main[id as usize]);
+        let entry = owner.map_or(tcx.hir.entry, |id| tcx.hir.crate_entries[id as usize]);
+        let c_main = if !shared && !staticlib && !no_main {
+            entry.map(|d| urc_mir::mono::Instance::item(d, urc_ty::Args::EMPTY))
         } else {
             None
         };
-        let out = hyprc_codegen::codegen(&cx, &instances, &statics, c_main);
-        timer.stage("code generation");
+        let out = urc_codegen::codegen(&cx, &roots, &[], c_main);
+        timer.stage("hyprlift: demand-driven MIR + native emission");
+        if sess.opts.time_passes {
+            let stats = cx.optimization_statistics();
+            eprintln!(
+                "hyprlift: {} functions, {} -> {} blocks, {} branches folded, {} edges threaded",
+                stats.functions,
+                stats.blocks_before,
+                stats.blocks_after,
+                stats.branches_folded,
+                stats.threaded_edges
+            );
+        }
         for e in &out.errors {
-            sess.dcx.emit(hyprc_span::Diag::error(e.clone()));
+            sess.dcx.emit(urc_span::Diag::error(e.clone()));
+        }
+        if tcx.dcx.has_errors() {
+            return 1;
         }
         if sess.dcx.has_errors() {
             return abort(&sess);
@@ -244,15 +633,27 @@ pub fn compile(opts: Options, dev: DevFlags) -> i32 {
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let _ = std::fs::create_dir_all(&out_dir);
-    let exe = sess
-        .opts
-        .output
-        .clone()
-        .unwrap_or_else(|| out_dir.join(format!("{crate_name}{}", sess.opts.extra_filename)));
+    let exe = sess.opts.output.clone().unwrap_or_else(|| {
+        let name = format!("{crate_name}{}", sess.opts.extra_filename);
+        out_dir.join(if shared {
+            format!(
+                "lib{name}.{}",
+                if sess.target().os == "macos" {
+                    "dylib"
+                } else {
+                    "so"
+                }
+            )
+        } else if staticlib {
+            format!("lib{name}.a")
+        } else {
+            name
+        })
+    });
     let obj_path = if wants_obj && !wants_link {
         exe.clone()
     } else {
-        exe.with_extension("hyprc.o")
+        exe.with_extension("urc.o")
     };
     if let Some(ref object) = object
         && let Err(e) = std::fs::write(&obj_path, object)
@@ -261,60 +662,62 @@ pub fn compile(opts: Options, dev: DevFlags) -> i32 {
         return 1;
     }
 
-    // Emit dep-info if requested
-    let dep_info_path = out_dir.join(format!("{crate_name}{}.d", sess.opts.extra_filename));
-    if wants_dep_info {
-        let content = format!(
-            "{}: {}\n{}:\n",
-            exe.display(),
-            input.display(),
-            input.display()
-        );
-        let _ = std::fs::write(&dep_info_path, content);
-        if sess.opts.json_artifacts {
-            emit_json_artifact(&dep_info_path, "dep-info");
+    // An early source interface has the exact same bytes as the final one.
+    let rmeta_path = source_metadata::path(&sess, &crate_name);
+    if (wants_metadata || (wants_link && (rlib || !is_bin)))
+        && published.is_none() && owner.is_none()
+    {
+        if let Err(error) = source_metadata::write(&sess, &crate_name, &input) {
+            eprintln!("error: could not write metadata: {error}");
+            return 1;
         }
-    }
-
-    // Write metadata (.rmeta) if requested or for library crates
-    let rmeta_path = out_dir.join(format!("lib{crate_name}{}.rmeta", sess.opts.extra_filename));
-    if wants_metadata || (!is_bin && wants_link) {
-        // Record crate metadata header pointing to source root and active cfgs
-        let mut meta_content = format!(
-            "HYPRC_META\nsource={}\nedition={}\n",
-            input.display(),
-            sess.opts.edition.as_str()
-        );
-        for (name, val) in &sess.cfg {
-            if let Some(v) = val {
-                meta_content.push_str(&format!("cfg={name}=\"{v}\"\n"));
-            } else {
-                meta_content.push_str(&format!("cfg={name}\n"));
-            }
-        }
-        for dependency in &sess.opts.externs {
-            if let Some(path) = &dependency.path {
-                meta_content.push_str(&format!("extern={}={}\n", dependency.name, path.display()));
-            }
-        }
-        let _ = std::fs::write(&rmeta_path, meta_content);
         if sess.opts.json_artifacts {
             emit_json_artifact(&rmeta_path, "metadata");
         }
     }
 
     if wants_link && is_bin {
-        let req = hyprc_codegen::link::LinkRequest {
-            objects: vec![obj_path.clone()],
+        let mut native = native_link::Inputs::collect(&sess.opts);
+        let libraries: Vec<_> = if let Some(owner) = owner {
+            krate
+                .native_libs_by_crate
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| krate.crate_dependencies[owner as usize][*index])
+                .flat_map(|(_, libraries)| libraries.iter())
+                .collect()
+        } else {
+            krate.native_libs.iter().collect()
+        };
+        for library in libraries {
+            if !native.libs.contains(library) {
+                native.libs.push(library.clone());
+            }
+        }
+        let mut objects = vec![obj_path.clone()];
+        match runtime::object(sess.target()) {
+            Ok(Some(object)) => objects.push(object),
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!("error: {error}");
+                return 1;
+            }
+        }
+        let req = urc_codegen::link::LinkRequest {
+            environment,
+            target: sess.target(),
+            objects,
             output: &exe,
             linker: sess.opts.linker.as_deref(),
+            flavor: sess.opts.linker_flavor.as_deref(),
             args: &sess.opts.link_args,
-            libs: &sess.opts.link_libs,
-            search_paths: &sess.opts.search_paths,
+            libs: &native.libs,
+            search_paths: &native.search_paths,
             pie: true,
+            shared,
         };
-        let r = hyprc_codegen::link::link(&req);
-        if !wants_obj {
+        let r = urc_codegen::link::link(&req);
+        if !wants_obj && !staticlib {
             let _ = std::fs::remove_file(&obj_path);
         }
         if let Err(e) = r {
@@ -325,36 +728,140 @@ pub fn compile(opts: Options, dev: DevFlags) -> i32 {
             emit_json_artifact(&exe, "link");
         }
         timer.stage("link");
-    } else if !is_bin && !wants_obj {
-        let lib_path = sess.opts.output.clone().unwrap_or_else(|| {
-            out_dir.join(format!("lib{crate_name}{}.rlib", sess.opts.extra_filename))
-        });
-        // Hyprc monomorphizes dependency bodies into the final executable from source-backed
-        // metadata, so library objects are unused. Keep an rlib-shaped metadata artifact for
-        // Cargo-compatible build graphs without spending time generating dead machine code.
-        if object.is_some() {
-            let _ = std::fs::copy(&obj_path, &lib_path);
-            let _ = std::fs::remove_file(&obj_path);
+    }
+    if wants_link && staticlib {
+        // A staticlib is a native archive, not a source-interface rlib. Index
+        // its exported machine-code symbols for ordinary C/system linkers.
+        let runtime = match runtime::object(sess.target()).and_then(|path| {
+            path.map(|p| std::fs::read(p).map_err(|e| e.to_string()))
+                .transpose()
+        }) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return 1;
+            }
+        };
+        let archive = if is_bin {
+            out_dir.join(format!("lib{crate_name}{}.a", sess.opts.extra_filename))
         } else {
-            let _ = std::fs::copy(&rmeta_path, &lib_path);
+            exe.clone()
+        };
+        let mut members = vec![("code.o", object.as_deref().unwrap())];
+        if let Some(runtime) = &runtime {
+            members.push(("platform.o", runtime));
+        }
+        let result = write_ar_archive(&archive, &members).and_then(|()| {
+            let output = std::process::Command::new("ar")
+                .envs(environment.iter().map(|(key, value)| (key, value)))
+                .arg("s")
+                .arg(&archive)
+                .output()?;
+            if output.status.success() {
+                Ok(())
+            } else {
+                Err(std::io::Error::other(
+                    String::from_utf8_lossy(&output.stderr).into_owned(),
+                ))
+            }
+        });
+        if !wants_obj {
+            let _ = std::fs::remove_file(&obj_path);
+        }
+        if let Err(error) = result {
+            let _ = std::fs::remove_file(&archive);
+            eprintln!(
+                "error: couldn't write native archive `{}`: {error}",
+                archive.display()
+            );
+            return 1;
+        }
+        if sess.opts.json_artifacts {
+            emit_json_artifact(&archive, "link");
+        }
+        timer.stage("archive");
+    }
+    // The batch interface phase already staged the rlib for Rust consumers.
+    if wants_link && rlib && owner.is_none() {
+        let lib_path = sess
+            .opts
+            .output
+            .clone()
+            .filter(|_| !is_bin && !staticlib)
+            .unwrap_or_else(|| {
+                out_dir.join(format!("lib{crate_name}{}.rlib", sess.opts.extra_filename))
+            });
+        // URC monomorphizes dependency bodies into the final executable from source-backed
+        // metadata, so library objects are unused. Produce a valid Unix ar archive containing
+        // lib.rmeta (and object if emitted) so Cargo-compatible build graphs and archive inspectors
+        // recognize the rlib.
+        let archive_result = std::fs::read(&rmeta_path)
+            .and_then(|bytes| write_ar_archive(&lib_path, &[("lib.rmeta", &bytes)]));
+        if let Err(error) = archive_result {
+            eprintln!(
+                "error: couldn't write archive `{}`: {error}",
+                lib_path.display()
+            );
+            return 1;
         }
         if sess.opts.json_artifacts {
             emit_json_artifact(&lib_path, "link");
         }
     }
+    if let Some(interface) = published {
+        interface.validate();
+    }
     0
 }
 
+fn write_ar_archive(out_path: &std::path::Path, members: &[(&str, &[u8])]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(out_path)?;
+    file.write_all(b"!<arch>\n")?;
+    for (name, data) in members {
+        let mut header = [b' '; 60];
+        let name_field = format!("{name}/");
+        let name_bytes = name_field.as_bytes();
+        let name_len = name_bytes.len().min(16);
+        header[..name_len].copy_from_slice(&name_bytes[..name_len]);
+        header[16..17].copy_from_slice(b"0");
+        header[28..29].copy_from_slice(b"0");
+        header[34..35].copy_from_slice(b"0");
+        header[40..46].copy_from_slice(b"100644");
+        let size_str = data.len().to_string();
+        let size_bytes = size_str.as_bytes();
+        let size_len = size_bytes.len().min(10);
+        header[48..48 + size_len].copy_from_slice(&size_bytes[..size_len]);
+        header[58..60].copy_from_slice(b"`\n");
+
+        file.write_all(&header)?;
+        file.write_all(data)?;
+        if data.len() % 2 == 1 {
+            file.write_all(b"\n")?;
+        }
+    }
+    file.flush()?;
+    Ok(())
+}
+
+thread_local! {
+    static ARTIFACT_CAPTURE: std::cell::RefCell<Option<Vec<std::path::PathBuf>>> = const { std::cell::RefCell::new(None) };
+}
 fn emit_json_artifact(path: &std::path::Path, emit: &str) {
+    ARTIFACT_CAPTURE.with(|capture| {
+        if let Some(files) = capture.borrow_mut().as_mut() {
+            files.push(path.to_owned());
+        }
+    });
     eprintln!(
         "{{\"$message_type\":\"artifact\",\"artifact\":\"{}\",\"emit\":\"{emit}\"}}",
         path.display()
     );
 }
 
-fn dump_types(tcx: &hyprc_ty::TyCtxt<'_>) {
+fn dump_types(tcx: &urc_ty::TyCtxt<'_>) {
     for (i, body) in tcx.hir.bodies.iter().enumerate() {
-        let r = tcx.typeck(hyprc_hir::BodyId(i as u32));
+        let r = tcx.typeck(urc_hir::BodyId(i as u32));
         println!("body{i} of {}:", tcx.def_path(body.owner));
         for (j, l) in body.locals.iter().enumerate() {
             println!("  {}: {}", l.name, r.local_tys[j]);
@@ -362,7 +869,7 @@ fn dump_types(tcx: &hyprc_ty::TyCtxt<'_>) {
         for (j, t) in r.expr_tys.iter().enumerate() {
             let adj = r
                 .adjustments
-                .get(&hyprc_hir::ExprId(j as u32))
+                .get(&urc_hir::ExprId(j as u32))
                 .map(|a| format!(" adj {a:?}"))
                 .unwrap_or_default();
             println!("  e{j}: {t}{adj}");
@@ -384,7 +891,7 @@ fn abort(sess: &Session) -> i32 {
     1
 }
 
-fn dump_hir(krate: &hyprc_hir::Crate) {
+fn dump_hir(krate: &urc_hir::Crate) {
     for item in krate.items.iter().flatten() {
         println!(
             "{:?} {}: {:#?}",
@@ -412,9 +919,9 @@ fn dump_hir(krate: &hyprc_hir::Crate) {
     }
 }
 
-fn dump_defs(r: &hyprc_resolve::Resolver<'_>) {
+fn dump_defs(r: &urc_resolve::Resolver<'_>) {
     for (i, d) in r.defs.iter().enumerate() {
-        let id = hyprc_resolve::DefId(i as u32);
+        let id = urc_resolve::DefId(i as u32);
         println!(
             "{id:?} {:?} {} parent={:?} vis={:?}",
             d.kind,
@@ -424,8 +931,8 @@ fn dump_defs(r: &hyprc_resolve::Resolver<'_>) {
         );
         if let Some(m) = r.modules.get(&id) {
             let mut names: Vec<_> = m.resolutions.iter().collect();
-            names.sort_by_key(|((n, ns), _)| (n.as_str(), *ns));
-            for ((name, ns), b) in names {
+            names.sort_by_key(|((n, ns, ctxt), _)| (n.as_str(), *ns, ctxt.0));
+            for ((name, ns, _), b) in names {
                 println!("    {name} ({ns:?}) => {:?} [{:?}]", b.res, b.kind);
             }
         }
@@ -434,9 +941,9 @@ fn dump_defs(r: &hyprc_resolve::Resolver<'_>) {
 }
 
 pub const HELP: &str = "
-Usage: hyprc [OPTIONS] INPUT
+Usage: urc [OPTIONS] INPUT
 
-hyprc takes rustc's options. The ones that change what it does:
+urc takes rustc's options. The ones that change what it does:
 
     --crate-name NAME      Name of the crate
     --crate-type TYPE      bin, lib, rlib, staticlib, cdylib
@@ -451,7 +958,7 @@ hyprc takes rustc's options. The ones that change what it does:
     --target TRIPLE
     --error-format human|json
 
-hyprc's own:
-    --hyprc-time           Print how long each stage takes
-    --hyprc-dump=defs      Print the definitions after name resolution
+urc's own:
+    --urc-time           Print how long each stage takes
+    --urc-dump=defs      Print the definitions after name resolution
 ";

@@ -1,0 +1,16 @@
+[package]
+name = "hyprlift"
+description = "Bounded, function-local optimization for urc's direct native backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+urc-mir = { path = "../urc-mir" }
+urc-ty = { path = "../urc-ty" }
+urc-span = { path = "../urc-span" }
+
+[dev-dependencies]
+urc-hir = { path = "../urc-hir" }

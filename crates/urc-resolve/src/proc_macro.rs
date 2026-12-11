@@ -1,0 +1,639 @@
+//! Host procedural macros through rust-analyzer's toolchain-matched macro server.
+//!
+//! Wire format: rust-analyzer `proc-macro-api/src/legacy_protocol/msg`:
+//! <https://github.com/rust-lang/rust-analyzer/tree/master/crates/proc-macro-api/src/legacy_protocol>.
+//! Versions 5 and 6 share the flat token layout in ID mode. Version 6
+//! changes the AST IDs in the optional extended span data, which we do not use.
+
+use urc_span::{Diag, DiagCtxt, Span, kw};
+use urc_syntax::token::{Delim, LitKind, Token, TokenKind, token_text};
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+
+struct Server {
+    child: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Server {
+    fn start(path: &Path) -> Result<Self, String> {
+        let mut child = Command::new(path)
+            .args(["--format", "json-legacy"])
+            .env("RUST_ANALYZER_INTERNALS_DO_NOT_USE", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("cannot start macro server `{}`: {e}", path.display()))?;
+        let mut server = Self {
+            input: child.stdin.take().unwrap(),
+            output: BufReader::new(child.stdout.take().unwrap()),
+            child,
+        };
+        let version = server.request(json!({"ApiVersionCheck": {}}))?;
+        if !matches!(version["ApiVersionCheck"].as_u64(), Some(5 | 6)) {
+            return Err(format!(
+                "unsupported procedural macro server protocol: {version}; expected version 5 or 6"
+            ));
+        }
+        Ok(server)
+    }
+
+    fn request(&mut self, request: Value) -> Result<Value, String> {
+        serde_json::to_writer(&mut self.input, &request).map_err(|e| e.to_string())?;
+        self.input.write_all(b"\n").map_err(|e| e.to_string())?;
+        self.input.flush().map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if self
+                .output
+                .read_line(&mut line)
+                .map_err(|e| e.to_string())?
+                == 0
+            {
+                return Err("procedural macro server closed its output".into());
+            }
+            if let Ok(value) = serde_json::from_str(&line) {
+                return Ok(value);
+            }
+            // A macro's stdout is not part of the protocol.
+            eprint!("{line}");
+        }
+    }
+}
+
+fn request(sysroot: Option<&Path>, message: Value) -> Result<Value, String> {
+    static SERVER: OnceLock<Mutex<Option<(PathBuf, Server)>>> = OnceLock::new();
+    let server_name = format!(
+        "rust-analyzer-proc-macro-srv{}",
+        std::env::consts::EXE_SUFFIX
+    );
+    // A target source sysroot contains library interfaces, not host tools.
+    // Proc macros still use the installed rustc toolchain's server and ABI.
+    let root = match sysroot.filter(|path| path.join("libexec").join(&server_name).is_file()) {
+        Some(path) => path.to_path_buf(),
+        None => {
+            let result = Command::new("rustc")
+                .args(["--print", "sysroot"])
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !result.status.success() {
+                return Err("cannot locate the host Rust toolchain's macro server".into());
+            }
+            PathBuf::from(String::from_utf8_lossy(&result.stdout).trim())
+        }
+    };
+    let path = root.join("libexec").join(server_name);
+    let mut slot = SERVER
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if slot.as_ref().is_none_or(|(old, _)| old != &path) {
+        *slot = Some((path.clone(), Server::start(&path)?));
+    }
+    let result = slot.as_mut().unwrap().1.request(message);
+    if result.is_err() {
+        *slot = None;
+    }
+    result
+}
+
+pub(crate) fn list(
+    sysroot: Option<&Path>,
+    library: &Path,
+) -> Result<Vec<(String, String)>, String> {
+    let reply = request(sysroot, json!({"ListMacros": {"dylib_path": library}}))?;
+    let result = &reply["ListMacros"];
+    let entries = result["Ok"]
+        .as_array()
+        .ok_or_else(|| format!("cannot load procedural macros: {}", result["Err"]))?;
+    entries
+        .iter()
+        .map(|entry| {
+            Ok((
+                entry[0].as_str().ok_or("invalid macro name")?.to_string(),
+                entry[1].as_str().ok_or("invalid macro kind")?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+#[derive(Default)]
+struct FlatTree {
+    subtree: Vec<u32>,
+    literal: Vec<u32>,
+    punct: Vec<u32>,
+    ident: Vec<u32>,
+    token_tree: Vec<u32>,
+    text: Vec<String>,
+}
+
+impl FlatTree {
+    fn text(&mut self, text: String) -> u32 {
+        let index = self.text.len() as u32;
+        self.text.push(text);
+        index
+    }
+
+    fn ident(&mut self, text: String, raw: bool, span_id: u32) -> u32 {
+        let index = self.ident.len() as u32 / 3;
+        let text = self.text(text);
+        self.ident.extend([span_id, text, raw as u32]);
+        (index << 2) | 3
+    }
+
+    fn punct(&mut self, character: char, joint: bool) -> u32 {
+        let index = self.punct.len() as u32 / 3;
+        self.punct.extend([0, character as u32, joint as u32]);
+        (index << 2) | 2
+    }
+
+    fn group(
+        &mut self,
+        tokens: &[Token],
+        position: &mut usize,
+        kind: u32,
+        delimited: bool,
+        input_spans: &mut Vec<Span>,
+    ) -> u32 {
+        let index = self.subtree.len() as u32 / 5;
+        self.subtree.extend([0, 0, kind, 0, 0]);
+        let mut children = Vec::new();
+        while let Some(token) = tokens.get(*position) {
+            *position += 1;
+            match token.kind {
+                TokenKind::Eof => break,
+                TokenKind::Close(_) if delimited => break,
+                TokenKind::Open(delim) => {
+                    let kind = match delim {
+                        Delim::Invisible => 0,
+                        Delim::Paren => 1,
+                        Delim::Brace => 2,
+                        Delim::Bracket => 3,
+                    };
+                    children.push(self.group(tokens, position, kind, true, input_spans));
+                }
+                TokenKind::Ident | TokenKind::RawIdent => {
+                    input_spans.push(token.span);
+                    let span_id = input_spans.len() as u32;
+                    children.push(self.ident(
+                        token.sym.to_string(),
+                        token.kind == TokenKind::RawIdent,
+                        span_id,
+                    ));
+                }
+                TokenKind::Lifetime | TokenKind::RawLifetime => {
+                    children.push(self.punct('\'', true));
+                    input_spans.push(token.span);
+                    children.push(self.ident(
+                        token.sym.as_str().trim_start_matches('\'').to_string(),
+                        token.kind == TokenKind::RawLifetime,
+                        input_spans.len() as u32,
+                    ));
+                }
+                TokenKind::Literal(kind) => {
+                    let (kind, text) = match kind {
+                        LitKind::Byte => (1, token.sym.to_string()),
+                        LitKind::Char => (2, token.sym.to_string()),
+                        LitKind::Integer => (3, token.sym.to_string()),
+                        LitKind::Float => (4, token.sym.to_string()),
+                        LitKind::Str => (5, token.sym.to_string()),
+                        LitKind::StrRaw(n) => (6 | ((n as u32) << 8), token.sym.to_string()),
+                        LitKind::ByteStr => (7, token.sym.to_string()),
+                        LitKind::ByteStrRaw(n) => (8 | ((n as u32) << 8), token.sym.to_string()),
+                        LitKind::CStr => (9, token.sym.to_string()),
+                        LitKind::CStrRaw(n) => (10 | ((n as u32) << 8), token.sym.to_string()),
+                        LitKind::Bool => {
+                            children.push(self.ident(token.sym.to_string(), false, 0));
+                            continue;
+                        }
+                        LitKind::Err => (0, token_text(token)),
+                    };
+                    let text = self.text(text);
+                    let suffix = if token.suffix.as_str().is_empty() {
+                        u32::MAX
+                    } else {
+                        self.text(token.suffix.to_string())
+                    };
+                    let literal = self.literal.len() as u32 / 4;
+                    self.literal.extend([0, text, kind, suffix]);
+                    children.push((literal << 2) | 1);
+                }
+                TokenKind::DocComment(..) => {
+                    let source = format!("#[doc = {:?}]", token.sym.as_str());
+                    let dcx = DiagCtxt::buffered();
+                    let doc = urc_syntax::tokenize(&source, 0, &dcx);
+                    // A doc attribute is a sequence, not a visible group.
+                    let group = self.group(&doc, &mut 0, 0, false, input_spans);
+                    children.push(group);
+                }
+                _ => {
+                    let text = token_text(token);
+                    let mut chars = text.chars().peekable();
+                    while let Some(c) = chars.next() {
+                        children.push(self.punct(c, chars.peek().is_some() || token.joint));
+                    }
+                }
+            }
+        }
+        let start = self.token_tree.len() as u32;
+        self.token_tree.extend(children);
+        let offset = index as usize * 5;
+        self.subtree[offset + 3] = start;
+        self.subtree[offset + 4] = self.token_tree.len() as u32;
+        index << 2
+    }
+
+    fn encode(tokens: &[Token], input_spans: &mut Vec<Span>) -> Value {
+        let mut tree = Self::default();
+        tree.group(tokens, &mut 0, 0, false, input_spans);
+        json!({"subtree": tree.subtree, "literal": tree.literal,
+            "punct": tree.punct, "ident": tree.ident,
+            "token_tree": tree.token_tree, "text": tree.text})
+    }
+}
+
+#[derive(Default)]
+struct ExpansionSource {
+    text: String,
+    groups: Vec<(usize, TokenKind)>,
+    identifiers: Vec<(usize, usize, bool)>,
+}
+
+fn output_source(tree: &Value) -> Result<ExpansionSource, String> {
+    fn number(value: &Value, index: usize) -> Result<usize, String> {
+        value[index]
+            .as_u64()
+            .map(|n| n as usize)
+            .ok_or_else(|| "invalid macro token index".into())
+    }
+    fn emit(
+        tree: &Value,
+        group: usize,
+        source: &mut ExpansionSource,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > 256 {
+            return Err("procedural macro output nesting exceeds 256 groups".into());
+        }
+        let groups = &tree["subtree"];
+        let kind = number(groups, group * 5 + 2)?;
+        let (open, close) = match kind {
+            0 => ("", ""),
+            1 => ("(", ")"),
+            2 => ("{", "}"),
+            3 => ("[", "]"),
+            _ => return Err("invalid macro delimiter".into()),
+        };
+        if kind == 0 && depth != 0 {
+            source
+                .groups
+                .push((source.text.len(), TokenKind::Open(Delim::Invisible)));
+        }
+        source.text.push_str(open);
+        if kind == 2 {
+            source.text.push('\n');
+        }
+        for index in number(groups, group * 5 + 3)?..number(groups, group * 5 + 4)? {
+            let tag = number(&tree["token_tree"], index)?;
+            let leaf = tag >> 2;
+            match tag & 3 {
+                0 => emit(tree, leaf, source, depth + 1)?,
+                1 => {
+                    let literals = &tree["literal"];
+                    let text = number(literals, leaf * 4 + 1)?;
+                    let text = tree["text"][text].as_str().ok_or("invalid macro literal")?;
+                    let kind = number(literals, leaf * 4 + 2)?;
+                    let hashes = "#".repeat(kind >> 8);
+                    let rendered = match kind & 255 {
+                        1 => format!("b'{text}'"),
+                        2 => format!("'{text}'"),
+                        5 => format!("\"{text}\""),
+                        6 => format!("r{hashes}\"{text}\"{hashes}"),
+                        7 => format!("b\"{text}\""),
+                        8 => format!("br{hashes}\"{text}\"{hashes}"),
+                        9 => format!("c\"{text}\""),
+                        10 => format!("cr{hashes}\"{text}\"{hashes}"),
+                        _ => text.to_string(),
+                    };
+                    source.text.push_str(&rendered);
+                    let suffix = number(literals, leaf * 4 + 3)?;
+                    if suffix != u32::MAX as usize {
+                        source.text.push_str(
+                            tree["text"][suffix]
+                                .as_str()
+                                .ok_or("invalid macro suffix")?,
+                        );
+                    }
+                    source.text.push(' ');
+                }
+                2 => {
+                    let punct = &tree["punct"];
+                    let ch = char::from_u32(number(punct, leaf * 3 + 1)? as u32)
+                        .ok_or("invalid macro punctuation")?;
+                    source.text.push(ch);
+                    if number(punct, leaf * 3 + 2)? == 0 {
+                        source.text.push(if ch == ';' { '\n' } else { ' ' });
+                    }
+                }
+                3 => {
+                    let idents = &tree["ident"];
+                    let offset = source.text.len();
+                    if number(idents, leaf * 3 + 2)? != 0 {
+                        source.text.push_str("r#");
+                    }
+                    let text = tree["text"][number(idents, leaf * 3 + 1)?]
+                        .as_str()
+                        .ok_or("invalid macro identifier")?;
+                    source.identifiers.push((
+                        offset,
+                        number(idents, leaf * 3)?,
+                        text == kw::DollarCrate.as_str(),
+                    ));
+                    source.text.push_str(text);
+                    source.text.push(' ');
+                }
+                _ => unreachable!(),
+            }
+        }
+        if kind == 0 && depth != 0 {
+            source
+                .groups
+                .push((source.text.len(), TokenKind::Close(Delim::Invisible)));
+        }
+        source.text.push_str(close);
+        source.text.push(if kind == 2 { '\n' } else { ' ' });
+        Ok(())
+    }
+    let mut source = ExpansionSource::default();
+    emit(tree, 0, &mut source, 0)?;
+    Ok(source)
+}
+
+pub(crate) fn expand(
+    sysroot: Option<&Path>,
+    source_environment: &[(String, String)],
+    library: &Path,
+    name: &str,
+    body: &[Token],
+    attributes: Option<&[Token]>,
+    span: Span,
+) -> Result<Vec<Token>, Diag> {
+    let run = || -> Result<Vec<Token>, String> {
+        let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect();
+        env.extend(source_environment.iter().cloned());
+        let env: Vec<_> = env.into_iter().collect();
+        // Span IDs survive host macro expansion. Preserve the context of
+        // forwarded identifiers while keeping their positions in the output
+        // file for diagnostics and source recovery.
+        let mut input_spans = Vec::new();
+        let macro_body = FlatTree::encode(body, &mut input_spans);
+        let attributes = attributes.map(|attrs| FlatTree::encode(attrs, &mut input_spans));
+        let reply = request(
+            sysroot,
+            json!({"ExpandMacro": {
+                "lib": library, "env": env, "current_dir": std::env::current_dir().ok(),
+                "macro_body": macro_body, "macro_name": name,
+                "attributes": attributes,
+                "has_global_spans": {"def_site": 0, "call_site": 0, "mixed_site": 0}
+            }}),
+        )?;
+        let result = &reply["ExpandMacro"];
+        if result["Ok"].is_null() {
+            return Err(format!("macro `{name}` failed: {}", result["Err"]));
+        }
+        let source = output_source(&result["Ok"])?;
+        let file = urc_span::source_map().add_file(
+            format!("<expansion of {name}!>"),
+            None,
+            source.text,
+        );
+        let _ = file.expansion_origin.set(span);
+        let dcx = DiagCtxt::buffered();
+        let mut tokens = urc_syntax::tokenize(file.src, file.start, &dcx);
+        if let Some(diag) = dcx.take().first() {
+            return Err(diag.message.clone());
+        }
+        tokens.pop();
+        let mut output = Vec::with_capacity(tokens.len() + source.groups.len());
+        let mut groups = source.groups.into_iter().peekable();
+        let mut identifiers = source.identifiers.into_iter().peekable();
+        let mut tokens = tokens.into_iter();
+        while let Some(mut token) = tokens.next() {
+            let lifetime = matches!(token.kind, TokenKind::Lifetime | TokenKind::RawLifetime);
+            let name_offset = (token.span.lo - file.start) as usize + usize::from(lifetime);
+            if let Some((_, span_id, dollar_crate)) =
+                identifiers.next_if(|(offset, _, _)| *offset == name_offset)
+            {
+                let original = span_id
+                    .checked_sub(1)
+                    .and_then(|index| input_spans.get(index));
+                token.span.ctxt = original.map_or(span.ctxt, |original| original.ctxt);
+                if dollar_crate {
+                    if original.is_none() {
+                        return Err("procedural macro returned a $crate without its original span".into());
+                    }
+                    let keyword = tokens.next().ok_or("missing keyword after $")?;
+                    if token.kind != TokenKind::Dollar || keyword.sym != kw::Crate {
+                        return Err("invalid $crate token from procedural macro".into());
+                    }
+                    token.kind = TokenKind::Ident;
+                    token.sym = kw::DollarCrate;
+                    token.span.hi = keyword.span.hi;
+                    token.joint = keyword.joint;
+                }
+            }
+            while groups
+                .peek()
+                .is_some_and(|(offset, _)| file.start + *offset as u32 <= token.span.lo)
+            {
+                let (offset, kind) = groups.next().unwrap();
+                let mut group_span = token.span.shrink_to_lo();
+                group_span.lo = file.start + offset as u32;
+                group_span.hi = group_span.lo;
+                output.push(Token::new(kind, group_span));
+            }
+            output.push(token);
+        }
+        if identifiers.next().is_some() {
+            return Err("unmatched identifier in procedural macro output".into());
+        }
+        for (offset, kind) in groups {
+            let mut group_span = span;
+            group_span.lo = file.start + offset as u32;
+            group_span.hi = group_span.lo;
+            output.push(Token::new(kind, group_span));
+        }
+        Ok(output)
+    };
+    run().map_err(|error| Diag::error(error).span(span, "procedural macro expansion failed"))
+}
+
+/// Serialize the configured attributes rather than passing the original
+/// `cfg_attr` spelling to a procedural macro, which cannot evaluate cfg itself.
+pub(crate) fn item_input(
+    item: &urc_syntax::ast::Item,
+    skip: Option<usize>,
+    dcx: &DiagCtxt,
+) -> Result<Vec<Token>, Diag> {
+    use urc_syntax::ast::{AttrArgs, AttrKind, ExprKind};
+    let direct_tokens;
+    let tokens = if let Some(tokens) = &item.expanded_tokens {
+        tokens.tokens()
+    } else {
+        let source = urc_span::source_map()
+            .snippet(item.span)
+            .ok_or_else(|| Diag::error("cannot recover procedural macro input").span(item.span, ""))?;
+        direct_tokens = urc_syntax::tokenize(source, item.span.lo, dcx);
+        &direct_tokens
+    };
+    let mut removed = Vec::new();
+    fn removed_fields(
+        original: &urc_syntax::ast::VariantData,
+        configured: &urc_syntax::ast::VariantData,
+        removed: &mut Vec<Span>,
+    ) {
+        for field in original.fields() {
+            if !configured
+                .fields()
+                .iter()
+                .any(|kept| kept.span == field.span)
+            {
+                removed.push(field.span);
+            }
+        }
+    }
+    let parse_dcx = DiagCtxt::buffered();
+    let mut parser = urc_syntax::Parser::new(tokens, urc_span::Edition::E2024, &parse_dcx);
+    parser.parse_outer_attributes().map_err(|err| *err.0)?;
+    let body_start = parser.consumed().unwrap_or(0);
+    if let Ok(Some(original)) = parser.parse_item() {
+        use urc_syntax::ast::ItemKind;
+        fn adt_generics(kind: &ItemKind) -> Option<&urc_syntax::ast::Generics> {
+            match kind {
+                ItemKind::Struct(_, generics)
+                | ItemKind::Union(_, generics)
+                | ItemKind::Enum(_, generics) => Some(generics),
+                _ => None,
+            }
+        }
+        if let (Some(original), Some(configured)) =
+            (adt_generics(&original.kind), adt_generics(&item.kind))
+        {
+            for param in &original.params {
+                if !configured.params.iter().any(|kept| kept.span == param.span) {
+                    removed.push(param.attrs.first().map_or(param.span, |attr| {
+                        attr.span.to(param.span)
+                    }));
+                }
+            }
+        }
+        match (&original.kind, &item.kind) {
+            (
+                ItemKind::Struct(a, _) | ItemKind::Union(a, _),
+                ItemKind::Struct(b, _) | ItemKind::Union(b, _),
+            ) => removed_fields(a, b, &mut removed),
+            (ItemKind::Enum(a, _), ItemKind::Enum(b, _)) => {
+                for variant in &a.variants {
+                    if let Some(kept) = b
+                        .variants
+                        .iter()
+                        .find(|kept| kept.ident.name == variant.ident.name)
+                    {
+                        removed_fields(&variant.data, &kept.data, &mut removed);
+                    } else {
+                        removed.push(variant.span);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Find the token ranges before removing fields. Expanded tokens can
+    // originate in different parts of the macro definition and invocation.
+    let mut removed_ranges = Vec::new();
+    for span in removed {
+        let Some(start) = tokens.iter().position(|token| token.span.lo == span.lo) else {
+            continue;
+        };
+        let Some(last) = tokens[start..].iter().position(|token| token.span.hi == span.hi) else {
+            continue;
+        };
+        let mut end = start + last + 1;
+        if tokens.get(end).is_some_and(|token| token.kind == TokenKind::Comma) {
+            end += 1;
+        }
+        removed_ranges.push(start..end);
+    }
+    let mut configured = String::new();
+    for (attr_index, attr) in item.attrs.iter().enumerate() {
+        if Some(attr_index) == skip {
+            continue;
+        }
+        match &attr.kind {
+            AttrKind::DocComment(_, text) => {
+                configured.push_str(&format!("#[doc = {:?}]\n", text.as_str()))
+            }
+            AttrKind::Normal(data) => {
+                let path = data
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect::<Vec<_>>()
+                    .join("::");
+                let args = match &data.args {
+                    AttrArgs::Empty => String::new(),
+                    AttrArgs::Delimited(args) => format!(
+                        "({})",
+                        crate::macros::builtin::tokens_to_string(args.tokens.tokens())
+                    ),
+                    AttrArgs::Eq(_, expr) => {
+                        let value = match &expr.kind {
+                            ExprKind::Lit(lit) => {
+                                urc_syntax::token::lit_text(lit.kind, lit.symbol, lit.suffix)
+                            }
+                            _ => urc_span::source_map()
+                                .snippet(expr.span)
+                                .unwrap_or("")
+                                .to_string(),
+                        };
+                        format!(" = {value}")
+                    }
+                };
+                configured.push_str(&format!("#[{path}{args}]\n"));
+            }
+        }
+    }
+    let file =
+        urc_span::source_map().add_file("<procedural macro input>".into(), None, configured);
+    let mut output = urc_syntax::tokenize(file.src, file.start, dcx);
+    output.pop();
+    output.extend(
+        tokens
+            .iter()
+            .copied()
+            .enumerate()
+            .skip(body_start)
+            .filter_map(|(i, token)| {
+                (token.kind != TokenKind::Eof
+                    && !removed_ranges.iter().any(|range| range.contains(&i)))
+                .then_some(token)
+            }),
+    );
+    Ok(output)
+}

@@ -1,12 +1,12 @@
-//! rustc's command line, as hyprc understands it.
+//! rustc's command line, as urc understands it.
 //!
-//! Igel (and Cargo) drive rustc with these flags; hyprc accepts the same, so it can stand in
+//! Igel (and Cargo) drive rustc with these flags; urc accepts the same, so it can stand in
 //! for rustc without the build system knowing. Flags that only affect what rustc does
 //! internally (most `-Z`, many `-C`) are accepted and ignored.
 
-use hyprc_span::Edition;
-use hyprc_span::session::{CrateType, EmitKind, ErrorFormat, ExternEntry, Options, PanicStrategy};
-use hyprc_span::target::Target;
+use urc_span::Edition;
+use urc_span::session::{CrateType, EmitKind, ErrorFormat, ExternEntry, Options, PanicStrategy};
+use urc_span::target::Target;
 use std::path::PathBuf;
 
 pub enum Command {
@@ -16,11 +16,13 @@ pub enum Command {
     Help,
 }
 
-/// hyprc's own flags, for looking at its stages.
+/// urc's own flags, for looking at its stages.
 #[derive(Default, Clone)]
 pub struct DevFlags {
-    /// `--hyprc-dump=defs`: print definitions and module scopes after resolution.
+    /// `--urc-dump=defs`: print definitions and module scopes after resolution.
     pub dump: Vec<String>,
+    /// Publish a source interface for a subsequent workspace checking pass.
+    pub interface_only: bool,
 }
 
 fn split_kv(s: &str) -> (&str, Option<&str>) {
@@ -204,7 +206,14 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
                 let (k, v) = split_kv(&spec);
                 let v = v.unwrap_or("");
                 match k {
-                    "opt-level" => o.opt_level = v.to_string(),
+                    "opt-level" => {
+                        if !matches!(v, "0" | "1" | "2" | "3" | "s" | "z") {
+                            return Err(format!(
+                                "invalid opt-level `{v}`; expected 0, 1, 2, 3, s or z"
+                            ));
+                        }
+                        o.opt_level = v.to_string();
+                    }
                     "debuginfo" => {
                         o.debuginfo = match v {
                             "0" | "none" | "" => 0,
@@ -214,6 +223,7 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
                     }
                     "codegen-units" => o.codegen_units = v.parse().ok(),
                     "linker" => o.linker = Some(PathBuf::from(v)),
+                    "linker-flavor" => o.linker_flavor = Some(v.to_string()),
                     "link-arg" => o.link_args.push(v.to_string()),
                     "link-args" => o.link_args.extend(v.split_whitespace().map(str::to_string)),
                     "panic" => {
@@ -242,10 +252,11 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
                     o.ignored.push(format!("-Z {spec}"));
                 }
             }
-            "--hyprc-time" => o.time_passes = true,
-            _ if a.starts_with("--hyprc-dump=") => dev
+            "--urc-time" => o.time_passes = true,
+            "--urc-interface-only" => dev.interface_only = true,
+            _ if a.starts_with("--urc-dump=") => dev
                 .dump
-                .extend(a["--hyprc-dump=".len()..].split(',').map(str::to_string)),
+                .extend(a["--urc-dump=".len()..].split(',').map(str::to_string)),
             "-" => return Err("reading source from stdin isn't supported".to_string()),
             _ if a.starts_with('-') => return Err(format!("unknown flag: `{a}`")),
             _ => {

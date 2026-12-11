@@ -1,0 +1,263 @@
+//! Mach-O 64-bit relocatable objects for Apple arm64 and x86_64.
+use crate::elf::{Object, Section};
+use crate::x86_64::asm::RelocKind;
+use urc_span::target::Arch;
+use rustc_hash::FxHashMap;
+
+fn u32le(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+fn u64le(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+fn name(out: &mut Vec<u8>, value: &str) {
+    let mut field = [0u8; 16];
+    field[..value.len()].copy_from_slice(value.as_bytes());
+    out.extend_from_slice(&field);
+}
+fn align(n: usize, a: usize) -> usize {
+    n.div_ceil(a) * a
+}
+fn index(section: Section) -> usize {
+    match section {
+        Section::Text => 0,
+        Section::Rodata => 1,
+        Section::Data => 2,
+        Section::Bss => 3,
+        Section::Undef => 4,
+    }
+}
+
+pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
+    let arm = arch == Arch::Aarch64;
+    let mut data = [
+        object.text.clone(),
+        object.rodata.clone(),
+        object.data.clone(),
+        Vec::new(),
+    ];
+    let sizes = [
+        data[0].len(),
+        data[1].len(),
+        data[2].len(),
+        object.bss_size as usize,
+    ];
+    let aligns = [
+        object.text_align.max(4) as usize,
+        object.rodata_align.max(1) as usize,
+        object.data_align.max(1) as usize,
+        16,
+    ];
+    let mut addresses = [0usize; 4];
+    let mut end = 0;
+    for i in 0..4 {
+        addresses[i] = align(end, aligns[i]);
+        end = addresses[i] + sizes[i];
+    }
+    // LC_SEGMENT_64 + four section_64 records, SYMTAB, DYSYMTAB, BUILD_VERSION.
+    let commands_size = 72 + 4 * 80 + 24 + 80 + 24;
+    let mut offsets = [0usize; 4];
+    let mut cursor = align(32 + commands_size, 16);
+    for i in 0..3 {
+        cursor = align(cursor, aligns[i]);
+        offsets[i] = cursor;
+        cursor += sizes[i];
+    }
+
+    let mut symbols: Vec<_> = object.symbols.iter().collect();
+    symbols.sort_by_key(|s| {
+        if s.section == Section::Undef {
+            2
+        } else if s.global {
+            1
+        } else {
+            0
+        }
+    });
+    let locals = symbols
+        .iter()
+        .take_while(|s| s.section != Section::Undef && !s.global)
+        .count();
+    let defined = symbols
+        .iter()
+        .filter(|s| s.section != Section::Undef)
+        .count();
+    let by_name: FxHashMap<_, _> = symbols
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.name.as_str(), i as u32))
+        .collect();
+    let mut relocations: [Vec<(u32, u32)>; 4] = std::array::from_fn(|_| Vec::new());
+    for (section, reloc) in &object.relocs {
+        let sec = index(*section);
+        let symbol = by_name[reloc.symbol.as_str()];
+        let local = symbols[symbol as usize].section != Section::Undef;
+        let (kind, pcrel, length, addend) = match reloc.kind {
+            RelocKind::Abs64 => (0, 0, 3, reloc.addend),
+            RelocKind::Plt32 => (2, 1, 2, reloc.addend + 4),
+            RelocKind::Pc32 => (1, 1, 2, reloc.addend + 4),
+            RelocKind::ArmBranch26 => (2, 1, 2, 0),
+            RelocKind::ArmGotPage21 => (if local { 3 } else { 5 }, 1, 2, 0),
+            RelocKind::ArmGotPageOff12 => {
+                if local {
+                    let at = reloc.offset as usize;
+                    let old = u32::from_le_bytes(data[sec][at..at + 4].try_into().unwrap());
+                    let add = 0x91000000 | (old & 0x3ff); // ADD instead of GOT LDR
+                    data[sec][at..at + 4].copy_from_slice(&add.to_le_bytes());
+                }
+                (if local { 4 } else { 6 }, 0, 2, 0)
+            }
+        };
+        if !arm || reloc.kind == RelocKind::Abs64 {
+            let at = reloc.offset as usize;
+            if length == 3 {
+                data[sec][at..at + 8].copy_from_slice(&addend.to_le_bytes());
+            } else {
+                data[sec][at..at + 4].copy_from_slice(&(addend as i32).to_le_bytes());
+            }
+        }
+        relocations[sec].push((
+            reloc.offset as u32,
+            symbol | (pcrel << 24) | (length << 25) | (1 << 27) | (kind << 28),
+        ));
+    }
+    let mut reloc_offsets = [0usize; 4];
+    cursor = align(cursor, 8);
+    for i in 0..4 {
+        relocations[i].sort_by_key(|r| std::cmp::Reverse(r.0));
+        reloc_offsets[i] = cursor;
+        cursor += relocations[i].len() * 8;
+    }
+    let symoff = align(cursor, 8);
+    let stroff = symoff + symbols.len() * 16;
+    let mut strings = vec![0];
+    let mut stridx = Vec::new();
+    for s in &symbols {
+        stridx.push(strings.len() as u32);
+        strings.push(b'_');
+        strings.extend_from_slice(s.name.as_bytes());
+        strings.push(0);
+    }
+
+    let mut out = Vec::new();
+    for value in [
+        0xfeedfacf,
+        if arm { 0x100000c } else { 0x1000007 },
+        if arm { 0 } else { 3 },
+        1,
+        4,
+        commands_size as u32,
+        0x2000,
+        0,
+    ] {
+        u32le(&mut out, value);
+    }
+    u32le(&mut out, 0x19);
+    u32le(&mut out, 72 + 4 * 80);
+    name(&mut out, "");
+    u64le(&mut out, 0);
+    u64le(&mut out, end as u64);
+    u64le(&mut out, offsets[0] as u64);
+    u64le(&mut out, (offsets[2] + sizes[2] - offsets[0]) as u64);
+    for v in [7, 7, 4, 0] {
+        u32le(&mut out, v);
+    }
+    for (i, (sect, segment, flags)) in [
+        ("__text", "__TEXT", 0x80000400),
+        ("__const", "__TEXT", 0),
+        ("__data", "__DATA", 0),
+        ("__bss", "__DATA", 1),
+    ]
+    .iter()
+    .enumerate()
+    {
+        name(&mut out, sect);
+        name(&mut out, segment);
+        u64le(&mut out, addresses[i] as u64);
+        u64le(&mut out, sizes[i] as u64);
+        for v in [
+            offsets[i] as u32,
+            aligns[i].trailing_zeros(),
+            reloc_offsets[i] as u32,
+            relocations[i].len() as u32,
+            *flags,
+            0,
+            0,
+            0,
+        ] {
+            u32le(&mut out, v);
+        }
+    }
+    for v in [
+        2,
+        24,
+        symoff as u32,
+        symbols.len() as u32,
+        stroff as u32,
+        strings.len() as u32,
+    ] {
+        u32le(&mut out, v);
+    }
+    for v in [
+        0xb,
+        80,
+        0,
+        locals as u32,
+        locals as u32,
+        (defined - locals) as u32,
+        defined as u32,
+        (symbols.len() - defined) as u32,
+    ] {
+        u32le(&mut out, v);
+    }
+    for _ in 0..12 {
+        u32le(&mut out, 0);
+    }
+    for v in [
+        0x32,
+        24,
+        1,
+        if arm {
+            11 << 16
+        } else {
+            (10 << 16) | (13 << 8)
+        },
+        0,
+        0,
+    ] {
+        u32le(&mut out, v);
+    }
+    for i in 0..3 {
+        out.resize(offsets[i], 0);
+        out.extend_from_slice(&data[i]);
+    }
+    for i in 0..4 {
+        out.resize(reloc_offsets[i], 0);
+        for (at, info) in &relocations[i] {
+            u32le(&mut out, *at);
+            u32le(&mut out, *info);
+        }
+    }
+    out.resize(symoff, 0);
+    for (i, s) in symbols.iter().enumerate() {
+        u32le(&mut out, stridx[i]);
+        let undef = s.section == Section::Undef;
+        out.push(if undef { 1 } else { 0xe | u8::from(s.global) });
+        out.push(if undef {
+            0
+        } else {
+            (index(s.section) + 1) as u8
+        });
+        out.extend_from_slice(&0u16.to_le_bytes());
+        u64le(
+            &mut out,
+            if undef {
+                0
+            } else {
+                addresses[index(s.section)] as u64 + s.offset
+            },
+        );
+    }
+    out.extend_from_slice(&strings);
+    out
+}

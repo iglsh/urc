@@ -1,0 +1,13 @@
+[package]
+name = "urc-syntax"
+description = "Lexer, syntax tree and parser for urc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+urc-span = { path = "../urc-span" }
+unicode-ident.workspace = true
+memchr.workspace = true

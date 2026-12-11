@@ -1,0 +1,1485 @@
+//! Bounded MIR execution for constant loops and local mutation. Allocations are
+//! symbolic Images; unsupported memory operations fail instead of touching host memory.
+use super::*;
+use urc_mir::mir::*;
+use std::borrow::Cow;
+
+const SCALAR_STEP_LIMIT: u64 = 100_000;
+const TABLE_STEPS_PER_BYTE: u64 = 16_384;
+const MAX_STEP_LIMIT: u64 = 128_000_000;
+
+struct Frame<'c, 'a, 'h, 'b> {
+    cx: &'c CodegenCx<'a, 'h>,
+    body: &'b Body,
+    args: Args,
+    values: Vec<Option<Image>>,
+    addresses: Vec<Option<String>>,
+    fuel: &'b mut u64,
+    depth: u32,
+}
+
+impl CodegenCx<'_, '_> {
+    pub(super) fn interpret_const_expr(
+        &self,
+        body: BodyId,
+        expr: ExprId,
+        args: Args,
+        depth: u32,
+    ) -> Result<Image, String> {
+        let mir = urc_mir::build::build_const_expr(self.tcx, body, expr);
+        if let Ok(filter) = std::env::var("URC_DEBUG_CONST")
+            && self
+                .tcx
+                .def_path(self.tcx.hir.body(body).owner)
+                .contains(&filter)
+        {
+            eprintln!(
+                "constant {} {expr:?}, {:?}\n{}",
+                self.tcx.def_path(self.tcx.hir.body(body).owner),
+                args.as_slice(),
+                urc_mir::print::body_to_string(&mir)
+            );
+        }
+        if self.tcx.dcx.has_errors() {
+            return Err("constant MIR construction failed".into());
+        }
+        // Table generators need work proportional to their result. Small
+        // scalars retain the short bound; every evaluation remains bounded.
+        let output = self
+            .lcx
+            .layout_of(urc_mir::monomorphize(
+                self.tcx,
+                args,
+                mir.local_ty(Local::RETURN),
+            ))
+            .map_err(|e| format!("constant result layout: {e:?}"))?;
+        let mut fuel = SCALAR_STEP_LIMIT
+            .max(output.size.saturating_mul(TABLE_STEPS_PER_BYTE))
+            .min(MAX_STEP_LIMIT);
+        Frame::run(self, &mir, args, Vec::new(), &mut fuel, depth)
+    }
+}
+
+impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
+    fn run(
+        cx: &'c CodegenCx<'a, 'h>,
+        body: &'b Body,
+        args: Args,
+        inputs: Vec<Image>,
+        fuel: &'b mut u64,
+        depth: u32,
+    ) -> Result<Image, String> {
+        if depth > 64 {
+            return Err("constant evaluation recursion limit".into());
+        }
+        if inputs.len() != body.arg_count {
+            return Err("constant argument count mismatch".into());
+        }
+        let mut frame = Self {
+            cx,
+            body,
+            args,
+            values: vec![None; body.locals.len()],
+            addresses: vec![None; body.locals.len()],
+            fuel,
+            depth,
+        };
+        for (i, value) in inputs.into_iter().enumerate() {
+            frame.values[i + 1] = Some(value);
+        }
+        let mut block = BasicBlock::START;
+        loop {
+            frame.step()?;
+            let data = &body.blocks[block.index()];
+            for stmt in &data.stmts {
+                frame.step()?;
+                match &stmt.kind {
+                    StatementKind::Assign(place, rv) => {
+                        let ty = frame.place_ty(place);
+                        let value = frame.rvalue(rv, ty)?;
+                        frame.write_place(place, value)?;
+                    }
+                    StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
+                        frame.values[local.index()] = None;
+                        frame.addresses[local.index()] = None;
+                    }
+                    StatementKind::Nop => {}
+                    _ => return Err("unsupported constant MIR statement".into()),
+                }
+            }
+            let term = &data
+                .terminator
+                .as_ref()
+                .ok_or("constant block has no terminator")?
+                .kind;
+            block = match term {
+                TerminatorKind::Goto(next) => *next,
+                TerminatorKind::SwitchInt {
+                    discr,
+                    targets,
+                    otherwise,
+                } => {
+                    let bits = frame
+                        .operand(discr)?
+                        .bits()
+                        .ok_or("non-scalar constant condition")?;
+                    targets
+                        .iter()
+                        .find(|(value, _)| *value == bits)
+                        .map_or(*otherwise, |(_, target)| *target)
+                }
+                TerminatorKind::Assert {
+                    cond,
+                    expected,
+                    msg,
+                    target,
+                } => {
+                    let bits = frame
+                        .operand(cond)?
+                        .bits()
+                        .ok_or("non-scalar constant assertion")?;
+                    if (bits != 0) != *expected {
+                        return Err(format!("constant assertion failed: {msg:?}"));
+                    }
+                    *target
+                }
+                TerminatorKind::Return => return frame.read_place(&Place::ret()),
+                TerminatorKind::Call {
+                    func,
+                    args: inputs,
+                    destination,
+                    target,
+                } => {
+                    let TyKind::FnDef(def, call_args) = *frame.operand_ty(func).kind() else {
+                        return Err("indirect constant call".into());
+                    };
+                    let inputs = inputs
+                        .iter()
+                        .map(|arg| frame.operand(arg))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let result = frame.call(def, call_args, inputs, frame.place_ty(destination))?;
+                    frame.write_place(destination, result)?;
+                    target.ok_or("diverging constant call returned")?
+                }
+                TerminatorKind::Drop { place, target, .. }
+                    if !cx.needs_drop(frame.place_ty(place)) =>
+                {
+                    *target
+                }
+                TerminatorKind::Unreachable => {
+                    return Err("constant execution reached unreachable code".into());
+                }
+                _ => return Err("unsupported constant control flow".into()),
+            };
+        }
+    }
+
+    fn step(&mut self) -> Result<(), String> {
+        *self.fuel = self
+            .fuel
+            .checked_sub(1)
+            .ok_or("constant evaluation step limit")?;
+        Ok(())
+    }
+    fn ty(&self, ty: Ty) -> Ty {
+        self.cx.mono_const_ty(ty, self.args)
+    }
+    fn place_ty(&self, place: &Place) -> Ty {
+        self.ty(urc_mir::mono::place_ty(self.cx.tcx, self.body, place))
+    }
+    fn operand_ty(&self, op: &Operand) -> Ty {
+        match op {
+            Operand::Constant(c) => self.ty(c.ty),
+            Operand::Copy(p) | Operand::Move(p) => self.place_ty(p),
+        }
+    }
+    fn scalar(&self, ty: Ty, bits: u128) -> Result<Image, String> {
+        let mut value = self.cx.empty_image(ty)?;
+        if value.bytes.len() > 16 {
+            return Err("non-scalar constant value".into());
+        }
+        let len = value.bytes.len();
+        value.bytes.copy_from_slice(&bits.to_le_bytes()[..len]);
+        Ok(value)
+    }
+    fn operand(&mut self, op: &Operand) -> Result<Image, String> {
+        self.step()?;
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => self.read_place(p),
+            Operand::Constant(c) => {
+                let ty = self.ty(c.ty);
+                match &c.kind {
+                    ConstValue::Scalar(bits) => self.scalar(ty, *bits),
+                    ConstValue::ZeroSized => {
+                        let value = self.cx.empty_image(ty)?;
+                        if !value.bytes.is_empty() {
+                            return Err("non-zero-sized constant without a value".into());
+                        }
+                        Ok(value)
+                    }
+                    ConstValue::Unevaluated(value) => {
+                        self.scalar(ty, self.cx.eval_const(value.subst(self.args))?)
+                    }
+                    ConstValue::Item(def, args) => {
+                        let args = args.subst(self.args);
+                        let (def, args) = match self.cx.resolve(*def, args) {
+                            Some(Instance {
+                                kind: InstanceKind::Item(def),
+                                args,
+                            }) => (def, args),
+                            _ => (*def, args),
+                        };
+                        self.cx.item_image(def, args, ty, self.depth + 1)
+                    }
+                    ConstValue::Expr(body, expr) => {
+                        self.cx
+                            .inline_expr_image_at(*body, *expr, ty, self.args, self.depth + 1)
+                    }
+                    ConstValue::Bytes(bytes) => {
+                        let mut out = self.cx.empty_image(ty)?;
+                        out.relocs.push(Reloc {
+                            offset: 0,
+                            symbol: self.cx.intern_const_image(Image {
+                                bytes: bytes.to_vec(),
+                                align: 1,
+                                relocs: Vec::new(),
+                            }),
+                            kind: RelocKind::Abs64,
+                            addend: 0,
+                        });
+                        if out.bytes.len() == 16 {
+                            out.bytes[8..16].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+                        }
+                        Ok(out)
+                    }
+                    ConstValue::StaticRef(def) => {
+                        self.cx.requested_statics.lock().unwrap().push(*def);
+                        let mut out = self.cx.empty_image(ty)?;
+                        out.relocs.push(Reloc {
+                            offset: 0,
+                            symbol: self.cx.static_symbol(*def),
+                            kind: RelocKind::Abs64,
+                            addend: 0,
+                        });
+                        Ok(out)
+                    }
+                }
+            }
+        }
+    }
+
+    fn projection(&self, ty: Ty, projection: &PlaceElem) -> Result<(Ty, u64), String> {
+        match projection {
+            PlaceElem::Field(index, field) => {
+                let layout = self
+                    .cx
+                    .lcx
+                    .layout_of(ty)
+                    .map_err(|e| format!("constant field layout: {e:?}"))?;
+                Ok((self.ty(*field), layout.field_offset(*index as usize)))
+            }
+            PlaceElem::Index(index) => {
+                let index = self.values[index.index()]
+                    .as_ref()
+                    .and_then(Image::bits)
+                    .ok_or("uninitialized constant index")?;
+                self.array_offset(ty, index)
+            }
+            PlaceElem::ConstantIndex {
+                offset, from_end, ..
+            } => {
+                let index = if *from_end {
+                    let TyKind::Array(_, len) = *ty.kind() else {
+                        return Err("constant index on a non-array".into());
+                    };
+                    self.cx
+                        .eval_const(len)?
+                        .checked_sub(*offset as u128)
+                        .ok_or("constant index underflow")?
+                } else {
+                    *offset as u128
+                };
+                self.array_offset(ty, index)
+            }
+            _ => Err("unsupported constant projection".into()),
+        }
+    }
+    fn array_offset(&self, ty: Ty, index: u128) -> Result<(Ty, u64), String> {
+        let TyKind::Array(element, len) = *ty.kind() else {
+            return Err("constant indexing requires an array".into());
+        };
+        if index >= self.cx.eval_const(len)? {
+            return Err("constant array index out of bounds".into());
+        }
+        let size = self
+            .cx
+            .lcx
+            .layout_of(element)
+            .map_err(|e| format!("constant element layout: {e:?}"))?
+            .size;
+        Ok((
+            element,
+            (index as u64)
+                .checked_mul(size)
+                .ok_or("constant array offset overflow")?,
+        ))
+    }
+    fn read_place(&self, place: &Place) -> Result<Image, String> {
+        let mut ty = self.ty(self.body.local_ty(place.local));
+        let mut dynamic_len = None;
+        let mut downcast = None;
+        let mut value = match (
+            &self.addresses[place.local.index()],
+            &self.values[place.local.index()],
+        ) {
+            (Some(symbol), _) => Cow::Owned(self.cx.allocation_image(symbol)?),
+            // Project directly from the local image. Cloning a large table
+            // just to read one lane made const loops copy the entire array.
+            (_, Some(value)) => Cow::Borrowed(value),
+            (_, None)
+                if self.cx.lcx.layout_of(ty).is_ok_and(|layout| {
+                    layout.size == 0 && !matches!(layout.abi, urc_mir::layout::Abi::Uninhabited)
+                }) =>
+            {
+                Cow::Owned(self.cx.empty_image(ty)?)
+            }
+            (_, None) => {
+                return Err(format!(
+                    "read of uninitialized constant {place:?} in {:?}",
+                    self.body.source
+                ));
+            }
+        };
+        for projection in &place.projection {
+            if let PlaceElem::Downcast(variant) = projection {
+                downcast = Some(*variant);
+            } else if let PlaceElem::Deref = projection {
+                let pointee = match *ty.kind() {
+                    TyKind::Ref(pointee, _) | TyKind::RawPtr(pointee, _) => pointee,
+                    _ => return Err("unsupported constant dereference".into()),
+                };
+                dynamic_len = if matches!(pointee.kind(), TyKind::Slice(_) | TyKind::Str) {
+                    Some(u64::from_le_bytes(
+                        value
+                            .bytes
+                            .get(8..16)
+                            .ok_or("constant metadata missing")?
+                            .try_into()
+                            .unwrap(),
+                    ))
+                } else {
+                    None
+                };
+                value = Cow::Owned(self.cx.deref_image(&value, pointee)?);
+                ty = pointee;
+            } else if let PlaceElem::Subslice { from, to, from_end } = projection {
+                let (element, len) = match *ty.kind() {
+                    TyKind::Array(element, len) => (element, self.cx.eval_const(len)? as u64),
+                    TyKind::Slice(element) => {
+                        (element, dynamic_len.ok_or("constant slice length missing")?)
+                    }
+                    _ => return Err("constant subslice on a non-array/slice".into()),
+                };
+                let end = if *from_end {
+                    len.checked_sub(*to).ok_or("constant subslice underflow")?
+                } else {
+                    *to
+                };
+                if *from > end || end > len {
+                    return Err("constant subslice out of bounds".into());
+                }
+                let size = self
+                    .cx
+                    .lcx
+                    .layout_of(element)
+                    .map_err(|e| format!("constant subslice: {e:?}"))?
+                    .size;
+                let output_ty = Ty::array(
+                    element,
+                    Const::new(Ty::USIZE, ConstKind::Value((end - from) as u128)),
+                );
+                value = Cow::Owned(value.field(
+                    from.checked_mul(size).ok_or("constant subslice overflow")?,
+                    self.cx.empty_image(output_ty)?,
+                )?);
+                ty = self.ty(urc_mir::mono::projection_ty(self.cx.tcx, ty, projection));
+                dynamic_len = Some(end - from);
+            } else {
+                let projection_ty = if let TyKind::Slice(element) = *ty.kind() {
+                    Ty::array(
+                        element,
+                        Const::new(
+                            Ty::USIZE,
+                            ConstKind::Value(
+                                dynamic_len.ok_or("constant slice length missing")? as u128
+                            ),
+                        ),
+                    )
+                } else {
+                    ty
+                };
+                let (field, offset) = if let (Some(variant), PlaceElem::Field(index, field)) =
+                    (downcast.take(), projection)
+                {
+                    let layout = self
+                        .cx
+                        .lcx
+                        .layout_of(ty)
+                        .map_err(|e| format!("constant variant: {e:?}"))?;
+                    (
+                        self.ty(*field),
+                        self.cx
+                            .lcx
+                            .variant_layout(&layout, variant)
+                            .field_offset(*index as usize),
+                    )
+                } else {
+                    self.projection(projection_ty, projection)?
+                };
+                value = Cow::Owned(value.field(offset, self.cx.empty_image(field)?)?);
+                ty = field;
+                dynamic_len = None;
+            }
+        }
+        Ok(value.into_owned())
+    }
+    fn write_place(&mut self, place: &Place, value: Image) -> Result<(), String> {
+        let expected = self.cx.empty_image(self.place_ty(place))?.bytes.len();
+        if value.bytes.len() != expected {
+            return Err("constant assignment size mismatch".into());
+        }
+        if place.projection.is_empty() {
+            self.values[place.local.index()] = Some(value);
+        } else {
+            // A const intrinsic or a nested frame may have written through a
+            // pointer to this local since its last direct assignment.
+            if let Some(symbol) = &self.addresses[place.local.index()] {
+                self.values[place.local.index()] = Some(self.cx.allocation_image(symbol)?);
+            }
+            let mut ty = self.ty(self.body.local_ty(place.local));
+            let mut offset = 0u64;
+            for projection in &place.projection {
+                let (field, field_offset) = self.projection(ty, projection)?;
+                offset = offset
+                    .checked_add(field_offset)
+                    .ok_or("constant field offset overflow")?;
+                ty = field;
+            }
+            self.values[place.local.index()]
+                .as_mut()
+                .ok_or("write through an uninitialized constant local")?
+                .write(offset, &value)?;
+        }
+        if let Some(symbol) = &self.addresses[place.local.index()] {
+            let mut pool = self.cx.constants.lock().unwrap();
+            let index = *pool
+                .allocation_indices
+                .get(symbol)
+                .ok_or("constant local allocation missing")?;
+            pool.entries[index].1 = self.values[place.local.index()].clone().unwrap();
+        }
+        Ok(())
+    }
+
+    fn address(&mut self, place: &Place, output_ty: Ty) -> Result<Image, String> {
+        let mut ty = self.ty(self.body.local_ty(place.local));
+        let mut downcast = None;
+        let symbol = if let Some(symbol) = &self.addresses[place.local.index()] {
+            symbol.clone()
+        } else {
+            let value = self.read_place(&Place::local(place.local))?;
+            let symbol = self.cx.intern_const_image(value);
+            if self.body.locals[place.local.index()].mutable {
+                self.cx
+                    .constants
+                    .lock()
+                    .unwrap()
+                    .mutable_locals
+                    .insert(symbol.clone());
+            }
+            self.addresses[place.local.index()] = Some(symbol.clone());
+            symbol
+        };
+        let mut pointer = Image {
+            bytes: vec![0; 8],
+            align: 8,
+            relocs: vec![Reloc {
+                offset: 0,
+                symbol,
+                kind: RelocKind::Abs64,
+                addend: 0,
+            }],
+        };
+        for projection in &place.projection {
+            let offset = match projection {
+                PlaceElem::Downcast(variant) => {
+                    downcast = Some(*variant);
+                    continue;
+                }
+                PlaceElem::Deref => {
+                    let pointee = match *ty.kind() {
+                        TyKind::Ref(pointee, _) | TyKind::RawPtr(pointee, _) => pointee,
+                        _ => return Err("constant address dereference requires a pointer".into()),
+                    };
+                    pointer = self.cx.deref_image(&pointer, ty)?;
+                    ty = pointee;
+                    continue;
+                }
+                PlaceElem::Subslice { from, to, from_end } => {
+                    let (element, len) = match *ty.kind() {
+                        TyKind::Array(element, len) => (element, self.cx.eval_const(len)? as u64),
+                        TyKind::Slice(element) => (
+                            element,
+                            u64::from_le_bytes(
+                                pointer
+                                    .bytes
+                                    .get(8..16)
+                                    .ok_or("constant metadata missing")?
+                                    .try_into()
+                                    .unwrap(),
+                            ),
+                        ),
+                        _ => {
+                            return Err(
+                                "constant subslice address requires an array or slice".into()
+                            );
+                        }
+                    };
+                    let end = if *from_end {
+                        len.checked_sub(*to).ok_or("constant subslice underflow")?
+                    } else {
+                        *to
+                    };
+                    if *from > end || end > len {
+                        return Err("constant subslice out of bounds".into());
+                    }
+                    let size = self
+                        .cx
+                        .lcx
+                        .layout_of(element)
+                        .map_err(|e| format!("constant address: {e:?}"))?
+                        .size;
+                    pointer.bytes.resize(16, 0);
+                    pointer.bytes[8..16].copy_from_slice(&(end - from).to_le_bytes());
+                    ty = Ty::slice(element);
+                    from.checked_mul(size).ok_or("constant address overflow")?
+                }
+                _ => {
+                    let projection_ty = if let TyKind::Slice(element) = *ty.kind() {
+                        let len = u64::from_le_bytes(
+                            pointer
+                                .bytes
+                                .get(8..16)
+                                .ok_or("constant metadata missing")?
+                                .try_into()
+                                .unwrap(),
+                        );
+                        Ty::array(
+                            element,
+                            Const::new(Ty::USIZE, ConstKind::Value(len as u128)),
+                        )
+                    } else {
+                        ty
+                    };
+                    let (field, offset) = if let (Some(variant), PlaceElem::Field(index, field)) =
+                        (downcast.take(), projection)
+                    {
+                        let layout = self
+                            .cx
+                            .lcx
+                            .layout_of(ty)
+                            .map_err(|e| format!("constant variant address: {e:?}"))?;
+                        (
+                            self.ty(*field),
+                            self.cx
+                                .lcx
+                                .variant_layout(&layout, variant)
+                                .field_offset(*index as usize),
+                        )
+                    } else {
+                        self.projection(projection_ty, projection)?
+                    };
+                    ty = field;
+                    // A DST tail field inherits its enclosing pointer's
+                    // metadata (e.g. CStr.inner: [c_char]). Indexing a slice
+                    // or selecting a sized field produces a thin pointer.
+                    if self.cx.lcx.pointee_metadata(field).is_none() {
+                        pointer.bytes.truncate(8);
+                        pointer.relocs.retain(|reloc| reloc.offset < 8);
+                    }
+                    offset
+                }
+            };
+            let reloc = pointer
+                .relocs
+                .iter_mut()
+                .find(|r| r.offset == 0)
+                .ok_or("constant address has no provenance")?;
+            reloc.addend = reloc
+                .addend
+                .checked_add(i64::try_from(offset).map_err(|_| "constant address overflow")?)
+                .ok_or("constant address overflow")?;
+        }
+        let output = self.cx.empty_image(output_ty)?;
+        if output.bytes.len() != pointer.bytes.len() {
+            return Err(format!(
+                "constant address metadata mismatch: {place:?}, pointee `{ty}`, output `{output_ty}` ({} vs {} bytes)",
+                pointer.bytes.len(),
+                output.bytes.len()
+            ));
+        }
+        pointer.align = output.align;
+        Ok(pointer)
+    }
+
+    fn binary_bits(&self, op: BinOp, ty: Ty, a: u128, b: u128) -> Result<(u128, bool), String> {
+        if ty.is_float() {
+            return float_binary_bits(op, ty, a, b).map(|bits| (bits, false));
+        }
+        if !ty.is_integral() && ty != Ty::BOOL && ty != Ty::CHAR {
+            return Err("non-integer constant arithmetic".into());
+        }
+        let width = urc_ty::consteval::int_bits(ty, self.cx.tcx.pointer_width);
+        let mask = u128::MAX >> (128 - width);
+        let overflow = if matches!(op, BinOp::Shl | BinOp::Shr) {
+            b >= width as u128
+        } else if ty.is_signed() {
+            let a = urc_ty::consteval::sext(a, ty, self.cx.tcx.pointer_width);
+            let b = urc_ty::consteval::sext(b, ty, self.cx.tcx.pointer_width);
+            let min = if width == 128 {
+                i128::MIN
+            } else {
+                -(1i128 << (width - 1))
+            };
+            let max = if width == 128 {
+                i128::MAX
+            } else {
+                (1i128 << (width - 1)) - 1
+            };
+            match op {
+                BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                    let result = match op {
+                        BinOp::Add => a.checked_add(b),
+                        BinOp::Sub => a.checked_sub(b),
+                        _ => a.checked_mul(b),
+                    };
+                    result.is_none_or(|value| value < min || value > max)
+                }
+                BinOp::Div | BinOp::Rem => a == min && b == -1,
+                _ => false,
+            }
+        } else {
+            match op {
+                BinOp::Add => a.checked_add(b).is_none_or(|value| value > mask),
+                BinOp::Sub => a < b,
+                BinOp::Mul => a.checked_mul(b).is_none_or(|value| value > mask),
+                _ => false,
+            }
+        };
+        let hir_op = match op {
+            BinOp::Add => hir::BinOpKind::Add,
+            BinOp::Sub => hir::BinOpKind::Sub,
+            BinOp::Mul => hir::BinOpKind::Mul,
+            BinOp::Div => hir::BinOpKind::Div,
+            BinOp::Rem => hir::BinOpKind::Rem,
+            BinOp::BitAnd => hir::BinOpKind::BitAnd,
+            BinOp::BitOr => hir::BinOpKind::BitOr,
+            BinOp::BitXor => hir::BinOpKind::BitXor,
+            BinOp::Shl => hir::BinOpKind::Shl,
+            BinOp::Shr => hir::BinOpKind::Shr,
+            BinOp::Eq => hir::BinOpKind::Eq,
+            BinOp::Ne => hir::BinOpKind::Ne,
+            BinOp::Lt => hir::BinOpKind::Lt,
+            BinOp::Le => hir::BinOpKind::Le,
+            BinOp::Gt => hir::BinOpKind::Gt,
+            BinOp::Ge => hir::BinOpKind::Ge,
+            _ => return Err("unsupported constant binary operation".into()),
+        };
+        let b = if matches!(op, BinOp::Shl | BinOp::Shr) {
+            b % width as u128
+        } else {
+            b
+        };
+        let value =
+            urc_ty::consteval::eval_binary_bits(hir_op, a, ty, b, self.cx.tcx.pointer_width)
+                .ok_or("invalid constant arithmetic")?
+                .0;
+        Ok((value, overflow))
+    }
+
+    fn pointer_offset(
+        &self,
+        mut pointer: Image,
+        pointee: Ty,
+        index: i128,
+        wrapping: bool,
+    ) -> Result<Image, String> {
+        let size = self
+            .cx
+            .lcx
+            .layout_of(pointee)
+            .map_err(|e| format!("constant pointer element: {e:?}"))?
+            .size;
+        let delta = index
+            .checked_mul(size as i128)
+            .ok_or("constant pointer offset overflow")?;
+        if delta == 0 {
+            return Ok(pointer);
+        }
+        let reloc = pointer
+            .relocs
+            .iter_mut()
+            .find(|r| r.offset == 0)
+            .ok_or("constant pointer has no provenance")?;
+        if wrapping {
+            reloc.addend = reloc.addend.wrapping_add(delta as i64);
+        } else {
+            let addend = delta
+                .checked_add(reloc.addend as i128)
+                .ok_or("constant pointer offset overflow")?;
+            let len = self.cx.allocation_image(&reloc.symbol)?.bytes.len();
+            if addend < 0 || addend > len as i128 {
+                return Err("constant pointer offset outside allocation".into());
+            }
+            reloc.addend = i64::try_from(addend).map_err(|_| "constant pointer offset overflow")?;
+        }
+        Ok(pointer)
+    }
+
+    fn rvalue(&mut self, rv: &Rvalue, ty: Ty) -> Result<Image, String> {
+        match rv {
+            Rvalue::Use(op) => self.operand(op),
+            Rvalue::BytesEq(left, right) => {
+                let pointee = |ty: Ty| match *ty.kind() {
+                    TyKind::Ref(t, _) => Ok(t),
+                    _ => Err("constant byte comparison requires references".to_string()),
+                };
+                let lty = pointee(self.operand_ty(left))?;
+                let rty = pointee(self.operand_ty(right))?;
+                let left = self.operand(left)?;
+                let right = self.operand(right)?;
+                let left = self.cx.deref_image(&left, lty)?;
+                let right = self.cx.deref_image(&right, rty)?;
+                self.scalar(Ty::BOOL, (left.bytes == right.bytes) as u128)
+            }
+            Rvalue::CopyForDeref(place) => self.read_place(place),
+            Rvalue::BinaryOp(op, left, right) | Rvalue::CheckedBinaryOp(op, left, right) => {
+                let left_ty = self.operand_ty(left);
+                if *op == BinOp::Offset {
+                    let pointee = match *left_ty.kind() {
+                        TyKind::RawPtr(pointee, _) | TyKind::Ref(pointee, _) => pointee,
+                        _ => return Err("constant offset on a non-pointer".into()),
+                    };
+                    let right_ty = self.operand_ty(right);
+                    let pointer = self.operand(left)?;
+                    let index = self
+                        .operand(right)?
+                        .bits()
+                        .ok_or("non-scalar constant pointer offset")?;
+                    let index = if right_ty.is_signed() {
+                        urc_ty::consteval::sext(index, right_ty, self.cx.tcx.pointer_width)
+                    } else {
+                        i128::try_from(index).map_err(|_| "constant pointer offset overflow")?
+                    };
+                    return self.pointer_offset(pointer, pointee, index, false);
+                }
+                let a = self
+                    .operand(left)?
+                    .bits()
+                    .ok_or("non-scalar constant arithmetic")?;
+                let b = self
+                    .operand(right)?
+                    .bits()
+                    .ok_or("non-scalar constant arithmetic")?;
+                let (bits, overflow) = self.binary_bits(*op, left_ty, a, b)?;
+                if matches!(rv, Rvalue::CheckedBinaryOp(..)) {
+                    let mut out = self.cx.empty_image(ty)?;
+                    let layout = self
+                        .cx
+                        .lcx
+                        .layout_of(ty)
+                        .map_err(|e| format!("constant checked result: {e:?}"))?;
+                    out.write(layout.field_offset(0), &self.scalar(left_ty, bits)?)?;
+                    out.write(
+                        layout.field_offset(1),
+                        &self.scalar(Ty::BOOL, overflow as u128)?,
+                    )?;
+                    Ok(out)
+                } else if overflow {
+                    Err("constant arithmetic overflow".into())
+                } else {
+                    self.scalar(ty, bits)
+                }
+            }
+            Rvalue::UnaryOp(op, input) => {
+                let source = self.operand_ty(input);
+                if matches!(op, UnOp::PtrMetadata) {
+                    let value = self.operand(input)?;
+                    return self.scalar(
+                        ty,
+                        if value.bytes.len() == 16 {
+                            u64::from_le_bytes(value.bytes[8..16].try_into().unwrap()) as u128
+                        } else {
+                            0
+                        },
+                    );
+                }
+                let bits = self
+                    .operand(input)?
+                    .bits()
+                    .ok_or("non-scalar constant unary operation")?;
+                if matches!(op, UnOp::Neg) && matches!(source, Ty::F32 | Ty::F64) {
+                    let sign = if source == Ty::F32 { 31 } else { 63 };
+                    return self.scalar(ty, bits ^ (1u128 << sign));
+                }
+                if !source.is_integral() && source != Ty::BOOL {
+                    return Err("unsupported constant unary type".into());
+                }
+                if matches!(op, UnOp::Neg)
+                    && source.is_signed()
+                    && bits
+                        == 1u128
+                            << (urc_ty::consteval::int_bits(source, self.cx.tcx.pointer_width)
+                                - 1)
+                {
+                    return Err("constant negation overflow".into());
+                }
+                self.scalar(
+                    ty,
+                    match op {
+                        UnOp::Neg => bits.wrapping_neg(),
+                        UnOp::Not if source == Ty::BOOL => (bits == 0) as u128,
+                        UnOp::Not => !bits,
+                        _ => return Err("unsupported constant unary operation".into()),
+                    },
+                )
+            }
+            Rvalue::Cast(
+                CastKind::IntToFloat | CastKind::FloatToFloat | CastKind::FloatToInt,
+                input,
+                _,
+            ) => {
+                let source = self.operand_ty(input);
+                self.cx.float_cast_image(self.operand(input)?, source, ty)
+            }
+            Rvalue::Cast(CastKind::IntToInt | CastKind::AddrToPtr, input, _) => {
+                let source_ty = self.operand_ty(input);
+                let bits = self
+                    .operand(input)?
+                    .bits()
+                    .ok_or("non-scalar constant cast")?;
+                let bits = if source_ty.is_signed() {
+                    urc_ty::consteval::sext(bits, source_ty, self.cx.tcx.pointer_width) as u128
+                } else {
+                    bits
+                };
+                self.scalar(ty, bits)
+            }
+            Rvalue::Cast(CastKind::ReifyFnPointer, input, _) => {
+                let TyKind::FnDef(def, args) = *self.operand_ty(input).kind() else {
+                    return Err("constant function pointer without function item".into());
+                };
+                let instance = self
+                    .cx
+                    .resolve(def, args)
+                    .ok_or("unresolved constant function pointer")?;
+                self.cx.request(instance);
+                let mut output = self.cx.empty_image(ty)?;
+                output.relocs.push(Reloc {
+                    offset: 0,
+                    symbol: self.cx.symbol_for(instance),
+                    kind: RelocKind::Abs64,
+                    addend: 0,
+                });
+                Ok(output)
+            }
+            Rvalue::Cast(CastKind::ClosureFnPointer, input, _) => {
+                let source = self.operand_ty(input);
+                if !matches!(source.kind(), TyKind::Closure(..))
+                    || !matches!(ty.kind(), TyKind::FnPtr(_))
+                    || !self.operand(input)?.bytes.is_empty()
+                {
+                    return Err("constant function pointer requires a captureless closure".into());
+                }
+                let instance = Instance {
+                    kind: InstanceKind::ClosureFnPointerShim,
+                    args: Args::from_tys(&[source, ty]),
+                };
+                self.cx.request(instance);
+                let mut output = self.cx.empty_image(ty)?;
+                output.relocs.push(Reloc {
+                    offset: 0,
+                    symbol: self.cx.symbol_for(instance),
+                    kind: RelocKind::Abs64,
+                    addend: 0,
+                });
+                Ok(output)
+            }
+            Rvalue::Cast(CastKind::Unsize, input, _) => {
+                self.cx
+                    .unsize_image(self.operand(input)?, self.operand_ty(input), ty)
+            }
+
+            Rvalue::Cast(CastKind::PtrToPtr, input, _) => {
+                self.operand(input)?.field(0, self.cx.empty_image(ty)?)
+            }
+            Rvalue::Cast(CastKind::Transmute, input, _) => {
+                let mut value = self.operand(input)?;
+                let output = self.cx.empty_image(ty)?;
+                if value.bytes.len() != output.bytes.len() {
+                    return Err("constant cast size mismatch".into());
+                }
+                value.align = output.align;
+                Ok(value)
+            }
+            Rvalue::Repeat(input, count) => {
+                let input = self.operand(input)?;
+                let count = self.cx.eval_const(count.subst(self.args))?;
+                let mut out = self.cx.empty_image(ty)?;
+                if input.bytes.is_empty() {
+                    return Ok(out);
+                }
+                for i in 0..count {
+                    self.step()?;
+                    out.write(i as u64 * input.bytes.len() as u64, &input)?;
+                }
+                Ok(out)
+            }
+            Rvalue::Aggregate(kind, inputs) => {
+                let mut out = self.cx.empty_image(ty)?;
+                let full_layout = self
+                    .cx
+                    .lcx
+                    .layout_of(ty)
+                    .map_err(|e| format!("constant aggregate: {e:?}"))?;
+                let (layout, union) = match kind {
+                    AggregateKind::Adt(_, variant, _, field) => {
+                        (self.cx.lcx.variant_layout(&full_layout, *variant), *field)
+                    }
+                    _ => (full_layout.clone(), None),
+                };
+                if !matches!(
+                    kind,
+                    AggregateKind::Array(_)
+                        | AggregateKind::Tuple
+                        | AggregateKind::Adt(..)
+                        | AggregateKind::Closure(..)
+                        | AggregateKind::Coroutine(..)
+                ) {
+                    return Err("unsupported constant aggregate".into());
+                }
+                for (i, input) in inputs.iter().enumerate() {
+                    let value = self.operand(input)?;
+                    out.write(
+                        layout.field_offset(union.map_or(i, |field| field as usize)),
+                        &value,
+                    )?;
+                }
+                if let AggregateKind::Adt(def, variant, _, _) = kind
+                    && self.cx.tcx.adt_def(*def).is_enum()
+                {
+                    self.cx
+                        .write_enum_tag(*def, *variant, &full_layout, &mut out)?;
+                }
+                Ok(out)
+            }
+            Rvalue::Discriminant(place) => {
+                use urc_mir::layout::{Primitive, TagEncoding, Variants};
+                let source_ty = self.place_ty(place);
+                let TyKind::Adt(def, _) = *source_ty.kind() else {
+                    return self.scalar(ty, 0);
+                };
+                let layout = self
+                    .cx
+                    .lcx
+                    .layout_of(source_ty)
+                    .map_err(|e| format!("constant discriminant: {e:?}"))?;
+                let discriminants = self.cx.lcx.discriminants(&self.cx.tcx.adt_def(def));
+                let variant = match &layout.variants {
+                    Variants::Single { index } => *index,
+                    Variants::Multiple {
+                        tag,
+                        encoding,
+                        tag_offset,
+                        ..
+                    } => {
+                        let value = self.read_place(place)?;
+                        let size = tag.prim.size(8);
+                        let raw = value.field(
+                            *tag_offset,
+                            Image {
+                                bytes: vec![0; size as usize],
+                                align: 1,
+                                relocs: Vec::new(),
+                            },
+                        )?;
+                        match encoding {
+                            TagEncoding::Direct => {
+                                let mut bits =
+                                    raw.bits().ok_or("constant enum tag contains a pointer")?;
+                                if matches!(tag.prim, Primitive::Int(_, true)) && size < 16 {
+                                    bits = (((bits << (128 - size * 8)) as i128)
+                                        >> (128 - size * 8))
+                                        as u128;
+                                }
+                                return self.scalar(ty, bits);
+                            }
+                            TagEncoding::Niche {
+                                untagged,
+                                variants_start,
+                                variants_end,
+                                niche_start,
+                            } => {
+                                if !raw.relocs.is_empty() {
+                                    if !matches!(tag.prim, Primitive::Pointer)
+                                        || *niche_start != 0
+                                        || variants_start != variants_end
+                                    {
+                                        return Err(format!(
+                                            "unsupported pointer niche constant for {source_ty}: {tag:?}, {encoding:?}"
+                                        ));
+                                    }
+                                    *untagged
+                                } else {
+                                    let bits =
+                                        raw.bits().ok_or("non-scalar constant enum niche")?;
+                                    let relative = bits.wrapping_sub(*niche_start)
+                                        & (u128::MAX >> (128 - size * 8));
+                                    if relative <= (*variants_end - *variants_start) as u128 {
+                                        *variants_start + relative as u32
+                                    } else {
+                                        *untagged
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                self.scalar(
+                    ty,
+                    *discriminants
+                        .get(variant as usize)
+                        .ok_or("invalid constant enum variant")? as u128,
+                )
+            }
+            Rvalue::Len(place) => {
+                let len = match *self.place_ty(place).kind() {
+                    TyKind::Array(_, len) => self.cx.eval_const(len)?,
+                    TyKind::Slice(element) => {
+                        let size = self
+                            .cx
+                            .lcx
+                            .layout_of(element)
+                            .map_err(|e| format!("constant slice length: {e:?}"))?
+                            .size;
+                        if size == 0 {
+                            return Err("constant ZST slice length isn't supported yet".into());
+                        }
+                        self.read_place(place)?.bytes.len() as u128 / size as u128
+                    }
+                    _ => return Err("constant length requires an array or slice".into()),
+                };
+                self.scalar(ty, len)
+            }
+            Rvalue::SizeOf(input) | Rvalue::AlignOf(input) => {
+                let layout = self
+                    .cx
+                    .lcx
+                    .layout_of(self.ty(*input))
+                    .map_err(|e| format!("constant layout: {e:?}"))?;
+                self.scalar(
+                    ty,
+                    if matches!(rv, Rvalue::SizeOf(_)) {
+                        layout.size
+                    } else {
+                        layout.align
+                    } as u128,
+                )
+            }
+            Rvalue::OffsetOf(container, steps) => {
+                self.scalar(ty, self.cx.offset_of(*container, steps, self.args)? as u128)
+            }
+            Rvalue::Ref(_, place) | Rvalue::RawPtr(_, place) => self.address(place, ty),
+            _ => Err(format!("unsupported constant MIR rvalue {rv:?}")),
+        }
+    }
+
+    fn call(
+        &mut self,
+        def: DefId,
+        args: Args,
+        inputs: Vec<Image>,
+        ty: Ty,
+    ) -> Result<Image, String> {
+        let (def, args) = match self.cx.resolve(def, args) {
+            Some(Instance {
+                kind: InstanceKind::Item(def),
+                args,
+            }) => (def, args),
+            _ => (def, args),
+        };
+        let Some(
+            item @ hir::Item {
+                kind: hir::ItemKind::Fn(f),
+                ..
+            },
+        ) = self.cx.tcx.hir.get_item(def)
+        else {
+            return Err("constant call without a function".into());
+        };
+        if !f.sig.is_const && !item.attrs.rustc_intrinsic {
+            return Err(format!("non-const call to `{}`", self.cx.tcx.def_path(def)));
+        }
+        if item.attrs.rustc_intrinsic {
+            match self.cx.tcx.hir.name(def).as_str() {
+                "assert_inhabited" if inputs.is_empty() => {
+                    let layout = self
+                        .cx
+                        .lcx
+                        .layout_of(args.ty(0))
+                        .map_err(|e| format!("constant validity layout: {e:?}"))?;
+                    if matches!(layout.abi, urc_mir::layout::Abi::Uninhabited) {
+                        return Err("constant requires an inhabited type".into());
+                    }
+                    return self.cx.empty_image(ty);
+                }
+                "assert_zero_valid" if inputs.is_empty() => {
+                    if !self.cx.zero_valid(args.ty(0))? {
+                        return Err("constant requires a zero-valid type".into());
+                    }
+                    return self.cx.empty_image(ty);
+                }
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "unchecked_add"
+                | "unchecked_sub" | "unchecked_mul" | "unchecked_div" | "unchecked_rem"
+                | "exact_div" | "unchecked_shl" | "unchecked_shr" | "add_with_overflow"
+                | "sub_with_overflow" | "mul_with_overflow" | "saturating_add"
+                | "saturating_sub"
+                    if inputs.len() == 2 =>
+                {
+                    let name = self.cx.tcx.hir.name(def).as_str();
+                    let input_ty = args.ty(0);
+                    if !input_ty.is_integral() {
+                        return Err("constant integer intrinsic on a non-integer".into());
+                    }
+                    let a = inputs[0]
+                        .bits()
+                        .ok_or("non-scalar constant integer intrinsic")?;
+                    let b = inputs[1]
+                        .bits()
+                        .ok_or("non-scalar constant integer intrinsic")?;
+                    let op = match name {
+                        "wrapping_add" | "unchecked_add" | "add_with_overflow"
+                        | "saturating_add" => BinOp::Add,
+                        "wrapping_sub" | "unchecked_sub" | "sub_with_overflow"
+                        | "saturating_sub" => BinOp::Sub,
+                        "wrapping_mul" | "unchecked_mul" | "mul_with_overflow" => BinOp::Mul,
+                        "unchecked_div" | "exact_div" => BinOp::Div,
+                        "unchecked_rem" => BinOp::Rem,
+                        "unchecked_shl" => BinOp::Shl,
+                        _ => BinOp::Shr,
+                    };
+                    let (mut bits, overflow) = self.binary_bits(op, input_ty, a, b)?;
+                    if name.ends_with("_with_overflow") {
+                        let mut output = self.cx.empty_image(ty)?;
+                        let layout = self
+                            .cx
+                            .lcx
+                            .layout_of(ty)
+                            .map_err(|e| format!("constant overflow tuple: {e:?}"))?;
+                        output.write(layout.field_offset(0), &self.scalar(input_ty, bits)?)?;
+                        output.write(
+                            layout.field_offset(1),
+                            &self.scalar(Ty::BOOL, overflow as u128)?,
+                        )?;
+                        return Ok(output);
+                    }
+                    if name.starts_with("saturating_") && overflow {
+                        let width =
+                            urc_ty::consteval::int_bits(input_ty, self.cx.tcx.pointer_width);
+                        let mask = u128::MAX >> (128 - width);
+                        bits = if input_ty.is_signed() {
+                            let min = 1u128 << (width - 1);
+                            if a & min != 0 { min } else { min - 1 }
+                        } else if op == BinOp::Sub {
+                            0
+                        } else {
+                            mask
+                        };
+                    } else if !name.starts_with("wrapping_") && overflow {
+                        return Err("constant unchecked arithmetic overflow".into());
+                    }
+                    if name == "exact_div" && self.binary_bits(BinOp::Rem, input_ty, a, b)?.0 != 0 {
+                        return Err("constant exact division has a remainder".into());
+                    }
+                    return self.scalar(ty, bits);
+                }
+                "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" | "ctpop"
+                    if inputs.len() == 1 =>
+                {
+                    let name = self.cx.tcx.hir.name(def).as_str();
+                    let input_ty = args.ty(0);
+                    if !input_ty.is_integral() {
+                        return Err("constant bit count requires an integer".into());
+                    }
+                    let bits = inputs[0].bits().ok_or("non-scalar constant bit count")?;
+                    if bits == 0 && name.ends_with("_nonzero") {
+                        return Err("constant nonzero bit count on zero".into());
+                    }
+                    let width = urc_ty::consteval::int_bits(input_ty, self.cx.tcx.pointer_width);
+                    let count = match name {
+                        "ctpop" => bits.count_ones(),
+                        "ctlz" | "ctlz_nonzero" => bits.leading_zeros() - (128 - width),
+                        _ => bits.trailing_zeros().min(width),
+                    };
+                    return self.scalar(ty, count as u128);
+                }
+                "offset" | "arith_offset" if inputs.len() == 2 => {
+                    let wrapping = self.cx.tcx.hir.name(def).as_str() == "arith_offset";
+                    let (pointee, count_ty) = if wrapping {
+                        (args.ty(0), Ty::ISIZE)
+                    } else {
+                        (
+                            args.ty(0)
+                                .builtin_deref(true)
+                                .ok_or("constant offset on a non-pointer")?
+                                .0,
+                            args.ty(1),
+                        )
+                    };
+                    let bits = inputs[1]
+                        .bits()
+                        .ok_or("non-scalar constant pointer offset")?;
+                    let count = if count_ty.is_signed() {
+                        urc_ty::consteval::sext(bits, count_ty, self.cx.tcx.pointer_width)
+                    } else {
+                        i128::try_from(bits).map_err(|_| "constant pointer offset overflow")?
+                    };
+                    return self.pointer_offset(inputs[0].clone(), pointee, count, wrapping);
+                }
+                "write_bytes" if inputs.len() == 3 => {
+                    let element = self
+                        .cx
+                        .lcx
+                        .layout_of(args.ty(0))
+                        .map_err(|e| format!("constant byte-write layout: {e:?}"))?;
+                    let count = inputs[2]
+                        .bits()
+                        .ok_or("non-scalar constant byte-write count")?;
+                    let size = count
+                        .checked_mul(element.size as u128)
+                        .and_then(|size| usize::try_from(size).ok())
+                        .ok_or("constant byte-write size overflow")?;
+                    let byte = inputs[1]
+                        .bits()
+                        .ok_or("non-scalar constant byte-write value")?
+                        as u8;
+                    if size == 0 {
+                        let aligned = if let Some(pointer) =
+                            inputs[0].relocs.iter().find(|r| r.offset == 0)
+                        {
+                            let image = self.cx.allocation_image(&pointer.symbol)?;
+                            image.align >= element.align
+                                && pointer.addend.rem_euclid(element.align as i64) == 0
+                        } else {
+                            inputs[0].bits().is_some_and(|address| {
+                                address != 0 && address % element.align as u128 == 0
+                            })
+                        };
+                        if !aligned {
+                            return Err(
+                                "constant byte write requires a non-null aligned pointer".into()
+                            );
+                        }
+                        return self.cx.empty_image(ty);
+                    }
+                    let pointer = inputs[0]
+                        .relocs
+                        .iter()
+                        .find(|r| r.offset == 0)
+                        .ok_or("constant byte write without a symbolic pointer")?;
+                    let start = usize::try_from(pointer.addend)
+                        .map_err(|_| "negative constant byte-write offset")?;
+                    let end = start
+                        .checked_add(size)
+                        .ok_or("constant byte-write range overflow")?;
+                    let mut pool = self.cx.constants.lock().unwrap();
+                    if !pool.mutable_locals.contains(&pointer.symbol) {
+                        return Err(
+                            "constant byte write requires a mutable local allocation".into()
+                        );
+                    }
+                    let index = *pool
+                        .allocation_indices
+                        .get(&pointer.symbol)
+                        .ok_or("constant byte write outside known storage")?;
+                    let image = &mut pool.entries[index].1;
+                    if image.align < element.align || start as u64 % element.align != 0 {
+                        return Err("misaligned constant byte write".into());
+                    }
+                    image
+                        .bytes
+                        .get_mut(start..end)
+                        .ok_or("constant byte write outside allocation")?
+                        .fill(byte);
+                    image
+                        .relocs
+                        .retain(|r| r.offset + 8 <= start as u64 || r.offset >= end as u64);
+                    drop(pool);
+                    return self.cx.empty_image(ty);
+                }
+                "needs_drop" if inputs.is_empty() => {
+                    return self.scalar(ty, self.cx.needs_drop(args.ty(0)) as u128);
+                }
+                "type_name" if inputs.is_empty() => {
+                    return self.cx.type_name_image(args.ty(0));
+                }
+                "fabs" if inputs.len() == 1 => {
+                    let bits = inputs[0]
+                        .bits()
+                        .ok_or("non-scalar constant absolute value")?;
+                    let mask = match ty {
+                        Ty::F32 => 0x7fffffff,
+                        Ty::F64 => 0x7fffffffffffffff,
+                        _ => {
+                            return Err("unsupported constant floating-point absolute value".into());
+                        }
+                    };
+                    return self.scalar(ty, bits & mask);
+                }
+                "rotate_left" | "rotate_right" if inputs.len() == 2 => {
+                    let bytes = inputs[0].bytes.len();
+                    if !ty.is_integral() || !matches!(bytes, 1 | 2 | 4 | 8 | 16) {
+                        return Err("constant rotation requires an 8–128 bit integer".into());
+                    }
+                    let value = inputs[0].bits().ok_or("non-scalar constant rotation")?;
+                    let width = (bytes * 8) as u32;
+                    let mut count = inputs[1]
+                        .bits()
+                        .ok_or("non-scalar constant rotation count")?
+                        as u32
+                        % width;
+                    if self.cx.tcx.hir.name(def).as_str() == "rotate_left" {
+                        count = count.wrapping_neg() % width;
+                    }
+                    let mask = u128::MAX >> (128 - width);
+                    let result = if count == 0 {
+                        value
+                    } else {
+                        (value >> count) | (value << (width - count))
+                    };
+                    return self.scalar(ty, result & mask);
+                }
+                "bswap" | "bitreverse" if inputs.len() == 1 => {
+                    if !ty.is_integral() || !matches!(inputs[0].bytes.len(), 1 | 2 | 4 | 8 | 16) {
+                        return Err("constant bit reversal requires an 8–128 bit integer".into());
+                    }
+                    let mut output = inputs[0].clone();
+                    output.bytes.reverse();
+                    if self.cx.tcx.hir.name(def).as_str() == "bitreverse" {
+                        for byte in &mut output.bytes {
+                            *byte = byte.reverse_bits();
+                        }
+                    }
+                    return Ok(output);
+                }
+                "minimum_number_nsz_f32"
+                | "minimum_number_nsz_f64"
+                | "maximum_number_nsz_f32"
+                | "maximum_number_nsz_f64"
+                    if inputs.len() == 2 =>
+                {
+                    let a = inputs[0]
+                        .bits()
+                        .ok_or("non-scalar constant float minimum/maximum")?;
+                    let b = inputs[1]
+                        .bits()
+                        .ok_or("non-scalar constant float minimum/maximum")?;
+                    let maximum = self.cx.tcx.hir.name(def).as_str().starts_with("maximum");
+                    let right = if ty == Ty::F32 {
+                        let a = f32::from_bits(a as u32);
+                        let b = f32::from_bits(b as u32);
+                        a.is_nan() || if maximum { b >= a } else { b <= a }
+                    } else if ty == Ty::F64 {
+                        let a = f64::from_bits(a as u64);
+                        let b = f64::from_bits(b as u64);
+                        a.is_nan() || if maximum { b >= a } else { b <= a }
+                    } else {
+                        return Err("unsupported constant float minimum/maximum type".into());
+                    };
+                    return self.scalar(ty, if right { b } else { a });
+                }
+                "ptr_metadata" if inputs.len() == 1 => {
+                    return self.scalar(
+                        ty,
+                        if inputs[0].bytes.len() == 16 {
+                            u64::from_le_bytes(inputs[0].bytes[8..16].try_into().unwrap()) as u128
+                        } else {
+                            0
+                        },
+                    );
+                }
+                "const_eval_select" if inputs.len() == 3 => {
+                    let tuple_ty = args.ty(0);
+                    let TyKind::Tuple(fields) = *tuple_ty.kind() else {
+                        return Err("constant selection requires a tuple".into());
+                    };
+                    let TyKind::FnDef(callee, callee_args) = *args.ty(1).kind() else {
+                        return Err("constant selection requires a function item".into());
+                    };
+                    let layout = self
+                        .cx
+                        .lcx
+                        .layout_of(tuple_ty)
+                        .map_err(|e| format!("constant selection tuple: {e:?}"))?;
+                    let parameters = fields
+                        .as_slice()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &ty)| {
+                            inputs[0].field(layout.field_offset(i), self.cx.empty_image(ty)?)
+                        })
+                        .collect::<Result<Vec<_>, String>>()?;
+                    return self.call(callee, callee_args, parameters, ty);
+                }
+                "type_id" if inputs.is_empty() => {
+                    return self.scalar(ty, self.cx.type_id(args.ty(0))?);
+                }
+                "aggregate_raw_ptr" if inputs.len() == 2 => {
+                    let mut output = self.cx.empty_image(ty)?;
+                    if inputs[0].bytes.len() != 8
+                        || !matches!(output.bytes.len(), 8 | 16)
+                        || inputs[1].bytes.len() != output.bytes.len() - 8
+                    {
+                        return Err("constant raw pointer metadata size mismatch".into());
+                    }
+                    output.write(0, &inputs[0])?;
+                    output.write(8, &inputs[1])?;
+                    return Ok(output);
+                }
+                "type_id_eq" if inputs.len() == 2 => {
+                    let left = inputs[0].bits().ok_or("non-scalar TypeId constant")?;
+                    let right = inputs[1].bits().ok_or("non-scalar TypeId constant")?;
+                    return self.scalar(ty, (left == right) as u128);
+                }
+                "transmute" | "transmute_unchecked" if inputs.len() == 1 => {
+                    let mut value = inputs.into_iter().next().unwrap();
+                    let output = self.cx.empty_image(ty)?;
+                    if value.bytes.len() != output.bytes.len() {
+                        return Err("constant transmute size mismatch".into());
+                    }
+                    value.align = output.align;
+                    return Ok(value);
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported constant intrinsic `{}`",
+                        self.cx.tcx.def_path(def)
+                    ));
+                }
+            }
+        }
+        let body = f.body.ok_or("constant function has no body")?;
+        let mir = self.cx.mcx.mir(urc_mir::mono::MirKey::Body(body));
+        Frame::run(self.cx, &mir, args, inputs, self.fuel, self.depth + 1)
+    }
+}

@@ -1,6 +1,6 @@
 [package]
-name = "hyprc"
-description = "A fast Rust compiler for the Igel build system: its own frontend and a machine-code backend built for build speed"
+name = "urc"
+description = "URC (Ultra Rust Compiler): a native Rust compiler for the Igel build system"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,26 +10,27 @@ homepage.workspace = true
 readme = "README.md"
 keywords = ["compiler", "rust", "igl"]
 categories = ["compilers", "development-tools::build-utils"]
-default-run = "hyprc"
+default-run = "urc"
 
 [lib]
-name = "hyprc"
+name = "urc"
 path = "src/lib.rs"
 
 [[bin]]
-name = "hyprc"
+name = "urc"
 path = "src/main.rs"
 
 [dependencies]
-hyprc-span = { path = "crates/hyprc-span" }
-hyprc-syntax = { path = "crates/hyprc-syntax" }
-hyprc-resolve = { path = "crates/hyprc-resolve" }
-hyprc-hir = { path = "crates/hyprc-hir" }
-hyprc-ty = { path = "crates/hyprc-ty" }
-hyprc-mir = { path = "crates/hyprc-mir" }
-hyprc-codegen = { path = "crates/hyprc-codegen" }
+urc-span = { path = "crates/urc-span" }
+urc-syntax = { path = "crates/urc-syntax" }
+urc-resolve = { path = "crates/urc-resolve" }
+urc-hir = { path = "crates/urc-hir" }
+urc-ty = { path = "crates/urc-ty" }
+urc-mir = { path = "crates/urc-mir" }
+urc-codegen = { path = "crates/urc-codegen" }
 rayon.workspace = true
 mimalloc.workspace = true
+serde_json = "1"
 
 [workspace]
 resolver = "2"
@@ -58,5 +59,6 @@ codegen-units = 16
 panic = "abort"
 
 [profile.dev]
-# The parser recurses deeply on nested expressions; keep debug builds usable on real code.
-opt-level = 1
+# Optimize the compiler itself in development builds: it runs on every target crate.
+# Retain debug information while avoiding a slower compiler than release rustc.
+opt-level = 3

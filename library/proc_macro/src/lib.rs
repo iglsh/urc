@@ -1,4 +1,4 @@
-//! Hyprc proc_macro implementation.
+//! URC proc_macro implementation.
 #![no_std]
 #![allow(unused_imports, dead_code, non_camel_case_types)]
 

@@ -1,0 +1,16 @@
+[package]
+name = "urc-ty"
+description = "Types, trait solving and type checking for urc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+urc-span = { path = "../urc-span" }
+urc-syntax = { path = "../urc-syntax" }
+urc-hir = { path = "../urc-hir" }
+rayon.workspace = true
+hashbrown.workspace = true
+rustc-hash.workspace = true

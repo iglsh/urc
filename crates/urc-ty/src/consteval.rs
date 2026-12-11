@@ -1,0 +1,1391 @@
+//! Evaluating constant expressions that types depend on (array lengths, const generic
+//! arguments, enum discriminants) where that's possible straight from the HIR: literals,
+//! arithmetic, casts, other constants. Anything else stays unevaluated until monomorphized
+//! code is const-evaluated by the MIR interpreter.
+
+use crate::TyCtxt;
+use crate::lower_ty::TyLowerer;
+use crate::ty::*;
+use std::sync::Arc;
+use urc_hir as hir;
+use urc_hir::{BinOpKind, BodyId, DefKind, Res, UnOp};
+use urc_span::FxHashMap;
+use urc_syntax::token::LitKind;
+
+type ConstQuery = (usize, BodyId, Ty, Args, bool);
+thread_local! {
+    static ACTIVE_CONSTS: std::cell::RefCell<Vec<ConstQuery>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Parse directly at the literal's precision. Parsing f32 through f64 can
+/// double-round decimals immediately beside an f32 rounding midpoint.
+pub fn parse_float_lit(text: &str, ty: Ty) -> Option<u128> {
+    if text.as_bytes().contains(&b'_') {
+        return parse_float_lit(&text.replace('_', ""), ty);
+    }
+    match ty {
+        Ty::F32 => Some(text.parse::<f32>().ok()?.to_bits() as u128),
+        Ty::F64 => Some(text.parse::<f64>().ok()?.to_bits() as u128),
+        _ => None,
+    }
+}
+
+pub fn eval_float_binary(op: BinOpKind, ty: Ty, a: u128, b: u128) -> Option<u128> {
+    macro_rules! evaluate {
+        ($float:ty, $bits:ty) => {{
+            let a = <$float>::from_bits(a as $bits);
+            let b = <$float>::from_bits(b as $bits);
+            Some(match op {
+                BinOpKind::Add => (a + b).to_bits() as u128,
+                BinOpKind::Sub => (a - b).to_bits() as u128,
+                BinOpKind::Mul => (a * b).to_bits() as u128,
+                BinOpKind::Div => (a / b).to_bits() as u128,
+                BinOpKind::Rem => (a % b).to_bits() as u128,
+                BinOpKind::Eq => (a == b) as u128,
+                BinOpKind::Ne => (a != b) as u128,
+                BinOpKind::Lt => (a < b) as u128,
+                BinOpKind::Le => (a <= b) as u128,
+                BinOpKind::Gt => (a > b) as u128,
+                BinOpKind::Ge => (a >= b) as u128,
+                _ => return None,
+            })
+        }};
+    }
+    match ty {
+        Ty::F32 => evaluate!(f32, u32),
+        Ty::F64 => evaluate!(f64, u64),
+        _ => None,
+    }
+}
+
+/// Numeric floating casts, using the target pointer width and saturating
+/// float-to-integer conversions. Results use the destination scalar width.
+pub fn cast_float_bits(bits: u128, source: Ty, target: Ty, pointer_width: u32) -> Option<u128> {
+    let result = if source.is_integral() && target.is_float() {
+        let signed = sext(bits, source, pointer_width);
+        match target {
+            Ty::F32 if source.is_signed() => (signed as f32).to_bits() as u128,
+            Ty::F32 => (bits as f32).to_bits() as u128,
+            Ty::F64 if source.is_signed() => (signed as f64).to_bits() as u128,
+            Ty::F64 => (bits as f64).to_bits() as u128,
+            _ => return None,
+        }
+    } else if source.is_float() && target.is_float() {
+        match (source, target) {
+            (Ty::F32, Ty::F64) => (f32::from_bits(bits as u32) as f64).to_bits() as u128,
+            (Ty::F64, Ty::F32) => (f64::from_bits(bits as u64) as f32).to_bits() as u128,
+            (Ty::F32, Ty::F32) | (Ty::F64, Ty::F64) => bits,
+            _ => return None,
+        }
+    } else {
+        macro_rules! cast_float {
+            ($value:expr) => {{
+                let value = $value;
+                match target {
+                    Ty::I8 => (value as i8) as u128,
+                    Ty::I16 => (value as i16) as u128,
+                    Ty::I32 => (value as i32) as u128,
+                    Ty::I64 => (value as i64) as u128,
+                    Ty::I128 => (value as i128) as u128,
+                    Ty::U8 => (value as u8) as u128,
+                    Ty::U16 => (value as u16) as u128,
+                    Ty::U32 => (value as u32) as u128,
+                    Ty::U64 => (value as u64) as u128,
+                    Ty::U128 => value as u128,
+                    Ty::ISIZE if pointer_width == 32 => (value as i32) as u128,
+                    Ty::ISIZE => (value as i64) as u128,
+                    Ty::USIZE if pointer_width == 32 => (value as u32) as u128,
+                    Ty::USIZE => (value as u64) as u128,
+                    _ => return None,
+                }
+            }};
+        }
+        match source {
+            Ty::F32 => cast_float!(f32::from_bits(bits as u32)),
+            Ty::F64 => cast_float!(f64::from_bits(bits as u64)),
+            _ => return None,
+        }
+    };
+    Some(if target.is_integral() {
+        mask(result, target, pointer_width)
+    } else {
+        result
+    })
+}
+
+/// Parses an integer literal's text (`0x_ff`, `1_000`, `0b1`) into its value.
+pub fn parse_int_lit(text: &str) -> Option<u128> {
+    let t = text.replace('_', "");
+    let (digits, radix) = if let Some(r) = t.strip_prefix("0x") {
+        (r.to_string(), 16)
+    } else if let Some(r) = t.strip_prefix("0o") {
+        (r.to_string(), 8)
+    } else if let Some(r) = t.strip_prefix("0b") {
+        (r.to_string(), 2)
+    } else {
+        (t, 10)
+    };
+    u128::from_str_radix(&digits, radix).ok()
+}
+
+/// The bits of a `char` literal's text (escapes processed).
+pub fn parse_char_lit(text: &str) -> Option<u32> {
+    let s = urc_resolve_unescape(text)?;
+    let mut chars = s.chars();
+    let c = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    Some(c as u32)
+}
+
+fn urc_resolve_unescape(text: &str) -> Option<String> {
+    // The same escapes as strings.
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '\\' => out.push('\\'),
+            '0' => out.push('\0'),
+            '\'' => out.push('\''),
+            '"' => out.push('"'),
+            '\n' => {
+                while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                    chars.next();
+                }
+            }
+            'x' => {
+                let hex: String = [chars.next()?, chars.next()?].iter().collect();
+                out.push(u8::from_str_radix(&hex, 16).ok()? as char);
+            }
+            'u' => {
+                chars.next()?;
+                let mut hex = String::new();
+                for c in chars.by_ref() {
+                    if c == '}' {
+                        break;
+                    }
+                    if c != '_' {
+                        hex.push(c);
+                    }
+                }
+                out.push(char::from_u32(u32::from_str_radix(&hex, 16).ok()?)?);
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+#[derive(Clone, Debug)]
+enum Val {
+    /// A numeric, `bool` or `char` value, as bits of the given type.
+    Bits(u128, Ty),
+    /// A const parameter.
+    Param(Const),
+    /// String and byte string literals passed through const function calls.
+    Bytes(Arc<[u8]>, LitKind),
+}
+
+type ConstLayout<'a> = &'a dyn Fn(Ty) -> Option<(u128, u128)>;
+
+#[derive(Clone, Default)]
+struct EvalContext<'a> {
+    locals: FxHashMap<hir::LocalId, Val>,
+    layout: Option<ConstLayout<'a>>,
+}
+
+fn bind_value(
+    body: &hir::Body,
+    pat: hir::PatId,
+    value: Val,
+    context: &mut EvalContext<'_>,
+) -> Option<()> {
+    match &body.pat(pat).kind {
+        hir::PatKind::Wild => Some(()),
+        hir::PatKind::Binding {
+            mode: hir::BindingMode::Value { .. },
+            local,
+            sub: None,
+        } => {
+            context.locals.insert(*local, value);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn mask(v: u128, ty: Ty, pointer_width: u32) -> u128 {
+    let bits = int_bits(ty, pointer_width);
+    if bits >= 128 {
+        v
+    } else {
+        v & ((1u128 << bits) - 1)
+    }
+}
+
+pub fn int_bits(ty: Ty, pointer_width: u32) -> u32 {
+    use urc_hir::{IntTy, UintTy};
+    match *ty.kind() {
+        TyKind::Bool => 1,
+        TyKind::Char => 32,
+        TyKind::Int(IntTy::I8) | TyKind::Uint(UintTy::U8) => 8,
+        TyKind::Int(IntTy::I16) | TyKind::Uint(UintTy::U16) => 16,
+        TyKind::Int(IntTy::I32) | TyKind::Uint(UintTy::U32) => 32,
+        TyKind::Int(IntTy::I64) | TyKind::Uint(UintTy::U64) => 64,
+        TyKind::Int(IntTy::I128) | TyKind::Uint(UintTy::U128) => 128,
+        TyKind::Int(IntTy::Isize) | TyKind::Uint(UintTy::Usize) => pointer_width,
+        _ => 128,
+    }
+}
+
+/// Sign-extends `bits` of a signed type to 128 bits.
+pub fn sext(v: u128, ty: Ty, pointer_width: u32) -> i128 {
+    let bits = int_bits(ty, pointer_width);
+    if bits >= 128 {
+        return v as i128;
+    }
+    let shift = 128 - bits;
+    ((v << shift) as i128) >> shift
+}
+
+/// Scalar operations shared with native aggregate constant evaluation.
+pub fn eval_binary_bits(op: BinOpKind, a: u128, ty: Ty, c: u128, pw: u32) -> Option<(u128, Ty)> {
+    if ty.is_float() {
+        let bits = eval_float_binary(op, ty, a, c)?;
+        let output = if matches!(
+            op,
+            BinOpKind::Eq
+                | BinOpKind::Ne
+                | BinOpKind::Lt
+                | BinOpKind::Le
+                | BinOpKind::Gt
+                | BinOpKind::Ge
+        ) {
+            Ty::BOOL
+        } else {
+            ty
+        };
+        return Some((bits, output));
+    }
+    if !ty.is_integral() && ty != Ty::BOOL && ty != Ty::CHAR {
+        return None;
+    }
+    let op = &op;
+    let signed = ty.is_signed();
+    let (sa, sc) = (sext(a, ty, pw), sext(c, ty, pw));
+    let v = match op {
+        BinOpKind::Add => a.wrapping_add(c),
+        BinOpKind::Sub => a.wrapping_sub(c),
+        BinOpKind::Mul => a.wrapping_mul(c),
+        BinOpKind::Div if c == 0 => return None,
+        BinOpKind::Div => {
+            if signed {
+                sa.wrapping_div(sc) as u128
+            } else {
+                a / c
+            }
+        }
+        BinOpKind::Rem if c == 0 => return None,
+        BinOpKind::Rem => {
+            if signed {
+                sa.wrapping_rem(sc) as u128
+            } else {
+                a % c
+            }
+        }
+        BinOpKind::BitAnd | BinOpKind::And => a & c,
+        BinOpKind::BitOr | BinOpKind::Or => a | c,
+        BinOpKind::BitXor => a ^ c,
+        BinOpKind::Shl => a.checked_shl(c as u32)?,
+        BinOpKind::Shr => {
+            if signed {
+                (sa >> (c as u32).min(127)) as u128
+            } else {
+                a.checked_shr(c as u32)?
+            }
+        }
+        BinOpKind::Eq => return Some(((a == c) as u128, Ty::BOOL)),
+        BinOpKind::Ne => return Some(((a != c) as u128, Ty::BOOL)),
+        BinOpKind::Lt => {
+            return Some(((if signed { sa < sc } else { a < c }) as u128, Ty::BOOL));
+        }
+        BinOpKind::Le => {
+            return Some(((if signed { sa <= sc } else { a <= c }) as u128, Ty::BOOL));
+        }
+        BinOpKind::Gt => {
+            return Some(((if signed { sa > sc } else { a > c }) as u128, Ty::BOOL));
+        }
+        BinOpKind::Ge => {
+            return Some(((if signed { sa >= sc } else { a >= c }) as u128, Ty::BOOL));
+        }
+    };
+    Some((mask(v, ty, pw), ty))
+}
+
+impl TyCtxt<'_> {
+    /// Plain integer-array constant bytes for native code generation.
+    pub fn const_array_data(
+        &self,
+        body: BodyId,
+        element: Ty,
+        args: Args,
+        element_size: u64,
+    ) -> Option<Vec<u8>> {
+        if !element.is_integral() || element_size == 0 || element_size > 16 {
+            return None;
+        }
+        let b = self.hir.body(body);
+        let elements = match &b.expr(b.value).kind {
+            hir::ExprKind::Array(items) => items,
+            hir::ExprKind::Block(block, _) if block.stmts.is_empty() => {
+                match &b.expr(block.tail?).kind {
+                    hir::ExprKind::Array(items) => items,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let mut bytes = Vec::with_capacity(elements.len().checked_mul(element_size as usize)?);
+        for &expr in elements {
+            let Val::Bits(bits, _) = self.eval(b, expr, element, args, 0)? else {
+                return None;
+            };
+            bytes.extend_from_slice(&bits.to_le_bytes()[..element_size as usize]);
+        }
+        Some(bytes)
+    }
+
+    /// Literal byte data used by static tables and byte-string constants.
+    pub fn const_byte_data(&self, body: BodyId) -> Option<Vec<u8>> {
+        let b = self.hir.body(body);
+        self.byte_data(b, b.value, 0)
+    }
+
+    pub fn const_byte_expr(&self, body: BodyId, expr: hir::ExprId) -> Option<Vec<u8>> {
+        self.byte_data(self.hir.body(body), expr, 0)
+    }
+
+    /// Evaluate a scalar subexpression using the native evaluator's local values.
+    pub fn eval_const_expr_with_layout(
+        &self,
+        body: BodyId,
+        expr: hir::ExprId,
+        ty: Ty,
+        args: Args,
+        locals: &[(hir::LocalId, Const)],
+        layout: ConstLayout<'_>,
+    ) -> Option<u128> {
+        let mut context = EvalContext {
+            locals: FxHashMap::default(),
+            layout: Some(layout),
+        };
+        for &(local, value) in locals {
+            context
+                .locals
+                .insert(local, Val::Bits(value.try_to_bits()?, value.ty()));
+        }
+        match self.eval_in(&context, self.hir.body(body), expr, ty, args, 0)? {
+            Val::Bits(value, _) => Some(mask(value, ty, self.pointer_width)),
+            _ => None,
+        }
+    }
+
+    fn byte_data(&self, b: &hir::Body, e: hir::ExprId, depth: u32) -> Option<Vec<u8>> {
+        if depth > 64 {
+            return None;
+        }
+        match &b.expr(e).kind {
+            hir::ExprKind::Lit(l) => match l.kind {
+                LitKind::ByteStrRaw(_) | LitKind::StrRaw(_) => {
+                    Some(l.symbol.as_str().as_bytes().to_vec())
+                }
+                LitKind::ByteStr => {
+                    let mut out = Vec::new();
+                    let mut chars = l.symbol.as_str().chars();
+                    while let Some(c) = chars.next() {
+                        if c != '\\' {
+                            out.push(u8::try_from(c as u32).ok()?);
+                            continue;
+                        }
+                        out.push(match chars.next()? {
+                            'n' => b'\n',
+                            'r' => b'\r',
+                            't' => b'\t',
+                            '0' => 0,
+                            '\\' => b'\\',
+                            '\'' => b'\'',
+                            '"' => b'"',
+                            'x' => u8::from_str_radix(
+                                &[chars.next()?, chars.next()?].iter().collect::<String>(),
+                                16,
+                            )
+                            .ok()?,
+                            '\n' => {
+                                while chars
+                                    .clone()
+                                    .next()
+                                    .is_some_and(|c| c.is_ascii_whitespace())
+                                {
+                                    chars.next();
+                                }
+                                continue;
+                            }
+                            _ => return None,
+                        });
+                    }
+                    Some(out)
+                }
+                LitKind::Str => Some(urc_resolve_unescape(l.symbol.as_str())?.into_bytes()),
+                _ => None,
+            },
+            hir::ExprKind::AddrOf(_, _, e) | hir::ExprKind::Unary(UnOp::Deref, e) => {
+                self.byte_data(b, *e, depth + 1)
+            }
+            hir::ExprKind::Block(block, _) if block.stmts.is_empty() => {
+                self.byte_data(b, block.tail?, depth + 1)
+            }
+            hir::ExprKind::Array(elements) => elements
+                .iter()
+                .map(|&e| {
+                    let Val::Bits(value, _) = self.eval(b, e, Ty::U8, Args::EMPTY, depth + 1)?
+                    else {
+                        return None;
+                    };
+                    u8::try_from(value).ok()
+                })
+                .collect(),
+            hir::ExprKind::MethodCall {
+                segment,
+                receiver,
+                args,
+            } if args.is_empty() => match segment.ident.name.as_str() {
+                "as_ascii" => {
+                    let bytes = self.byte_data(b, *receiver, depth + 1)?;
+                    bytes.is_ascii().then_some(bytes)
+                }
+                "unwrap"
+                    if matches!(&b.expr(*receiver).kind,
+                        hir::ExprKind::MethodCall { segment, args, .. }
+                        if segment.ident.name.as_str() == "as_ascii" && args.is_empty()) =>
+                {
+                    self.byte_data(b, *receiver, depth + 1)
+                }
+                _ => None,
+            },
+            hir::ExprKind::Path(hir::QPath::Resolved(_, path)) => {
+                let Res::Def(_, d) = path.res else {
+                    return None;
+                };
+                let item = self.hir.get_item(d)?;
+                let body = match item.kind {
+                    hir::ItemKind::Const { body: Some(b), .. }
+                    | hir::ItemKind::Static { body: Some(b), .. } => b,
+                    _ => return None,
+                };
+                let b = self.hir.body(body);
+                self.byte_data(b, b.value, depth + 1)
+            }
+            _ => None,
+        }
+    }
+    fn const_size_of(&self, ty: Ty) -> Option<u128> {
+        let bytes = match *ty.kind() {
+            TyKind::Bool | TyKind::Int(hir::IntTy::I8) | TyKind::Uint(hir::UintTy::U8) => 1,
+            TyKind::Int(hir::IntTy::I16)
+            | TyKind::Uint(hir::UintTy::U16)
+            | TyKind::Float(hir::FloatTy::F16) => 2,
+            TyKind::Char
+            | TyKind::Int(hir::IntTy::I32)
+            | TyKind::Uint(hir::UintTy::U32)
+            | TyKind::Float(hir::FloatTy::F32) => 4,
+            TyKind::Int(hir::IntTy::I64)
+            | TyKind::Uint(hir::UintTy::U64)
+            | TyKind::Float(hir::FloatTy::F64) => 8,
+            TyKind::Int(hir::IntTy::I128)
+            | TyKind::Uint(hir::UintTy::U128)
+            | TyKind::Float(hir::FloatTy::F128) => 16,
+            TyKind::Int(hir::IntTy::Isize)
+            | TyKind::Uint(hir::UintTy::Usize)
+            | TyKind::FnPtr(_) => (self.pointer_width / 8) as u128,
+            TyKind::Ref(pointee, _) | TyKind::RawPtr(pointee, _) => {
+                self.const_pointer_words(pointee, 0)? * (self.pointer_width / 8) as u128
+            }
+            TyKind::Never => 0,
+            TyKind::Tuple(ts) if ts.as_slice().is_empty() => 0,
+            TyKind::Array(elem, len) => {
+                self.const_size_of(elem)?.checked_mul(len.try_to_bits()?)?
+            }
+            _ => return None,
+        };
+        Some(bytes)
+    }
+
+    fn const_pointer_words(&self, pointee: Ty, depth: u32) -> Option<u128> {
+        if depth > 64 {
+            return None;
+        }
+        match *pointee.kind() {
+            TyKind::Str | TyKind::Slice(_) | TyKind::Dynamic(_) => Some(2),
+            TyKind::Adt(def, args) => {
+                let adt = self.adt_def(def);
+                if adt.is_struct()
+                    && let Some(last) = adt.non_enum_variant().fields.last()
+                {
+                    self.const_pointer_words(last.ty.subst(args), depth + 1)
+                } else {
+                    Some(1)
+                }
+            }
+            TyKind::Tuple(fields) => match fields.as_slice().last() {
+                Some(&last) => self.const_pointer_words(last, depth + 1),
+                None => Some(1),
+            },
+            TyKind::Param(..) | TyKind::Infer(_) | TyKind::Alias(..) | TyKind::Error => None,
+            _ => Some(1),
+        }
+    }
+
+    fn const_align_of(&self, ty: Ty) -> Option<u128> {
+        let align = match *ty.kind() {
+            TyKind::Bool | TyKind::Int(hir::IntTy::I8) | TyKind::Uint(hir::UintTy::U8) => 1,
+            TyKind::Int(hir::IntTy::I16)
+            | TyKind::Uint(hir::UintTy::U16)
+            | TyKind::Float(hir::FloatTy::F16) => 2,
+            TyKind::Char
+            | TyKind::Int(hir::IntTy::I32)
+            | TyKind::Uint(hir::UintTy::U32)
+            | TyKind::Float(hir::FloatTy::F32) => 4,
+            TyKind::Int(hir::IntTy::I64)
+            | TyKind::Uint(hir::UintTy::U64)
+            | TyKind::Float(hir::FloatTy::F64) => 8,
+            TyKind::Int(hir::IntTy::I128)
+            | TyKind::Uint(hir::UintTy::U128)
+            | TyKind::Float(hir::FloatTy::F128) => 16,
+            TyKind::Int(hir::IntTy::Isize)
+            | TyKind::Uint(hir::UintTy::Usize)
+            | TyKind::Ref(..)
+            | TyKind::RawPtr(..)
+            | TyKind::FnPtr(_) => (self.pointer_width / 8) as u128,
+            TyKind::Never => 1,
+            TyKind::Tuple(ts) if ts.as_slice().is_empty() => 1,
+            TyKind::Array(elem, _) => self.const_align_of(elem)?,
+            _ => return None,
+        };
+        Some(align)
+    }
+
+    /// Evaluates a body as a constant of type `ty`. Generic or too complex: unevaluated.
+    pub fn eval_const_body(&self, body: BodyId, ty: Ty, args: Args) -> Const {
+        self.eval_const_body_in(&EvalContext::default(), body, ty, args)
+    }
+
+    pub(crate) fn eval_const_argument(
+        &self,
+        body: &hir::Body,
+        expr: hir::ExprId,
+        ty: Ty,
+    ) -> Option<Const> {
+        match self.eval(body, expr, ty, self.identity_args(body.owner), 0)? {
+            Val::Bits(bits, _) => Some(Const::new(
+                ty,
+                ConstKind::Value(mask(bits, ty, self.pointer_width)),
+            )),
+            Val::Param(param) => Some(param),
+            Val::Bytes(..) => None,
+        }
+    }
+
+    /// Native code generation supplies its target layout for const fn size/align queries.
+    pub fn eval_const_body_with_layout(
+        &self,
+        body: BodyId,
+        ty: Ty,
+        args: Args,
+        layout: ConstLayout<'_>,
+    ) -> Const {
+        self.eval_const_body_in(
+            &EvalContext {
+                locals: FxHashMap::default(),
+                layout: Some(layout),
+            },
+            body,
+            ty,
+            args,
+        )
+    }
+
+    fn eval_const_body_in(
+        &self,
+        context: &EvalContext<'_>,
+        body: BodyId,
+        ty: Ty,
+        args: Args,
+    ) -> Const {
+        // A closed successful scalar is immutable for this crate and target.
+        // Keep layout-assisted answers separate from the HIR-only fallback;
+        // unresolved and cyclic evaluations must remain retryable.
+        let cacheable =
+            !args.has_infer() && !args.has_params() && !ty.has_infer() && !ty.has_params();
+        let key = (body, ty, args, context.layout.is_some());
+        if cacheable && let Some(value) = self.const_values.read().unwrap().get(&key).copied() {
+            return value;
+        }
+        let context = &EvalContext {
+            locals: FxHashMap::default(),
+            layout: context.layout,
+        };
+        let b = self.hir.body(body);
+        let owner = b.owner;
+        // A recursive associated constant can reuse the same body for
+        // different types, such as a type-level integer built from smaller
+        // integers. Only identical instantiations form a cycle.
+        let query = (self as *const Self as usize, body, ty, args, context.layout.is_some());
+        let entered = ACTIVE_CONSTS.with(|active| {
+            let mut active = active.borrow_mut();
+            if active.len() >= 64 || active.contains(&query) {
+                return false;
+            }
+            active.push(query);
+            true
+        });
+        let r = if entered {
+            let result = self.eval_in(context, b, b.value, ty, args, 0);
+            ACTIVE_CONSTS.with(|active| active.borrow_mut().pop());
+            result
+        } else {
+            None
+        };
+        match r {
+            Some(Val::Bits(v, _)) => {
+                let value = Const::new(ty, ConstKind::Value(mask(v, ty, self.pointer_width)));
+                if cacheable {
+                    self.const_values.write().unwrap().insert(key, value);
+                }
+                value
+            }
+            Some(Val::Param(c)) => c,
+            None | Some(Val::Bytes(..)) => Const::new(
+                ty,
+                ConstKind::Unevaluated {
+                    def: owner,
+                    body: body.0,
+                    args,
+                },
+            ),
+        }
+    }
+
+    fn eval(
+        &self,
+        b: &hir::Body,
+        e: hir::ExprId,
+        expected: Ty,
+        args: Args,
+        depth: u32,
+    ) -> Option<Val> {
+        self.eval_in(&EvalContext::default(), b, e, expected, args, depth)
+    }
+
+    fn eval_in(
+        &self,
+        context: &EvalContext<'_>,
+        b: &hir::Body,
+        e: hir::ExprId,
+        expected: Ty,
+        args: Args,
+        depth: u32,
+    ) -> Option<Val> {
+        if depth > 64 {
+            return None;
+        }
+        let pw = self.pointer_width;
+        let expr = b.expr(e);
+        match &expr.kind {
+            hir::ExprKind::Lit(l) => {
+                if matches!(
+                    l.kind,
+                    LitKind::Str | LitKind::StrRaw(_) | LitKind::ByteStr | LitKind::ByteStrRaw(_)
+                ) {
+                    return Some(Val::Bytes(self.byte_data(b, e, depth + 1)?.into(), l.kind));
+                }
+                let ty = lit_ty(l, expected);
+                let v = if ty.is_float() {
+                    parse_float_lit(l.symbol.as_str(), ty)?
+                } else {
+                    match l.kind {
+                        LitKind::Integer => parse_int_lit(l.symbol.as_str())?,
+                        LitKind::Bool => (l.symbol == urc_span::kw::True) as u128,
+                        LitKind::Char => parse_char_lit(l.symbol.as_str())? as u128,
+                        LitKind::Byte => parse_char_lit(l.symbol.as_str())? as u128,
+                        _ => return None,
+                    }
+                };
+                Some(Val::Bits(v, ty))
+            }
+            hir::ExprKind::Unary(op, inner) => {
+                let Val::Bits(v, ty) =
+                    self.eval_in(context, b, *inner, expected, args, depth + 1)?
+                else {
+                    return None;
+                };
+                if ty.is_float() {
+                    let sign = match ty {
+                        Ty::F32 => 31,
+                        Ty::F64 => 63,
+                        _ => return None,
+                    };
+                    return (*op == UnOp::Neg).then_some(Val::Bits(v ^ (1u128 << sign), ty));
+                }
+                Some(Val::Bits(
+                    match op {
+                        UnOp::Neg => mask(v.wrapping_neg(), ty, pw),
+                        UnOp::Not if ty == Ty::BOOL => (v == 0) as u128,
+                        UnOp::Not => mask(!v, ty, pw),
+                        UnOp::Deref => return None,
+                    },
+                    ty,
+                ))
+            }
+            hir::ExprKind::Binary(op, l, r) => {
+                let Val::Bits(a, ty) = self.eval_in(context, b, *l, expected, args, depth + 1)?
+                else {
+                    return None;
+                };
+                if !ty.is_integral() && ty != Ty::BOOL && ty != Ty::CHAR && !ty.is_float() {
+                    return None;
+                }
+                if (*op == BinOpKind::And && a == 0) || (*op == BinOpKind::Or && a != 0) {
+                    return Some(Val::Bits((a != 0) as u128, Ty::BOOL));
+                }
+                let rhs_expected = if matches!(op, BinOpKind::Shl | BinOpKind::Shr) {
+                    Ty::U32
+                } else {
+                    ty
+                };
+                let Val::Bits(c, _) =
+                    self.eval_in(context, b, *r, rhs_expected, args, depth + 1)?
+                else {
+                    return None;
+                };
+                let (value, ty) = eval_binary_bits(*op, a, ty, c, pw)?;
+                Some(Val::Bits(value, ty))
+            }
+            hir::ExprKind::Cast(inner, t) => {
+                let target = if matches!(t.kind, hir::TyKind::Infer) {
+                    if expected.is_integral() || expected == Ty::BOOL || expected == Ty::CHAR {
+                        expected
+                    } else {
+                        Ty::USIZE
+                    }
+                } else {
+                    crate::lower_ty::TyLowerer::new(self, b.owner)
+                        .lower(t)
+                        .subst(args)
+                };
+                let Val::Bits(v, from) =
+                    // Cast hints depend on the operand expression: a literal
+                    // and a binary expression can infer different precisions.
+                    // Leave unknown precision to typed MIR.
+                    self.eval_in(context, b, *inner, Ty::ERROR, args, depth + 1)?
+                else {
+                    return None;
+                };
+                if target.is_float() || from.is_float() {
+                    return Some(Val::Bits(cast_float_bits(v, from, target, pw)?, target));
+                }
+                if !(target.is_integral() || target == Ty::BOOL || target == Ty::CHAR) {
+                    return None;
+                }
+                let v = if from.is_signed() {
+                    sext(v, from, pw) as u128
+                } else {
+                    v
+                };
+                Some(Val::Bits(mask(v, target, pw), target))
+            }
+            hir::ExprKind::Block(blk, _) => {
+                let mut scope = context.clone();
+                for statement in &blk.stmts {
+                    match &statement.kind {
+                        hir::StmtKind::Let {
+                            pat,
+                            ty,
+                            init: Some(init),
+                            els: None,
+                            ..
+                        } => {
+                            let expected = match ty {
+                                Some(ty) => TyLowerer::new(self, b.owner).lower(ty).subst(args),
+                                None => {
+                                    // An unsuffixed local literal may be inferred from a later
+                                    // use. Leave that case for typed MIR rather than guessing.
+                                    if matches!(&b.expr(*init).kind, hir::ExprKind::Lit(lit)
+                                        if lit.kind == LitKind::Integer && lit.suffix == urc_span::kw::Empty)
+                                    {
+                                        return None;
+                                    }
+                                    Ty::ERROR
+                                }
+                            };
+                            let value =
+                                self.eval_in(&scope, b, *init, expected, args, depth + 1)?;
+                            bind_value(b, *pat, value, &mut scope)?;
+                        }
+                        hir::StmtKind::Expr(expr) => {
+                            self.eval_in(&scope, b, *expr, Ty::UNIT, args, depth + 1)?;
+                        }
+                        _ => return None,
+                    }
+                }
+                match blk.tail {
+                    Some(tail) => self.eval_in(&scope, b, tail, expected, args, depth + 1),
+                    None => Some(Val::Bits(0, Ty::UNIT)),
+                }
+            }
+            hir::ExprKind::If { cond, then, els } => {
+                let Val::Bits(value, Ty::BOOL) =
+                    self.eval_in(context, b, *cond, Ty::BOOL, args, depth + 1)?
+                else {
+                    return None;
+                };
+                if value != 0 {
+                    self.eval_in(context, b, *then, expected, args, depth + 1)
+                } else if let Some(els) = els {
+                    self.eval_in(context, b, *els, expected, args, depth + 1)
+                } else {
+                    Some(Val::Bits(0, Ty::UNIT))
+                }
+            }
+            hir::ExprKind::Tuple(elements) if elements.is_empty() => Some(Val::Bits(0, Ty::UNIT)),
+            hir::ExprKind::Index(base, index) => {
+                let Val::Bytes(bytes, LitKind::ByteStr | LitKind::ByteStrRaw(_)) =
+                    self.eval_in(context, b, *base, Ty::ERROR, args, depth + 1)?
+                else {
+                    return None;
+                };
+                let Val::Bits(index, Ty::USIZE) =
+                    self.eval_in(context, b, *index, Ty::USIZE, args, depth + 1)?
+                else {
+                    return None;
+                };
+                let byte = *bytes.get(usize::try_from(index).ok()?)?;
+                Some(Val::Bits(u128::from(byte), Ty::U8))
+            }
+            hir::ExprKind::ConstBlock(inner) => {
+                self.eval_in(context, b, *inner, expected, args, depth + 1)
+            }
+            hir::ExprKind::MethodCall {
+                segment: seg,
+                receiver,
+                args: call_args,
+            } => {
+                let name = seg.ident.name.as_str();
+                let value = self.eval_in(context, b, *receiver, Ty::ERROR, args, depth + 1);
+                if call_args.is_empty() {
+                    match (name, value.as_ref()) {
+                        ("as_bytes", Some(Val::Bytes(bytes, LitKind::Str | LitKind::StrRaw(_)))) => {
+                            return Some(Val::Bytes(bytes.clone(), LitKind::ByteStr));
+                        }
+                        ("len", Some(Val::Bytes(bytes, _))) => {
+                            return Some(Val::Bits(bytes.len() as u128, Ty::USIZE));
+                        }
+                        ("is_empty", Some(Val::Bytes(bytes, _))) => {
+                            return Some(Val::Bits(u128::from(bytes.is_empty()), Ty::BOOL));
+                        }
+                        ("is_ascii_lowercase", Some(Val::Bits(byte, Ty::U8))) => {
+                            let byte = u8::try_from(*byte).ok()?;
+                            return Some(Val::Bits(
+                                u128::from(byte.is_ascii_lowercase()),
+                                Ty::BOOL,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                if name == "len" && call_args.is_empty() {
+                    return Some(Val::Bits(
+                        self.byte_data(b, *receiver, depth + 1)?.len() as u128,
+                        Ty::USIZE,
+                    ));
+                }
+                let Val::Bits(value, ty) = value? else {
+                    return None;
+                };
+                if matches!(seg.ident.name.as_str(), "div_ceil" | "div_floor") && ty.is_integral() {
+                    let [divisor] = call_args.as_slice() else {
+                        return None;
+                    };
+                    let Val::Bits(divisor, _) =
+                        self.eval_in(context, b, *divisor, ty, args, depth + 1)?
+                    else {
+                        return None;
+                    };
+                    let ceil = seg.ident.name.as_str() == "div_ceil";
+                    let value = if ty.is_signed() {
+                        let a = sext(value, ty, pw);
+                        let b = sext(divisor, ty, pw);
+                        // Check the target's signed minimum, not just i128::MIN.
+                        let width = int_bits(ty, pw);
+                        let min = if width == 128 {
+                            i128::MIN
+                        } else {
+                            -(1i128 << (width - 1))
+                        };
+                        if a == min && b == -1 {
+                            return None;
+                        }
+                        let quotient = a.checked_div(b)?;
+                        let remainder = a % b;
+                        let result = if remainder != 0 && ((remainder > 0) == (b > 0)) == ceil {
+                            if ceil {
+                                quotient.checked_add(1)?
+                            } else {
+                                quotient.checked_sub(1)?
+                            }
+                        } else {
+                            quotient
+                        };
+                        result as u128
+                    } else {
+                        let quotient = value.checked_div(divisor)?;
+                        if ceil && value % divisor != 0 {
+                            quotient.checked_add(1)?
+                        } else {
+                            quotient
+                        }
+                    };
+                    return Some(Val::Bits(mask(value, ty, pw), ty));
+                }
+                if matches!(seg.ident.name.as_str(), "ilog" | "ilog10" | "ilog2")
+                    && ty.is_integral()
+                {
+                    let base = match (seg.ident.name.as_str(), call_args.as_slice()) {
+                        ("ilog", [base]) => {
+                            let Val::Bits(base, _) =
+                                self.eval_in(context, b, *base, ty, args, depth + 1)?
+                            else {
+                                return None;
+                            };
+                            base
+                        }
+                        ("ilog10", []) => 10,
+                        ("ilog2", []) => 2,
+                        _ => return None,
+                    };
+                    if value == 0 || base < 2 {
+                        return None;
+                    }
+                    let (mut n, mut exponent) = (value, 0);
+                    while n >= base {
+                        n /= base;
+                        exponent += 1;
+                    }
+                    return Some(Val::Bits(exponent, Ty::U32));
+                }
+                None
+            }
+            hir::ExprKind::Call(callee, call_args) => {
+                if let hir::ExprKind::Path(hir::QPath::TypeRelative(base, seg)) =
+                    &b.expr(*callee).kind
+                {
+                    if seg.ident.name.as_str() == "from_nanos"
+                        && call_args.len() == 1
+                        && matches!(expected.kind(), TyKind::Adt(def, _) if self.def_path(*def) == "core::time::Duration")
+                    {
+                        let ty = TyLowerer::new(self, b.owner).lower(base).subst(args);
+                        if let TyKind::Adt(def, _) = *ty.kind()
+                            && self.def_path(def) == "core::time::Duration"
+                            && expected == ty
+                            && let Some(Val::Bits(0, _)) =
+                                self.eval_in(context, b, call_args[0], Ty::U64, args, depth + 1)
+                        {
+                            // Duration::from_nanos(0) contains zero seconds and
+                            // zero subsecond nanoseconds, both with valid niches.
+                            return Some(Val::Bits(0, ty));
+                        }
+                    }
+                    if seg.ident.name.as_str() == "new_unchecked"
+                        && call_args.len() == 1
+                        && matches!(expected.kind(), TyKind::Adt(def, _) if self.def_path(*def) == "core::num::niche_types::UsizeNoHighBit")
+                    {
+                        let ty = TyLowerer::new(self, b.owner).lower(base).subst(args);
+                        if let TyKind::Adt(def, _) = *ty.kind()
+                            && self.def_path(def) == "core::num::niche_types::UsizeNoHighBit"
+                            && expected == ty
+                            && let Some(Val::Bits(0, _)) =
+                                self.eval_in(context, b, call_args[0], Ty::USIZE, args, depth + 1)
+                        {
+                            // The valid range of this core wrapper includes zero.
+                            // Preserve its transparent integer representation.
+                            return Some(Val::Bits(0, ty));
+                        }
+                    }
+                    let width = match seg.ident.name.as_str() {
+                        "repeat_u8" => 8,
+                        "repeat_u16" => 16,
+                        _ => return None,
+                    };
+                    let ty = TyLowerer::new(self, b.owner).lower(base).subst(args);
+                    if !ty.is_integral() || call_args.len() != 1 {
+                        return None;
+                    }
+                    let Val::Bits(value, _) =
+                        self.eval_in(context, b, call_args[0], Ty::USIZE, args, depth + 1)?
+                    else {
+                        return None;
+                    };
+                    let mut result = 0;
+                    for shift in (0..int_bits(ty, pw)).step_by(width) {
+                        result |= (value & ((1 << width) - 1)) << shift;
+                    }
+                    return Some(Val::Bits(result, ty));
+                }
+                let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = &b.expr(*callee).kind
+                else {
+                    return None;
+                };
+                let Res::Def(_, def) = path.res else {
+                    return None;
+                };
+                if self.hir.def_kind(def) == DefKind::Struct
+                    && let TyKind::Adt(adt, type_args) = *expected.kind()
+                    && adt == def
+                {
+                    let definition = self.adt_def(adt);
+                    let fields = &definition.non_enum_variant().fields;
+                    // A one-field constructor starts its data at offset zero.
+                    // The native layout provider validates the total representation.
+                    if call_args.len() != 1 || fields.len() != 1 {
+                        return None;
+                    }
+                    let (size, _) = context.layout?(expected)?;
+                    if size > 16 {
+                        return None;
+                    }
+                    let field_ty = fields[0].ty.subst(type_args);
+                    let Val::Bits(bits, _) =
+                        self.eval_in(context, b, call_args[0], field_ty, args, depth + 1)?
+                    else {
+                        return None;
+                    };
+                    return Some(Val::Bits(mask(bits, field_ty, pw), expected));
+                }
+                let fn_name = self.hir.name(def).as_str();
+                if call_args.is_empty() {
+                    if matches!(fn_name, "size_of" | "align_of")
+                        && matches!(
+                            self.def_path(def).as_str(),
+                            "core::mem::size_of"
+                                | "core::mem::align_of"
+                                | "core::intrinsics::size_of"
+                                | "core::intrinsics::align_of"
+                        )
+                    {
+                        let generic = path.segments.last()?.args.as_deref()?;
+                        let hir::GenericArg::Type(hir_ty) = generic.args.first()? else {
+                            return None;
+                        };
+                        let ty = TyLowerer::new(self, b.owner).lower(hir_ty).subst(args);
+                        if let Some((size, align)) = context.layout.and_then(|layout| layout(ty)) {
+                            return Some(Val::Bits(
+                                if fn_name == "size_of" { size } else { align },
+                                Ty::USIZE,
+                            ));
+                        }
+                        if fn_name == "size_of" {
+                            return Some(Val::Bits(self.const_size_of(ty)?, Ty::USIZE));
+                        } else {
+                            return Some(Val::Bits(self.const_align_of(ty)?, Ty::USIZE));
+                        }
+                    }
+                }
+                let item = self.hir.get_item(def)?;
+                let hir::ItemKind::Fn(function) = &item.kind else {
+                    return None;
+                };
+                if !function.sig.is_const || self.generics_of(def).count() != 0 {
+                    return None;
+                }
+                let fn_body = self.hir.body(function.body?);
+                let sig = self.fn_sig(def);
+                if call_args.len() != sig.inputs().len() || fn_body.params.len() != call_args.len()
+                {
+                    return None;
+                }
+                let mut call = EvalContext {
+                    locals: FxHashMap::default(),
+                    layout: context.layout,
+                };
+                for ((&argument, &param), &ty) in
+                    call_args.iter().zip(&fn_body.params).zip(sig.inputs())
+                {
+                    let value = self.eval_in(context, b, argument, ty, args, depth + 1)?;
+                    bind_value(fn_body, param, value, &mut call)?;
+                }
+                self.eval_in(
+                    &call,
+                    fn_body,
+                    fn_body.value,
+                    sig.output(),
+                    Args::EMPTY,
+                    depth + 1,
+                )
+            }
+            hir::ExprKind::Path(hir::QPath::Resolved(base, path)) => match path.res {
+                Res::Local(local) => context.locals.get(&hir::LocalId(local)).cloned(),
+                Res::ConstParam { index, owner } => {
+                    let c = args.get(index as usize).and_then(|a| a.as_const());
+                    match c {
+                        Some(c) if c.try_to_bits().is_some() => {
+                            Some(Val::Bits(c.try_to_bits().unwrap(), c.ty()))
+                        }
+                        Some(c) => Some(Val::Param(c)),
+                        None => {
+                            let ty = self.const_param_ty(owner, index);
+                            let name = path
+                                .segments
+                                .last()
+                                .map_or(urc_span::kw::Empty, |s| s.ident.name);
+                            Some(Val::Param(Const::new(ty, ConstKind::Param(index, name))))
+                        }
+                    }
+                }
+                Res::Def(DefKind::Const | DefKind::AssocConst, d) => {
+                    let item = self.hir.get_item(d)?;
+                    let hir::ItemKind::Const { body: Some(cb), .. } = &item.kind else {
+                        return None;
+                    };
+                    let member_args = if let Some(base) = base
+                        && let Some(owner) = self.assoc_container(d)
+                        && self.is_trait(owner)
+                    {
+                        if self.identity_args(owner).len() != 1 {
+                            return None;
+                        }
+                        let self_ty = TyLowerer::new(self, b.owner).lower(base).subst(args);
+                        Args::from_tys(&[self_ty])
+                    } else {
+                        args
+                    };
+                    let ty = self.type_of(d).subst(member_args);
+                    match self
+                        .eval_const_body_in(context, *cb, ty, member_args)
+                        .kind()
+                    {
+                        ConstKind::Value(v) => Some(Val::Bits(v, ty)),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            },
+            hir::ExprKind::Path(hir::QPath::TypeRelative(base, seg)) => {
+                // Expression paths can omit inferred generic arguments, as in
+                // `let value: Lazy<u32> = Lazy::INIT`. This scalar fast path
+                // must defer to typed MIR rather than diagnose missing types.
+                let mut lower = TyLowerer::with_infer(self, b.owner, &|_| Ty::ERROR, &Const::error);
+                lower.value_path = true;
+                let base_ty = lower.lower(base).subst(args);
+                if base_ty.has_errors() {
+                    return None;
+                }
+                if seg.ident.name.as_str() == "BITS" && base_ty.is_integral() {
+                    return Some(Val::Bits(int_bits(base_ty, pw) as u128, Ty::U32));
+                }
+                if seg.ident.name.as_str() == "MANTISSA_DIGITS" {
+                    let digits = match base_ty.kind() {
+                        TyKind::Float(hir::FloatTy::F32) => 24,
+                        TyKind::Float(hir::FloatTy::F64) => 53,
+                        _ => return None,
+                    };
+                    return Some(Val::Bits(digits, Ty::U32));
+                }
+                if seg.ident.name.as_str() == "MAX" && base_ty.is_integral() {
+                    let bits = int_bits(base_ty, pw);
+                    let max_val = if base_ty.is_signed() {
+                        (1u128 << (bits - 1)) - 1
+                    } else if bits >= 128 {
+                        !0u128
+                    } else {
+                        (1u128 << bits) - 1
+                    };
+                    return Some(Val::Bits(max_val, base_ty));
+                }
+                if seg.ident.name.as_str() == "MIN" && base_ty.is_integral() {
+                    let min_val = if base_ty.is_signed() {
+                        let bits = int_bits(base_ty, pw);
+                        mask(1u128 << (bits - 1), base_ty, pw)
+                    } else {
+                        0u128
+                    };
+                    return Some(Val::Bits(min_val, base_ty));
+                }
+                let st = crate::collect::simplify(base_ty)?;
+                for imp in self.inherent_impls(st, seg.ident.name) {
+                    if let Some(item) = self.assoc_item(imp, seg.ident.name, true) {
+                        let item_hir = self.hir.get_item(item)?;
+                        let hir::ItemKind::Const { body: Some(cb), .. } = &item_hir.kind else {
+                            continue;
+                        };
+                        let ty = self.type_of(item);
+                        match self
+                            .eval_const_body_in(context, *cb, ty, Args::EMPTY)
+                            .kind()
+                        {
+                            ConstKind::Value(v) => return Some(Val::Bits(v, ty)),
+                            _ => {}
+                        }
+                    }
+                }
+                let trait_def = match seg.res {
+                    Res::Def(DefKind::AssocConst, member) => self.assoc_container(member),
+                    _ => self.assoc_container(b.owner),
+                };
+                if let Some(trait_def) = trait_def
+                    && self.is_trait(trait_def)
+                {
+                    for &imp in self.trait_impls(trait_def) {
+                        if self.type_of(imp).subst(args) != base_ty {
+                            continue;
+                        }
+                        let Some(item) = self.assoc_item(imp, seg.ident.name, true) else {
+                            continue;
+                        };
+                        let item_hir = self.hir.get_item(item)?;
+                        let hir::ItemKind::Const { body: Some(cb), .. } = &item_hir.kind else {
+                            continue;
+                        };
+                        let ty = self.type_of(item).subst(args);
+                        if let ConstKind::Value(v) =
+                            self.eval_const_body_in(context, *cb, ty, args).kind()
+                        {
+                            return Some(Val::Bits(v, ty));
+                        }
+                    }
+                    if self.identity_args(trait_def).len() == 1
+                        && let Some(item) = self.assoc_item(trait_def, seg.ident.name, true)
+                        && let Some(item_hir) = self.hir.get_item(item)
+                        && let hir::ItemKind::Const { body: Some(cb), .. } = &item_hir.kind
+                    {
+                        let member_args = Args::from_tys(&[base_ty]);
+                        let ty = self.type_of(item).subst(member_args);
+                        if let ConstKind::Value(v) = self
+                            .eval_const_body_in(context, *cb, ty, member_args)
+                            .kind()
+                        {
+                            return Some(Val::Bits(v, ty));
+                        }
+                    }
+                }
+                // A primitive or concrete type can name a constant from a
+                // lexically imported trait, including a default with no impl
+                // override. Such paths do not carry a resolved trait in HIR.
+                if !base_ty.has_infer() && !base_ty.has_params() {
+                    use crate::traits::{
+                        Eval, NoClosures, ParamEnv, SelectResult, SelectionKind, Solver,
+                    };
+                    let infcx = crate::infer::InferCtxt::new();
+                    let env = ParamEnv::try_for_item(self, b.owner)?;
+                    let solver = Solver::new(self, &infcx, &env, &NoClosures);
+                    let mut selected = None;
+                    for &trait_def in self.hir.traits_in_scope.get(&b.scope).into_iter().flatten() {
+                        if self.identity_args(trait_def).len() != 1 {
+                            continue;
+                        }
+                        let Some(member) = self.assoc_item(trait_def, seg.ident.name, true) else {
+                            continue;
+                        };
+                        if self.hir.def_kind(member) != DefKind::AssocConst {
+                            continue;
+                        }
+                        let trait_args = Args::from_tys(&[base_ty]);
+                        let tr = TraitRef::new(trait_def, trait_args);
+                        if solver.evaluate(Predicate::Trait(tr)) != Eval::Holds {
+                            continue;
+                        }
+                        let SelectResult::Ok(selection) = solver.select(tr) else {
+                            continue;
+                        };
+                        let SelectionKind::Impl { def, args } = selection.kind else {
+                            continue;
+                        };
+                        solver.solve_now(selection.nested);
+                        let impl_args = infcx.resolve_args(args);
+                        if impl_args.has_infer() {
+                            continue;
+                        }
+                        let value = solver
+                            .impl_item(def, impl_args, seg.ident.name, true)
+                            .unwrap_or((member, trait_args));
+                        if selected.is_some_and(|previous| previous != value) {
+                            return None;
+                        }
+                        selected = Some(value);
+                    }
+                    if let Some((def, member_args)) = selected
+                        && let Some(hir::Item {
+                            kind:
+                                hir::ItemKind::Const {
+                                    body: Some(body), ..
+                                },
+                            ..
+                        }) = self.hir.get_item(def)
+                    {
+                        let ty = self.type_of(def).subst(member_args);
+                        if let ConstKind::Value(value) = self
+                            .eval_const_body_in(context, *body, ty, member_args)
+                            .kind()
+                        {
+                            return Some(Val::Bits(value, ty));
+                        }
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+}
+
+/// The type of an integer literal in a constant: its suffix, or what's expected.
+fn lit_ty(l: &hir::Lit, expected: Ty) -> Ty {
+    if l.kind == LitKind::Float && l.suffix.as_str().is_empty() {
+        // Type collection can run before inference. Do not guess f64 when a
+        // later operand or use may require f32; typed MIR handles that case.
+        return if expected.is_float() {
+            expected
+        } else {
+            Ty::ERROR
+        };
+    }
+    if l.kind == LitKind::Bool {
+        return Ty::BOOL;
+    }
+    if l.kind == LitKind::Char {
+        return Ty::CHAR;
+    }
+    if l.kind == LitKind::Byte {
+        return Ty::U8;
+    }
+    match l.suffix.as_str() {
+        "" => {
+            if expected.is_integral() {
+                expected
+            } else {
+                Ty::I32
+            }
+        }
+        s => match urc_hir::PrimTy::from_name(urc_span::Symbol::intern(s)) {
+            Some(p) => crate::lower_ty::prim_ty(p),
+            None => expected,
+        },
+    }
+}

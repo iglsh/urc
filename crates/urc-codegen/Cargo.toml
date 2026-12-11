@@ -1,0 +1,17 @@
+[package]
+name = "urc-codegen"
+description = "Machine code generation for urc: x86-64 from MIR, ELF objects, linking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+urc-span = { path = "../urc-span" }
+urc-hir = { path = "../urc-hir" }
+urc-ty = { path = "../urc-ty" }
+urc-mir = { path = "../urc-mir" }
+hyprlift = { path = "../hyprlift" }
+rayon.workspace = true
+rustc-hash.workspace = true
