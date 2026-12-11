@@ -1,4 +1,4 @@
-//! A minimal core for `#![no_core]` test programs: the lang items rustc and hyprc need to
+//! A minimal core for `#![no_core]` test programs: the lang items rustc and urc need to
 //! compile them, and impls for the primitive operations the tests use.
 
 #[lang = "pointee_sized"]

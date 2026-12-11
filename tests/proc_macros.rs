@@ -1,0 +1,337 @@
+//! Exercises the host macro bridge using a real rustc-built dynamic library.
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+#[test]
+fn host_macros_generate_items_and_report_panics() {
+    let toolchain = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .unwrap();
+    assert!(toolchain.status.success());
+    let sysroot = String::from_utf8(toolchain.stdout).unwrap();
+    let sysroot = Path::new(sysroot.trim());
+    let server = sysroot.join("libexec").join(format!(
+        "rust-analyzer-proc-macro-srv{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    if !server.is_file() {
+        eprintln!("skipping host macro test: toolchain has no macro server");
+        return;
+    }
+    let mut probe = Command::new(&server)
+        .args(["--format", "json-legacy"])
+        .env("RUST_ANALYZER_INTERNALS_DO_NOT_USE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    probe
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"{\"ApiVersionCheck\":{}}\n")
+        .unwrap();
+    let version = probe.wait_with_output().unwrap();
+    if !matches!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        "{\"ApiVersionCheck\":5}" | "{\"ApiVersionCheck\":6}"
+    ) {
+        eprintln!("skipping host macro test: toolchain does not implement protocol 5 or 6");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("urc-host-macros-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("macros.rs"), r##"
+        extern crate proc_macro;
+        use proc_macro::{TokenStream, TokenTree};
+        #[proc_macro_attribute]
+        pub fn create(args: TokenStream, mut input: TokenStream) -> TokenStream {
+            // cfg_attr must be expanded before the host sees this input.
+            let text = input.to_string();
+            assert!(text.contains("allow"));
+            assert!(!text.contains("cfg_attr"));
+            input.extend(format!("pub struct {args}; pub fn generated() -> u32 {{ 42 }}")
+                .parse::<TokenStream>().unwrap());
+            input
+        }
+        #[proc_macro_attribute]
+        pub fn configured(_: TokenStream, input: TokenStream) -> TokenStream {
+            assert!(!input.to_string().contains("Disabled"));
+            input
+        }
+        #[proc_macro]
+        pub fn echo(input: TokenStream) -> TokenStream { input }
+        #[proc_macro]
+        pub fn grouped_item(input: TokenStream) -> TokenStream {
+            use proc_macro::{Delimiter, Group};
+            let mut output = TokenStream::new();
+            for attr in ["#[doc = \"First.\"]", "#[doc = \"Second.\"]"] {
+                output.extend([TokenTree::Group(Group::new(Delimiter::None, attr.parse().unwrap()))]);
+            }
+            output.extend([TokenTree::Group(Group::new(Delimiter::None, input))]);
+            output
+        }
+        #[proc_macro]
+        pub fn grouped(input: TokenStream) -> TokenStream {
+            use proc_macro::{Delimiter, Group, Punct, Spacing, Literal};
+            TokenStream::from_iter([
+                TokenTree::Group(Group::new(Delimiter::None, input)),
+                TokenTree::Punct(Punct::new('*', Spacing::Alone)),
+                TokenTree::Literal(Literal::usize_unsuffixed(3)),
+            ])
+        }
+        #[proc_macro_attribute]
+        pub fn fail(_: TokenStream, _: TokenStream) -> TokenStream { panic!("macro failure detail") }
+        #[proc_macro_attribute]
+        pub fn stable(_: TokenStream, mut input: TokenStream) -> TokenStream {
+            input.extend("pub fn from_stable_macro() -> u32 { 9 }".parse::<TokenStream>().unwrap());
+            input
+        }
+        #[proc_macro_attribute]
+        pub fn test(_: TokenStream, mut input: TokenStream) -> TokenStream {
+            input.extend("pub fn generated_by_test() {}".parse::<TokenStream>().unwrap());
+            input
+        }
+        #[proc_macro_attribute]
+        pub fn include_here(_: TokenStream, mut input: TokenStream) -> TokenStream {
+            input.extend("pub const INCLUDED: &str = include_str!(\"note.txt\");".parse::<TokenStream>().unwrap());
+            input
+        }
+        #[proc_macro_derive(GeneratedTrait)]
+        pub fn derive(input: TokenStream) -> TokenStream {
+            assert!(!input.to_string().contains("missing_type"));
+            let mut tokens = input.into_iter();
+            let name = loop {
+                if matches!(tokens.next(), Some(TokenTree::Ident(id)) if id.to_string() == "struct" || id.to_string() == "enum") {
+                    break tokens.next().unwrap().to_string();
+                }
+            };
+            format!("impl {name} {{ pub fn derived() -> u32 {{ 7 }} }}").parse().unwrap()
+        }
+        // Familiar derive names must still execute the registered host macro.
+        #[proc_macro_derive(Serialize)]
+        pub fn serialize(input: TokenStream) -> TokenStream { derive(input) }
+    "##).unwrap();
+    let library = dir.join(format!(
+        "{}host_macros{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    let output = Command::new("rustc")
+        .args([
+            "--edition=2021",
+            "--crate-type=proc-macro",
+            "--crate-name=host_macros",
+        ])
+        .arg(dir.join("macros.rs"))
+        .arg("-o")
+        .arg(&library)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::write(
+        dir.join("consumer.rs"),
+        r##"
+        #[host_macros::create(Generated)]
+        #[cfg_attr(all(), allow(dead_code))]
+        /// Original documentation includes `punctuation`.
+        pub struct Original;
+        #[host_macros::configured]
+        pub struct ConfiguredGenerics<#[cfg(any())] Disabled, T>(T);
+        #[host_macros::stable]
+        pub struct WithQualifiedStability;
+        #[doc(hidden)]
+        pub use host_macros::echo;
+        pub struct Origin;
+        #[macro_export]
+        macro_rules! define_from_origin {
+            () => {
+                $crate::echo! {
+                    pub fn from_origin() -> $crate::Origin { $crate::Origin }
+                }
+            }
+        }
+        #[derive(host_macros::GeneratedTrait)]
+        pub struct Derived(#[cfg(any())] missing_type);
+        #[derive(host_macros::Serialize)]
+        pub struct HostSerialize;
+        #[derive(host_macros::GeneratedTrait)]
+        pub enum Configured {
+            Kept,
+            #[cfg(any())] Missing(missing_type),
+        }
+        macro_rules! documented {
+            ($doc:literal, $($item:tt)*) => { #[doc = $doc] $($item)* };
+        }
+        macro_rules! make_derived {
+            ($name:ident) => {
+                documented! {
+                    "This declaration is assembled from different token sources.",
+                    #[derive(host_macros::GeneratedTrait)]
+                    pub struct $name(#[cfg(any())] missing_type);
+                }
+            };
+        }
+        make_derived!(FromDeclarativeMacro);
+        host_macros::echo! {
+            pub fn literal(r#type: u32) -> (&'static str, &'static [u8], u32, char) {
+                (r#"payload"#, b"bytes", r#type + 1u32, 'x')
+            }
+        }
+        macro_rules! relay_locals {
+            ($binding:ident) => {
+                let input = 42u32;
+                host_macros::echo!(let $binding = input;);
+            };
+        }
+        pub fn relay() -> u32 {
+            relay_locals!(forwarded);
+            forwarded
+        }
+        const GROUPED: [u8; host_macros::grouped!(1 + 2)] = [0; 9];
+        pub trait GroupedItem {
+            host_macros::grouped_item!(#[doc = "A method."] fn answer(&self) -> u32;);
+        }
+        impl GroupedItem for Original {
+            host_macros::grouped_item!(fn answer(&self) -> u32 { 42 });
+        }
+        pub fn check() -> (Original, Generated, u32, u32) {
+            let _ = literal(1);
+            let _ = Configured::derived();
+            let _ = HostSerialize::derived();
+            let _ = from_stable_macro();
+            let _ = FromDeclarativeMacro::derived();
+            (Original, Generated, generated(), Derived::derived())
+        }
+    "##,
+    )
+    .unwrap();
+    let compile = |file: &str| {
+        Command::new(env!("CARGO_BIN_EXE_urc"))
+            .current_dir(&dir)
+            .args([
+                "--edition=2021",
+                "--crate-type=lib",
+                "--emit=metadata",
+                "--sysroot",
+            ])
+            .arg(sysroot)
+            .arg("--extern")
+            .arg(format!("host_macros={}", library.display()))
+            .arg(file)
+            .output()
+            .unwrap()
+    };
+    let output = compile("consumer.rs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::create_dir(dir.join("nested")).unwrap();
+    std::fs::write(dir.join("nested/note.txt"), "nested source\n").unwrap();
+    std::fs::write(
+        dir.join("nested/include.rs"),
+        "#[host_macros::include_here] pub struct Item;",
+    )
+    .unwrap();
+    let included = compile("nested/include.rs");
+    assert!(
+        included.status.success(),
+        "{}",
+        String::from_utf8_lossy(&included.stderr)
+    );
+    std::fs::write(
+        dir.join("harness.rs"),
+        r#"
+        #[test]
+        fn builtin() {
+            shadow::generated_by_test();
+        }
+        #[::core::prelude::v1::test]
+        fn qualified_builtin() {}
+        mod shadow {
+            use host_macros::test;
+            #[test]
+            fn attribute_macro() {}
+        }
+    "#,
+    )
+    .unwrap();
+    let harness = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .current_dir(&dir)
+        .args(["--edition=2021", "--test", "--sysroot"])
+        .arg(sysroot)
+        .arg("--extern")
+        .arg(format!("host_macros={}", library.display()))
+        .args(["harness.rs", "-o", "harness"])
+        .output()
+        .unwrap();
+    assert!(
+        harness.status.success(),
+        "{}",
+        String::from_utf8_lossy(&harness.stderr)
+    );
+    let listed = Command::new(dir.join("harness"))
+        .args(["--list", "--format", "terse"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&listed.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        ["builtin: test", "qualified_builtin: test"],
+    );
+    std::fs::write(
+        dir.join("dependent.rs"),
+        r#"
+        pub struct Origin;
+        consumer::define_from_origin!();
+        pub fn generated() -> consumer::Generated { consumer::Generated }
+        pub fn verify_origin() -> consumer::Origin { from_origin() }
+        "#,
+    )
+    .unwrap();
+    let dependent = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .current_dir(&dir)
+        .args([
+            "--edition=2021",
+            "--crate-type=lib",
+            "--emit=metadata",
+            "--sysroot",
+        ])
+        .arg(sysroot)
+        .arg("--extern")
+        .arg(format!(
+            "consumer={}",
+            dir.join("libconsumer.rmeta").display()
+        ))
+        .arg("dependent.rs")
+        .output()
+        .unwrap();
+    assert!(
+        dependent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dependent.stderr)
+    );
+    std::fs::write(
+        dir.join("failure.rs"),
+        "#[host_macros::fail] pub struct Failed;",
+    )
+    .unwrap();
+    let failure = compile("failure.rs");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!failure.status.success());
+    assert!(
+        String::from_utf8_lossy(&failure.stderr).contains("macro failure detail"),
+        "{}",
+        String::from_utf8_lossy(&failure.stderr)
+    );
+}

@@ -1,0 +1,11 @@
+
+literal {braces}
+native 42 0x002a
+42 2A 00101010 0o52
+-0000042 |   abc   | z    
+*****éab
+éab tail
+2 1 2
+evaluated 2
+Named { value: 42 } [10, 11]
+poisoned lock: another task failed inside

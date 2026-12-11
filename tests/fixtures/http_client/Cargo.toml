@@ -1,0 +1,9 @@
+[workspace]
+
+[package]
+name = "urc-http-smoke"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+ureq = { version = "=3.4.2", default-features = false }

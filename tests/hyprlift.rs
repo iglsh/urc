@@ -1,0 +1,187 @@
+//! Exercise the demand queue and optimizer through actual native artifacts.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    )
+))]
+use std::path::PathBuf;
+use std::process::{Command, Output};
+
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new(name: &str, program: &str, no_core: bool) -> Self {
+        let dir = std::env::temp_dir().join(format!("hyprlift-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let core = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/ui/minicore.rs");
+        let prefix = if no_core {
+            format!(
+                "#![feature(no_core,lang_items,auto_traits,rustc_attrs,unboxed_closures,intrinsics,decl_macro)]\n#![allow(internal_features,unused)]\n#![no_core]\n#![no_main]\n#[path={core:?}] mod minicore; use minicore::*;\n"
+            )
+        } else {
+            String::new()
+        };
+        std::fs::write(dir.join("input.rs"), prefix + program).unwrap();
+        Self(dir)
+    }
+
+    fn compile(&self, opt: &str, extra: &[&str], filename: &str) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_urc"))
+            .args([
+                "--edition=2021",
+                "--crate-name=example",
+                "--urc-time",
+                "--out-dir",
+            ])
+            .arg(&self.0)
+            .arg(format!("-Copt-level={opt}"))
+            .args(extra)
+            .arg(self.0.join("input.rs"))
+            .arg("-o")
+            .arg(self.0.join(filename))
+            .output()
+            .unwrap()
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+fn success(output: Output) -> Output {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+#[test]
+fn static_callbacks_and_recursion_are_discovered_by_emission() {
+    let f = Fixture::new(
+        "requests",
+        r#"
+        fn recurse(n:u64)->u64 {if n==0 {42} else {recurse(n-1)}}
+        static CALLBACK: fn(u64)->u64 = recurse;
+        #[no_mangle] pub extern "C" fn main()->i32 {
+            if CALLBACK(3)==42 {0} else {1}
+        }
+    "#,
+        true,
+    );
+    for opt in ["0", "2"] {
+        success(f.compile(opt, &[], "app"));
+        success(Command::new(f.0.join("app")).output().unwrap());
+    }
+}
+
+#[test]
+fn release_does_not_instantiate_functions_in_removed_branches() {
+    let f = Fixture::new(
+        "dead-edge",
+        r#"
+        #[rustc_builtin_macro] macro asm($($tokens:tt)*) {}
+        fn unavailable()->i32 {unsafe {asm!("nop");} 7}
+        #[no_mangle] pub extern "C" fn main()->i32 {
+            let selected = false;
+            if selected {unavailable()} else {0}
+        }
+    "#,
+        true,
+    );
+    let release = success(f.compile("2", &[], "app"));
+    assert!(String::from_utf8_lossy(&release.stderr).contains("1 branches folded"));
+    success(Command::new(f.0.join("app")).output().unwrap());
+    let debug = f.compile("0", &["--emit=obj"], "debug.o");
+    assert!(!debug.status.success());
+    assert!(String::from_utf8_lossy(&debug.stderr).contains("inline assembly"));
+    assert!(!f.0.join("debug.o").exists());
+}
+
+#[test]
+fn dead_branches_do_not_hide_invalid_inline_constants() {
+    let f = Fixture::new(
+        "const-check",
+        r#"
+        fn main() { if false { const { assert!(false); } } }
+    "#,
+        false,
+    );
+    for opt in ["0", "2"] {
+        let output = f.compile(opt, &["--emit=obj"], "invalid.o");
+        assert!(
+            !output.status.success(),
+            "invalid inline const was optimized away"
+        );
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+        assert!(!f.0.join("invalid.o").exists());
+    }
+}
+
+#[test]
+fn native_staticlib_links_into_a_c_executable() {
+    let f = Fixture::new(
+        "staticlib",
+        r#"
+        fn identity<T>(value:T)->T {value}
+        #[no_mangle] pub extern "C" fn answer()->i32 {identity(42)}
+    "#,
+        true,
+    );
+    std::fs::write(
+        f.0.join("caller.c"),
+        "extern int answer(void); int main(void) {return answer()!=42;}\n",
+    )
+    .unwrap();
+    for opt in ["0", "2"] {
+        success(f.compile(opt, &["--crate-type=staticlib"], "libanswer.a"));
+        let contents = std::fs::read(f.0.join("libanswer.a")).unwrap();
+        assert!(contents.starts_with(b"!<arch>\n"));
+        assert!(contents.windows(6).any(|bytes| bytes == b"code.o"));
+        success(
+            Command::new("cc")
+                .arg(f.0.join("caller.c"))
+                .arg(f.0.join("libanswer.a"))
+                .arg("-o")
+                .arg(f.0.join("caller"))
+                .output()
+                .unwrap(),
+        );
+        success(Command::new(f.0.join("caller")).output().unwrap());
+    }
+}
+
+#[test]
+fn invalid_optimization_levels_are_rejected() {
+    let f = Fixture::new("flags", "fn main() {}", false);
+    let output = f.compile("fastest", &[], "app");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("invalid opt-level"));
+}
+
+#[test]
+fn metadata_only_does_not_emit_an_unrequested_library_archive() {
+    let f = Fixture::new(
+        "metadata",
+        "#[no_mangle] pub extern \"C\" fn answer()->i32 {42}",
+        true,
+    );
+    success(f.compile("2", &["--crate-type=lib", "--emit=metadata"], "unused"));
+    assert!(f.0.join("libexample.rmeta").is_file());
+    assert!(!f.0.join("libexample.rlib").exists());
+    assert!(!f.0.join("unused").exists());
+}
+
+#[test]
+fn unsupported_native_library_kinds_do_not_succeed_with_metadata_archives() {
+    let f = Fixture::new("unsupported-library", "fn main() {}", false);
+    for kind in ["dylib", "proc-macro"] {
+        let flag = format!("--crate-type={kind}");
+        let output = f.compile("2", &[&flag], "library");
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
+        assert!(!f.0.join("library").exists());
+    }
+}

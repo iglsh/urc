@@ -1,0 +1,6 @@
+bytes 16 8
+nested 24 8
+packed 14 2
+dynamic 64 32 19
+nested dynamic 96 32 23
+dropped 42

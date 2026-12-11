@@ -1,0 +1,15 @@
+[package]
+name = "urc-upstream-std-deps"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+# Source dependencies for the Rust 1.98 std recipe. Cargo only resolves and
+# fetches these; prepare_upstream_std.py checks their Rust sources with urc.
+[dependencies]
+cfg-if = "=1.0.4"
+hashbrown = { version = "=0.17.1", default-features = false }
+libc = { version = "=0.2.185", default-features = false }
+rustc-demangle = "=0.1.28"
