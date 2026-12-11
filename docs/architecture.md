@@ -1,79 +1,78 @@
-# hyprc architecture
+# urc and hyprlift architecture
 
-hyprc is a Rust compiler written for one job: making Igel's builds fast. It doesn't replace
-rustc. It compiles the crates of a Igel build as fast as it can, and Igel uses rustc where
-hyprc can't (yet) or where rustc is the better tool (LLVM-optimized release builds, `igl
-check`'s full borrow checking).
+The target is an independent Rust compiler with fast native debug **and release**
+builds. Rust source semantics, safety rules, observable behavior and documented
+representations are the compatibility contract. Matching rustc's passes,
+metadata bytes, internal ABI or unspecified layout choices is not a goal.
 
-This document describes the design and the order things get built in. What exists today is
-marked **done**; the rest is the plan.
+The detailed design and implementation boundaries are in [hyprlift.md](hyprlift.md).
+That document supersedes the previous plan to omit borrowing checks and use LLVM
+for release optimization. Existing frontend components remain useful; replacing
+working parsers and type inference solely to rename their stages would add risk.
 
-## Where the time goes, and what hyprc does about it
+## Implemented native path
 
-In a debug build with rustc, most of the time is spent in two places: the frontend (macro
-expansion, type checking, borrow checking, building and optimizing MIR), and LLVM, even at
-`-O0`, generating machine code. Linking is already fast with hyprlnk.
-
-hyprc attacks both:
-
-- **Its own backend instead of LLVM for debug builds.** LLVM is built to optimize; at `-O0`
-  it still builds its full IR, runs instruction selection through SelectionDAG or GlobalISel,
-  and emits through MC. A backend that goes from hyprc's mid-level IR straight to machine
-  code in one or two passes (like TPDE, Zig's self-hosted backends or Cranelift's single-pass
-  mode) is an order of magnitude faster at producing the same quality of code an `-O0` build
-  gets. LLVM can come back later as an optional backend for optimized builds.
-- **A frontend built for throughput.** Interned symbols and types, index-based arenas instead
-  of pointer graphs, and parallelism from the first stage on: files parse on all cores,
-  function bodies type-check and compile on all cores. No query system or incremental
-  bookkeeping on the critical path. Igel already caches whole crates; finer-grained caching
-  (per-function machine code, keyed by content hash) comes once whole-crate compilation is
-  fast.
-- **No borrow checker in the build path.** Borrow checking doesn't change the generated code.
-  hyprc type-checks (it must, to compile), but leaves borrow checking to rustc in `igl check`
-  and CI. A build that compiles with hyprc but doesn't borrow-check is reported by the next
-  `igl check`.
-
-## Compatibility strategy
-
-Rust has no stable ABI and no stable metadata format, so crates compiled by hyprc can't be
-linked with crates compiled by rustc. hyprc therefore compiles a build's whole crate graph,
-**including `core`, `alloc` and `std` from rust-src**, and writes its own metadata (`.hrlib`)
-for dependents.
-
-Two kinds of crates run on the host during a build rather than becoming part of the output,
-and those stay with rustc:
-
-- **Build scripts** are separate programs; rustc compiles them, Igel runs them as today.
-- **Procedural macros** are libraries loaded into the compiler. hyprc runs them in a small
-  helper process built with the same toolchain's rustc, which loads the macro's dylib and
-  speaks rustc's `proc_macro` bridge (what rust-analyzer's proc-macro server does). Macro
-  crates rarely change, so Igel caches both.
-
-When hyprc can't compile something in the graph, Igel falls back to rustc for the whole
-graph; there's no mixing.
-
-## Pipeline
-
-```
-source ─▶ lex ─▶ parse ─▶ expand + resolve ─▶ lower to HIR ─▶ collect items ─▶ type check
-       ─▶ build MIR ─▶ monomorphize ─▶ codegen ─▶ object file ─▶ hyprlnk
+```text
+source -> expand / resolve -> typed bodies
+                                |
+                         roots (entry / exports)
+                                |
+                    demand queue of concrete instances
+                                |
+                  build body -> hyprlift -> emit native bytes
+                                |                 |
+                         new requests       Mach-O / ELF
+                       calls / callbacks          |
+                       statics / drops       linker / archive
 ```
 
-| Stage | Crate | State |
-|---|---|---|
-| Spans, source map, symbol interner, diagnostics | `hyprc-span` | **done** |
-| Lexer | `hyprc-syntax` | **done**: all of Rust's lexical grammar, rustc-style glued punctuation |
-| Parser | `hyprc-syntax` | **done**: parses all of std (2,909 files) and 62,000 files from crates.io without error, nightly syntax included |
-| Module loading, `cfg`, macro expansion, name resolution | `hyprc-resolve` | **done**: parallel file loading, MBE + builtins, DefId resolution |
-| HIR: bodies in arenas, desugared | `hyprc-hir` | **done**: arena bodies, desugared `for`, `?`, matches, closures |
-| Types, trait solving, type checking | `hyprc-ty` | **done**: full unification, projection normalization, compiles `core` 1.98.1 |
-| MIR, monomorphization, const evaluation | `hyprc-mir` | **done**: MIR construction, consteval, root collection |
-| x86-64 codegen, ELF objects | `hyprc-codegen` | **done**: direct single-pass machine code, ELF object emission |
-| Driver with rustc's command line | `hyprc` | **done**: CLI compatible with rustc flags |
+The driver no longer collects a transitive instance graph before native emission.
+A worker builds only its requested body, evaluates its inline constants before
+optimization, simplifies its control flow, and emits instructions. Emitted calls,
+function-pointer materialization, statics, const relocations, vtables and drop glue
+schedule further work. A session-wide set deduplicates requests, including recursive
+calls. Each frontier uses the existing Rayon pool and cancels pending work on error.
+`--urc-dump=mir` deliberately retains eager collection for inspection.
+
+`hyprlift` currently provides linear control-flow cleanup and, at nonzero optimization
+levels, conservative block-local scalar propagation and branch folding. It never
+speculates about aliasing or removes assertions, drops or reachable calls. The
+emitter remains stack-based. Register allocation, inlining, vectorization and
+production-quality release optimization are future work.
+
+Native executables, explicit objects and cdylibs use this path. Staticlibs now
+contain native objects and an archive symbol index generated by the host `ar`.
+Rust libraries still use the legacy source-backed interface: their `.rmeta` files
+are urc text, and their `.rlib` files are interface archives, not rustc artifacts.
+Metadata-only checks no longer create an unrequested `.rlib` alongside `.rmeta`.
+
+Igel can now share the frontend across native workspace target crates as well as
+metadata checks. Native artifacts are staged until all producer checks and links
+succeed. Producer flags, environments and dependency closures stay separate; see
+[shared native workspace builds](hyprlift.md#shared-native-workspace-builds).
+
+## Safety and compatibility status
+
+The frontend still erases lifetimes and lacks full borrow checking, move checking
+and automatic lexical cleanup. Neither debug nor optimized output currently offers
+Rust's complete safety guarantee. The optimizer does not repair those omissions.
+The new architecture requires those checks before a body can receive a reusable
+safety certificate; implementing that checker is outstanding. See Rust's
+[borrow checker responsibilities](https://rustc-dev-guide.rust-lang.org/borrow_check.html)
+and [drop checking](https://rustc-dev-guide.rust-lang.org/borrow-check/drop-check.html).
+
+Existing crates and the full standard library do not yet compile universally.
+Build scripts and procedural macros still use the existing rustc host integration;
+there is no new silent fallback for target compilation. Full borrow/lifetime
+validation remains available through `igl check --compiler rustc` while the
+independent checker is developed.
+
+The component notes below describe existing implementations, not a declaration
+that all Rust programs or safety rules are supported.
 
 ### Syntax (done)
 
-`hyprc-span` keeps every file of a session in one byte-address space, so a span is two `u32`
+`urc-span` keeps every file of a session in one byte-address space, so a span is two `u32`
 positions and a syntax context (macro hygiene). Symbols are `u32`s into a sharded, lock-free-
 read string table shared by all threads; keywords are pre-interned, so recognizing one is an
 integer comparison.
@@ -124,26 +123,64 @@ Key trait engine designs implemented for full standard library compilation:
 Compiles Rust 1.98.1's complete standard library `core` crate (54k+ lines) in ~900 ms, and `alloc`
 (BTreeMap, LinkedList, Vec, VecDeque, string formatting) in ~1.28 s, with zero errors.
 
-### MIR, monomorphization and codegen (done)
+### Function IR and direct codegen (implemented, incomplete semantics)
 
 Typed bodies become a MIR close to rustc's (places, rvalues, terminators, drops), still
 generic. Monomorphization starts from `main` and exported functions and instantiates what is
-reachable; each instance is compiled independently, so codegen runs on all cores. The x86-64
-backend emits machine code straight from MIR (AArch64 next) and writes ELF objects that
+reachable; each instance is compiled independently, so codegen runs on all cores. The AArch64 and x86-64
+backends share a stack-based MIR emitter and write native Mach-O or ELF objects that
 hyprlnk or the system linker links. Layout follows rustc's guarantees (`repr(C)`, niches for `Option<&T>`,
 `Option<NonNull<T>>`, `Option<NonZero*>`), not its unspecified choices. Panics abort at first;
 unwinding comes with `.eh_frame` support.
+
+Compiler frontend performance work includes borrowed-key list interning,
+constant-time cached list flags, allocation-free unchanged type folds, cached
+inherited parameter lists, and early rejection of incompatible method
+receivers. Solver calls within one body share independent auto-trait proofs
+and concrete, obligation-free projection results; speculative inference and
+conditional coinductive proofs remain local. Import rounds retain an unresolved
+worklist, and filesystem crate misses are cached for one resolver invocation.
+Explicit sysroots do not fall through to other installed toolchains.
+
+Module prefetch reuses the compiler's existing Rayon pool, whose workers have
+64 MiB parser stacks. Direct resolver callers retain the separate-stack pool
+fallback. Expanded syntax and resolver tables are dropped after HIR is built.
+The workspace performance document records the end-to-end results and limits.
 
 Native code generation includes:
 - Standard `#[panic_handler]` lowering to `panic_impl` symbol exports.
 - Compiler intrinsics expanded inline (`size_of`, `align_of`, `transmute`, `black_box`, `likely`,
   `unlikely`, `abort`, `unreachable`, `caller_location`, `ptr_metadata`).
-- Direct ELF object file generation with proper symbol tables, relocations, and string deduplication in rodata.
-- Executables run natively on Linux x86-64 without requiring an external runtime.
+- Direct Mach-O and ELF object generation with symbol tables, relocations and deduplicated read-only data.
+- Apple arm64 calling conventions, including x8 indirect results, homogeneous float aggregates, narrow arguments and stack-based variadics.
+- Executables run on Apple Silicon and Linux x86-64. Intel macOS objects and executables are cross-linked in the test suite; execution requires an Intel host or an installed translation runtime.
+- Native run-pass programs execute on Apple Silicon, with optimized C ABI peers and an Igel multi-package native-build test using real formatted output, float remainder and 128-bit arithmetic. MIR parameters retain their declared ABI types before pattern ergonomics dereference them. Match-arm joins use adjusted types while preserving early inference constraints.
+- Formatting MIR constructs core's literal or bytecode-template `Arguments` representation through its constructors. Tests cover Display, derived Debug, integer radices, alignment, dynamic width/precision, `{:.*}`, reordered/repeated arguments, evaluation order, Unicode and stderr. Formatting checks enforce constructor trait bounds and usize counts.
+- Trait objects use vtables with inherited/default methods and optional destructor pointers. Explicit drops invoke destructors before field cleanup; closure glue cleans up captures. Arrays and slices drop each element in order, including zero-sized elements. Enum cleanup selects the active variant using direct or niche tags. Wide drop calls preserve slice lengths or vtables, including slice tails in structs. Core's `mem::drop` body gets an explicit MIR drop, including calls through function pointers. Automatic scope-drop elaboration, 128-bit enum tags and general upcasts remain incomplete. AssertUnwindSafe implements FnOnce through its wrapped callable. Borrowing sized fields of a DST produces thin pointers; struct-tail array-to-slice coercions retain the enclosing data address and carry the tail's length. Struct coercions also support Box/Unique/NonNull unsizing and preserve allocator fields.
+- Concrete trait implementations on dyn types, such as `Display for dyn serde::de::Expected`, resolve as ordinary calls. Only the object's principal trait and supertraits dispatch through its vtable. Tests exercise concrete generic methods alongside virtual and inherited methods.
+- String and byte-string literal patterns compare lengths before contents. Empty, Unicode, embedded-zero, fixed-array, const, guarded and or-pattern cases run in the native suite.
+- `const_eval_select` executes its const implementation during interpretation and its runtime implementation in machine code. Monomorphization collects called or reified functions, retains late-requested statics and caches successful closed method resolutions. Specialization proofs propagate associated-type equalities before checking bounds on inferred parameters; iterator tests cover trusted and untrusted lengths. Symbols distinguish complete semantic generic arguments, including closure captures; debug type names do not identify instances.
+- Constant evaluation handles integer/ASCII enum tables, aggregate values, symbolic references and a subset of core associated constants. Inline consts remain constant operands in MIR and are evaluated even for discarded zero-sized or diverging results. A bounded MIR interpreter handles local mutation, loops, break/continue, returns, checked integer arithmetic, array/slice projections, enum construction/discriminants and const calls. Scalar evaluations have a 100,000-step budget; larger results receive 1,024 steps per output byte, capped at ten million steps. Calls share their caller's budget and have a 64-call recursion limit. Static initializers can fall back to MIR interpretation. Const `write_bytes` checks bounds, alignment and mutable-local provenance; direct reads/writes and writes through aliases remain coherent across nested calls. General pointer stores, heap allocation, full const-trait semantics and general Rust constant validity checks remain incomplete. Pointers never refer to compiler-process memory. Const TypeId uses the same structural identity as native generation.
+- Constant arrays, tuples, structs, unions, strings and function pointers preserve symbolic relocations. Promoted allocations retain alignment and live in writable data for Mach-O rebasing. Constant images, inline expressions and symbols are cached per concrete definition/arguments/type; small scalars remain immediates. Only allocations reachable from machine code or static initializers are emitted, excluding interpreter temporaries. Static initializers participate in function collection so address-taken callbacks are retained. Const transmute preserves bytes and relocations for equal-size types. Niche ranges exclude the dataful variant; enums whose dataful variant lies between empty variants use direct tags, preventing collisions in nested enum layouts.
+- Runtime and const `offset_of!` share target layout calculations, including packed and generic nested fields. Array-length evaluation uses target layouts for size/alignment queries and resolves defaults from imported traits. Successful closed HIR scalar constants are cached by body, result type, generic arguments and layout mode; unresolved results remain retryable. Const projection reads borrow the original image instead of cloning an entire table to read a field.
+- Captureless closures coerce through generated function-pointer shims, including const arrays and static thread-local initializers. Constant raw-pointer construction preserves data and metadata relocations. FnPtr::addr returns the actual function address. TypeId generation hashes structural types and nominal definitions; equality works in const evaluation and at runtime, with native Any queries. Methods inherit constness from const impls. Generic pattern field projections retain the body's bounds before normalization, including Option/Result flatten folds.
+- Global allocator shims call the configured `#[global_allocator]` or the POSIX-backed System allocator, including allocation, zeroing, reallocation and deallocation. Box array writes, large typed swaps and generic value selection have native regressions.
+- Atomic loads, stores, compare-exchange and integer read-modify-write operations support 8/16/32/64-bit values and conservatively strong ordering. ARM uses LDAR/STLR and LDAXR/STLXR; x86 uses loads, locked CMPXCHG and memory XCHG. Hardware fences use DMB ISH/MFENCE; the emitter preserves compiler-only fences through operation order. A four-thread test mixes compare-exchange and fetch-add for 20,000 updates. The Intel variant cross-links; the ARM variant runs on this host.
+- Overlapping pointer copies call memmove; nonoverlapping copies call memcpy. Volatile reads/writes cover 1/2/4/8/16-byte values, with zero-sized operations omitted. Sixteen-byte transfers use LDP/STP on ARM and MOVDQU on x86. Larger volatile values remain unsupported.
+- Integer SIMD comparisons, bitwise operations and bitmask extraction have scalar lane implementations. SIMD splat copies integer or floating-point lanes; mask all/any reductions combine memory words. Shuffle indices are evaluated and checked at compilation; consecutive indices become bulk copies. Lane extraction/insertion supports constant and dynamic indices, including integer and floating-point values. Signed minimum literals lower directly to scalar constants rather than overflowing checked negation. Regression outputs agree with rustc; the shuffle/const-loop Apple ABI cases run with overflow checks enabled. Bit reversal supports 8–128 bit integers using ARM RBIT or baseline x86 instructions. Dynamic size/alignment queries handle sized types, strings, slices, trait objects and recursively unsized struct tails, including packed and explicitly aligned prefixes.
+- SIMD shifts use ARM NEON for supported 8/16-byte chunks, with scalar fallback for other shapes and Intel. Integer lane casts truncate or extend according to source signedness; float casts support f32/f64 and 8–64 bit integer lanes, including unsigned 64-bit boundaries. Unsafe float-to-integer SIMD casts require representable truncated values. SIMD add/subtract/multiply wrap integer lanes and support f32/f64 lanes. ARM platform instructions cover SQDMULH (2/4 i32 lanes, 8 i16 lanes), UMAXP (16 u8 lanes), ADDP (2 i32 lanes), widening unsigned pairwise sums and SHA-256 rounds/schedules. Hash instructions are tested against scalar reference calculations. Unchecked scalar and SIMD multiplication omit ARM overflow bookkeeping. ARM ISB/DMB/DSB lower directly with checked constant domains; x86 spin hints emit PAUSE.
+- Native and const byte swapping, bit reversal and rotations support 8–128 bit integers. Byte swapping uses ARM REV or x86 BSWAP; x86 bit reversal reverses bits within bytes and finishes with BSWAP. Float remainder calls fmod/fmodf, with libm supplied on Linux. f32/f64 arithmetic, comparisons, negation, absolute value and min/max also work in constant evaluation. Bundled float math uses platform math functions; integer powers use exponentiation by squaring instead of placeholder results.
+- Signed and unsigned 128-bit integer arithmetic includes carry/borrow propagation, checked multiplication, shifts and comparisons. Division/remainder and wide integer-to-float conversions use the platform compiler runtime supplied by the C linker driver. Native tests compare mixed arithmetic against rustc and check aborts on overflow, invalid shifts and division errors. Scalar float-to-integer casts saturate for 8–128 bit signed and unsigned targets, including NaN and infinities. Wide conversions use platform compiler-runtime helpers. The 128-bit carrying multiply/add intrinsic returns both product limbs; zero counts and population counts cover both 64-bit halves.
+- Async functions and async blocks produce inline stackless future frames. `.await` calls IntoFuture once and polls with each invocation's current Context. Saved values retain stable addresses across suspension; initialization paths track whole and partial tuple/enum moves for cancellation and completion cleanup. Constructors are lazy, and completed futures trap on repoll. Frame descriptions are shared between MIR, drop shims and layout. Cleanup omits concrete types that cannot need dropping; native type substitution is cached per function instance. Async closures with parameters, generator yield, full borrowing and general lexical scope cleanup remain incomplete.
+- Reified tuple-struct and enum constructors receive cached MIR shims for indirect calls and Fn-trait adapters. Static unsizing preserves data and vtable relocations, including DST tails and wrappers.
+- Exact comment-only `asm!` register barriers lower to `black_box` calls, including ARM SIMD and width-qualified scalar forms. Other inline assembly still reports an error. Arithmetic, memory and enum-discriminant intrinsics have native ARM regression coverage; selected operations cross-link for Intel macOS. Fatal backend errors stop unused code generation early.
+- Emitter scratch slots are reused between MIR statements and terminators; persistent MIR locals retain their own storage. Small aggregate copies use sixteen-byte chunks (ARM LDP/STP, x86 MOVDQU); larger ARM copies have a sixteen-byte loop and byte tail. ARM addresses use immediate ADD/SUB when possible. A frozen fixture measured about 20% less text and 31% less summed declared frame space; these are static measurements, not a compiler-speed or peak-memory result. See the parent workspace's performance document for conditions.
+- Source-backed metadata records native libraries and absolute native/framework search paths. Final linking recursively collects those inputs through the dependency graph, deduplicates them, and orders dependents before dependencies. Apple framework flags use the compiler driver's framework options. Native C archive/framework integration covers a three-crate chain and paths containing spaces.
+- Coroutines, general inline assembly, automatic cleanup, unwinding and portions of the bundled standard library remain incomplete. A successful metadata check is not a native self-build.
 
 ### Multi-crate compilation and metadata (.hrlib, in progress)
 
-To compile dependent crates like `std`, `hyprc` resolves external crate items, traits, types, macros,
+To compile dependent crates like `std`, `urc` resolves external crate items, traits, types, macros,
 and monomorphizable generic MIR templates directly from source or sysroot (`--sysroot`). The `.hrlib`
 metadata format will package compact pre-tokenized and pre-resolved crate summaries for rapid downstream ingestion.
 
@@ -155,9 +192,9 @@ metadata format will package compact pre-tokenized and pre-resolved crate summar
    with zero errors in ~900 ms.
 4. **`alloc` compiles** (done): The real `alloc` from rust-src 1.98.1 compiles cleanly with zero
    errors in ~1.28 s.
-5. **Standalone executables** (done): Generates native x86-64 ELF executables with functions, recursion,
+5. **Standalone executables** (done): Generates native Apple arm64/x86-64 Mach-O and Linux x86-64 ELF executables with functions, recursion,
    math, control flow, and `#[panic_handler]` linking cleanly.
 6. **`std` compilation and `.hrlib` metadata packages** (in progress).
 7. **Real crates**: the crates of Igel's own build, then the most-downloaded crates.
-8. **Igel integration**: `build.compiler = "hyprc"`, with automatic fallback to rustc.
-9. **Speed**: per-function caching, AArch64, then an optional LLVM backend for release builds.
+8. **Igel integration**: `build.compiler = "urc"`, with explicit compiler selection and no silent compiler fallback.
+9. **Independent fast builds**: checked serialized interfaces, a persistent session, per-function native caching and expanded hyprlift optimization tiers; see [hyprlift.md](hyprlift.md).

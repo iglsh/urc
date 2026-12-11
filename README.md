@@ -1,34 +1,54 @@
-# hyprc
+# URC — Ultra Rust Compiler
 
-`hyprc` is a high-throughput Rust compiler built for one job: making [Igel](https://github.com/runepm/igel)'s edit-compile-test loop as fast as physically possible.
+`urc` is a high-throughput Rust compiler built for one job: making [Igel](https://github.com/runepm/igel)'s edit-compile-test loop as fast as physically possible.
 
-It does not aim to replace `rustc` for release binaries or whole-program optimization. It doesn't run LLVM passes on debug builds, and it doesn't run borrow checking on the critical path (that belongs in `igl check` and CI). Instead, `hyprc` compiles crate graphs straight from source to machine code an order of magnitude faster than `rustc`.
+It emits native instructions directly without LLVM. **Hyprlift** supplies bounded function-local optimization in debug and release builds; compatible Igel builds share one frontend across their target crates. A generated 202-package native debug build fell from **25.79 s to 1.99 s**, versus Cargo/rustc's **4.36 s** on this machine. See the [measurements and limitations](docs/native-workspace-performance.md) and [architecture](docs/hyprlift.md). It remains experimental: full native Igel self-builds and complete language coverage are unproven. Use `igl check --compiler rustc` and CI for full borrow and lifetime checking.
 
-## Why `rustc` debug builds are slow, and what `hyprc` does about it
+Release progress and open blockers: [urc release-readiness roadmap](ROADMAP.md).
+It separates verified native behavior from the language, safety, standard-library
+and platform work still needed for broad Rust compatibility.
+
+The [upstream standard-library report](docs/upstream-std-2026-11-10.md)
+documents opt-in native programs compiled from Rust 1.98.1 core/alloc/std sources,
+including collections, threads, files, processes and a real `ureq` HTTP workload.
+Use the prepared source sysroot with `-Cpanic=abort`; unwinding, native TLS,
+complete std conformance, broader ecosystem coverage and Rust safety checking
+remain release blockers.
+
+## Why `rustc` debug builds are slow, and what `urc` does about it
 
 When running `cargo build` in debug mode, time is lost in two bottlenecks:
 
 1. **Frontend bookkeeping and serialization**: Recursive macro expansion, incremental dependency graph tracking, query caches, and borrow-checking thousands of functions that haven't changed.
 2. **LLVM code generation**: Even at `-O0`, LLVM constructs heavy SSA intermediate representations, executes instruction selection (SelectionDAG / GlobalISel), runs register allocation, and emits machine code through MC. LLVM is an optimizer; it was never designed for sub-second edit-compile loops.
 
-`hyprc` replaces both:
+`urc` replaces both:
 
-- **Direct machine code generation**: Emits x86-64 machine instructions and ELF object files in a single pass straight from MIR. No LLVM, no intermediate textual IR, no register allocation thrashing.
+- **Direct machine code generation**: Emits AArch64 and x86-64 machine instructions, Mach-O objects on macOS, and x86-64 ELF objects on Linux in a single pass straight from MIR. No LLVM, no intermediate textual IR, no register allocation thrashing.
+- **Stackless async code generation**: `async fn`, async blocks and `.await` lower to inline future frames with state dispatch, fresh poll contexts and conditional cleanup on completion or cancellation. MIR and layout share frame descriptions, and cleanup skips fields that cannot need dropping. Async closures with parameters and generator `yield` remain unsupported; general borrowing and scope cleanup are still incomplete.
 - **Data-oriented, parallel frontend**:
   - Lock-free, sharded symbol table with pre-interned keywords (keyword checks are single integer comparisons).
   - Whole-crate flat span space (`u32` byte-offset pairs + syntax context).
   - Parallel file discovery and parsing across all available cores using `rayon`.
   - Arena-allocated HIR (`ExprId`, `PatId`) with desugared control flow (`for`, `while let`, `?`, `async`).
   - Fast unification-based type checking and trait solver with eager projection normalization.
-- **Zero borrow-checking overhead on the build path**: Borrow checking enforces safety invariants but doesn't change generated machine code. `hyprc` validates types, shapes, trait bounds, and unsafe operations. Full borrow analysis runs in `igl check`; Igel must only run a `hyprc` artifact after the same source fingerprint has passed that check.
+- **Safety work remains required**: `urc` validates types, shapes, trait bounds, and unsafe operations, but lacks full ownership and lifetime analysis and general scope cleanup. Neither debug nor release currently provides all Rust safety guarantees. The architecture requires independent safety checking before optimization; use `igl check --compiler rustc` for full checking today.
 
 ## Performance Snapshot
 
-Compiling standard library crates from source (Rust 1.98.1 `rust-src`, heavily generic, macro-dense, trait-intensive systems code):
+The [workspace/std stability report](docs/stability-2026-11-04.md) records a fresh
+220-unit Igel workspace check and installed core/alloc and bundled std source checks.
+Its upstream std failures are superseded by the newer upstream report above.
+
+The [shared native workspace comparison](docs/native-workspace-performance.md) records an 8–13× improvement over previous urc on generated multi-crate builds, including successful executable checks. These small-crate workloads demonstrate reduced repeated frontend work; they do not establish millisecond compilation for arbitrary crates or release runtime parity. Cached build latency is broadly similar to previous urc.
+
+The earlier [hyprlift backend comparison](docs/hyprlift-performance.md) measures standalone fresh-process object and executable compilation at O0/O2, before workspace sharing; those total times were broadly unchanged.
+
+Historical frontend measurements for standard library source (Rust 1.98.1 `rust-src`). These library invocations emit source-backed metadata, not a complete native standard library; their almost empty codegen phases do not measure full native compilation:
 
 ### `core` (54,000+ lines):
 ```
-$ hyprc --edition=2024 --crate-name=core --crate-type=lib library/core/src/lib.rs --hyprc-time
+$ urc --edition=2024 --crate-name=core --crate-type=lib library/core/src/lib.rs --urc-time
 
 time:   314.21ms  parse, expand, resolve
 time:   148.09ms  lower to HIR
@@ -41,7 +61,7 @@ Total:  ~913 ms (0 errors)
 
 ### `alloc` (collections, BTreeMap, LinkedList, Vec, VecDeque, string formatting):
 ```
-$ hyprc --edition=2024 --crate-name=alloc --crate-type=lib --sysroot ~/.rustup/toolchains/... library/alloc/src/lib.rs --hyprc-time
+$ urc --edition=2024 --crate-name=alloc --crate-type=lib --sysroot ~/.rustup/toolchains/... library/alloc/src/lib.rs --urc-time
 
 time:   326.64ms  parse, expand, resolve
 time:   163.92ms  lower to HIR
@@ -52,7 +72,7 @@ time:     0.03ms  code generation
 Total:  ~1.28 s (0 errors)
 ```
 
-Both `core` and `alloc` parse, expand, type-check, and emit in ~1 second.
+These numbers measure parsing, expansion, type checking and metadata emission.
 
 ## Pipeline Architecture
 
@@ -60,25 +80,28 @@ Both `core` and `alloc` parse, expand, type-check, and emit in ~1 second.
 source
   │
   ▼
-[ hyprc-span ]     Global source map, interned symbols, diagnostics
+[ urc-span ]     Global source map, interned symbols, diagnostics
   │
   ▼
-[ hyprc-syntax ]   Lexer & recursive-descent Pratt parser (glued punctuation, backtrack-free)
+[ urc-syntax ]   Lexer & recursive-descent Pratt parser (glued punctuation, backtrack-free)
   │
   ▼
-[ hyprc-resolve ]  Parallel file loader, CFG expansion, macro engine (MBE + builtins), DefId resolution
+[ urc-resolve ]  Parallel file loader, CFG expansion, macro engine (MBE + builtins), DefId resolution
   │
   ▼
-[ hyprc-hir ]      Arenas for desugared item and function bodies
+[ urc-hir ]      Arenas for desugared item and function bodies
   │
   ▼
-[ hyprc-ty ]       Type inference (unification), method resolution, trait solver & normalization
+[ urc-ty ]       Type inference (unification), method resolution, trait solver & normalization
   │
   ▼
-[ hyprc-mir ]      Control flow graph, const evaluation, monomorphization instance collector
+[ urc-mir ]      Build requested function bodies, layouts and const evaluation
   │
   ▼
-[ hyprc-codegen ]  Direct x86-64 machine code generation & ELF writer
+[ hyprlift ]       Bounded local propagation and control-flow simplification
+  │
+  ▼
+[ urc-codegen ]  Direct native emission; new call/static/drop requests feed the queue
   │
   ▼
 [ hyprlnk / cc ]   Binary linkage
@@ -88,14 +111,15 @@ source
 
 | Crate | Responsibilities |
 |---|---|
-| [`hyprc-span`](crates/hyprc-span) | Session options, byte-offset source map, target specs, lock-free symbol table, diagnostics reporter. |
-| [`hyprc-syntax`](crates/hyprc-syntax) | Lexer with rustc-compatible token gluing (`>>=`, `..=`), recursive-descent parser with Pratt expression parsing. |
-| [`hyprc-resolve`](crates/hyprc-resolve) | Multi-core out-of-line module reader, `cfg` evaluator, declarative macro expander (`macro_rules!`), fixed-point import resolver. |
-| [`hyprc-hir`](crates/hyprc-hir) | Desugared High-Level Intermediate Representation stored in compact index arenas. |
-| [`hyprc-ty`](crates/hyprc-ty) | Type interner, shallow inference context, autoderef/autoref, closure capture analysis, trait goal solver. |
-| [`hyprc-mir`](crates/hyprc-mir) | Basic blocks, places, rvalues, statements, terminators, MIR const evaluator, monomorphization instance tree. |
-| [`hyprc-codegen`](crates/hyprc-codegen) | Single-pass x86-64 instruction encoder, memory layouts, ELF object writer, linker driver. |
-| [`hyprc`](src) | CLI driver accepting rustc-compatible flags. |
+| [`urc-span`](crates/urc-span) | Session options, byte-offset source map, target specs, lock-free symbol table, diagnostics reporter. |
+| [`urc-syntax`](crates/urc-syntax) | Lexer with rustc-compatible token gluing (`>>=`, `..=`), recursive-descent parser with Pratt expression parsing. |
+| [`urc-resolve`](crates/urc-resolve) | Multi-core out-of-line module reader, `cfg` evaluator, declarative macro expander (`macro_rules!`), fixed-point import resolver. |
+| [`urc-hir`](crates/urc-hir) | Desugared High-Level Intermediate Representation stored in compact index arenas. |
+| [`urc-ty`](crates/urc-ty) | Type interner, shallow inference context, autoderef/autoref, closure capture analysis, trait goal solver. |
+| [`urc-mir`](crates/urc-mir) | Demanded generic function bodies, places, control flow, layouts and const evaluation. |
+| [`hyprlift`](crates/hyprlift) | Bounded function-local optimization; shares the existing instruction encoders through the native backend. |
+| [`urc-codegen`](crates/urc-codegen) | Shared MIR emitter, AArch64/x86-64 instruction encoders, Mach-O/ELF writers and linker driver. |
+| [`urc`](src) | CLI driver accepting rustc-compatible flags. |
 
 ## Building & Testing
 
@@ -114,20 +138,20 @@ cargo test --test run_pass
 
 ## CLI Usage
 
-`hyprc` accepts standard `rustc` CLI options, making it a drop-in driver for build runners:
+`urc` accepts standard `rustc` CLI options, making it a drop-in driver for build runners:
 
 ```bash
 # Compile a single file to an executable
-hyprc --edition=2024 main.rs -o main
+urc --edition=2024 main.rs -o main
 
 # Compile a library crate
-hyprc --crate-name=foo --crate-type=lib --edition=2024 src/lib.rs -o libfoo.rlib --hyprc-time
+urc --crate-name=foo --crate-type=lib --edition=2024 src/lib.rs -o libfoo.rlib --urc-time
 
 # Print compiler pass timings
-hyprc main.rs --hyprc-time
+urc main.rs --urc-time
 
 # Inspect definitions or HIR dump
-hyprc src/lib.rs --hyprc-dump=defs
+urc src/lib.rs --urc-dump=defs
 ```
 
 Supported flags include:
@@ -142,28 +166,32 @@ Supported flags include:
 - `-C <opt-level|linker|link-arg|panic>`
 - `--sysroot <PATH>`
 - `--target <TRIPLE>`
-- `--hyprc-time` (prints millisecond breakdown per pipeline phase)
+- `--urc-time` (prints millisecond breakdown per pipeline phase and hyprlift function/block statistics)
 
 ## Integration with Igel
 
-`hyprc` is designed to be orchestrated by `igl`:
+`urc` is designed to be orchestrated by `igl`:
 
-1. `igl` evaluates the crate graph and invokes `hyprc` for debug builds.
-2. If a crate requires unstable compiler plugins or features `hyprc` does not yet support, `igl` transparently falls back to `rustc` for that crate.
-3. Procedural macro crates run through a lightweight host runner, keeping compilation decoupled from host compiler internals.
-4. Final object files link via `hyprlnk` or system linker for instantaneous link times.
+1. `igl` evaluates the crate graph and invokes `urc` for debug builds.
+2. With `--compiler urc`, target crates use urc and unsupported features produce a compiler error. Build scripts, procedural macros, and their host dependencies use rustc.
+3. Metadata-only workspace checks share one compiler context, preserving producer cfgs, editions, environments and dependency aliases. Every requested crate is checked before results enter the cache; `IGEL_URC_BATCH=0` selects per-crate checks.
+4. Procedural macros expand through the host proc-macro server.
+5. Final object files link through the embedded linker or the system linker.
 
 ## Roadmap
 
 - [x] Milestone 1: Full syntax parser (100% of Rust 2024 grammar).
 - [x] Milestone 2: Minimal `#![no_core]` binaries compile, link, and run.
-- [x] Milestone 3: Full standard library `core` crate compiles cleanly with 0 errors (<1s).
-- [x] Milestone 4: Full standard library `alloc` crate compiles cleanly with 0 errors (~1.2s).
-- [x] Milestone 5: Standalone binary executable generation with direct x86-64 machine code and `#[panic_handler]`.
-- [ ] Milestone 6: `std` crate compilation and `.hrlib` multi-crate metadata serializer.
+- [x] Milestone 3: Frontend checking and source-backed metadata for `core` (historical snapshot: <1s).
+- [x] Milestone 4: Frontend checking and source-backed metadata for `alloc` (historical snapshot: ~1.2s).
+- [x] Milestone 5: Standalone binary executable generation with direct AArch64/x86-64 machine code and `#[panic_handler]`.
+- [x] Configured upstream `std` source sysroot and native workload execution (macOS arm64, aborting panics).
+- [ ] Milestone 6: Complete std conformance and serialized checked multi-crate metadata.
 - [ ] Milestone 7: Top 100 crates.io packages compiling natively.
-- [ ] Milestone 8: Native AArch64 machine code generation.
-- [ ] Milestone 9: Content-addressed per-function machine code cache.
+- [x] Milestone 8: Native AArch64 machine code generation on macOS.
+- [x] Demand-driven native emission and initial hyprlift optimization tier, including native staticlib output.
+- [ ] Full ownership/lifetime checking and automatic lexical cleanup.
+- [ ] Content-addressed per-function machine code cache and serialized checked interfaces.
 
 ## License
 

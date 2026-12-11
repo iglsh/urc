@@ -1,0 +1,214 @@
+# URC (Ultra Rust Compiler) release readiness
+
+Updated 2026-11-10 (native upstream std and HTTP client validation). **Status: experimental; not a rustc replacement for release
+builds or safety checking.** The goal is broad Rust compatibility with fast
+compilation. A supported program must execute correctly, not merely compile.
+
+This is the maintained progress checklist. A checked item means the stated
+scope has reproducible evidence; it does not imply complete language support.
+There is no meaningful percentage of “all Rust” covered by the current tests.
+
+Latest rename and compatibility validation: [URC report](../docs/urc-validation-2026-12-10.md).
+The upstream-std, panic-abort native host passes the bounded compiler-host smoke gate.
+
+## Current priority
+
+Correctness and stability come first. Performance tuning is deferred until the
+required language/runtime behavior and release gates work reliably. Do not
+substitute successful linking, shorter deadlines or skipped cleanup for
+correct executable behavior.
+
+## Verified foundation
+
+- [x] Independent lexer, parser, macro expansion, name resolution, HIR, type
+  inference, MIR, monomorphization and direct native emission.
+- [x] Native AArch64 and x86-64 Mach-O emission; x86-64 ELF backend exists.
+  Latest execution validation is on macOS arm64; cross-linking is also tested
+  for macOS x86-64. Linux and Windows release readiness is not established.
+- [x] Igel source-interface batching and native workspace builds. Latest clean
+  workspace validation: 220 compiled units, no cache hits, three generated
+  tools link and answer `--version`. Host build scripts and proc macros still
+  run through rustc; this is not compiler self-hosting.
+- [x] 113 native program fixtures at O0 and O2: 226 compile/execute checks.
+  Coverage includes generics, trait objects, async state machines, closures,
+  boxed `FnOnce`, partial moves, destructors, allocation cleanup and constants.
+- [x] 54 compile regressions, compiler unit tests, 12 native ABI tests and
+  invalid-program comparisons with rustc. Full compiler workspace/all-targets
+  validation passes 163 test functions; the separate Igel native suite passes
+  19 and igel-common passes 91.
+- [x] Checked Rust 1.98.1 source sysroot for upstream core/alloc/std and exact
+  dependency interfaces. Native workloads pass with aborting panics on macOS
+  arm64: 40 rustc/urc build variants and 48 executions in Rust 2021/2024,
+  O0/O2. The complete upstream std test suite and native TLS remain open.
+- [x] Filesystem, process, threads/channels, time and standard-input regression
+  tests exist for implemented bundled-runtime behavior. Full API parity is open.
+- [x] Direct-precision float parsing, float constants and casts, and immutable
+  float promotion; regressions include double rounding and expired stack data.
+
+Evidence: [float correctness](../docs/compiler-floating-point-2026-11-06.md),
+[ownership cleanup](../docs/compiler-cleanup-2026-11-06.md),
+[opaque types](../docs/compiler-opaque-aliases-2026-11-05.md), and
+[runtime work](docs/native-runtime-and-progress-2026-11-04.md).
+
+## Current work: executable behavior
+
+- [x] Real Unix terminal detection for stdin/stdout/stderr, locked streams,
+  files and owned/borrowed descriptors; terminal, pipe and file cases agree
+  with rustc at O0/O2.
+- [x] Native third-party color-library tests cover `NO_COLOR`, `CLICOLOR`,
+  `CLICOLOR_FORCE` and explicit overrides, with shared compilation enabled
+  and disabled, in debug and release profiles.
+- [x] Native `igl` displays automatic terminal colors and honors redirection
+  and explicit color flags. Native `help build` now completes.
+- [x] Unix `pre_exec` callbacks execute in the child after stdio/cwd setup,
+  in registration order. Error propagation, repeated commands and descriptor
+  cleanup are tested against rustc. Commands without callbacks retain the
+  `posix_spawn` path. `uid`, `gid` and `exec` parity remain open.
+- [x] Promote immutable unit-enum tables and implicit constant method
+  receivers. Tests overwrite the old stack frame before using returned tables
+  and iterators; mutable receivers retain their runtime storage.
+- [x] Real locked Clap sources exercise bool/enum/floating parsers and help
+  rendering. This caught the expired literal-array iterator behind the native
+  `igl help build` crash.
+- [x] Add a bounded executable release gate:
+  [`tools/release_smoke.py`](tools/release_smoke.py). The rustc-built host
+  passes all eleven checks; the native-built tool passes version/help/project
+  discovery/metadata/tree plus direct compiler and generated-program checks.
+- [x] Thread-local values are isolated across OS thread reuse and destroyed on
+  thread exit. Lifecycle tests cover non-Send values, nested initialization,
+  reentrancy and access during destruction; Cell/RefCell setters skip initializers.
+- [x] Rust thread IDs are not recycled and remain stable during destruction.
+  Requested thread stack sizes are applied, with platform rounding and errors.
+- [x] Native main honors ExitCode, Result and custom Termination (including
+  aggregate returns), and destroys main-thread TLS on normal return. Native
+  object emission rejects invalid main signatures.
+- [x] Boolean-condition and short-circuit temporary cleanup matches the tested
+  Rust 2021/2024 cases and fixes the RefCell panic in native inference fallback.
+- [x] Consuming pattern and boxed-pointee captures transfer ownership into
+  closures. Borrowed/Copy/wildcard patterns retain borrowing, including match
+  ergonomics and mutable reference bindings. Destructor tests agree with rustc.
+- [x] Match guards inspect bindings before ownership transfers. False guards
+  preserve owned payloads for later arms or scrutinee cleanup, fixing a native
+  compiler double free in associated-type normalization.
+- [x] Native-built Igel compiles and executes 12 no-core fixtures at O0/O2
+  (24 checks), including specialization. Repeated specialization runs also
+  pass with allocator assertions and no allocator diagnostics.
+- [ ] Native-built Igel reliably acts as its own compiler host across the full
+  supported corpus. The former basic-program drop crash and allocator exit
+  corruption are fixed; the std-based project gates below remain open.
+- [x] The std-based native two-package project gates complete for a host built
+  with upstream std and aborting panics. All eleven smoke checks passed on
+  macOS arm64 with a 120-second deadline per command. General unwinding and
+  self-hosting across the full corpus remain open.
+- [x] Unix parking tokens survive wake-before-wait races, coalesce notifications
+  and remain valid through cloned handles and ordinary Rust TLS destruction.
+  Timed waits handle zero/large Durations with monotonic deadlines.
+- [x] Preserve names through the Rust Thread API, including main and cloned
+  handles after join. Scoped builders retain names/stack sizes and report setup
+  errors instead of silently discarding their options.
+- [ ] Complete thread API semantics: OS-visible names, foreign-thread and unusual
+  teardown combinations, initializer panic recovery once unwinding exists, and
+  the wider platform matrix need further validation.
+- [x] Preserve custom io::Error payloads, messages, types and source chains.
+  Mutation, extraction, consuming downcasts, thread transfer and destruction
+  agree with rustc in tested cases; invalid payload bounds reject before emission.
+- [x] Classify Unix errno with platform constants and preserve OS messages/codes.
+  Kind/Display/Debug comparisons cover 163 codes at O0/O2 in both editions.
+- [x] Retry interrupted exact reads/full writes, preserve valid partial text on
+  read failure, and propagate writer errors without hiding broken formatters.
+- [x] Partial enum moves preserve ownership of unmoved payload fields. Nested
+  variant guards, signed discriminants, boxed payloads, generic parameters,
+  FnOnce captures, returns and reassignment have rustc comparison coverage.
+- [x] Replacement through references/raw pointers destroys the old initialized
+  value. Box reinitialization after moves restores pointee cleanup without
+  destroying moved values twice. Generic, closure, pinned, partial enum and
+  uninitialized-storage cases agree with rustc in both editions at O0/O2.
+  Generated coroutine frames retain their own initialization/cleanup handling;
+  async completion, cancellation and partial moves have the same comparison coverage.
+- [x] Replace Unix TCP/UDP no-op sockets with real owned OS descriptors and
+  IPv4/IPv6 name resolution. Data transfer, address fallback, nonblocking errors,
+  shutdown, peeking, timeouts, cloning, descriptor transfer/closure and socket
+  options have executable comparisons with rustc at O0/O2 in both editions.
+- [x] Native `ureq` 3.4.2 (default features disabled) performs HTTP requests,
+  redirects, chunked response reads and POST body round trips against a host
+  peer. Debug/release and shared/per-crate compilation pass the pinned
+  [`tools/network_smoke.py`](tools/network_smoke.py) gate. `LazyLock` and float
+  `log` were missing std APIs found by this workload and now have regressions.
+- [x] The same HTTP gate also passes using upstream std sources, in both
+  profiles with batching enabled/disabled. Method receiver reborrowing preserves
+  the parser's cleanup guard; scalar math intrinsics support upstream parsing.
+- [x] Igel selects a prepared upstream sysroot using `IGEL_URC_SYSROOT` while
+  host build scripts and proc macros retain rustc. Interface edits invalidate
+  cached artifacts in shared and per-crate builds; twelve integration checks pass.
+- [ ] Complete the remaining runtime audit. Unix-domain/non-Unix networking
+  stubs, I/O API conformance, panic recovery and the wider platform matrix
+  remain open. HTTP without TLS is not validation of HTTPS or async runtimes.
+
+Latest evidence: [native upstream std](docs/upstream-std-2026-11-10.md).
+Earlier evidence: [standard library and networking](docs/std-networking-2026-11-10.md).
+Earlier evidence: [indirect assignment cleanup](docs/indirect-cleanup-2026-11-06.md).
+Earlier evidence: [partial enum cleanup](docs/enum-cleanup-2026-11-06.md),
+[I/O correctness](docs/io-correctness-2026-11-06.md),
+[thread runtime](docs/thread-runtime-2026-11-06.md),
+[ownership stability](docs/ownership-stability-2026-11-06.md),
+[runtime correctness](docs/runtime-correctness-2026-11-06.md) and
+[release follow-up](docs/release-readiness-2026-11-06.md).
+
+## Release blockers, in priority order
+
+| Priority | Work | Completion gate |
+| --- | --- | --- |
+| P0 | Wrong code, memory safety and runtime stubs | Differential executable tests cover the fix at O0/O2; no invented success values for unsupported operations. Audit bundled std modules and classify each API as implemented, explicitly unsupported or unimplemented. |
+| P0 | Borrow checking, lifetimes and aliasing | Accept valid programs and reject invalid programs across an explicitly versioned rustc comparison corpus, including NLL, reborrows, variance, move paths and drop checking. Current type checking is insufficient. |
+| P0 | Panic and cleanup semantics | Implement unwinding and cleanup, or define and enforce an abort-only supported mode without pretending `catch_unwind` provides recovery. Cover panic in destructors, callbacks, threads and tests. |
+| P0 | Standard library compatibility | Extend the configured upstream source sysroot and native workloads to the complete std test suite and each claimed target; close native TLS, panic and remaining intrinsic/const gaps. Current macOS abort-mode execution does not meet the complete gate. |
+| P1 | Language completeness | Expand coverage for trait solving, higher-ranked bounds, generic associated types, generic opaque aliases, coercions, const generics/evaluation, async closures, generators and all supported editions. Track minimized failures individually. |
+| P1 | ABI and platform correctness | Rust/C aggregate returns, varargs, unwinding boundaries, SIMD, atomics, TLS, alignment, relocations and dynamic libraries pass execution tests on each advertised target. Cross-linking alone does not count as execution. |
+| P1 | Real ecosystem workloads | Build and execute representative CLI, serde/derive, regex, networking, async runtime, database, FFI and large-workspace projects, including their test suites. Record versions, features, commands and failures. |
+| P1 | Diagnostics and failure containment | Unsupported features produce actionable errors with spans; malformed/adversarial input cannot silently miscompile, hang indefinitely or emit a successful artifact after failure. |
+| P1 | Distribution and reproducibility | Installed compiler works outside this checkout with a versioned bundled sysroot/runtime, deterministic artifacts, tested upgrades and explicit compatibility policy. |
+| P2 | Compilation performance | Profile resolution and large-crate emission; use paired clean/edit/no-op measurements. Keep correctness gates enabled and report regressions. |
+| P2 | Generated-code performance and tooling | Benchmark runtime performance, debug information/debuggers, profiling, coverage and developer tooling against stated release targets. |
+
+## Milestones
+
+1. **Reliable native CLI subset** — close executable/runtime regressions and
+   publish an accurate support matrix with real command tests. In progress.
+2. **Language and safety conformance** — grow a versioned differential corpus,
+   implement borrow/drop checking and close silent wrong-code classes. Open.
+3. **Native standard library and ecosystem** — execute standard-library and
+   representative external-project suites on each target. Open.
+4. **Release candidate** — repeatable CI on supported hosts, no known P0
+   blockers, independently reproducible package, documented supported Rust
+   version/features, measured compile/runtime performance. Open.
+5. **Broader rustc parity** — continually expand the language, library and
+   platform matrix. “All sorts of Rust” is the ongoing compatibility target,
+   not a claim established by a small fixture suite.
+
+## How to validate progress
+
+```sh
+# Run from the Igel repository root, with rust-src and locked dependencies installed.
+cargo test --offline --manifest-path urc/Cargo.toml --workspace --all-targets
+cargo test --offline -p igel-cli --test urc_native
+python3 urc/tools/network_smoke.py --igl target/debug/igl --offline \
+  --report .igel/network-release-gates.json
+cargo build --offline -p igel-cli --release
+target/release/igl build --compiler urc --offline --locked --rebuild-all \
+  --target-dir .igel/release-validation
+python3 urc/tools/release_smoke.py \
+  --igl .igel/release-validation/debug/igl \
+  --report .igel/native-cli-release-gates.json
+```
+
+Run bounded executable tests after linking, including pseudo-terminal and
+redirected I/O, environment/error paths, subprocesses, concurrency and actual
+command outputs. Save minimized reproductions and logs with compiler hashes,
+target, optimization and dependency versions. Compare against rustc for
+specified behavior; avoid asserting unspecified layout or NaN payloads.
+
+Performance reports must distinguish frontend time, native emission, linking,
+whole-command time and cache hits. The latest float-correctness pass measured
+24.29 s before and 24.96 s after for clean workspace medians; it did not show
+a speed gain. Larger historical speedups apply to their documented workloads,
+not every Rust project or release-optimized runtime performance.

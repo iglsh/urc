@@ -1,7 +1,7 @@
 MIT License
 
 Copyright (c) 2026 Jonas Franke
-Copyright (c) 2026 hyprc Contributors
+Copyright (c) 2026 urc Contributors
 Copyright (c) 2026 Igel Contributors
 
 Permission is hereby granted, free of charge, to any person obtaining a copy

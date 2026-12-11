@@ -187,7 +187,7 @@
       identification within third-party archives.
 
    Copyright 2026 Jonas Franke
-   Copyright 2026 hyprc Contributors
+   Copyright 2026 urc Contributors
    Copyright 2026 Igel Contributors
 
    Licensed under the Apache License, Version 2.0 (the "License");
