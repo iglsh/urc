@@ -381,16 +381,15 @@ impl Resolver<'_> {
                 Lookup::Indeterminate => return PathResult::Indeterminate,
                 // `Enum::method`, `Trait::CONST`: not a variant or a trait item by name, so
                 // an associated item of the type, found with types (as in rustc).
-                Lookup::NotFound
-                    if let Some(m) = module
-                        && matches!(self.def_kind(m), DefKind::Enum | DefKind::Trait) =>
-                {
-                    return PathResult::NonModule {
-                        res: Res::Def(self.def_kind(m), m),
-                        unresolved: path.len() - i,
-                    };
-                }
                 Lookup::NotFound => {
+                    if let Some(m) = module
+                        && matches!(self.def_kind(m), DefKind::Enum | DefKind::Trait)
+                    {
+                        return PathResult::NonModule {
+                            res: Res::Def(self.def_kind(m), m),
+                            unresolved: path.len() - i,
+                        };
+                    }
                     return PathResult::Failed {
                         span: seg.span,
                         segment: i,
