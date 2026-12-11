@@ -1605,17 +1605,19 @@ impl<'a, 's> LowerCtx<'a, 's> {
             Some(x) => x,
             None => {
                 let idents: Vec<Ident> = segs.iter().map(|s| s.ident).collect();
-                match self.r.resolve_path(&idents, ns, scope, false) {
-                    PathResult::NonModule { res, unresolved } => (res, segs.len() - unresolved),
+                let primitive = (ns == Ns::Type || segs.len() > 1)
+                    .then(|| urc_resolve::PrimTy::from_name(segs[0].ident.name))
+                    .flatten();
+                match (self.r.resolve_path(&idents, ns, scope, false), primitive) {
+                    (PathResult::NonModule { res, unresolved }, _) => {
+                        (res, segs.len() - unresolved)
+                    }
                     // `u8::MAX` with a module `u8` in scope, or `char::from_u32`: the
                     // primitive type, the rest associated items (rustc's fallback).
-                    PathResult::Module(_) | PathResult::Failed { .. }
-                        if (ns == Ns::Type || segs.len() > 1)
-                            && let Some(p) = urc_resolve::PrimTy::from_name(segs[0].ident.name) =>
-                    {
+                    (PathResult::Module(_) | PathResult::Failed { .. }, Some(p)) => {
                         (Res::PrimTy(p), 1)
                     }
-                    PathResult::Module(m) => {
+                    (PathResult::Module(m), None) => {
                         if ns != Ns::Type {
                             self.emit(
                                 err(
@@ -1633,7 +1635,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                             (Res::Def(DefKind::Mod, m), segs.len())
                         }
                     }
-                    PathResult::Indeterminate | PathResult::Failed { .. } => {
+                    (PathResult::Indeterminate | PathResult::Failed { .. }, _) => {
                         let (code, what) = match ns {
                             Ns::Type => ("E0412", "type"),
                             Ns::Value => ("E0425", "value"),
