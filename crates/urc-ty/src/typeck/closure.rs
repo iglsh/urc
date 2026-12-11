@@ -40,12 +40,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 .and_then(|ty| match *ty.kind() {
                     TyKind::Dynamic(predicates) => {
                         let output = self.tcx.lang_item("future_output")?;
-                        predicates.as_slice().iter().find_map(|predicate| match *predicate {
-                            ExistentialPredicate::Projection { def, term, .. } if def == output => {
-                                Some(self.normalize(term))
-                            }
-                            _ => None,
-                        })
+                        predicates
+                            .as_slice()
+                            .iter()
+                            .find_map(|predicate| match *predicate {
+                                ExistentialPredicate::Projection { def, term, .. }
+                                    if def == output =>
+                                {
+                                    Some(self.normalize(term))
+                                }
+                                _ => None,
+                            })
                     }
                     _ => None,
                 })
@@ -262,9 +267,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     });
                 }
                 self.add_adjustments(f, adj);
-                if let Some(m) =
-                    self.tcx
-                        .assoc_item(trait_, urc_span::Symbol::intern(method), true)
+                if let Some(m) = self
+                    .tcx
+                    .assoc_item(trait_, urc_span::Symbol::intern(method), true)
                 {
                     self.r.borrow_mut().overloaded.insert(
                         e,
@@ -558,9 +563,18 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
             ExprKind::InlineAsm(asm) => {
                 match asm.arm_instruction {
-                    Some(hir::ArmInlineAsm::ReadDit(output)) => walk(output, Use::Mut, inside, uses),
-                    Some(hir::ArmInlineAsm::WriteDit(input)) => walk(input, Use::Value, inside, uses),
-                    Some(hir::ArmInlineAsm::Neon { output, left, right, .. }) => {
+                    Some(hir::ArmInlineAsm::ReadDit(output)) => {
+                        walk(output, Use::Mut, inside, uses)
+                    }
+                    Some(hir::ArmInlineAsm::WriteDit(input)) => {
+                        walk(input, Use::Value, inside, uses)
+                    }
+                    Some(hir::ArmInlineAsm::Neon {
+                        output,
+                        left,
+                        right,
+                        ..
+                    }) => {
                         walk(output, Use::Mut, inside, uses);
                         walk(left, Use::Value, inside, uses);
                         if let Some(right) = right {
@@ -789,13 +803,22 @@ pub(crate) fn expr_children(kind: &ExprKind) -> Vec<ExprId> {
             .register_barriers
             .iter()
             .map(|b| b.operand)
-            .chain(match asm.arm_instruction {
-                Some(hir::ArmInlineAsm::ReadDit(operand) | hir::ArmInlineAsm::WriteDit(operand)) =>
-                    [Some(operand), None, None],
-                Some(hir::ArmInlineAsm::Neon { output, left, right, .. }) =>
-                    [Some(output), Some(left), right],
-                _ => [None; 3],
-            }.into_iter().flatten())
+            .chain(
+                match asm.arm_instruction {
+                    Some(
+                        hir::ArmInlineAsm::ReadDit(operand) | hir::ArmInlineAsm::WriteDit(operand),
+                    ) => [Some(operand), None, None],
+                    Some(hir::ArmInlineAsm::Neon {
+                        output,
+                        left,
+                        right,
+                        ..
+                    }) => [Some(output), Some(left), right],
+                    _ => [None; 3],
+                }
+                .into_iter()
+                .flatten(),
+            )
             .collect(),
         ExprKind::Call(f, args) => std::iter::once(*f).chain(args.iter().copied()).collect(),
         ExprKind::MethodCall { receiver, args, .. } => std::iter::once(*receiver)

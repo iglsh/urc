@@ -430,8 +430,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         .overloaded
                         .insert(e, Callee { def: m, args });
                 }
-                let Some(output) = self.tcx.assoc_item(trait_, urc_span::sym::Output, false)
-                else {
+                let Some(output) = self.tcx.assoc_item(trait_, urc_span::sym::Output, false) else {
                     return Ty::ERROR;
                 };
                 self.normalize(Ty::new(TyKind::Alias(

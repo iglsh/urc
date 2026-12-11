@@ -1,8 +1,8 @@
 //! Bounded MIR execution for constant loops and local mutation. Allocations are
 //! symbolic Images; unsupported memory operations fail instead of touching host memory.
 use super::*;
-use urc_mir::mir::*;
 use std::borrow::Cow;
+use urc_mir::mir::*;
 
 const SCALAR_STEP_LIMIT: u64 = 100_000;
 const TABLE_STEPS_PER_BYTE: u64 = 16_384;
@@ -839,8 +839,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     && source.is_signed()
                     && bits
                         == 1u128
-                            << (urc_ty::consteval::int_bits(source, self.cx.tcx.pointer_width)
-                                - 1)
+                            << (urc_ty::consteval::int_bits(source, self.cx.tcx.pointer_width) - 1)
                 {
                     return Err("constant negation overflow".into());
                 }

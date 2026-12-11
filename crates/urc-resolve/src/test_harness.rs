@@ -9,15 +9,15 @@ use urc_syntax::ast::{self, ItemKind};
 pub(crate) fn named(attr: &ast::Attribute, name: &str) -> bool {
     attr_item(attr).is_some_and(|a| {
         let segments = a.path.segments.as_slice();
-        let absolute = segments.first().is_some_and(|s| s.ident.name == kw::PathRoot);
+        let absolute = segments
+            .first()
+            .is_some_and(|s| s.ident.name == kw::PathRoot);
         let segments = if absolute { &segments[1..] } else { segments };
         ((!absolute && segments.len() == 1)
             || segments
                 .first()
                 .is_some_and(|s| matches!(s.ident.as_str(), "core" | "std")))
-            && segments
-                .last()
-                .is_some_and(|s| s.ident.as_str() == name)
+            && segments.last().is_some_and(|s| s.ident.as_str() == name)
     })
 }
 fn quoted(text: &str) -> String {

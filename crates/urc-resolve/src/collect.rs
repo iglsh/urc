@@ -8,13 +8,13 @@ use crate::{
     Binding, BindingKind, CtorKind, CtorOf, DefId, DefKind, FragmentKind, InvocKind, Invocation,
     ItemNode, MacroKind, ModuleData, Ns, Res, Resolver, ScopeId, TextualScope, Vis,
 };
+use std::path::{Path, PathBuf};
 use urc_span::hygiene::ExpnId;
 use urc_span::session::Session;
 use urc_span::{Diag, FxHashSet, Ident, Span, Symbol, SyntaxContext, kw, sym};
 use urc_syntax::ast::{
     self, AssocItemKind, ForeignItemKind, ItemKind, ModKind, P, UseTreeKind, VariantData,
 };
-use std::path::{Path, PathBuf};
 
 pub(crate) fn new_resolver<'s>(
     sess: &'s Session,
@@ -632,9 +632,7 @@ impl<'s> Resolver<'s> {
                 let name = data.path.segments.last()?.ident.name;
                 // A loaded proc macro such as rustversion::stable must not
                 // capture the built-in stability attributes on sysroot items.
-                if data.path.segments.len() == 1
-                    && matches!(name.as_str(), "stable" | "unstable")
-                {
+                if data.path.segments.len() == 1 && matches!(name.as_str(), "stable" | "unstable") {
                     return None;
                 }
                 if !self.attribute_macro_names.contains(&name) {
@@ -642,7 +640,13 @@ impl<'s> Resolver<'s> {
                 }
                 let is_harness_attr = crate::test_harness::named(attr, "test")
                     || crate::test_harness::named(attr, "bench");
-                Some((index, attr.span, data.path.clone(), data.args.clone(), is_harness_attr))
+                Some((
+                    index,
+                    attr.span,
+                    data.path.clone(),
+                    data.args.clone(),
+                    is_harness_attr,
+                ))
             });
         if let Some((index, attr_span, path, args, is_harness_attr)) = attribute {
             match crate::proc_macro::item_input(&item, Some(index), &self.sess.dcx) {
@@ -1454,9 +1458,7 @@ pub(crate) fn load_crate_cfgs(
                 for entry in entries.flatten() {
                     let fname = entry.file_name();
                     let s = fname.to_string_lossy();
-                    if matches_rmeta_name(&s, &name_snake)
-                        || matches_rmeta_name(&s, &name_dashed)
-                    {
+                    if matches_rmeta_name(&s, &name_snake) || matches_rmeta_name(&s, &name_dashed) {
                         rmeta_candidates.push(entry.path());
                     }
                 }
@@ -1576,9 +1578,7 @@ fn read_crate_edition(
                 for entry in entries.flatten() {
                     let fname = entry.file_name();
                     let s = fname.to_string_lossy();
-                    if matches_rmeta_name(&s, &name_snake)
-                        || matches_rmeta_name(&s, &name_dashed)
-                    {
+                    if matches_rmeta_name(&s, &name_snake) || matches_rmeta_name(&s, &name_dashed) {
                         rmeta_candidates.push(entry.path());
                     }
                 }
@@ -2671,8 +2671,7 @@ fn find_sysroot_crate(sess: &Session, crate_name: &str) -> Option<PathBuf> {
             .join(&sess.target().triple)
             .join("lib")
             .join(format!("lib{crate_name}.rmeta"));
-        if std::fs::read_to_string(&interface)
-            .is_ok_and(|content| content.starts_with("URC_META"))
+        if std::fs::read_to_string(&interface).is_ok_and(|content| content.starts_with("URC_META"))
         {
             return Some(interface);
         }

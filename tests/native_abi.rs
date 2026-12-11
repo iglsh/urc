@@ -171,8 +171,7 @@ fn atomic_load_links_for_both_apple_architectures() {
 
 #[test]
 fn inline_constants_and_shuffle_indices_fail_before_object_emission() {
-    let dir =
-        std::env::temp_dir().join(format!("urc-inline-const-failure-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("urc-inline-const-failure-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, source, expected) in [
         (

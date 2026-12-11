@@ -13,8 +13,7 @@ fn ok(command: &mut Command) -> std::process::Output {
 
 #[test]
 fn native_archives_and_frameworks_survive_transitive_source_metadata() {
-    let dir =
-        std::env::temp_dir().join(format!("urc native dependencies {}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("urc native dependencies {}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let peer = dir.join("peer.c");
     let base = dir.join("base.rs");
@@ -126,8 +125,7 @@ fn native_archives_and_frameworks_survive_transitive_source_metadata() {
 
 #[test]
 fn downstream_impls_do_not_change_dependency_inference_or_native_dispatch() {
-    let dir =
-        std::env::temp_dir().join(format!("urc-inference-visibility-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("urc-inference-visibility-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let producer = dir.join("producer.rs");
     std::fs::write(

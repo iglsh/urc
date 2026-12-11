@@ -1,7 +1,7 @@
 //! Definitions and what names resolve to.
 
-use urc_span::{Span, Symbol};
 use std::fmt;
+use urc_span::{Span, Symbol};
 
 /// A definition: an item, an associated item, a variant, a macro, a block scope. One table
 /// per session; crates loaded from metadata append to it.

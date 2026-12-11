@@ -6,12 +6,12 @@
 //! `$t:tt` too) are parsed by the real parser as black boxes; if one could start at a point
 //! where any other position also continues, the call is ambiguous.
 
+use std::rc::Rc;
+use std::sync::Arc;
 use urc_span::hygiene::{ExpnId, Transparency};
 use urc_span::{Diag, DiagCtxt, Edition, FxHashMap, Span, Symbol, SyntaxContext, kw, sym};
 use urc_syntax::Parser;
 use urc_syntax::token::{Delim, LitKind, Token, TokenKind};
-use std::rc::Rc;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FragKind {

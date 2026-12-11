@@ -4,8 +4,8 @@
 //! `macro_rules!` matchers see: `$t:tt` matches `>>=` whole. The parser splits glued tokens
 //! where the grammar needs their parts (`Vec<Vec<u8>>` closes two generic lists).
 
-use urc_span::{Span, Symbol, kw};
 use std::fmt;
+use urc_span::{Span, Symbol, kw};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Delim {

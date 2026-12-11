@@ -125,16 +125,21 @@ fn concurrent_rendezvous_senders_receive_individual_acknowledgements() {
 #[test]
 fn rendezvous_disconnect_preserves_each_senders_value() {
     let (tx, rx) = mpsc::sync_channel(0);
-    let workers: Vec<_> = (0..8).map(|value| {
-        let tx = tx.clone();
-        std::thread::spawn(move || (value, tx.send(value)))
-    }).collect();
+    let workers: Vec<_> = (0..8)
+        .map(|value| {
+            let tx = tx.clone();
+            std::thread::spawn(move || (value, tx.send(value)))
+        })
+        .collect();
     drop(tx);
     let delivered = rx.recv_timeout(Duration::from_secs(2)).unwrap();
     drop(rx);
     for worker in workers {
         let (value, result) = worker.join().unwrap();
-        if value == delivered { assert!(result.is_ok()); }
-        else { assert_eq!(result.unwrap_err().0, value); }
+        if value == delivered {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result.unwrap_err().0, value);
+        }
     }
 }

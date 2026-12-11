@@ -28,10 +28,8 @@ fn run_pass(opt_level: &str) {
         return;
     }
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run-pass");
-    let out_dir = std::env::temp_dir().join(format!(
-        "urc-run-pass-{}-O{opt_level}",
-        std::process::id()
-    ));
+    let out_dir =
+        std::env::temp_dir().join(format!("urc-run-pass-{}-O{opt_level}", std::process::id()));
     std::fs::create_dir_all(&out_dir).unwrap();
     let urc = env!("CARGO_BIN_EXE_urc");
     let mut entries: Vec<_> = std::fs::read_dir(&dir)

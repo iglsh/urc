@@ -1,8 +1,8 @@
 //! Printing types the way rustc's diagnostics do.
 
 use crate::ty::*;
-use urc_hir::{DefId, FloatTy, IntTy, Mutability, UintTy};
 use std::sync::{Arc, RwLock};
+use urc_hir::{DefId, FloatTy, IntTy, Mutability, UintTy};
 
 type Namer = Arc<dyn Fn(DefId) -> String + Send + Sync>;
 

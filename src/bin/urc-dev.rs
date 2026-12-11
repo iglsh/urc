@@ -3,12 +3,12 @@
 //! `urc-dev parse <dir|file>…` lexes and parses every `.rs` file under the given paths on
 //! all cores and reports which files fail and how fast it went.
 
-use urc_span::DiagCtxt;
-use urc_syntax::Edition;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+use urc_span::DiagCtxt;
+use urc_syntax::Edition;
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;

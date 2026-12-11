@@ -3,10 +3,10 @@
 use crate::TyCtxt;
 use crate::collect::GenericParamDefKind;
 use crate::ty::*;
+use std::cell::RefCell;
 use urc_hir as hir;
 use urc_hir::{DefId, DefKind, PrimTy, Res};
 use urc_span::{Diag, Span, Symbol, kw};
-use std::cell::RefCell;
 
 /// Lowers types written in an item (or a body: then `_` and missing arguments become
 /// inference variables through `infer`).
@@ -117,10 +117,7 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
                 match self.pat_range(base_ty, pat) {
                     Some(r) => Ty::new(TyKind::Pat(base_ty, r)),
                     None => {
-                        self.report(err(
-                            t.span,
-                            "urc can't use this pattern type's pattern yet",
-                        ));
+                        self.report(err(t.span, "urc can't use this pattern type's pattern yet"));
                         Ty::ERROR
                     }
                 }
@@ -459,27 +456,35 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
             Some(hir::ItemKind::Trait(item)) => Some(item),
             _ => None,
         };
-        let where_self = item.into_iter().flat_map(|item| &item.generics.predicates).filter_map(
-            move |predicate| {
+        let where_self = item
+            .into_iter()
+            .flat_map(|item| &item.generics.predicates)
+            .filter_map(move |predicate| {
                 let hir::WherePredicate::Bound { ty, bounds } = predicate else {
                     return None;
                 };
                 matches!(&ty.kind, hir::TyKind::Path(hir::QPath::Resolved(None, path))
                     if path.res == (Res::SelfTyParam { trait_: def }))
                 .then_some(bounds.as_slice())
-            },
-        );
-        where_self.flatten().chain(item.into_iter().flat_map(|item| &item.supertraits)).filter_map(
-            |bound| {
-                let hir::GenericBound::Trait { trait_ref, negative: false, maybe: false, .. } = bound else {
+            });
+        where_self
+            .flatten()
+            .chain(item.into_iter().flat_map(|item| &item.supertraits))
+            .filter_map(|bound| {
+                let hir::GenericBound::Trait {
+                    trait_ref,
+                    negative: false,
+                    maybe: false,
+                    ..
+                } = bound
+                else {
                     return None;
                 };
                 let Res::Def(DefKind::Trait, supertrait) = trait_ref.path.res else {
                     return None;
                 };
                 Some((supertrait, &trait_ref.path))
-            },
-        )
+            })
     }
 
     /// The traits a type is known to implement where it's written: bounds on a type

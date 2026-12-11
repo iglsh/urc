@@ -12,13 +12,13 @@
 use crate::CodegenCx;
 use crate::machine::*;
 use crate::x86_64::abi::{PassMode, RegClass, classify_c, classify_rust};
+use std::cell::RefCell;
+use std::sync::Arc;
 use urc_hir::DefKind;
 use urc_mir::layout::{Abi, Layout, TagEncoding, Variants};
 use urc_mir::mir::*;
 use urc_mir::mono::{Instance, InstanceKind};
 use urc_ty::{Abi as FnAbi, Ty, TyKind};
-use std::cell::RefCell;
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 enum Loc {
@@ -697,11 +697,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     };
                     let off = container.field_offset(*i as usize) as i32;
                     let fl = self.layout(fty)?;
-                    let dynamic = off != 0
-                        && pr.meta.is_some()
-                        && self.cx.lcx.pointee_metadata(fty).is_some_and(|m| {
-                            matches!(m.prim, urc_mir::layout::Primitive::Pointer)
-                        });
+                    let dynamic =
+                        off != 0
+                            && pr.meta.is_some()
+                            && self.cx.lcx.pointee_metadata(fty).is_some_and(|m| {
+                                matches!(m.prim, urc_mir::layout::Primitive::Pointer)
+                            });
                     let off = if dynamic {
                         // Keep arithmetic results live while computing a
                         // destination place; the alignment helper uses rax/rcx.
@@ -2594,7 +2595,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.a.jcc(if *expected { Cond::Ne } else { Cond::E }, l);
                 self.panic_for(msg)?;
             }
-            TerminatorKind::InlineAsm { template, operands, output, destination } => {
+            TerminatorKind::InlineAsm {
+                template,
+                operands,
+                output,
+                destination,
+            } => {
                 let neon = match template.as_str() {
                     "cmeq .16b" => Some((16, 2, 0x6e3f8fde)),
                     "and .16b" => Some((16, 2, 0x4e3f1fde)),
@@ -2602,14 +2608,18 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     _ => None,
                 };
                 if let (Some((size, count, instruction)), Some(output)) = (neon, output) {
-                    let output_ty = self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, output));
+                    let output_ty =
+                        self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, output));
                     let is_vector = |ty: Ty, size| {
                         matches!(*ty.kind(), TyKind::Adt(def, _)
                             if self.cx.tcx.hir.get_item(def).is_some_and(|item| item.attrs.repr.simd))
                             && self.layout(ty).is_ok_and(|layout| layout.size == size)
                     };
-                    if operands.len() != count || !is_vector(output_ty, size)
-                        || operands.iter().any(|operand| !is_vector(self.operand_ty(operand), 16))
+                    if operands.len() != count
+                        || !is_vector(output_ty, size)
+                        || operands
+                            .iter()
+                            .any(|operand| !is_vector(self.operand_ty(operand), 16))
                     {
                         return Err("invalid ARM NEON assembly operand types".into());
                     }
@@ -2913,7 +2923,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                             let Asm::Arm(a) = &mut self.a else {
                                 unreachable!()
                             };
-                            a.neon_operation(mem(Reg::Rbp, result), &sources, size, size, instruction);
+                            a.neon_operation(
+                                mem(Reg::Rbp, result),
+                                &sources,
+                                size,
+                                size,
+                                instruction,
+                            );
                             let destination = self.place(dest, DEST)?;
                             self.copy_mem(destination.mem(0), mem(Reg::Rbp, result), size);
                             return Ok(());
@@ -4129,8 +4145,11 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let source = self.operand_ty(&args[0]);
                 let (element, count, size) = self.simd_shape(source)?;
                 let output = self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, dest));
-                if !element.is_integral() || self.operand_ty(&args[1]) != source || output != source {
-                    return Err("SIMD saturating arithmetic requires matching integer vectors".into());
+                if !element.is_integral() || self.operand_ty(&args[1]) != source || output != source
+                {
+                    return Err(
+                        "SIMD saturating arithmetic requires matching integer vectors".into(),
+                    );
                 }
                 let total = count * size;
                 let left = self.alloc(total, 16);
@@ -4160,7 +4179,10 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let (element, count, size) = self.simd_shape(self.operand_ty(&args[0]))?;
                 let output = self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, dest));
                 if !element.is_integral() || element != output {
-                    return Err("SIMD min/max reduction requires matching integer lane and result types".into());
+                    return Err(
+                        "SIMD min/max reduction requires matching integer lane and result types"
+                            .into(),
+                    );
                 }
                 let condition = match (name.as_str() == "simd_reduce_max", element.is_signed()) {
                     (true, true) => Cond::L,
@@ -4173,7 +4195,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.load_sized(Reg::Rax, mem(Reg::Rbp, value), size);
                 for lane in 1..count {
                     self.load_sized(Reg::Rcx, mem(Reg::Rbp, value + (lane * size) as i32), size);
-                    self.a.alu_rr(Alu::Cmp, Size::from_bytes(size), Reg::Rax, Reg::Rcx);
+                    self.a
+                        .alu_rr(Alu::Cmp, Size::from_bytes(size), Reg::Rax, Reg::Rcx);
                     self.a.cmov(condition, Reg::Rax, Reg::Rcx);
                 }
                 self.store_result(dest, size)

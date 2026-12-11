@@ -2,9 +2,9 @@
 //! errors: the library uses nearly every piece of syntax, nightly features included. Skipped
 //! when rust-src isn't installed.
 
+use std::path::{Path, PathBuf};
 use urc_span::DiagCtxt;
 use urc_syntax::Edition;
-use std::path::{Path, PathBuf};
 
 fn library_dir() -> Option<PathBuf> {
     let out = std::process::Command::new("rustc")

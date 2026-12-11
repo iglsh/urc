@@ -10,10 +10,10 @@
 //! Collection then takes parsed files from the cache.
 
 use crate::cfg;
-use urc_span::{Diag, DiagCtxt, Edition, FxHashMap, SourceFile, Symbol, source_map};
-use urc_syntax::ast::{self, ItemKind, ModKind, P};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use urc_span::{Diag, DiagCtxt, Edition, FxHashMap, SourceFile, Symbol, source_map};
+use urc_syntax::ast::{self, ItemKind, ModKind, P};
 
 /// Where a module's `mod x;` declarations look for files.
 #[derive(Clone, Debug)]

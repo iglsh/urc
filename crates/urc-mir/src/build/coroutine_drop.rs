@@ -79,10 +79,9 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                 if adt.is_box {
                     // When a pointee is moved the allocation stays owned
                     // by the frame. Drop remaining contents before freeing it.
-                    for (child_place, child_ty, shallow) in [
-                        (place.deref(), args.ty(0), false),
-                        (place, ty, true),
-                    ] {
+                    for (child_place, child_ty, shallow) in
+                        [(place.deref(), args.ty(0), false), (place, ty, true)]
+                    {
                         let child = self.nodes.len();
                         self.nodes.push(DropNode {
                             place: child_place,

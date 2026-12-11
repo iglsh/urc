@@ -1,8 +1,8 @@
 //! Mach-O 64-bit relocatable objects for Apple arm64 and x86_64.
 use crate::elf::{Object, Section};
 use crate::x86_64::asm::RelocKind;
-use urc_span::target::Arch;
 use rustc_hash::FxHashMap;
+use urc_span::target::Arch;
 
 fn u32le(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());

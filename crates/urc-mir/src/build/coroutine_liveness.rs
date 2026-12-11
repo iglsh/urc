@@ -1,8 +1,8 @@
 //! Keep poll temporaries on its stack. Only suspended values, borrowed storage,
 //! and values still owned at a suspension/completion need future-frame slots.
 use crate::mir::*;
-use urc_ty::TyCtxt;
 use std::collections::VecDeque;
+use urc_ty::TyCtxt;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Bits(Vec<u64>);
@@ -167,7 +167,9 @@ pub fn saved_locals(
                             e.operand(index);
                         }
                     }
-                    TerminatorKind::InlineAsm { operands, output, .. } => {
+                    TerminatorKind::InlineAsm {
+                        operands, output, ..
+                    } => {
                         for arg in operands {
                             e.operand(arg);
                         }
@@ -265,7 +267,9 @@ pub fn saved_locals(
     let drop = crate::layout::LayoutCx::for_frame_drop_analysis(tcx);
     for (i, local) in body.locals.iter().enumerate().skip(3) {
         let index = Local(i as u32);
-        if (owned_at_boundary.contains(index) || scoped.contains(index)) && drop.needs_drop(local.ty) {
+        if (owned_at_boundary.contains(index) || scoped.contains(index))
+            && drop.needs_drop(local.ty)
+        {
             saved.insert(index);
         }
     }

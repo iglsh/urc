@@ -14,14 +14,14 @@ mod type_id;
 pub mod x86_64;
 
 use elf::{Object, Section, SymKind, Symbol};
+use rustc_hash::FxHashMap;
+use std::sync::Mutex;
 use urc_hir as hir;
 use urc_hir::DefId;
 use urc_mir::layout::LayoutCx;
 use urc_mir::mono::{Instance, InstanceKind, MonoCtxt};
 use urc_span::target::{Arch, Target};
 use urc_ty::{Abi, Args, Const, ConstKind, Ty, TyCtxt, TyKind};
-use rustc_hash::FxHashMap;
-use std::sync::Mutex;
 use x86_64::asm::{Reloc, RelocKind};
 
 pub struct CodegenCx<'a, 'h> {

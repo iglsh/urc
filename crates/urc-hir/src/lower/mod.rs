@@ -4,11 +4,11 @@ mod body;
 mod format;
 
 use crate::hir::*;
+use std::sync::atomic::{AtomicU32, Ordering};
 use urc_resolve::cfg::{attr_item, attr_str_value};
 use urc_resolve::{ItemNode, Ns, PathResult, Resolver};
 use urc_span::{Diag, FxHashMap, Ident, Span, Symbol, SyntaxContext, kw};
 use urc_syntax::ast;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Lowers every item of a resolved crate.
 pub fn lower_crate(r: &Resolver<'_>) -> Crate {
@@ -954,8 +954,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                                 self.r.edition_of(self.owner),
                                 &self.r.sess.dcx,
                             );
-                            if let Ok(path) =
-                                parser.parse_path(urc_syntax::parser::PathStyle::Type)
+                            if let Ok(path) = parser.parse_path(urc_syntax::parser::PathStyle::Type)
                             {
                                 let segments: Vec<_> =
                                     path.segments.iter().map(|s| s.ident).collect();
@@ -1612,8 +1611,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     // primitive type, the rest associated items (rustc's fallback).
                     PathResult::Module(_) | PathResult::Failed { .. }
                         if (ns == Ns::Type || segs.len() > 1)
-                            && let Some(p) =
-                                urc_resolve::PrimTy::from_name(segs[0].ident.name) =>
+                            && let Some(p) = urc_resolve::PrimTy::from_name(segs[0].ident.name) =>
                     {
                         (Res::PrimTy(p), 1)
                     }

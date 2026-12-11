@@ -5,13 +5,13 @@
 //! Versions 5 and 6 share the flat token layout in ID mode. Version 6
 //! changes the AST IDs in the optional extended span data, which we do not use.
 
-use urc_span::{Diag, DiagCtxt, Span, kw};
-use urc_syntax::token::{Delim, LitKind, Token, TokenKind, token_text};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
+use urc_span::{Diag, DiagCtxt, Span, kw};
+use urc_syntax::token::{Delim, LitKind, Token, TokenKind, token_text};
 
 struct Server {
     child: Child,
@@ -417,11 +417,8 @@ pub(crate) fn expand(
             return Err(format!("macro `{name}` failed: {}", result["Err"]));
         }
         let source = output_source(&result["Ok"])?;
-        let file = urc_span::source_map().add_file(
-            format!("<expansion of {name}!>"),
-            None,
-            source.text,
-        );
+        let file =
+            urc_span::source_map().add_file(format!("<expansion of {name}!>"), None, source.text);
         let _ = file.expansion_origin.set(span);
         let dcx = DiagCtxt::buffered();
         let mut tokens = urc_syntax::tokenize(file.src, file.start, &dcx);
@@ -445,7 +442,9 @@ pub(crate) fn expand(
                 token.span.ctxt = original.map_or(span.ctxt, |original| original.ctxt);
                 if dollar_crate {
                     if original.is_none() {
-                        return Err("procedural macro returned a $crate without its original span".into());
+                        return Err(
+                            "procedural macro returned a $crate without its original span".into(),
+                        );
                     }
                     let keyword = tokens.next().ok_or("missing keyword after $")?;
                     if token.kind != TokenKind::Dollar || keyword.sym != kw::Crate {
@@ -495,9 +494,9 @@ pub(crate) fn item_input(
     let tokens = if let Some(tokens) = &item.expanded_tokens {
         tokens.tokens()
     } else {
-        let source = urc_span::source_map()
-            .snippet(item.span)
-            .ok_or_else(|| Diag::error("cannot recover procedural macro input").span(item.span, ""))?;
+        let source = urc_span::source_map().snippet(item.span).ok_or_else(|| {
+            Diag::error("cannot recover procedural macro input").span(item.span, "")
+        })?;
         direct_tokens = urc_syntax::tokenize(source, item.span.lo, dcx);
         &direct_tokens
     };
@@ -536,9 +535,12 @@ pub(crate) fn item_input(
         {
             for param in &original.params {
                 if !configured.params.iter().any(|kept| kept.span == param.span) {
-                    removed.push(param.attrs.first().map_or(param.span, |attr| {
-                        attr.span.to(param.span)
-                    }));
+                    removed.push(
+                        param
+                            .attrs
+                            .first()
+                            .map_or(param.span, |attr| attr.span.to(param.span)),
+                    );
                 }
             }
         }
@@ -570,11 +572,17 @@ pub(crate) fn item_input(
         let Some(start) = tokens.iter().position(|token| token.span.lo == span.lo) else {
             continue;
         };
-        let Some(last) = tokens[start..].iter().position(|token| token.span.hi == span.hi) else {
+        let Some(last) = tokens[start..]
+            .iter()
+            .position(|token| token.span.hi == span.hi)
+        else {
             continue;
         };
         let mut end = start + last + 1;
-        if tokens.get(end).is_some_and(|token| token.kind == TokenKind::Comma) {
+        if tokens
+            .get(end)
+            .is_some_and(|token| token.kind == TokenKind::Comma)
+        {
             end += 1;
         }
         removed_ranges.push(start..end);
@@ -619,8 +627,7 @@ pub(crate) fn item_input(
             }
         }
     }
-    let file =
-        urc_span::source_map().add_file("<procedural macro input>".into(), None, configured);
+    let file = urc_span::source_map().add_file("<procedural macro input>".into(), None, configured);
     let mut output = urc_syntax::tokenize(file.src, file.start, dcx);
     output.pop();
     output.extend(

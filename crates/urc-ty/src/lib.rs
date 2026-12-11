@@ -18,11 +18,11 @@ pub mod typeck;
 
 pub use ty::*;
 
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock, RwLock};
 use urc_hir as hir;
 use urc_hir::{BodyId, DefId};
 use urc_span::{Diag, DiagCtxt, FxHashMap, Symbol};
-use std::cell::RefCell;
-use std::sync::{Arc, OnceLock, RwLock};
 
 #[derive(Clone, Copy, Default)]
 pub struct CommonLangItems {

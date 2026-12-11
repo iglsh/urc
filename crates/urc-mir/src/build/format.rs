@@ -2,10 +2,10 @@
 //! representation and formatter function selection in core rather than codegen.
 use super::Builder;
 use crate::mir::*;
+use std::sync::Arc;
 use urc_hir::{DefId, FormatArgs, FormatCount, FormatPiece, FormatTrait, Mutability};
 use urc_span::{Span, Symbol};
 use urc_ty::{Args, Const, GenericArg, Ty};
-use std::sync::Arc;
 
 impl Builder<'_, '_> {
     fn format_method(&self, def: DefId, name: &str) -> Result<DefId, String> {

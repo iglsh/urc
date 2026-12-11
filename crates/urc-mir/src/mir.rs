@@ -3,10 +3,10 @@
 //! Close to rustc's MIR. Bodies are generic: types mention the item's parameters, and code
 //! generation substitutes the arguments of each instance as it goes.
 
+use std::fmt;
 use urc_hir::{BinOpKind, DefId, Mutability};
 use urc_span::{Span, Symbol};
 use urc_ty::{Args, ClosureRef, Const, Ty};
-use std::fmt;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Local(pub u32);

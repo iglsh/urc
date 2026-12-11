@@ -14,8 +14,7 @@ use std::time::Duration;
 
 #[test]
 fn named_thread_parking_and_builder_options_match_rustc() {
-    let directory =
-        std::env::temp_dir().join(format!("urc-thread-runtime-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("urc-thread-runtime-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/run-pass/thread_parking.rs");
     for (name, compiler) in [("rustc", "rustc"), ("urc", env!("CARGO_BIN_EXE_urc"))] {

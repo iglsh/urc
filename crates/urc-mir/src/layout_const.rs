@@ -3,10 +3,10 @@
 use crate::layout::LayoutCx;
 use crate::mir::*;
 use crate::mono::{InstanceKind, MirKey, MonoCtxt};
-use urc_hir::{self as hir, BodyId};
-use urc_ty::{Args, Const, ConstKind, Ty, TyKind};
 use std::cell::RefCell;
 use std::rc::Rc;
+use urc_hir::{self as hir, BodyId};
+use urc_ty::{Args, Const, ConstKind, Ty, TyKind};
 
 #[derive(Clone)]
 enum Value {

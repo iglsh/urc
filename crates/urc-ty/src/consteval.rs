@@ -648,7 +648,13 @@ impl TyCtxt<'_> {
         // A recursive associated constant can reuse the same body for
         // different types, such as a type-level integer built from smaller
         // integers. Only identical instantiations form a cycle.
-        let query = (self as *const Self as usize, body, ty, args, context.layout.is_some());
+        let query = (
+            self as *const Self as usize,
+            body,
+            ty,
+            args,
+            context.layout.is_some(),
+        );
         let entered = ACTIVE_CONSTS.with(|active| {
             let mut active = active.borrow_mut();
             if active.len() >= 64 || active.contains(&query) {
@@ -892,7 +898,10 @@ impl TyCtxt<'_> {
                 let value = self.eval_in(context, b, *receiver, Ty::ERROR, args, depth + 1);
                 if call_args.is_empty() {
                     match (name, value.as_ref()) {
-                        ("as_bytes", Some(Val::Bytes(bytes, LitKind::Str | LitKind::StrRaw(_)))) => {
+                        (
+                            "as_bytes",
+                            Some(Val::Bytes(bytes, LitKind::Str | LitKind::StrRaw(_))),
+                        ) => {
                             return Some(Val::Bytes(bytes.clone(), LitKind::ByteStr));
                         }
                         ("len", Some(Val::Bytes(bytes, _))) => {

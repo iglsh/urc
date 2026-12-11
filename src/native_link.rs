@@ -1,7 +1,7 @@
 //! Native dependencies of source-backed libraries must survive until final linking.
-use urc_span::session::Options;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use urc_span::session::Options;
 
 pub(crate) struct Inputs {
     pub libs: Vec<(String, String)>,

@@ -3,13 +3,13 @@
 
 use crate::mir::*;
 use crate::{build, monomorphize};
+use std::sync::{Arc, Mutex};
 use urc_hir as hir;
 use urc_hir::{BodyId, DefId, DefKind};
 use urc_span::{FxHashMap, FxHashSet};
 use urc_ty::infer::InferCtxt;
 use urc_ty::traits::{NoClosures, ParamEnv, SelectResult, SelectionKind, Solver};
 use urc_ty::{Args, ClosureRef, TraitRef, Ty, TyCtxt, TyKind};
-use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum InstanceKind {
@@ -563,10 +563,7 @@ pub fn projection_ty(tcx: &TyCtxt<'_>, t: Ty, e: &PlaceElem) -> Ty {
         PlaceElem::Subslice { from, to, from_end } => match *t.kind() {
             TyKind::Array(e, n) if !from_end => {
                 let len = n.try_to_usize().unwrap_or(0);
-                Ty::array(
-                    e,
-                    urc_ty::Const::from_usize(len.saturating_sub(from + to)),
-                )
+                Ty::array(e, urc_ty::Const::from_usize(len.saturating_sub(from + to)))
             }
             TyKind::Array(e, _) | TyKind::Slice(e) => Ty::slice(e),
             _ => Ty::ERROR,

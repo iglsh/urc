@@ -4,10 +4,10 @@
 //! for rustc without the build system knowing. Flags that only affect what rustc does
 //! internally (most `-Z`, many `-C`) are accepted and ignored.
 
+use std::path::PathBuf;
 use urc_span::Edition;
 use urc_span::session::{CrateType, EmitKind, ErrorFormat, ExternEntry, Options, PanicStrategy};
 use urc_span::target::Target;
-use std::path::PathBuf;
 
 pub enum Command {
     Compile(Box<Options>, DevFlags),

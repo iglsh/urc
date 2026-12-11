@@ -1,10 +1,10 @@
 //! Shared dependency context for workspace checking and native compilation.
 //! Every requested producer is validated before native artifacts are staged.
 use crate::args::{self, Command, DevFlags};
-use urc_span::session::{CrateType, EmitKind, ExternEntry, Options, SourceContext};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use urc_span::session::{CrateType, EmitKind, ExternEntry, Options, SourceContext};
 
 pub(crate) struct NativeJob {
     pub options: Options,

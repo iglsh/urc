@@ -443,7 +443,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                             self.err(span, "the DIT output must be a mutable local");
                         }
                     }
-                    Some(hir::ArmInlineAsm::Neon { output, left, right, .. }) => {
+                    Some(hir::ArmInlineAsm::Neon {
+                        output,
+                        left,
+                        right,
+                        ..
+                    }) => {
                         self.check_expr(output);
                         self.check_expr(left);
                         if let Some(right) = right {
@@ -684,7 +689,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
 
     fn check_stmt(&self, s: &hir::Stmt) {
         match &s.kind {
-            hir::StmtKind::Let { pat, ty, init, els, .. } => {
+            hir::StmtKind::Let {
+                pat, ty, init, els, ..
+            } => {
                 let decl = match ty {
                     Some(t) => self.lower_ty(t),
                     None => self.next_ty_var(s.span),
@@ -876,7 +883,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                             let actual = self.check_expr_with(arg, Expectation::HasType(ty));
                             self.demand_eq(self.span(arg), ty, actual);
                             let value = self.tcx.eval_const_argument(self.body, arg, ty);
-                            if value.is_none_or(|value| self.infcx.unify_const(param, value).is_err())
+                            if value
+                                .is_none_or(|value| self.infcx.unify_const(param, value).is_err())
                             {
                                 self.emit(
                                     Diag::error("expected a constant argument")
@@ -1211,9 +1219,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 self.demand_coerce(idx, idx_ty, tr.args.ty(1));
                 self.record_autoderef(base, &steps[..=i]);
                 self.register(Predicate::Trait(tr), span);
-                let Some(output) =
-                    self.tcx
-                        .assoc_item(index_trait, urc_span::sym::Output, false)
+                let Some(output) = self
+                    .tcx
+                    .assoc_item(index_trait, urc_span::sym::Output, false)
                 else {
                     return Ty::ERROR;
                 };
@@ -1225,10 +1233,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         index: 0,
                     },
                 ));
-                if let Some(method) =
-                    self.tcx
-                        .assoc_item(index_trait, urc_span::sym::index, true)
-                {
+                if let Some(method) = self.tcx.assoc_item(index_trait, urc_span::sym::index, true) {
                     self.r.borrow_mut().overloaded.insert(
                         e,
                         super::Callee {
@@ -1269,8 +1274,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         return Ty::ERROR;
                     };
                     if let Some(method) =
-                        self.tcx
-                            .assoc_item(index_trait, urc_span::sym::index, true)
+                        self.tcx.assoc_item(index_trait, urc_span::sym::index, true)
                     {
                         self.r.borrow_mut().overloaded.insert(
                             e,
@@ -1297,7 +1301,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             self.emit(
                 Diag::error(format!("cannot index into a value of type `{bt}`"))
                     .code("E0608")
-                    .span(self.span(idx), format!("index has type `{}`", self.resolve(idx_ty))),
+                    .span(
+                        self.span(idx),
+                        format!("index has type `{}`", self.resolve(idx_ty)),
+                    ),
             );
         }
         Ty::ERROR

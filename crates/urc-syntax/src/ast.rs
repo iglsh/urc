@@ -6,9 +6,9 @@
 //! lowered to an arena-based form for type checking, which is where speed matters more.
 
 use crate::token::{AttrStyle, CommentKind, Delim, LitKind, Token};
-use urc_span::{Ident, Span, Symbol};
 use std::fmt;
 use std::sync::Arc;
+use urc_span::{Ident, Span, Symbol};
 
 pub type P<T> = Box<T>;
 

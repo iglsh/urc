@@ -6,12 +6,12 @@
 //! `transparent`, and niches where the null-pointer optimization is promised
 //! (`Option<&T>`, `Option<Box<T>>`, `Option<NonNull<T>>`, `Option<NonZero*>`, `Option<fn()>`).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use urc_hir::{DefId, FloatTy, IntTy, UintTy};
 use urc_span::FxHashMap;
 use urc_ty::collect::AdtDef;
 use urc_ty::{Args, Const, ConstKind, ExistentialPredicate, Ty, TyCtxt, TyKind};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
 
 const RECENT_LAYOUTS: usize = 1024;
 thread_local! {
@@ -269,8 +269,7 @@ pub struct LayoutCx<'a, 'h> {
     const_lengths: RwLock<FxHashMap<Const, u64>>,
     opaque_coroutine_drop: bool,
     mcx: Option<&'a crate::mono::MonoCtxt<'a, 'h>>,
-    coroutines:
-        RwLock<FxHashMap<urc_ty::ClosureRef, Arc<crate::build::coroutine::CoroutineBody>>>,
+    coroutines: RwLock<FxHashMap<urc_ty::ClosureRef, Arc<crate::build::coroutine::CoroutineBody>>>,
 }
 
 fn align_to(x: u64, a: u64) -> u64 {
@@ -642,16 +641,13 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
 
     fn tcx_eval(&self, c: Const) -> Option<u64> {
         if let ConstKind::Unevaluated { body, args, .. } = c.kind() {
-            let r = self.tcx.eval_const_body_with_layout(
-                urc_hir::BodyId(body),
-                c.ty(),
-                args,
-                &|ty| {
-                    self.layout_of(ty)
-                        .ok()
-                        .map(|layout| (layout.size as u128, layout.align as u128))
-                },
-            );
+            let r =
+                self.tcx
+                    .eval_const_body_with_layout(urc_hir::BodyId(body), c.ty(), args, &|ty| {
+                        self.layout_of(ty)
+                            .ok()
+                            .map(|layout| (layout.size as u128, layout.align as u128))
+                    });
             return r.try_to_usize();
         }
         None

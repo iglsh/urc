@@ -7,10 +7,10 @@ mod runtime;
 mod source_metadata;
 
 use args::{Command, DevFlags};
-use urc_span::session::{Options, Session};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+use urc_span::session::{Options, Session};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -553,7 +553,10 @@ fn finish_compile(
         .crate_types
         .contains(&urc_span::session::CrateType::Staticlib);
     let rlib = sess.opts.crate_types.iter().any(|kind| {
-        matches!(kind, urc_span::session::CrateType::Lib | urc_span::session::CrateType::Rlib)
+        matches!(
+            kind,
+            urc_span::session::CrateType::Lib | urc_span::session::CrateType::Rlib
+        )
     });
     let needs_native = wants_obj || (wants_link && (is_bin || staticlib));
 
@@ -665,7 +668,8 @@ fn finish_compile(
     // An early source interface has the exact same bytes as the final one.
     let rmeta_path = source_metadata::path(&sess, &crate_name);
     if (wants_metadata || (wants_link && (rlib || !is_bin)))
-        && published.is_none() && owner.is_none()
+        && published.is_none()
+        && owner.is_none()
     {
         if let Err(error) = source_metadata::write(&sess, &crate_name, &input) {
             eprintln!("error: could not write metadata: {error}");

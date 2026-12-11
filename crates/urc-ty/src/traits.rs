@@ -916,7 +916,10 @@ impl<'a, 'h> Solver<'a, 'h> {
         // A numeric literal's type is still open. A where-clause like
         // `i32: From<T>` and its supertraits describe i32, and cannot
         // determine the type of an unrelated integer literal.
-        let numeric_infer = matches!(self_ty.kind(), TyKind::Infer(InferTy::IntVar(_) | InferTy::FloatVar(_)));
+        let numeric_infer = matches!(
+            self_ty.kind(),
+            TyKind::Infer(InferTy::IntVar(_) | InferTy::FloatVar(_))
+        );
         for p in self.env.preds.iter().filter(|_| !numeric_infer) {
             if let Predicate::Trait(p) = p
                 && p.def == tr.def
@@ -937,7 +940,10 @@ impl<'a, 'h> Solver<'a, 'h> {
                     && b.def == tr.def
                 {
                     let b = self.normalize_trait_ref(b);
-                    if self.infcx.probe(|| self.infcx.unify_args(b.args, tr.args).is_ok()) {
+                    if self
+                        .infcx
+                        .probe(|| self.infcx.unify_args(b.args, tr.args).is_ok())
+                    {
                         out.push(Candidate::Param(b));
                     }
                 }
@@ -975,7 +981,9 @@ impl<'a, 'h> Solver<'a, 'h> {
             }
             let fits = self.infcx.probe(|| {
                 let args = self.fresh_args(imp);
-                let Some(impl_tr) = self.tcx.impl_trait_ref(imp) else { return false };
+                let Some(impl_tr) = self.tcx.impl_trait_ref(imp) else {
+                    return false;
+                };
                 let impl_tr = impl_tr.subst(args);
                 if self.infcx.unify_args(impl_tr.args, tr.args).is_ok() {
                     return true;
@@ -994,10 +1002,15 @@ impl<'a, 'h> Solver<'a, 'h> {
             });
             if fits {
                 let item = self.tcx.hir.get_item(imp);
-                if item.is_some_and(|i| i.attrs.rustc.contains(&urc_span::Symbol::intern("rustc_reservation_impl"))) {
+                if item.is_some_and(|i| {
+                    i.attrs
+                        .rustc
+                        .contains(&urc_span::Symbol::intern("rustc_reservation_impl"))
+                }) {
                     return;
                 }
-                let is_neg = matches!(item.map(|i| &i.kind), Some(urc_hir::ItemKind::Impl(i)) if i.negative);
+                let is_neg =
+                    matches!(item.map(|i| &i.kind), Some(urc_hir::ItemKind::Impl(i)) if i.negative);
                 if is_neg {
                     negative = true;
                 } else {
@@ -1507,8 +1520,16 @@ impl<'a, 'h> Solver<'a, 'h> {
     /// Reveal a trait method's return-position impl Trait through the
     /// selected implementation once its receiver and arguments are concrete.
     fn reveal_opaque(&self, alias: AliasTy) -> Option<Ty> {
-        let Some(trait_) = self.tcx.assoc_container(alias.def).filter(|&def| self.tcx.is_trait(def)) else {
-            return Some(self.tcx.opaque_hidden_type(alias.def, alias.index).subst(alias.args));
+        let Some(trait_) = self
+            .tcx
+            .assoc_container(alias.def)
+            .filter(|&def| self.tcx.is_trait(def))
+        else {
+            return Some(
+                self.tcx
+                    .opaque_hidden_type(alias.def, alias.index)
+                    .subst(alias.args),
+            );
         };
         if alias.index != 0 || alias.args.has_params() || alias.args.has_infer() {
             return None;
@@ -2018,13 +2039,21 @@ impl<'a, 'h> Solver<'a, 'h> {
         // A global impl search can be inconclusive on those consts.
         if let Some(owner) = self.env.def
             && let Some(imp) = self.tcx.hir.parent(owner)
-            && matches!(self.tcx.hir.def_kind(imp), urc_hir::DefKind::Impl { of_trait: true })
+            && matches!(
+                self.tcx.hir.def_kind(imp),
+                urc_hir::DefKind::Impl { of_trait: true }
+            )
             && self.tcx.impl_trait_ref(imp) == Some(tr)
-            && let Some(item) = self.tcx.assoc_item(imp, self.tcx.hir.name(alias.def), false)
+            && let Some(item) = self
+                .tcx
+                .assoc_item(imp, self.tcx.hir.name(alias.def), false)
         {
             let mut args = self.tcx.identity_args(imp).as_slice().to_vec();
             args.extend_from_slice(own_args);
-            return Projected::Normalized(self.tcx.type_of(item).subst(Args::new(&args)), Vec::new());
+            return Projected::Normalized(
+                self.tcx.type_of(item).subst(Args::new(&args)),
+                Vec::new(),
+            );
         }
         // The self type is itself a projection or opaque type whose declaration fixes this
         // one: `type IntoIter: Iterator<Item = Self::Item>`.
@@ -2042,16 +2071,22 @@ impl<'a, 'h> Solver<'a, 'h> {
                     // one trait instantiation while the caller has a bound for
                     // another. Do not infer the argument from the first
                     // projection before the enclosing trait is selected.
-                    if tr.args.has_infer() && self.env.preds.iter().any(|predicate| {
-                        let Predicate::Trait(bound) = predicate else {
-                            return false;
-                        };
-                        bound.def == tr.def
-                            && self.infcx.probe(|| self.infcx.unify_args(bound.args, tr.args).is_ok())
-                            && self.infcx.probe(|| {
-                                self.infcx.unify_args(bound.args, a.args.truncate(trait_count)).is_err()
-                            })
-                    }) {
+                    if tr.args.has_infer()
+                        && self.env.preds.iter().any(|predicate| {
+                            let Predicate::Trait(bound) = predicate else {
+                                return false;
+                            };
+                            bound.def == tr.def
+                                && self
+                                    .infcx
+                                    .probe(|| self.infcx.unify_args(bound.args, tr.args).is_ok())
+                                && self.infcx.probe(|| {
+                                    self.infcx
+                                        .unify_args(bound.args, a.args.truncate(trait_count))
+                                        .is_err()
+                                })
+                        })
+                    {
                         continue;
                     }
                     let _ = self.infcx.unify_args(a.args, alias.args);

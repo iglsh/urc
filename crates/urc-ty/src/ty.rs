@@ -6,10 +6,10 @@
 //! doesn't borrow-check, and generated code doesn't depend on them.
 
 use crate::intern::Interner;
-use urc_hir::{DefId, FloatTy, IntTy, Mutability, UintTy};
-use urc_span::Symbol;
 use std::fmt;
 use std::sync::OnceLock;
+use urc_hir::{DefId, FloatTy, IntTy, Mutability, UintTy};
+use urc_span::Symbol;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Ty(u32);
@@ -95,7 +95,10 @@ impl From<urc_hir::Abi> for Abi {
 
 impl Abi {
     pub fn uses_c_calling_convention(self) -> bool {
-        matches!(self, Self::C | Self::CUnwind | Self::System | Self::SystemUnwind)
+        matches!(
+            self,
+            Self::C | Self::CUnwind | Self::System | Self::SystemUnwind
+        )
     }
 }
 

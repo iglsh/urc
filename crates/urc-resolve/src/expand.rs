@@ -8,12 +8,12 @@ use crate::{
     CrateNum, DefId, DefKind, FragmentKind, InvocKind, ItemNode, MacroData, Ns, Res, Resolver,
     ScopeId, TextualScope,
 };
+use std::sync::Arc;
 use urc_span::hygiene::{ExpnData, ExpnId, ExpnKind, Transparency};
 use urc_span::{Diag, DiagCtxt, Edition, Ident, Span, Symbol, kw};
 use urc_syntax::Parser;
 use urc_syntax::ast::{self, ItemKind, P};
 use urc_syntax::token::{Delim, LitKind, Token, TokenKind};
-use std::sync::Arc;
 
 pub(crate) enum MacroLookup {
     Found(DefId),
@@ -418,8 +418,13 @@ impl Resolver<'_> {
             self.current_krate = prev_krate;
             return;
         }
-        if matches!(self.invocations[i].kind, InvocKind::Attr { harness_fallback: Some(_), .. })
-            && matches!(self.macro_impl(def).0, MacroImpl::Builtin(_))
+        if matches!(
+            self.invocations[i].kind,
+            InvocKind::Attr {
+                harness_fallback: Some(_),
+                ..
+            }
+        ) && matches!(self.macro_impl(def).0, MacroImpl::Builtin(_))
         {
             self.expand_harness_fallback(i);
             self.current_krate = prev_krate;
@@ -448,7 +453,9 @@ impl Resolver<'_> {
                 };
                 r
             }
-            InvocKind::Attr { path, body, args, .. } => {
+            InvocKind::Attr {
+                path, body, args, ..
+            } => {
                 let result =
                     match self.macro_impl(def).0 {
                         MacroImpl::Procedural { library, name } => crate::proc_macro::expand(
@@ -505,7 +512,10 @@ impl Resolver<'_> {
 
     pub(crate) fn expand_harness_fallback(&mut self, i: usize) -> bool {
         let inv = &mut self.invocations[i];
-        let InvocKind::Attr { harness_fallback, .. } = &mut inv.kind else {
+        let InvocKind::Attr {
+            harness_fallback, ..
+        } = &mut inv.kind
+        else {
             return false;
         };
         let Some((item, index)) = harness_fallback.take() else {

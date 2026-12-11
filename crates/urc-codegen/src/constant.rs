@@ -857,15 +857,9 @@ impl CodegenCx<'_, '_> {
                         .image_expr(body, *right, expr_ty(*right), args, locals, depth + 1)?
                         .bits()
                         .ok_or("non-scalar constant binary operand")?;
-                    urc_ty::consteval::eval_binary_bits(
-                        *op,
-                        a,
-                        left_ty,
-                        c,
-                        self.tcx.pointer_width,
-                    )
-                    .ok_or("unsupported constant binary operation")?
-                    .0
+                    urc_ty::consteval::eval_binary_bits(*op, a, left_ty, c, self.tcx.pointer_width)
+                        .ok_or("unsupported constant binary operation")?
+                        .0
                 };
                 let len = out.bytes.len();
                 out.bytes.copy_from_slice(&bits.to_le_bytes()[..len]);

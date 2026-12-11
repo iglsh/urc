@@ -1,8 +1,8 @@
 //! The small platform adapter is compiled once per target/source revision.
 //! It deliberately contains no compiler or language implementation.
-use urc_span::target::Target;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
+use urc_span::target::Target;
 
 pub(crate) fn object(target: &Target) -> Result<Option<PathBuf>, String> {
     if !matches!(target.os.as_str(), "macos" | "linux") {

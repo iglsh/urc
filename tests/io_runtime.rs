@@ -21,8 +21,7 @@ fn io_error_payloads_os_messages_and_streams_match_rustc() {
                 let source = Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join(format!("tests/run-pass/{fixture}.rs"));
                 let mut expected_os = None;
-                for (name, compiler) in [("rustc", "rustc"), ("urc", env!("CARGO_BIN_EXE_urc"))]
-                {
+                for (name, compiler) in [("rustc", "rustc"), ("urc", env!("CARGO_BIN_EXE_urc"))] {
                     let executable = directory.join(format!("{fixture}-{name}-{edition}-{opt}"));
                     let output = support::output(
                         Command::new(compiler)
@@ -90,8 +89,7 @@ fn io_error_payloads_os_messages_and_streams_match_rustc() {
 }
 #[test]
 fn error_constructors_reject_invalid_and_non_send_payloads() {
-    let directory =
-        std::env::temp_dir().join(format!("urc-io-rejections-{}", std::process::id()));
+    let directory = std::env::temp_dir().join(format!("urc-io-rejections-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let cases = [
         (

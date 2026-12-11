@@ -170,7 +170,11 @@ fn default_sysroot_uses_active_rustc_with_multiple_toolchains() {
         ".rustup/toolchains/1.98.1-x86_64-unknown-linux-gnu/lib/rustlib/src/rust/library/core/src",
     );
     std::fs::create_dir_all(&other_core).unwrap();
-    std::fs::write(other_core.join("lib.rs"), "compile_error!(\"wrong toolchain\");").unwrap();
+    std::fs::write(
+        other_core.join("lib.rs"),
+        "compile_error!(\"wrong toolchain\");",
+    )
+    .unwrap();
     std::fs::write(
         root.join("consumer.rs"),
         "#![no_std]\npub fn nonzero() -> Option<core::num::NonZeroI8> { core::num::NonZeroI8::new(1) }",
@@ -181,7 +185,12 @@ fn default_sysroot_uses_active_rustc_with_multiple_toolchains() {
         .current_dir(&root)
         .env("HOME", &root)
         .env("PATH", sysroot.join("bin"))
-        .args(["--edition=2024", "--crate-type=lib", "--emit=metadata", "consumer.rs"]);
+        .args([
+            "--edition=2024",
+            "--crate-type=lib",
+            "--emit=metadata",
+            "consumer.rs",
+        ]);
     let (status, diagnostics) = run_bounded(&mut command, &root.join("compile.log"));
     assert!(status.success(), "{diagnostics}");
     assert!(root.join("libconsumer.rmeta").is_file());

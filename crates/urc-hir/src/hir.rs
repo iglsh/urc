@@ -4,13 +4,11 @@
 //! owned by their `Body`, so later stages keep their per-node results in plain vectors
 //! indexed the same way.
 
-pub use urc_resolve::{
-    CtorKind, CtorOf, DefId, DefKind, FloatTy, IntTy, PrimTy, Res, UintTy, Vis,
-};
+use std::fmt;
+pub use urc_resolve::{CtorKind, CtorOf, DefId, DefKind, FloatTy, IntTy, PrimTy, Res, UintTy, Vis};
 use urc_span::{FxHashMap, Ident, Span, Symbol};
 pub use urc_syntax::ast::{BinOpKind, BorrowKind, Mutability, RangeEnd, UnOp};
 use urc_syntax::token::LitKind;
-use std::fmt;
 
 macro_rules! id {
     ($name:ident, $p:literal) => {

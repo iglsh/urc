@@ -19,10 +19,10 @@ use crate::collect::ClosureKind;
 use crate::infer::{InferCtxt, TypeError};
 use crate::traits::{ClosureInfo, Eval, ParamEnv, Projected, SelectResult, Solver, SolverCache};
 use crate::ty::*;
+use std::cell::{Cell, RefCell};
 use urc_hir as hir;
 use urc_hir::{BodyId, DefId, ExprId, LocalId, Mutability, PatId};
 use urc_span::{Diag, FxHashMap, Span, Symbol};
-use std::cell::{Cell, RefCell};
 
 /// An implicit conversion applied to an expression's value, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

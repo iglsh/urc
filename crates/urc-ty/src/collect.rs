@@ -3,10 +3,10 @@
 use crate::TyCtxt;
 use crate::lower_ty::TyLowerer;
 use crate::ty::*;
+use std::sync::{Arc, OnceLock};
 use urc_hir as hir;
 use urc_hir::{BodyId, CtorShape, DefId, DefKind, Mutability, Res};
 use urc_span::{FxHashMap, Span, Symbol, kw};
-use std::sync::{Arc, OnceLock};
 
 #[derive(Clone, Debug)]
 pub struct Generics {
@@ -1127,7 +1127,11 @@ impl<'h> TyCtxt<'h> {
     }
 
     /// Inherent impls with a member of this name and a matching receiver shape.
-    pub fn inherent_impls(&self, shape: SimplifiedType, name: Symbol) -> impl Iterator<Item = DefId> + '_ {
+    pub fn inherent_impls(
+        &self,
+        shape: SimplifiedType,
+        name: Symbol,
+    ) -> impl Iterator<Item = DefId> + '_ {
         let index = self.q.inherent_impls.get_or_init(|| {
             let mut index = InherentImpls::default();
             for &implementation in &self.hir.impls {
@@ -1142,19 +1146,34 @@ impl<'h> TyCtxt<'h> {
                 // Do not lower headers while initializing this index. A
                 // const argument can look up an inherent associated const.
                 if let Some(shape) = simplify_interface(&header.self_ty) {
-                    index.by_shape.entry(shape).or_default().push(implementation);
+                    index
+                        .by_shape
+                        .entry(shape)
+                        .or_default()
+                        .push(implementation);
                 } else {
                     index.unresolved.push(implementation);
                 }
             }
             index
         });
-        index.by_shape.get(&shape).into_iter().flatten().copied()
+        index
+            .by_shape
+            .get(&shape)
+            .into_iter()
+            .flatten()
+            .copied()
             .filter(move |&implementation| self.assoc_item(implementation, name, true).is_some())
-            .chain(index.unresolved.iter().copied().filter(move |&implementation| {
-                self.assoc_item(implementation, name, true).is_some()
-                    && simplify(self.type_of(implementation)) == Some(shape)
-            }))
+            .chain(
+                index
+                    .unresolved
+                    .iter()
+                    .copied()
+                    .filter(move |&implementation| {
+                        self.assoc_item(implementation, name, true).is_some()
+                            && simplify(self.type_of(implementation)) == Some(shape)
+                    }),
+            )
     }
 
     pub fn is_trait(&self, def: DefId) -> bool {

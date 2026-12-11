@@ -175,17 +175,15 @@ impl Resolver<'_> {
             self.set_current_import(Some(idx));
             let lookup = match scope {
                 Some(m) => self.lookup_in_module_ident(m, source, ns),
-                None if absolute_extern => {
-                    match self.extern_crate_for(source.name, module) {
-                        Some(root) if ns == Ns::Type => Lookup::Found(Binding {
-                            res: Res::Def(DefKind::Mod, root),
-                            vis: Vis::Public,
-                            span: source.span,
-                            kind: BindingKind::Def,
-                        }),
-                        _ => Lookup::NotFound,
-                    }
-                }
+                None if absolute_extern => match self.extern_crate_for(source.name, module) {
+                    Some(root) if ns == Ns::Type => Lookup::Found(Binding {
+                        res: Res::Def(DefKind::Mod, root),
+                        vis: Vis::Public,
+                        span: source.span,
+                        kind: BindingKind::Def,
+                    }),
+                    _ => Lookup::NotFound,
+                },
                 None if !self.edition_of(module).at_least_2018() => {
                     self.lookup_in_module_ident(self.crate_root_of(module), source, ns)
                 }

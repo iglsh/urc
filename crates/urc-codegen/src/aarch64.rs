@@ -59,8 +59,8 @@ mod range_tests {
     fn long_conditions_and_veneers_execute_local_and_imported_calls() {
         use crate::elf::{Object, Section, SymKind, Symbol};
         use crate::machine::Asm;
-        use urc_span::target::Arch;
         use std::process::Command;
+        use urc_span::target::Arch;
         let mut caller = Asm::new(Arch::Aarch64);
         let frame = caller.prologue();
         caller.patch_frame(frame, 0);
@@ -125,8 +125,7 @@ mod range_tests {
             global: true,
             kind: SymKind::NoType,
         });
-        let root =
-            std::env::temp_dir().join(format!("urc-arm-call-range-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("urc-arm-call-range-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         let input = root.join("input.o");
         let output = root.join("run");

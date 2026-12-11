@@ -1352,7 +1352,10 @@ impl Parser<'_> {
         };
         let template = template.sym.as_str();
         let placeholder = template.strip_prefix("# ").or_else(|| {
-            template.strip_prefix("/*")?.strip_suffix("*/").map(str::trim)
+            template
+                .strip_prefix("/*")?
+                .strip_suffix("*/")
+                .map(str::trim)
         })?;
         let placeholder = placeholder.strip_prefix('{')?.strip_suffix('}')?;
         match name {
@@ -1372,7 +1375,9 @@ impl Parser<'_> {
         {
             return None;
         }
-        let options = rest.iter().rposition(|t| t.kind == T::Ident && t.sym.as_str() == "options")?;
+        let options = rest
+            .iter()
+            .rposition(|t| t.kind == T::Ident && t.sym.as_str() == "options")?;
         let end = options.checked_sub(1)?;
         let [comma, _, open, flags @ .., close] = &rest[end..] else {
             return None;

@@ -490,7 +490,13 @@ impl LowerCtx<'_, '_> {
                     self.push_rib();
                     self.commit_bindings();
                     stmts.push(Stmt {
-                        kind: StmtKind::Let { super_: l.super_.is_some(), pat, ty, init, els },
+                        kind: StmtKind::Let {
+                            super_: l.super_.is_some(),
+                            pat,
+                            ty,
+                            init,
+                            els,
+                        },
                         span: s.span,
                     });
                 }
@@ -713,9 +719,7 @@ impl LowerCtx<'_, '_> {
     ) -> Option<ArmCrc> {
         use urc_span::target::Arch;
         use urc_syntax::token::{Delim, LitKind, Token, TokenKind as T};
-        if self.r.sess.target().arch != Arch::Aarch64
-            || !matches!(asm.kind, ast::AsmMacro::Asm)
-        {
+        if self.r.sess.target().arch != Arch::Aarch64 || !matches!(asm.kind, ast::AsmMacro::Asm) {
             return None;
         }
         let parts = urc_resolve::cfg::split_commas(tokens);
@@ -733,12 +737,14 @@ impl LowerCtx<'_, '_> {
             };
             (name.is_ident()
                 && eq.kind == T::Eq
-                && mode.is_ident() && mode.sym.as_str() == direction
+                && mode.is_ident()
+                && mode.sym.as_str() == direction
                 && open.kind == T::Open(Delim::Paren)
-                && reg.is_ident() && reg.sym.as_str() == "reg"
+                && reg.is_ident()
+                && reg.sym.as_str() == "reg"
                 && close.kind == T::Close(Delim::Paren)
                 && value.is_ident())
-                .then_some((*name, *value))
+            .then_some((*name, *value))
         };
         let (acc_name, accumulator) = operand(accumulator, "inout")?;
         let (data_name, data) = operand(data, "in")?;
@@ -748,17 +754,21 @@ impl LowerCtx<'_, '_> {
         let [keyword, open, flags @ .., close] = options else {
             return None;
         };
-        if !keyword.is_ident() || keyword.sym.as_str() != "options"
+        if !keyword.is_ident()
+            || keyword.sym.as_str() != "options"
             || open.kind != T::Open(Delim::Paren)
             || close.kind != T::Close(Delim::Paren)
         {
             return None;
         }
         let each = urc_resolve::cfg::split_commas(flags);
-        let mut flags: Vec<_> = each.iter().map(|part| {
-            let [flag] = *part else { return None };
-            flag.is_ident().then_some(flag.sym.as_str())
-        }).collect::<Option<_>>()?;
+        let mut flags: Vec<_> = each
+            .iter()
+            .map(|part| {
+                let [flag] = *part else { return None };
+                flag.is_ident().then_some(flag.sym.as_str())
+            })
+            .collect::<Option<_>>()?;
         flags.sort_unstable();
         if flags != ["nomem", "nostack", "preserves_flags", "pure"] {
             return None;
@@ -1118,23 +1128,33 @@ impl LowerCtx<'_, '_> {
                             if comma.kind == T::Comma
                                 && Self::asm_options(options).is_some_and(|flags| {
                                     flags == ["nomem", "nostack", "preserves_flags", "pure"]
-                                }) => (operands, true),
+                                }) =>
+                        {
+                            (operands, true)
+                        }
                         _ => (operands, false),
                     };
                     if count != 0 && operands.len() == 6 * count {
-                        let names = operands.chunks_exact(6).map(|operand| match operand {
-                            [comma, inout, open, reg, close, name]
-                                if comma.kind == T::Comma
-                                    && inout.kind == T::Ident
-                                    && (inout.sym.as_str() == "inout"
-                                        || (allow_inlateout && inout.sym.as_str() == "inlateout"))
-                                    && open.kind == T::Open(Delim::Paren)
-                                    && reg.kind == T::Ident
-                                    && reg.sym.as_str() == register
-                                    && close.kind == T::Close(Delim::Paren)
-                                    && matches!(name.kind, T::Ident | T::RawIdent) => Some(*name),
-                            _ => None,
-                        }).collect::<Option<Vec<_>>>();
+                        let names = operands
+                            .chunks_exact(6)
+                            .map(|operand| match operand {
+                                [comma, inout, open, reg, close, name]
+                                    if comma.kind == T::Comma
+                                        && inout.kind == T::Ident
+                                        && (inout.sym.as_str() == "inout"
+                                            || (allow_inlateout
+                                                && inout.sym.as_str() == "inlateout"))
+                                        && open.kind == T::Open(Delim::Paren)
+                                        && reg.kind == T::Ident
+                                        && reg.sym.as_str() == register
+                                        && close.kind == T::Close(Delim::Paren)
+                                        && matches!(name.kind, T::Ident | T::RawIdent) =>
+                                {
+                                    Some(*name)
+                                }
+                                _ => None,
+                            })
+                            .collect::<Option<Vec<_>>>();
                         if let Some(names) = names {
                             for name in names {
                                 let path = ast::Path::from_ident(Ident::new(name.sym, name.span));

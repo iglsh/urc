@@ -8,12 +8,12 @@ mod format;
 mod matches;
 
 use crate::mir::*;
+use std::sync::Arc;
 use urc_hir as hir;
 use urc_hir::{BodyId, ClosureId, ExprId, LocalId, LoopId, Mutability};
 use urc_span::{FxHashMap, Span};
 use urc_ty::typeck::{CaptureKind, TypeckResults};
 use urc_ty::{Args, ClosureRef, Ty, TyCtxt, TyKind};
-use std::sync::Arc;
 
 pub(crate) struct LoopScope {
     pub break_block: BasicBlock,

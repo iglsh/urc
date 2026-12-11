@@ -478,7 +478,11 @@ fn elaborate_scoped_drops(
         _ => None,
     };
     for i in 0..body.blocks.len() {
-        if !body.blocks[i].stmts.iter().any(|statement| root(statement).is_some()) {
+        if !body.blocks[i]
+            .stmts
+            .iter()
+            .any(|statement| root(statement).is_some())
+        {
             continue;
         }
         let statements = std::mem::take(&mut body.blocks[i].stmts);
@@ -487,8 +491,13 @@ fn elaborate_scoped_drops(
         for statement in statements {
             if let Some(root) = root(&statement) {
                 let next = BasicBlock(body.blocks.len() as u32);
-                body.blocks.push(BasicBlockData { stmts: Vec::new(), terminator: None });
-                let first = cleanup.node(body, root, next, statement.span, &|ty| layout.needs_drop(ty));
+                body.blocks.push(BasicBlockData {
+                    stmts: Vec::new(),
+                    terminator: None,
+                });
+                let first = cleanup.node(body, root, next, statement.span, &|ty| {
+                    layout.needs_drop(ty)
+                });
                 body.blocks[current.index()].terminator = Some(Terminator {
                     kind: TerminatorKind::Goto(first),
                     span: statement.span,
@@ -593,7 +602,9 @@ fn visit_terminator(t: &mut Terminator, f: &mut impl FnMut(&mut Place, bool)) {
                 operand(index, f);
             }
         }
-        TerminatorKind::InlineAsm { operands, output, .. } => {
+        TerminatorKind::InlineAsm {
+            operands, output, ..
+        } => {
             for op in operands {
                 operand(op, f)
             }

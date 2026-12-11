@@ -2,13 +2,13 @@
 
 use super::{Builder, LoopScope};
 use crate::mir::*;
+use std::sync::Arc;
 use urc_hir as hir;
 use urc_hir::{BinOpKind, BorrowKind, DefKind, ExprId, ExprKind, Mutability, Res};
 use urc_span::Span;
 use urc_syntax::token::LitKind;
 use urc_ty::typeck::{Adjust, Adjustment};
 use urc_ty::{Args, Const, ConstKind, Ty, TyKind};
-use std::sync::Arc;
 
 /// A value being built: a place to read from, or an operand.
 pub(crate) enum Val {
@@ -94,7 +94,10 @@ impl<'a, 'h> Builder<'a, 'h> {
                     return false;
                 };
                 matches!(&item.kind, hir::ItemKind::Fn(function) if function.sig.is_const)
-                    && item.attrs.rustc.contains(&urc_span::Symbol::intern("rustc_promotable"))
+                    && item
+                        .attrs
+                        .rustc
+                        .contains(&urc_span::Symbol::intern("rustc_promotable"))
                     && inputs.iter().all(|&input| {
                         self.promotion_candidate(input)
                             && self.promotable_constant(self.expr_ty(input))
@@ -534,9 +537,9 @@ impl<'a, 'h> Builder<'a, 'h> {
     pub(crate) fn lit_operand(&self, l: &hir::Lit, ty: Ty) -> Operand {
         let ty = self.norm(ty);
         let kind = match l.kind {
-            LitKind::Integer if !ty.is_float() => ConstValue::Scalar(
-                urc_ty::consteval::parse_int_lit(l.symbol.as_str()).unwrap_or(0),
-            ),
+            LitKind::Integer if !ty.is_float() => {
+                ConstValue::Scalar(urc_ty::consteval::parse_int_lit(l.symbol.as_str()).unwrap_or(0))
+            }
             LitKind::Integer | LitKind::Float => {
                 let bits = urc_ty::consteval::parse_float_lit(l.symbol.as_str(), ty)
                     .unwrap_or_else(|| {
@@ -1095,7 +1098,12 @@ impl<'a, 'h> Builder<'a, 'h> {
                         EnableDit => (block, "msr dit, #1", vec![], None),
                         SpeculationBarrier => (block, "sb", vec![], None),
                         SynchronizationBarrier => (block, "dsb nsh; isb sy", vec![], None),
-                        Neon { instruction, output, left, right } => {
+                        Neon {
+                            instruction,
+                            output,
+                            left,
+                            right,
+                        } => {
                             let (block, output) = self.as_place(block, output, true);
                             let (block, left) = self.as_operand(block, left);
                             let mut args = vec![left];
@@ -1115,37 +1123,57 @@ impl<'a, 'h> Builder<'a, 'h> {
                         }
                     };
                     let next = self.new_block();
-                    self.terminate(block, TerminatorKind::InlineAsm {
-                        template: urc_span::Symbol::intern(template),
-                        operands,
-                        output,
-                        destination: Some(next),
-                    }, span);
+                    self.terminate(
+                        block,
+                        TerminatorKind::InlineAsm {
+                            template: urc_span::Symbol::intern(template),
+                            operands,
+                            output,
+                            destination: Some(next),
+                        },
+                        span,
+                    );
                     self.assign(next, dest, Rvalue::Use(Operand::unit()), span);
                     return next;
                 }
                 if let Some(crc) = asm.arm_crc {
-                    let intrinsic = self.tcx.hir.items.iter().flatten()
+                    let intrinsic = self
+                        .tcx
+                        .hir
+                        .items
+                        .iter()
+                        .flatten()
                         .find(|item| item.attrs.link_name == Some(crc.symbol))
                         .map(|item| item.def);
                     let Some(intrinsic) = intrinsic else {
-                        self.tcx.emit(urc_span::Diag::error(
-                            "CRC instruction requires the corresponding core ARM intrinsic",
-                        ).span(span, ""));
+                        self.tcx.emit(
+                            urc_span::Diag::error(
+                                "CRC instruction requires the corresponding core ARM intrinsic",
+                            )
+                            .span(span, ""),
+                        );
                         return block;
                     };
                     let (b, accumulator) = self.as_place(block, crc.accumulator, true);
                     let (b, mut data) = self.as_operand(b, crc.data);
                     if crc.bytes < 4 {
                         let widened = Place::local(self.temp(Ty::U32, span));
-                        self.assign(b, widened.clone(), Rvalue::Cast(CastKind::IntToInt, data, Ty::U32), span);
+                        self.assign(
+                            b,
+                            widened.clone(),
+                            Rvalue::Cast(CastKind::IntToInt, data, Ty::U32),
+                            span,
+                        );
                         data = Operand::Move(widened);
                     }
                     self.assign(b, dest, Rvalue::Use(Operand::unit()), span);
                     return self.emit_call(
                         b,
                         accumulator.clone(),
-                        Operand::constant(Ty::fn_def(intrinsic, Args::EMPTY), ConstValue::ZeroSized),
+                        Operand::constant(
+                            Ty::fn_def(intrinsic, Args::EMPTY),
+                            ConstValue::ZeroSized,
+                        ),
                         vec![Operand::Copy(accumulator), data],
                         span,
                     );

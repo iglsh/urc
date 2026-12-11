@@ -8,10 +8,10 @@
 use crate::expand::{Expansion, tokens_of};
 use crate::macros::builtin::{BuiltinMacro, err};
 use crate::{DefId, ItemNode, Resolver};
+use std::fmt::Write;
 use urc_span::hygiene::{ExpnId, Transparency};
 use urc_span::{Ident, Span, Symbol};
 use urc_syntax::ast::{self, P};
-use std::fmt::Write;
 
 /// The self type of a derived impl until [`finish`] replaces it.
 pub(crate) const PLACEHOLDER: &str = "__URCDeriveSelf";
@@ -552,7 +552,10 @@ pub(crate) fn finish(r: &Resolver<'_>, item: DefId, items: &mut [P<ast::Item>]) 
             // An enum's unit default constructs no fields, so no type
             // parameter or field projection needs to implement Default.
             let unit_default = matches!(it.kind, ast::ItemKind::Enum(..))
-                && t.path.segments.last().is_some_and(|s| s.ident.as_str() == "Default");
+                && t.path
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident.as_str() == "Default");
             (!unit_default).then(|| t.path.clone())
         });
         let mut g = generics.clone();

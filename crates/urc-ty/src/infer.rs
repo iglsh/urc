@@ -5,8 +5,8 @@
 
 use crate::fold::{TypeFolder, super_fold_const, super_fold_ty};
 use crate::ty::*;
-use urc_hir::Mutability;
 use std::cell::RefCell;
+use urc_hir::Mutability;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VarState<T: Copy> {

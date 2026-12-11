@@ -4,9 +4,9 @@
 //! (everything urc links was compiled by urc): scalars and scalar pairs in registers,
 //! other aggregates by pointer to a copy, returned through a hidden pointer.
 
+use std::sync::Arc;
 use urc_mir::layout::{Abi, Layout, LayoutCx, Primitive};
 use urc_ty::{Ty, TyKind};
-use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RegClass {

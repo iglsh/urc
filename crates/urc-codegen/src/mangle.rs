@@ -1,10 +1,10 @@
 //! Symbol names, in rustc's legacy mangling (`_ZN…17h<hash>E`) so tools that demangle Rust
 //! symbols (debuggers, profilers, hyprlnk's diagnostics) show readable paths.
 
+use std::hash::{BuildHasher, Hash, Hasher};
 use urc_hir::DefId;
 use urc_mir::mono::{Instance, InstanceKind};
 use urc_ty::TyCtxt;
-use std::hash::{BuildHasher, Hash, Hasher};
 
 fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());

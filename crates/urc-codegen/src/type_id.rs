@@ -2,12 +2,12 @@
 //! indices and global DefIds depend on the order in which crates were loaded;
 //! they must not become part of a TypeId.
 use crate::CodegenCx;
-use urc_hir::DefId;
-use urc_ty::{Args, GenericArg, Ty, TyKind};
 use rustc_hash::FxHashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
+use urc_hir::DefId;
+use urc_ty::{Args, GenericArg, Ty, TyKind};
 
 struct Hash128(DefaultHasher, DefaultHasher);
 impl Hash128 {

@@ -1,7 +1,7 @@
 //! Source interfaces can be consumed while their producer is still being checked.
 //! Publication is scheduling information, never a successful compilation result.
-use urc_span::session::{CrateType, EmitKind, Session};
 use std::path::{Path, PathBuf};
+use urc_span::session::{CrateType, EmitKind, Session};
 
 pub(crate) fn enabled(session: &Session) -> bool {
     std::env::var("URC_PIPELINED_INTERFACE").is_ok_and(|value| value == "1")
@@ -208,7 +208,9 @@ impl Published {
                 .output
                 .clone()
                 .filter(|_| session.opts.crate_types.len() == 1)
-                .unwrap_or_else(|| out.join(format!("lib{name}{}.rlib", session.opts.extra_filename)));
+                .unwrap_or_else(|| {
+                    out.join(format!("lib{name}{}.rlib", session.opts.extra_filename))
+                });
             published.files.push(archive.clone());
             let bytes = std::fs::read(&interface)?;
             super::write_ar_archive(&archive, &[("lib.rmeta", &bytes)])?;

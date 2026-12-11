@@ -375,7 +375,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     let solver = self.solver();
                     let args = solver.fresh_args(imp);
                     let mut pending = Vec::new();
-                    let receiver = solver.normalize(self.tcx.type_of(imp).subst(args), &mut pending);
+                    let receiver =
+                        solver.normalize(self.tcx.type_of(imp).subst(args), &mut pending);
                     self.infcx.unify(receiver, base).map_err(|_| ())?;
                     if pending.iter().any(|&p| self.evaluate(p) == Eval::Fails) {
                         return Err(());

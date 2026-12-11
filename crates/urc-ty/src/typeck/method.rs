@@ -377,9 +377,15 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     Some((method, _))
                         if self.tcx.hir.def_krates[method.0 as usize]
                             != self.tcx.hir.def_krates[self.owner.0 as usize]
-                            && self.tcx.hir.item(method).attrs.unstable_feature.is_some_and(
-                                |feature| !self.tcx.hir.has_feature_for(self.owner, feature.as_str()),
-                            ) =>
+                            && self
+                                .tcx
+                                .hir
+                                .item(method)
+                                .attrs
+                                .unstable_feature
+                                .is_some_and(|feature| {
+                                    !self.tcx.hir.has_feature_for(self.owner, feature.as_str())
+                                }) =>
                     {
                         // An unstable library extension must not shadow an
                         // available trait method in a dependent crate.
@@ -389,8 +395,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     Some(_) => inherent,
                     None => self.probe_traits(step_ty, adjusted, name, arg_count, span),
                 };
-                if let Some((method, container)) = pick
-                {
+                if let Some((method, container)) = pick {
                     return Some(Pick {
                         method,
                         container,
@@ -500,7 +505,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     };
                     bound.def == container
                         && self.resolve(bound.self_ty()) == receiver
-                        && self.infcx.probe(|| self.infcx.unify_args(bound.args, tr.args).is_ok())
+                        && self
+                            .infcx
+                            .probe(|| self.infcx.unify_args(bound.args, tr.args).is_ok())
                 });
                 return Some(if matches_bound {
                     MethodMatch::Bound
@@ -574,7 +581,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             for imp in self.tcx.inherent_impls(st, name) {
                 if let Some(m) = self.tcx.assoc_item(imp, name, true)
                     && self.tcx.hir.def_kind(m) == DefKind::AssocFn
-                    && self.method_match(m, imp, step_ty, adjusted, arg_count, None).is_some()
+                    && self
+                        .method_match(m, imp, step_ty, adjusted, arg_count, None)
+                        .is_some()
                 {
                     if found.is_some() {
                         // Several inherent impls with the method (e.g. for `Foo<u8>` and
@@ -623,8 +632,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
         }
         let mut found = Vec::new();
-        let object_receiver =
-            matches!(object_ty.kind(), TyKind::Dynamic(_)).then_some(object_ty);
+        let object_receiver = matches!(object_ty.kind(), TyKind::Dynamic(_)).then_some(object_ty);
         let extra_methods = extra_traits.into_iter().filter_map(|trait_def| {
             let method = self.find_trait_method(trait_def, name)?;
             Some((
@@ -635,7 +643,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             ))
         });
         let scoped = candidates.iter().map(|candidate| {
-            (candidate.method, candidate.container, None, candidate.requires_bound)
+            (
+                candidate.method,
+                candidate.container,
+                None,
+                candidate.requires_bound,
+            )
         });
         for (m, container, object, requires_bound) in scoped.chain(extra_methods) {
             if let Some(applicability) =

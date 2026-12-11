@@ -559,10 +559,7 @@ fn named_crate_discovery_does_not_use_the_working_directory_as_a_source_root() {
     .unwrap();
     let dependency = dir.join("dependency.rs");
     std::fs::write(&dependency, "pub fn value() -> u32 { 42 }").unwrap();
-    let metadata = format!(
-        "URC_META\nsource={}\nedition=2021\n",
-        dependency.display()
-    );
+    let metadata = format!("URC_META\nsource={}\nedition=2021\n", dependency.display());
     std::fs::write(dir.join("libdiscovery_dependency-test.rmeta"), metadata).unwrap();
     std::fs::write(
         dir.join("consumer.rs"),
@@ -769,10 +766,7 @@ fn late_no_std_dependencies_do_not_change_the_consumers_prelude() {
     std::fs::write(&dependency, "#![no_std] pub fn value() -> u8 { 42 }").unwrap();
     std::fs::write(
         dir.join("liblate_dependency-test.rmeta"),
-        format!(
-            "URC_META\nsource={}\nedition=2015\n",
-            dependency.display()
-        ),
+        format!("URC_META\nsource={}\nedition=2015\n", dependency.display()),
     )
     .unwrap();
     std::fs::write(
@@ -1391,10 +1385,7 @@ fn pipelined_interfaces_are_provisional_until_validation_succeeds() {
     let dep_info = dir.join("producer.d");
     let build = |pipeline: bool| {
         Command::new(env!("CARGO_BIN_EXE_urc"))
-            .env(
-                "URC_PIPELINED_INTERFACE",
-                if pipeline { "1" } else { "0" },
-            )
+            .env("URC_PIPELINED_INTERFACE", if pipeline { "1" } else { "0" })
             .args([
                 "--crate-type=lib",
                 "--crate-name=producer",
