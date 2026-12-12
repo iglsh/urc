@@ -28,6 +28,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         panic!("expected abort");
     }
     assert_eq!(mode, "exercise");
+    const EVEN: f32 = 2.5_f32.round_ties_even();
+    const NEGATIVE_ZERO: u64 = (-0.5_f64).round_ties_even().to_bits();
+    assert_eq!(EVEN, 2.0);
+    assert_eq!(NEGATIVE_ZERO, (-0.0_f64).to_bits());
     let root = std::path::PathBuf::from(args.next().unwrap());
     assert!(args.next().is_none());
     assert_eq!(

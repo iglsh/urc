@@ -1345,6 +1345,17 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     };
                     return self.scalar(ty, bits & mask);
                 }
+                "round_ties_even_f32" | "round_ties_even_f64" if inputs.len() == 1 => {
+                    let bits = inputs[0]
+                        .bits()
+                        .ok_or("non-scalar constant rounding operand")?;
+                    let rounded = match ty {
+                        Ty::F32 => f32::from_bits(bits as u32).round_ties_even().to_bits() as u128,
+                        Ty::F64 => f64::from_bits(bits as u64).round_ties_even().to_bits() as u128,
+                        _ => return Err("unsupported constant rounding operand type".into()),
+                    };
+                    return self.scalar(ty, rounded);
+                }
                 "rotate_left" | "rotate_right" if inputs.len() == 2 => {
                     let bytes = inputs[0].bytes.len();
                     if !ty.is_integral() || !matches!(bytes, 1 | 2 | 4 | 8 | 16) {
