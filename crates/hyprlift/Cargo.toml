@@ -8,9 +8,9 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-urc-mir = { path = "../urc-mir" }
-urc-ty = { path = "../urc-ty" }
-urc-span = { path = "../urc-span" }
+urc-mir = { path = "../urc-mir", version = "=0.1.0" }
+urc-ty = { path = "../urc-ty", version = "=0.1.0" }
+urc-span = { path = "../urc-span", version = "=0.1.0" }
 
 [dev-dependencies]
-urc-hir = { path = "../urc-hir" }
+urc-hir = { path = "../urc-hir", version = "=0.1.0" }

@@ -8,6 +8,6 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-urc-span = { path = "../urc-span" }
+urc-span = { path = "../urc-span", version = "=0.1.0" }
 unicode-ident.workspace = true
 memchr.workspace = true

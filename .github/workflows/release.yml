@@ -1,0 +1,29 @@
+name: Publish compiler crates
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Publish compiler crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATESIO_TOKEN }}
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "igel-urc") | .version')
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          for package in urc-span urc-syntax urc-resolve urc-hir urc-ty urc-mir hyprlift urc-codegen igel-urc; do
+            if ! cargo info --registry crates-io "$package@$version" >/dev/null 2>&1; then
+              cargo publish --locked -p "$package"
+            fi
+          done

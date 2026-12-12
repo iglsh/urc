@@ -1,5 +1,5 @@
 [package]
-name = "urc"
+name = "igel-urc"
 description = "URC (Ultra Rust Compiler): a native Rust compiler for the Igel build system"
 version.workspace = true
 edition.workspace = true
@@ -21,13 +21,13 @@ name = "urc"
 path = "src/main.rs"
 
 [dependencies]
-urc-span = { path = "crates/urc-span" }
-urc-syntax = { path = "crates/urc-syntax" }
-urc-resolve = { path = "crates/urc-resolve" }
-urc-hir = { path = "crates/urc-hir" }
-urc-ty = { path = "crates/urc-ty" }
-urc-mir = { path = "crates/urc-mir" }
-urc-codegen = { path = "crates/urc-codegen" }
+urc-span = { path = "crates/urc-span", version = "=0.1.0" }
+urc-syntax = { path = "crates/urc-syntax", version = "=0.1.0" }
+urc-resolve = { path = "crates/urc-resolve", version = "=0.1.0" }
+urc-hir = { path = "crates/urc-hir", version = "=0.1.0" }
+urc-ty = { path = "crates/urc-ty", version = "=0.1.0" }
+urc-mir = { path = "crates/urc-mir", version = "=0.1.0" }
+urc-codegen = { path = "crates/urc-codegen", version = "=0.1.0" }
 rayon.workspace = true
 mimalloc.workspace = true
 serde_json = "1"
@@ -41,7 +41,7 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.89"
-repository = "https://github.com/runepm/hyprc"
+repository = "https://github.com/iglsh/urc"
 homepage = "https://runepm.com"
 
 [workspace.dependencies]
