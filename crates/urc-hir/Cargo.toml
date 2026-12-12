@@ -8,7 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-urc-span = { path = "../urc-span", version = "=0.1.0" }
-urc-syntax = { path = "../urc-syntax", version = "=0.1.0" }
-urc-resolve = { path = "../urc-resolve", version = "=0.1.0" }
+urc-span = { path = "../urc-span", version = "=0.1.1" }
+urc-syntax = { path = "../urc-syntax", version = "=0.1.1" }
+urc-resolve = { path = "../urc-resolve", version = "=0.1.1" }
 rayon.workspace = true

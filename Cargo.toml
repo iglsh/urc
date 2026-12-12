@@ -21,13 +21,13 @@ name = "urc"
 path = "src/main.rs"
 
 [dependencies]
-urc-span = { path = "crates/urc-span", version = "=0.1.0" }
-urc-syntax = { path = "crates/urc-syntax", version = "=0.1.0" }
-urc-resolve = { path = "crates/urc-resolve", version = "=0.1.0" }
-urc-hir = { path = "crates/urc-hir", version = "=0.1.0" }
-urc-ty = { path = "crates/urc-ty", version = "=0.1.0" }
-urc-mir = { path = "crates/urc-mir", version = "=0.1.0" }
-urc-codegen = { path = "crates/urc-codegen", version = "=0.1.0" }
+urc-span = { path = "crates/urc-span", version = "=0.1.1" }
+urc-syntax = { path = "crates/urc-syntax", version = "=0.1.1" }
+urc-resolve = { path = "crates/urc-resolve", version = "=0.1.1" }
+urc-hir = { path = "crates/urc-hir", version = "=0.1.1" }
+urc-ty = { path = "crates/urc-ty", version = "=0.1.1" }
+urc-mir = { path = "crates/urc-mir", version = "=0.1.1" }
+urc-codegen = { path = "crates/urc-codegen", version = "=0.1.1" }
 rayon.workspace = true
 mimalloc.workspace = true
 serde_json = "1"
@@ -37,7 +37,7 @@ resolver = "2"
 members = [".", "crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.89"

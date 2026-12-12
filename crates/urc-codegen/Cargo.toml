@@ -8,10 +8,10 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
-urc-span = { path = "../urc-span", version = "=0.1.0" }
-urc-hir = { path = "../urc-hir", version = "=0.1.0" }
-urc-ty = { path = "../urc-ty", version = "=0.1.0" }
-urc-mir = { path = "../urc-mir", version = "=0.1.0" }
-hyprlift = { path = "../hyprlift", version = "=0.1.0" }
+urc-span = { path = "../urc-span", version = "=0.1.1" }
+urc-hir = { path = "../urc-hir", version = "=0.1.1" }
+urc-ty = { path = "../urc-ty", version = "=0.1.1" }
+urc-mir = { path = "../urc-mir", version = "=0.1.1" }
+hyprlift = { path = "../hyprlift", version = "=0.1.1" }
 rayon.workspace = true
 rustc-hash.workspace = true

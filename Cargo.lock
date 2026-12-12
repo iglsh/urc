@@ -66,7 +66,7 @@ dependencies = [
 
 [[package]]
 name = "hyprlift"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "urc-hir",
  "urc-mir",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "igel-urc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "mimalloc",
  "rayon",
@@ -231,7 +231,7 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "urc-codegen"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hyprlift",
  "rayon",
@@ -244,7 +244,7 @@ dependencies = [
 
 [[package]]
 name = "urc-hir"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rayon",
  "urc-resolve",
@@ -254,7 +254,7 @@ dependencies = [
 
 [[package]]
 name = "urc-mir"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rayon",
  "urc-hir",
@@ -265,7 +265,7 @@ dependencies = [
 
 [[package]]
 name = "urc-resolve"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rayon",
  "serde_json",
@@ -275,7 +275,7 @@ dependencies = [
 
 [[package]]
 name = "urc-span"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hashbrown",
  "rustc-hash",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "urc-syntax"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "memchr",
  "unicode-ident",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "urc-ty"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hashbrown",
  "rayon",
