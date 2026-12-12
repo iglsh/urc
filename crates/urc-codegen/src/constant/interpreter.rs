@@ -1345,16 +1345,53 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     };
                     return self.scalar(ty, bits & mask);
                 }
-                "round_ties_even_f32" | "round_ties_even_f64" if inputs.len() == 1 => {
+                name @ ("floorf32"
+                | "floorf64"
+                | "ceilf32"
+                | "ceilf64"
+                | "roundf32"
+                | "roundf64"
+                | "truncf32"
+                | "truncf64"
+                | "round_ties_even_f32"
+                | "round_ties_even_f64")
+                    if inputs.len() == 1 =>
+                {
                     let bits = inputs[0]
                         .bits()
                         .ok_or("non-scalar constant rounding operand")?;
+                    macro_rules! round_bits {
+                        ($float:ty) => {{
+                            let value = <$float>::from_bits(bits as _);
+                            let rounded = match name {
+                                "floorf32" | "floorf64" => value.floor(),
+                                "ceilf32" | "ceilf64" => value.ceil(),
+                                "roundf32" | "roundf64" => value.round(),
+                                "truncf32" | "truncf64" => value.trunc(),
+                                "round_ties_even_f32" | "round_ties_even_f64" => {
+                                    value.round_ties_even()
+                                }
+                                _ => unreachable!("checked rounding intrinsic"),
+                            };
+                            rounded.to_bits() as u128
+                        }};
+                    }
                     let rounded = match ty {
-                        Ty::F32 => f32::from_bits(bits as u32).round_ties_even().to_bits() as u128,
-                        Ty::F64 => f64::from_bits(bits as u64).round_ties_even().to_bits() as u128,
+                        Ty::F32 => round_bits!(f32),
+                        Ty::F64 => round_bits!(f64),
                         _ => return Err("unsupported constant rounding operand type".into()),
                     };
                     return self.scalar(ty, rounded);
+                }
+                "copysignf32" | "copysignf64" if inputs.len() == 2 => {
+                    let magnitude = inputs[0].bits().ok_or("non-scalar constant magnitude")?;
+                    let sign = inputs[1].bits().ok_or("non-scalar constant sign")?;
+                    let mask = match ty {
+                        Ty::F32 => 1 << 31,
+                        Ty::F64 => 1 << 63,
+                        _ => return Err("unsupported constant copysign operand type".into()),
+                    };
+                    return self.scalar(ty, (magnitude & !mask) | (sign & mask));
                 }
                 "rotate_left" | "rotate_right" if inputs.len() == 2 => {
                     let bytes = inputs[0].bytes.len();

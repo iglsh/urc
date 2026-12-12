@@ -32,6 +32,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     const NEGATIVE_ZERO: u64 = (-0.5_f64).round_ties_even().to_bits();
     assert_eq!(EVEN, 2.0);
     assert_eq!(NEGATIVE_ZERO, (-0.0_f64).to_bits());
+    const FLOOR: f64 = (-1.25_f64).floor();
+    const CEIL: f32 = (-1.25_f32).ceil();
+    const ROUND: f64 = (-1.5_f64).round();
+    const TRUNC: u32 = (-0.75_f32).trunc().to_bits();
+    const SIGN: u64 = 0.0_f64.copysign(-5.0).to_bits();
+    assert_eq!(FLOOR, -2.0);
+    assert_eq!(CEIL, -1.0);
+    assert_eq!(ROUND, -2.0);
+    assert_eq!(TRUNC, (-0.0_f32).to_bits());
+    assert_eq!(SIGN, (-0.0_f64).to_bits());
     let root = std::path::PathBuf::from(args.next().unwrap());
     assert!(args.next().is_none());
     assert_eq!(
