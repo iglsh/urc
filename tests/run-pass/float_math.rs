@@ -36,6 +36,16 @@ macro_rules! check_math {
                 .to_bits(),
             (-0.0 as $ty).to_bits()
         );
+        assert_eq!(std::hint::black_box(0.75 as $ty).round_ties_even(), 1.0);
+        assert_eq!(std::hint::black_box(1.5 as $ty).round_ties_even(), 2.0);
+        assert_eq!(std::hint::black_box(1.75 as $ty).round_ties_even(), 2.0);
+        let large = 2.0 / <$ty>::EPSILON;
+        assert_eq!(std::hint::black_box(large).round_ties_even(), large);
+        assert_eq!(
+            std::hint::black_box(<$ty>::INFINITY).round_ties_even(),
+            <$ty>::INFINITY
+        );
+        assert!(std::hint::black_box(<$ty>::NAN).round_ties_even().is_nan());
         let epsilon = <$ty>::EPSILON;
         let factor = std::hint::black_box(1.0 + epsilon);
         assert_eq!(factor.mul_add(1.0 - epsilon, -1.0), -epsilon * epsilon);

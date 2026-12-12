@@ -3523,6 +3523,72 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         self.a.shift_ri(Shift::Shr, Size::B64, Reg::Rax, 56);
     }
 
+    /// Round IEEE-754 bits in rax without depending on the FP rounding mode,
+    /// optional CPU instructions or a particular libm version.
+    fn round_ties_even(&mut self, double: bool) {
+        let (fraction, sign, half, one) = if double {
+            (52, 1 << 63, 0.5f64.to_bits(), 1.0f64.to_bits())
+        } else {
+            (
+                23,
+                1 << 31,
+                0.5f32.to_bits() as u64,
+                1.0f32.to_bits() as u64,
+            )
+        };
+        let fractional = self.a.new_label();
+        let zero = self.a.new_label();
+        let restore_sign = self.a.new_label();
+
+        self.a.mov_ri(Reg::Rdx, sign);
+        self.a.alu_rr(Alu::And, Size::B64, Reg::Rdx, Reg::Rax);
+        self.a.mov_ri(Reg::Rcx, !sign);
+        self.a.alu_rr(Alu::And, Size::B64, Reg::Rax, Reg::Rcx);
+        self.a.mov_ri(Reg::Rcx, one);
+        self.a.alu_rr(Alu::Cmp, Size::B64, Reg::Rax, Reg::Rcx);
+        self.a.jcc(Cond::Ae, fractional);
+
+        // Magnitudes at or below 0.5 become zero. The rest become one.
+        self.a.mov_ri(Reg::Rcx, half);
+        self.a.alu_rr(Alu::Cmp, Size::B64, Reg::Rax, Reg::Rcx);
+        self.a.jcc(Cond::Be, zero);
+        self.a.mov_ri(Reg::Rax, one);
+        self.a.jmp(restore_sign);
+        self.a.bind(zero);
+        self.a.mov_ri(Reg::Rax, 0);
+        self.a.jmp(restore_sign);
+
+        self.a.bind(fractional);
+        // Integers above the fractional range, infinities and NaNs pass through.
+        self.a.mov_rr(Size::B64, Reg::Rcx, Reg::Rax);
+        self.a.shift_ri(Shift::Shr, Size::B64, Reg::Rcx, fraction);
+        let integer_exponent = (one >> fraction) as i32 + i32::from(fraction);
+        self.a
+            .alu_ri(Alu::Cmp, Size::B64, Reg::Rcx, integer_exponent);
+        self.a.jcc(Cond::Ae, restore_sign);
+        self.a.neg(Size::B64, Reg::Rcx);
+        self.a
+            .alu_ri(Alu::Add, Size::B64, Reg::Rcx, integer_exponent);
+
+        // Add half a unit minus one, plus the retained integer's low bit.
+        // This carries into the integer on a tie only when it is odd.
+        self.a.mov_rr(Size::B64, Reg::R8, Reg::Rax);
+        self.a.shift_cl(Shift::Shr, Size::B64, Reg::R8);
+        self.a.alu_ri(Alu::And, Size::B64, Reg::R8, 1);
+        self.a.mov_ri(Reg::R9, 1);
+        self.a.shift_cl(Shift::Shl, Size::B64, Reg::R9);
+        self.a.mov_rr(Size::B64, Reg::Rcx, Reg::R9);
+        self.a.shift_ri(Shift::Shr, Size::B64, Reg::Rcx, 1);
+        self.a.alu_ri(Alu::Sub, Size::B64, Reg::Rcx, 1);
+        self.a.alu_rr(Alu::Add, Size::B64, Reg::Rax, Reg::Rcx);
+        self.a.alu_rr(Alu::Add, Size::B64, Reg::Rax, Reg::R8);
+        self.a.neg(Size::B64, Reg::R9);
+        self.a.alu_rr(Alu::And, Size::B64, Reg::Rax, Reg::R9);
+
+        self.a.bind(restore_sign);
+        self.a.alu_rr(Alu::Or, Size::B64, Reg::Rax, Reg::Rdx);
+    }
+
     fn intrinsic(
         &mut self,
         def: urc_hir::DefId,
@@ -3568,6 +3634,15 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             return Ok(());
         }
         match name.as_str() {
+            "round_ties_even_f32" | "round_ties_even_f64" => {
+                let double = self.load_float(&args[0], Xmm(0))?;
+                self.a.movq_from_xmm(double, Reg::Rax, Xmm(0));
+                self.round_ties_even(double);
+                self.a.movq_to_xmm(double, Xmm(0), Reg::Rax);
+                let d = self.place(dest, DEST)?;
+                self.a.store_f(double, d.mem(0), Xmm(0));
+                Ok(())
+            }
             "powif32" | "powif64" => {
                 let double = self.load_float(&args[0], Xmm(0))?;
                 self.load_scalar(&args[1], Reg::Rax)?;
