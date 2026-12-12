@@ -1,0 +1,15 @@
+name: Repair Cargo.lock
+description: Validate locked dependencies and commit regenerated lockfiles as iglbot.
+inputs:
+  token:
+    description: IGLBOT_TOKEN, or github.token for branches in this repository.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Validate and repair Cargo.lock
+      shell: bash
+      env:
+        LOCKFILE_TOKEN: ${{ inputs.token }}
+        LOCKFILE_ACTION_PATH: ${{ github.action_path }}
+      run: python3 "$LOCKFILE_ACTION_PATH/repair.py"

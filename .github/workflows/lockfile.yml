@@ -1,0 +1,23 @@
+name: Cargo.lock
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  lockfile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          submodules: recursive
+          token: ${{ secrets.IGLBOT_TOKEN || github.token }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Repair Cargo.lock if needed
+        uses: ./.github/actions/repair-lockfile
+        with:
+          token: ${{ secrets.IGLBOT_TOKEN || github.token }}
