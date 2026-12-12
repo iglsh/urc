@@ -8,6 +8,7 @@ that regeneration cannot fix still fail the job.
 Repairs use a single-line commit message, with author and committer `iglbot`
 (`<iglbot@byjonas.dev>`). Branch and PR builds update the source branch. Tag builds
 create an `iglbot/cargo-lock-<sha>` branch and a repair PR without moving the tag.
+Protected branches also receive a repair PR if direct updates are rejected.
 Concurrent identical repairs are accepted; changed lockfiles or manifests are not overwritten.
 
 `IGLBOT_TOKEN` should belong to iglbot and have contents and pull-request write access.

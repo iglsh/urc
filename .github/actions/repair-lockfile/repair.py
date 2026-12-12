@@ -65,20 +65,28 @@ def main():
     else:
         branch = os.environ['GITHUB_REF_NAME']
     prefix = '/repos/' + repo
-    if tag:
-        ref_path = prefix + '/git/ref/heads/' + urllib.parse.quote(branch, safe='')
+    needs_pr = tag
+    base_branch = None if tag else branch
+
+    def ensure_repair_branch():
+        repair_branch = 'iglbot/cargo-lock-' + source_sha
+        ref_path = prefix + '/git/ref/heads/' + urllib.parse.quote(repair_branch, safe='')
         if optional_get(ref_path) is None:
             try:
-                api('POST', prefix + '/git/refs', {'ref': 'refs/heads/' + branch,
-                                                  'sha': os.environ['GITHUB_SHA']})
+                api('POST', prefix + '/git/refs', {'ref': 'refs/heads/' + repair_branch,
+                                                  'sha': source_sha})
             except urllib.error.HTTPError as error:
                 if error.code != 422 or optional_get(ref_path) is None:
                     raise
+        return repair_branch
+
+    if tag:
+        branch = ensure_repair_branch()
 
     path = prefix + '/contents/Cargo.lock'
-    query = '?ref=' + urllib.parse.quote(branch, safe='')
     identity = {'name': 'iglbot', 'email': 'iglbot@byjonas.dev'}
     for attempt in range(5):
+        query = '?ref=' + urllib.parse.quote(branch, safe='')
         comparison = api('GET', prefix + '/compare/' + source_sha +
                          '...' + urllib.parse.quote(branch, safe=''))
         if comparison['status'] in ('behind', 'diverged') or any(
@@ -103,18 +111,27 @@ def main():
             print('Committed Cargo.lock repair: ' + result['commit']['html_url'])
             break
         except urllib.error.HTTPError as error:
-            if error.code != 409 or attempt == 4:
+            if error.code in (403, 422) and not needs_pr and attempt < 4:
+                print('Direct update rejected; committing the repair on a pull-request branch.')
+                branch = ensure_repair_branch()
+                needs_pr = True
+            elif error.code != 409 or attempt == 4:
                 raise
-    if tag:
+    if needs_pr:
         owner = repo.split('/')[0]
         pulls = api('GET', prefix + '/pulls?state=open&head=' +
                     urllib.parse.quote(owner + ':' + branch, safe=''))
         if not pulls:
-            base = api('GET', prefix)['default_branch']
-            pull = api('POST', prefix + '/pulls', {
-                'title': 'chore: regenerate Cargo.lock', 'head': branch, 'base': base,
-                'body': 'Regenerate Cargo.lock after locked resolution failed in a tag workflow.'})
-            print('Opened lockfile repair PR: ' + pull['html_url'])
+            base = base_branch or api('GET', prefix)['default_branch']
+            try:
+                pull = api('POST', prefix + '/pulls', {
+                    'title': 'chore: regenerate Cargo.lock', 'head': branch, 'base': base,
+                    'body': 'Regenerate Cargo.lock after locked dependency resolution failed.'})
+                print('Opened lockfile repair PR: ' + pull['html_url'])
+            except urllib.error.HTTPError as error:
+                if error.code != 422 or not api('GET', prefix + '/pulls?state=open&head=' +
+                        urllib.parse.quote(owner + ':' + branch, safe='')):
+                    raise
 
 
 if __name__ == '__main__':
