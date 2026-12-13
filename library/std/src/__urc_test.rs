@@ -31,13 +31,15 @@ unsafe extern "C" {
     ) -> i32;
     fn free(data: *mut c_void);
 }
-pub(crate) fn record_panic(message: core::fmt::Arguments<'_>) -> bool {
+pub(crate) fn record_panic(message: Option<core::fmt::Arguments<'_>>) -> bool {
     if unsafe { __urc_test_active() } == 0 {
         return false;
     }
-    let message = alloc_crate::fmt::format(message);
-    unsafe {
-        __urc_test_panic(message.as_ptr(), message.len());
+    if let Some(message) = message {
+        let message = alloc_crate::fmt::format(message);
+        unsafe { __urc_test_panic(message.as_ptr(), message.len()) };
+    } else {
+        unsafe { __urc_test_panic(core::ptr::null(), 0) };
     }
     true
 }
@@ -193,12 +195,14 @@ pub fn run(tests: &[Test]) -> ! {
             free(capture.panic.cast());
         }
         let panicked = panic.first() == Some(&b'P');
-        let panic_message = String::from_utf8_lossy(&panic);
+        let panic_message = panic.strip_prefix(b"PS").map(String::from_utf8_lossy);
         let ok = if test.should_panic {
             panicked
-                && test
-                    .expected
-                    .map_or(true, |expected| panic_message.contains(expected))
+                && test.expected.map_or(true, |expected| {
+                    panic_message
+                        .as_ref()
+                        .is_some_and(|message| message.contains(expected))
+                })
         } else {
             !panicked && status == 0
         };
@@ -218,7 +222,7 @@ pub fn run(tests: &[Test]) -> ! {
             );
         }
         if !ok && panicked {
-            crate::println!("{}", panic_message);
+            crate::println!("{}", panic_message.as_deref().unwrap_or("Box<dyn Any>"));
         }
         if !ok && test.should_panic && !panicked {
             crate::println!("test did not panic as expected (status {})", status);

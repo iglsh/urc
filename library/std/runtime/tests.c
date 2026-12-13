@@ -4,8 +4,8 @@ static int urc_test_panic_fd=-1;
 int __urc_test_active(void) { return urc_test_panic_fd>=0; }
 void __urc_test_panic(const unsigned char *message,size_t length) {
     if (urc_test_panic_fd<0) return;
-    const char marker='P';
-    (void)write(urc_test_panic_fd,&marker,1);
+    const char marker[] = {'P', message ? 'S' : 'O'};
+    (void)write(urc_test_panic_fd, marker, sizeof(marker));
     while (length) {
         ssize_t n=write(urc_test_panic_fd,message,length);
         if (n<0) { if (errno==EINTR) continue; break; }

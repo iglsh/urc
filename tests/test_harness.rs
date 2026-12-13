@@ -139,6 +139,53 @@ fn dependency_tests_are_not_enabled_by_a_test_consumer() {
 }
 
 #[test]
+fn should_panic_matches_only_the_string_payload() {
+    let root = std::env::temp_dir().join(format!("urc-panic-payload-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("marker.rs");
+    let exe = root.join("tests");
+    std::fs::write(
+        &source,
+        r#"
+#[test]
+#[should_panic(expected = "P")]
+fn marker_is_not_a_payload() { panic!("ordinary message"); }
+#[test]
+#[should_panic(expected = "marker.rs")]
+fn location_is_not_a_payload() { panic!("ordinary message"); }
+#[test]
+#[should_panic(expected = "")]
+fn opaque_is_not_a_string() { std::panic::panic_any(1u32); }
+#[test]
+#[should_panic(expected = "")]
+fn empty_string_matches() { panic!(""); }
+#[test]
+#[should_panic]
+fn opaque_still_panics() { std::panic::panic_any(1u32); }
+"#,
+    )
+    .unwrap();
+    for opt in ["0", "2"] {
+        compile(&source, &exe, opt, &[]);
+        let output = run(&exe, &[]);
+        assert_eq!(output.status.code(), Some(101));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("2 passed; 3 failed"), "{stdout}");
+        for name in [
+            "marker_is_not_a_payload",
+            "location_is_not_a_payload",
+            "opaque_is_not_a_string",
+        ] {
+            assert!(
+                stdout.contains(&format!("test {name} ... FAILED")),
+                "{stdout}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn native_hook_and_expected_panic_share_one_formatted_message() {
     let root = std::env::temp_dir().join(format!("urc-test-hook-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

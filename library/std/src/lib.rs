@@ -18,7 +18,7 @@ pub use alloc_crate::*;
 fn panic_impl(info: &core::panic::PanicInfo<'_>) -> ! {
     if panic::begin() && !panic::run_hook(info) {
         #[cfg(unix)]
-        if __urc_test::record_panic(format_args!("{info}")) {
+        if __urc_test::record_panic(Some(format_args!("{}", info.message()))) {
             __urc_test::finish_panic();
         }
         use io::Write;
@@ -865,7 +865,12 @@ pub mod panic {
 
     fn record_payload(message: Option<&str>) -> bool {
         #[cfg(unix)]
-        { crate::__urc_test::record_panic(format_args!("{}", message.unwrap_or(""))) }
+        {
+            match message {
+                Some(message) => crate::__urc_test::record_panic(Some(format_args!("{message}"))),
+                None => crate::__urc_test::record_panic(None),
+            }
+        }
         #[cfg(not(unix))]
         { let _ = message; false }
     }
