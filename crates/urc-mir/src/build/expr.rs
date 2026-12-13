@@ -271,6 +271,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 Adjust::Unsize
                 | Adjust::ReifyFnPointer
                 | Adjust::ClosureFnPointer
+                | Adjust::SafeToUnsafeFnPointer
                 | Adjust::MutToConstPointer => {
                     let kind = match a.kind {
                         Adjust::Unsize => CastKind::Unsize,

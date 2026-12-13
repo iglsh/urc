@@ -41,6 +41,8 @@ pub enum Adjust {
     ReifyFnPointer,
     /// A non-capturing closure → a function pointer.
     ClosureFnPointer,
+    /// A safe function pointer → an unsafe function pointer.
+    SafeToUnsafeFnPointer,
     /// `*mut T` → `*const T`.
     MutToConstPointer,
 }

@@ -136,6 +136,25 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 }
                 Err(TypeError::Mismatch(from, to))
             }
+            (TyKind::FnPtr(sig), TyKind::FnPtr(target_sig))
+                if !sig.unsafe_ && target_sig.unsafe_ =>
+            {
+                self.infcx.unify(
+                    Ty::fn_ptr(FnSig {
+                        unsafe_: true,
+                        ..sig
+                    }),
+                    to,
+                )?;
+                self.add_adjustments(
+                    e,
+                    vec![Adjustment {
+                        kind: Adjust::SafeToUnsafeFnPointer,
+                        target: to,
+                    }],
+                );
+                Ok(())
+            }
             (TyKind::FnDef(d, args), TyKind::FnPtr(target_sig)) => {
                 let sig = self.normalize_sig(self.tcx.fn_sig(d).subst(args));
                 // A safe fn coerces to an `unsafe fn` pointer too.
