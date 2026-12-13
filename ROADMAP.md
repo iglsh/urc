@@ -1,6 +1,6 @@
 # URC (Ultra Rust Compiler) release readiness
 
-Updated 2026-12-13 (wide integer arithmetic and native thread names). **Status: experimental; not a rustc replacement for release
+Updated 2026-12-13 (caller locations, abort-mode payloads and integer intrinsics). **Status: experimental; not a rustc replacement for release
 builds or safety checking.** The goal is broad Rust compatibility with fast
 compilation. A supported program must execute correctly, not merely compile.
 
@@ -29,12 +29,12 @@ correct executable behavior.
   workspace validation: 220 compiled units, no cache hits, three generated
   tools link and answer `--version`. Host build scripts and proc macros still
   run through rustc; this is not compiler self-hosting.
-- [x] 153 native program fixtures at O0 and O2: 306 compile/execute checks.
+- [x] 155 native program fixtures at O0 and O2: 310 compile/execute checks.
   Coverage includes generics, trait objects, async state machines, closures,
   boxed `FnOnce`, partial moves, destructors, allocation cleanup and constants.
 - [x] 54 compile regressions, compiler unit tests, 12 native ABI tests and
   invalid-program comparisons with rustc. Full compiler workspace/all-targets
-  validation passes 167 test functions; the separate Igel native suite passes
+  validation passes 170 test functions; the separate Igel native suite passes
   19 and igel-common passes 91.
 - [x] Checked Rust 1.98.1 source sysroot for upstream core/alloc/std and exact
   dependency interfaces. Native workloads pass with aborting panics on macOS
@@ -117,6 +117,21 @@ Evidence: [float correctness](../docs/compiler-floating-point-2026-11-06.md),
   panics terminate without re-entering the hook. Native test capture shares the
   formatted message with the hook. Differential execution covers macOS arm64
   at O0/O2 in Rust 2021/2024, including worker threads and hook removal.
+- [x] Typed panic payloads reach bundled hooks through `panic_any`.
+  `payload_as_str` recognizes borrowed and owned strings. In abort mode,
+  `resume_unwind` preserves the payload for native test reporting and
+  terminates without dispatching a hook or running the payload's destructor.
+- [x] Native `#[should_panic(expected = ...)]` matches only the string payload.
+  Source locations, internal protocol bytes and opaque payloads cannot
+  satisfy a substring expectation.
+- [x] Native Rust `#[track_caller]` and const evaluation preserve source
+  locations across tested calls, macro expansions, trait dispatch and function
+  pointer reification. Panic hooks report real files and positions. The
+  differential fixture covers macOS arm64 at O0/O2 in both editions, with
+  Intel macOS cross-link evidence.
+- [x] A panic reached during constant evaluation reports a compile-time
+  failure at the source location. Invalid constants and violated intrinsic
+  preconditions leave no object file.
 - [x] Preserve custom io::Error payloads, messages, types and source chains.
   Mutation, extraction, consuming downcasts, thread transfer and destruction
   agree with rustc in tested cases; invalid payload bounds reject before emission.
@@ -148,9 +163,19 @@ Evidence: [float correctness](../docs/compiler-floating-point-2026-11-06.md),
 - [x] Upstream `i128` and `u128` saturating add and subtract execute on native
   macOS arm64. The upstream std smoke gate compares signed bounds, unsigned
   carry/borrow and const evaluation with rustc at O0/O2 in both editions.
+- [x] Funnel shifts and carryless multiplication use core's Rust fallback
+  bodies in generated code and constant evaluation. Const evaluation rejects
+  failed intrinsic assumptions and overlapping disjoint-OR operands before
+  emitting an object.
 - [x] Igel selects a prepared upstream sysroot using `IGEL_URC_SYSROOT` while
   host build scripts and proc macros retain rustc. Interface edits invalidate
   cached artifacts in shared and per-crate builds; twelve integration checks pass.
+- [x] A locked Rust 2024 client with `serde` 1.0.230 (derive),
+  `serde_json` 1.0.157 and `regex` 1.13.1 (default features) executes JSON
+  round trips, rejects invalid JSON fields and captures Unicode text. On macOS
+  arm64, `igl build --compiler urc --locked --offline --rebuild-all` passes
+  in debug/release with a prepared upstream sysroot, aborting panics and
+  `IGEL_URC_BATCH=0` or `1`. The client also passes with Cargo and rustc.
 - [ ] Complete the remaining runtime audit. Unix-domain/non-Unix networking
   stubs, I/O API conformance, panic recovery and the wider platform matrix
   remain open. HTTP without TLS is not validation of HTTPS or async runtimes.
@@ -171,7 +196,7 @@ Earlier evidence: [partial enum cleanup](docs/enum-cleanup-2026-11-06.md),
 | --- | --- | --- |
 | P0 | Wrong code, memory safety and runtime stubs | Differential executable tests cover the fix at O0/O2; no invented success values for unsupported operations. Audit bundled std modules and classify each API as implemented, explicitly unsupported or unimplemented. |
 | P0 | Borrow checking, lifetimes and aliasing | Accept valid programs and reject invalid programs across an explicitly versioned rustc comparison corpus, including NLL, reborrows, variance, move paths and drop checking. Current type checking is insufficient. |
-| P0 | Panic and cleanup semantics | Complete abort-mode coverage for destructors, callbacks, threads and tests. Accurate caller locations, native unwinding, teardown during unwinding and panic recovery remain open. |
+| P0 | Panic and cleanup semantics | Complete abort-mode coverage for destructors, callbacks, threads and tests. Expand source-location comparisons for complex expansions and additional platforms. Native unwinding, teardown during unwinding and panic recovery remain open. |
 | P0 | Standard library compatibility | Extend the configured upstream source sysroot and native workloads to the complete std test suite and each claimed target; close native TLS, panic and remaining intrinsic/const gaps. Current macOS abort-mode execution does not meet the complete gate. |
 | P1 | Language completeness | Expand coverage for trait solving, higher-ranked bounds, generic associated types, generic opaque aliases, coercions, const generics/evaluation, async closures, generators and all supported editions. Track minimized failures individually. |
 | P1 | ABI and platform correctness | Rust/C aggregate returns, varargs, unwinding boundaries, SIMD, atomics, TLS, alignment, relocations and dynamic libraries pass execution tests on each advertised target. Cross-linking alone does not count as execution. |
