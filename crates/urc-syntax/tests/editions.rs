@@ -49,3 +49,19 @@ fn forwarded_lookahead_uses_its_own_source_edition() {
     parser.bump();
     assert!(parser.check_ident());
 }
+
+#[test]
+fn forced_core_keywords_parse_as_builtin_expressions_and_types() {
+    let diagnostics = DiagCtxt::buffered();
+    let tokens = urc_syntax::tokenize("k#offset_of(Pair, high)", 1, &diagnostics);
+    let mut parser = Parser::new(&tokens, Edition::E2024, &diagnostics);
+    assert!(matches!(parser.parse_expr(), Ok(expression)
+        if matches!(expression.kind, urc_syntax::ast::ExprKind::OffsetOf(..))));
+
+    let tokens = urc_syntax::tokenize("k#pattern_type(*const u8 is !null)", 1, &diagnostics);
+    let mut parser = Parser::new(&tokens, Edition::E2024, &diagnostics);
+    assert!(
+        matches!(parser.parse_ty(), Ok(ty) if matches!(ty.kind, urc_syntax::ast::TyKind::Pat(..)))
+    );
+    assert!(!diagnostics.has_errors());
+}

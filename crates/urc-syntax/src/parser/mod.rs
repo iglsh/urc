@@ -145,6 +145,18 @@ impl<'a> Parser<'a> {
         self.look(n).kind
     }
 
+    fn forced_keyword(&self) -> Option<Symbol> {
+        let marker = self.look(1);
+        let keyword = self.look(2);
+        (self.token.kind == TokenKind::Ident
+            && self.token.sym.as_str() == "k"
+            && marker.kind == TokenKind::Pound
+            && keyword.kind == TokenKind::Ident
+            && self.token.span.hi == marker.span.lo
+            && marker.span.hi == keyword.span.lo)
+            .then_some(keyword.sym)
+    }
+
     /// How many tokens were consumed: the index of the current token. `None` when the
     /// current token is the rest of a split one (a fragment can't end inside a token).
     pub fn consumed(&self) -> Option<usize> {

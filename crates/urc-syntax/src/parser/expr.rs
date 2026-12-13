@@ -735,6 +735,7 @@ impl Parser<'_> {
                 Ok(mk(ExprKind::Underscore, lo))
             }
             kw::Builtin if self.look_kind(1) == TokenKind::Pound => self.parse_expr_builtin(),
+            _ if self.forced_keyword().is_some() => self.parse_expr_builtin(),
             _ => {
                 if self.check_path_start() {
                     let path = self.parse_path(PathStyle::Expr)?;
@@ -1215,7 +1216,7 @@ impl Parser<'_> {
         ))
     }
 
-    /// `builtin # offset_of(T, field)`, `builtin # type_ascribe(e, T)`, and friends.
+    /// Compiler expressions introduced by `builtin #` or `k#`.
     fn parse_expr_builtin(&mut self) -> PResult<P<Expr>> {
         let lo = self.token.span;
         self.bump();

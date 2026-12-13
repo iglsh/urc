@@ -219,55 +219,28 @@ pub(crate) fn expand(
         }
         BuiltinMacro::DeriveDebug => {
             let fmt_shape = |s: &Shape, access: &dyn Fn(usize) -> String| -> String {
-                let n = s.fields.len();
-                match s.kind {
-                    // No fields to show (`struct S {}`, `S()`): just the name.
-                    FieldsKind::Unit => {
-                        format!("::core::fmt::Formatter::write_str(f, \"{}\")", s.name)
-                    }
-                    _ if n == 0 => format!("::core::fmt::Formatter::write_str(f, \"{}\")", s.name),
-                    FieldsKind::Tuple if n <= 5 => {
-                        let vals: Vec<String> = (0..n).map(|i| access(i)).collect();
-                        format!(
-                            "::core::fmt::Formatter::debug_tuple_field{n}_finish(f, \"{}\", {})",
-                            s.name,
-                            vals.join(", ")
-                        )
-                    }
-                    FieldsKind::Tuple => {
-                        let vals: Vec<String> = (0..n).map(|i| access(i)).collect();
-                        format!(
-                            "::core::fmt::Formatter::debug_tuple_fields_finish(f, \"{}\", &[{}])",
-                            s.name,
-                            vals.join(", ")
-                        )
-                    }
-                    FieldsKind::Named if n <= 5 => {
-                        let mut args = String::new();
-                        for (i, fname) in s.fields.iter().enumerate() {
-                            let v = access(i);
-                            let _ = write!(args, ", \"{}\", {v}", fname.trim_start_matches("r#"));
-                        }
-                        format!(
-                            "::core::fmt::Formatter::debug_struct_field{n}_finish(f, \"{}\"{args})",
-                            s.name
-                        )
-                    }
-                    FieldsKind::Named => {
-                        let names: Vec<String> = s
-                            .fields
-                            .iter()
-                            .map(|f| format!("\"{}\"", f.trim_start_matches("r#")))
-                            .collect();
-                        let vals: Vec<String> = (0..n).map(|i| access(i)).collect();
-                        format!(
-                            "{{ let names: &'static _ = &[{}]; let values: &[&dyn core::fmt::Debug] = &[{}]; ::core::fmt::Formatter::debug_struct_fields_finish(f, \"{}\", names, values) }}",
-                            names.join(", "),
-                            vals.join(", "),
-                            s.name
-                        )
+                if s.fields.is_empty() {
+                    return format!("::core::fmt::Formatter::write_str(f, \"{}\")", s.name);
+                }
+                // The public builders have the same behavior on source sysroots
+                // with different versions of core's private derive helpers.
+                let builder = match s.kind {
+                    FieldsKind::Tuple => "debug_tuple",
+                    FieldsKind::Named => "debug_struct",
+                    FieldsKind::Unit => unreachable!("a unit shape has no fields"),
+                };
+                let mut out = format!("{{ let mut __debug = f.{builder}(\"{}\");", s.name);
+                for (i, field) in s.fields.iter().enumerate() {
+                    let value = access(i);
+                    if matches!(s.kind, FieldsKind::Named) {
+                        let name = field.trim_start_matches("r#");
+                        let _ = write!(out, "__debug.field(\"{name}\", {value});");
+                    } else {
+                        let _ = write!(out, "__debug.field({value});");
                     }
                 }
+                out.push_str("__debug.finish() }");
+                out
             };
             let body = match &shape {
                 ItemShape::Union => {

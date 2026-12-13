@@ -62,6 +62,20 @@ impl Parser<'_> {
         let lo = self.token.span;
         let t = self.token;
         let kind = match t.kind {
+            TokenKind::Ident
+                if self.forced_keyword() == Some(urc_span::Symbol::intern("pattern_type")) =>
+            {
+                self.bump();
+                self.bump();
+                self.bump();
+                self.expect(TokenKind::Open(Delim::Paren))?;
+                let patterned = self.parse_ty()?;
+                self.expect(TokenKind::Close(Delim::Paren))?;
+                if !matches!(patterned.kind, TyKind::Pat(..)) {
+                    return Err(self.expected("pattern type"));
+                }
+                return Ok(patterned);
+            }
             TokenKind::Open(Delim::Paren) => {
                 self.bump();
                 let mut tys = Vec::new();
