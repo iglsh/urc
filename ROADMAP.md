@@ -1,6 +1,6 @@
 # URC (Ultra Rust Compiler) release readiness
 
-Updated 2026-11-10 (native upstream std and HTTP client validation). **Status: experimental; not a rustc replacement for release
+Updated 2026-12-13 (wide integer arithmetic and native thread names). **Status: experimental; not a rustc replacement for release
 builds or safety checking.** The goal is broad Rust compatibility with fast
 compilation. A supported program must execute correctly, not merely compile.
 
@@ -106,9 +106,12 @@ Evidence: [float correctness](../docs/compiler-floating-point-2026-11-06.md),
 - [x] Preserve names through the Rust Thread API, including main and cloned
   handles after join. Scoped builders retain names/stack sizes and report setup
   errors instead of silently discarding their options.
-- [ ] Complete thread API semantics: OS-visible names, foreign-thread and unusual
-  teardown combinations, initializer panic recovery once unwinding exists, and
-  the wider platform matrix need further validation.
+- [x] Set OS-visible names for named and scoped workers on macOS and Linux,
+  truncating to the platform byte limit while preserving the original Rust name.
+  Executable comparisons with rustc cover macOS arm64 at O0/O2 in both editions.
+- [ ] Complete thread API semantics: foreign-thread and unusual teardown
+  combinations, initializer panic recovery once unwinding exists, and the wider
+  platform matrix need further validation.
 - [x] Preserve custom io::Error payloads, messages, types and source chains.
   Mutation, extraction, consuming downcasts, thread transfer and destruction
   agree with rustc in tested cases; invalid payload bounds reject before emission.
@@ -137,6 +140,9 @@ Evidence: [float correctness](../docs/compiler-floating-point-2026-11-06.md),
 - [x] The same HTTP gate also passes using upstream std sources, in both
   profiles with batching enabled/disabled. Method receiver reborrowing preserves
   the parser's cleanup guard; scalar math intrinsics support upstream parsing.
+- [x] Upstream `i128` and `u128` saturating add and subtract execute on native
+  macOS arm64. The upstream std smoke gate compares signed bounds, unsigned
+  carry/borrow and const evaluation with rustc at O0/O2 in both editions.
 - [x] Igel selects a prepared upstream sysroot using `IGEL_URC_SYSROOT` while
   host build scripts and proc macros retain rustc. Interface edits invalidate
   cached artifacts in shared and per-crate builds; twelve integration checks pass.
