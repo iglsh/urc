@@ -469,6 +469,22 @@ pub fn compile(body: &[Token], edition: Edition, macro_2_0: bool) -> Result<Macr
         };
         let (trans_tokens, after) = group_at(body, pos);
         pos = after;
+        // rustc ignores documentation comments inside matchers. Keep them in
+        // transcribers, where they can annotate the items the macro emits.
+        let filtered;
+        let matcher_tokens = if matcher_tokens
+            .iter()
+            .any(|token| matches!(token.kind, TokenKind::DocComment(..)))
+        {
+            filtered = matcher_tokens
+                .iter()
+                .copied()
+                .filter(|token| !matches!(token.kind, TokenKind::DocComment(..)))
+                .collect::<Vec<_>>();
+            filtered.as_slice()
+        } else {
+            matcher_tokens
+        };
         let mut mp = DefParser {
             tokens: matcher_tokens,
             pos: 0,
@@ -1440,6 +1456,17 @@ mod tests {
             .map(token_text)
             .collect::<Vec<_>>()
             .join(" "))
+    }
+
+    #[test]
+    fn matcher_doc_comments_are_ignored_and_transcriber_docs_are_preserved() {
+        let expanded = expand(
+            "(start, \n /// matcher docs\n $value:expr) => { \n /// emitted docs\n const VALUE: u32 = $value; }",
+            "start, 42",
+        ).unwrap();
+        assert!(expanded.contains("/// emitted docs"));
+        assert!(!expanded.contains("matcher docs"));
+        assert!(expanded.contains("const VALUE : u32 = 42 ;"));
     }
 
     #[test]
