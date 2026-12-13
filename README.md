@@ -180,7 +180,7 @@ Supported flags include:
 
 ## Roadmap
 
-- [x] Milestone 1: Full syntax parser (100% of Rust 2024 grammar).
+- [x] Milestone 1: Rust 2024 parser and cross-edition regression corpus.
 - [x] Milestone 2: Minimal `#![no_core]` binaries compile, link, and run.
 - [x] Milestone 3: Frontend checking and source-backed metadata for `core` (historical snapshot: <1s).
 - [x] Milestone 4: Frontend checking and source-backed metadata for `alloc` (historical snapshot: ~1.2s).

@@ -200,24 +200,33 @@ toolchain used for host build scripts and proc macros with the results.
   [upstream std test gate](tools/upstream_std_tests.py) compares test names and
   outcomes with rustc. The initial gate passes 96 tests with one ignored in
   the harness, number, error, path, thread and time suites.
+- [x] Prepare checked std source interfaces for Rust 1.101.0-beta.1 and
+  Bun's pinned Rust 1.102.0-nightly. The beta passes the 40-variant upstream
+  smoke gate. The nightly matches rustc on the same 96 standard-library
+  tests and one ignored test as Rust 1.98.1.
 - [x] Preserve metadata through nested unsized tails. The upstream path
   suite now exercises `Box<Path>`, `Rc<Path>`, `Arc<Path>` and
   `CloneToUninit` without corrupting the call frame. The native DST fixture
   checks slice lengths and vtable size and alignment.
 - [ ] Build and run rustc. Igel's locked `-p rustc-main` probe at Rust
   `5ec8cf47b045e3edffe3b65a1df6f3271c15833f` disagrees with the upstream
-  lockfile. A retry in the scratch checkout with its pinned
-  `beta-2026-11-10` host compiler got past `wasmparser` after URC fixed
-  textual macro shadowing. The next failures include the newer std API
-  `std::alloc::AllocatorClone` and bootstrap-provided environment variables.
-  Prepare a version-matched upstream std source sysroot and reproduce the
-  bootstrap environment before comparing cold and incremental builds.
+  lockfile. The scratch checkout reaches URC compilation with its pinned
+  `beta-2026-11-10` host compiler and a matching prepared std source sysroot.
+  Textual macro shadowing and the `AllocatorClone` import are resolved.
+  Remaining failures include opaque iterator aliases in
+  `rustc_data_structures`, an array `Default` bound in `object`, expansion of
+  `ProcMacroHack` in `unic-langid-macros` and bootstrap-provided settings
+  such as `CFG_RELEASE`.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
-  `bun_executable` Rust library package with host nightly `2026-11-14`.
-  Complete the Rust build and link Bun with its C/C++ and WebKit outputs,
-  then execute Bun's tests and measure clean and incremental builds.
+  `bun_executable` Rust library package with host nightly `2026-11-14` and
+  a matching prepared std source sysroot. Igel now discovers implicit
+  workspace path members such as `bun_css_derive`. URC now preserves a
+  forwarded macro path as one fragment, which gets past `konst_macro_rules`.
+  The per-crate retry finds remaining blockers in `konst` macro expansion,
+  `bun_pod` transmutability checking and `bun_malloc` array-reference
+  inference. The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
   records abort-mode panics through a child-local panic hook. Tests that
