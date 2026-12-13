@@ -72,6 +72,8 @@ fn memory_intrinsics_link_for_both_apple_architectures() {
             #[rustc_intrinsic] fn volatile_store<T>(dst:*mut T,value:T);
             #[rustc_intrinsic] fn carrying_mul_add(a:u64,b:u64,carry:u64,add:u64)->(u64,u64);
             #[rustc_intrinsic] fn raw_eq<T>(a:&T,b:&T)->bool;
+            #[rustc_intrinsic] fn saturating_add<T>(a:T,b:T)->T;
+            #[rustc_intrinsic] fn saturating_sub<T>(a:T,b:T)->T;
             #[rustc_intrinsic] fn ctlz<T>(v:T)->u32;
             #[rustc_intrinsic] fn disjoint_bitor<T>(a:T,b:T)->T;
             #[rustc_intrinsic] fn three_way_compare<T>(a:T,b:T)->i8;
@@ -102,7 +104,14 @@ fn memory_intrinsics_link_for_both_apple_architectures() {
                 ctlz(0u8),ctlz(1u8),disjoint_bitor(0xf0u8,0x0fu8) as u32,
                 three_way_compare(-128i8,127i8) as i32,(carry.0==0 && carry.1==1) as u32,
                 volatile_ok as u32,overlap_ok as u32);
-            0
+            let top = 170141183460469231731687303715884105727i128;
+            let bottom = -top - 1;
+            let unsigned_top = 340282366920938463463374607431768211455u128;
+            let saturated = saturating_add(top, 1) == top
+                && saturating_sub(bottom, 1) == bottom
+                && saturating_add(unsigned_top, 1) == unsigned_top
+                && saturating_sub(0u128, 1) == 0;
+            (!saturated) as i32
         }}
     "#,
     )
