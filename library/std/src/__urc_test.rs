@@ -1,7 +1,7 @@
 //! Native test driver. Each test runs in an isolated process; crashes are
 //! failures, and only an explicit Rust-panic record satisfies should_panic.
-use alloc_crate::string::{String, ToString};
-use alloc_crate::vec::Vec;
+use std::string::{String, ToString};
+use std::vec::Vec;
 use core::ffi::c_void;
 
 pub struct Test {
@@ -36,7 +36,7 @@ pub(crate) fn record_panic(message: Option<core::fmt::Arguments<'_>>) -> bool {
         return false;
     }
     if let Some(message) = message {
-        let message = alloc_crate::fmt::format(message);
+        let message = message.to_string();
         unsafe { __urc_test_panic(message.as_ptr(), message.len()) };
     } else {
         unsafe { __urc_test_panic(core::ptr::null(), 0) };
@@ -50,15 +50,15 @@ pub(crate) fn finish_panic() {
     }
 }
 
-pub fn outcome<R: crate::process::Termination>(value: R) -> i32 {
+pub fn outcome<R: std::process::Termination>(value: R) -> i32 {
     value.report().to_i32()
 }
 unsafe extern "C" fn invoke(data: *mut c_void) -> i32 {
     (unsafe { &*data.cast::<Test>() }.function)()
 }
 fn usage_error(message: &str) -> ! {
-    crate::eprintln!("error: {message}");
-    crate::process::exit(2)
+    std::eprintln!("error: {message}");
+    std::process::exit(2)
 }
 fn bytes(data: *const u8, len: usize) -> Vec<u8> {
     if len == 0 {
@@ -69,7 +69,7 @@ fn bytes(data: *const u8, len: usize) -> Vec<u8> {
 }
 
 pub fn run(tests: &[Test]) -> ! {
-    let args = crate::env::args().skip(1).collect::<Vec<_>>();
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
     let (
         mut list,
         mut exact,
@@ -93,10 +93,10 @@ pub fn run(tests: &[Test]) -> ! {
             "--show-output" => show_output = true,
             "--quiet" | "-q" | "--test" => {}
             "--help" | "-h" => {
-                crate::println!(
+                std::println!(
                     "Native tests: [FILTER] [--exact] [--skip FILTER] [--list] [--ignored] [--include-ignored] [--nocapture] [--test-threads N]"
                 );
-                crate::process::exit(0);
+                std::process::exit(0);
             }
             "--skip" => {
                 if index == args.len() {
@@ -150,18 +150,18 @@ pub fn run(tests: &[Test]) -> ! {
         .collect::<Vec<_>>();
     if list {
         for test in &selected {
-            crate::println!("{}: test", test.name);
+            std::println!("{}: test", test.name);
         }
-        crate::process::exit(0);
+        std::process::exit(0);
     }
-    let start = crate::time::Instant::now();
+    let start = std::time::Instant::now();
     let (mut passed, mut failed, mut ignored) = (0usize, 0usize, 0usize);
     let mut failures = Vec::new();
-    crate::println!("\nrunning {} tests", selected.len());
+    std::println!("\nrunning {} tests", selected.len());
     for test in &selected {
         if test.ignored && !include_ignored && !only_ignored {
             ignored += 1;
-            crate::println!("test {} ... ignored", test.name);
+            std::println!("test {} ... ignored", test.name);
             continue;
         }
         let mut capture = Capture {
@@ -181,12 +181,12 @@ pub fn run(tests: &[Test]) -> ! {
             )
         };
         if result < 0 {
-            crate::eprintln!(
+            std::eprintln!(
                 "could not start test {}: {}",
                 test.name,
-                crate::io::Error::last_os_error()
+                std::io::Error::last_os_error()
             );
-            crate::process::exit(101);
+            std::process::exit(101);
         }
         let output = bytes(capture.out, capture.out_len);
         let panic = bytes(capture.panic, capture.panic_len);
@@ -208,36 +208,36 @@ pub fn run(tests: &[Test]) -> ! {
         };
         if ok {
             passed += 1;
-            crate::println!("test {} ... ok", test.name);
+            std::println!("test {} ... ok", test.name);
         } else {
             failed += 1;
             failures.push(test.name);
-            crate::println!("test {} ... FAILED", test.name);
+            std::println!("test {} ... FAILED", test.name);
         }
         if (!ok || show_output) && !output.is_empty() {
-            crate::println!(
+            std::println!(
                 "---- {} output ----\n{}",
                 test.name,
                 String::from_utf8_lossy(&output)
             );
         }
         if !ok && panicked {
-            crate::println!("{}", panic_message.as_deref().unwrap_or("Box<dyn Any>"));
+            std::println!("{}", panic_message.as_deref().unwrap_or("Box<dyn Any>"));
         }
         if !ok && test.should_panic && !panicked {
-            crate::println!("test did not panic as expected (status {})", status);
+            std::println!("test did not panic as expected (status {})", status);
         }
         if !ok && status & 127 != 0 {
-            crate::println!("test terminated by signal {}", status & 127);
+            std::println!("test terminated by signal {}", status & 127);
         }
     }
     if !failures.is_empty() {
-        crate::println!("\nfailures:");
+        std::println!("\nfailures:");
         for name in failures {
-            crate::println!("    {}", name);
+            std::println!("    {}", name);
         }
     }
-    crate::println!(
+    std::println!(
         "\ntest result: {}. {} passed; {} failed; {} ignored; 0 measured; {} filtered out; finished in {:.2}s\n",
         if failed == 0 { "ok" } else { "FAILED" },
         passed,
@@ -246,5 +246,5 @@ pub fn run(tests: &[Test]) -> ! {
         tests.len() - selected.len(),
         start.elapsed().as_secs_f64()
     );
-    crate::process::exit(if failed == 0 { 0 } else { 101 })
+    std::process::exit(if failed == 0 { 0 } else { 101 })
 }

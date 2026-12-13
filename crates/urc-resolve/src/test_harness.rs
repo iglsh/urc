@@ -24,6 +24,20 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", crate::macros::builtin::escape_str(text))
 }
 
+// Each wrapper runs in the isolated child. Upstream std reports its panic
+// through the same pipe as the bundled panic handler.
+const UPSTREAM_HOOK: &str = r#"
+use crate::__urc_test_std as std;
+pub(crate) fn install_hook() {
+    std::panic::set_hook(std::boxed::Box::new(|info| {
+        match info.payload_as_str() {
+            Some(message) => { record_panic(Some(core::format_args!("{message}"))); }
+            None => { record_panic(None); }
+        }
+    }));
+}
+"#;
+
 impl Resolver<'_> {
     pub(crate) fn inject_test_harnesses(&mut self) -> bool {
         let roots: Vec<_> = self
@@ -72,6 +86,30 @@ impl Resolver<'_> {
                 })
                 .collect();
             self.generated(root, "extern crate std as __urc_test_std;", Span::DUMMY);
+            let bundled = self
+                .extern_crate_for(Symbol::intern("std"), root)
+                .and_then(|std| self.modules.get(&std))
+                .is_some_and(|module| {
+                    module.resolutions.contains_key(&(
+                        Symbol::intern("__urc_test"),
+                        Ns::Type,
+                        urc_span::SyntaxContext::ROOT,
+                    ))
+                });
+            let (driver, setup) =
+                if !bundled && let Some(source) = self.sess.opts.upstream_test_driver {
+                    self.generated(
+                        root,
+                        &format!("mod __urc_test_driver {{ {source}\n{UPSTREAM_HOOK} }}"),
+                        Span::DUMMY,
+                    );
+                    (
+                        "crate::__urc_test_driver",
+                        "crate::__urc_test_driver::install_hook();",
+                    )
+                } else {
+                    ("crate::__urc_test_std::__urc_test", "")
+                };
             let mut descriptions = String::new();
             for (index, (def, item)) in tests.into_iter().enumerate() {
                 let ItemKind::Fn(function) = &item.kind else {
@@ -90,7 +128,14 @@ impl Resolver<'_> {
                 }
                 let module = self.parent_module(def);
                 let wrapper = format!("__urc_test_call_{index}");
-                self.generated(module,&format!("pub(crate) fn {wrapper}() -> i32 {{ crate::__urc_test_std::__urc_test::outcome(r#{}()) }}",item.ident.as_str()),item.span);
+                self.generated(
+                    module,
+                    &format!(
+                        "pub(crate) fn {wrapper}() -> i32 {{ {setup} {driver}::outcome(r#{}()) }}",
+                        item.ident.as_str()
+                    ),
+                    item.span,
+                );
                 let symbol = Symbol::intern(&wrapper);
                 let Some(binding) = self.modules[&module]
                     .resolutions
@@ -137,9 +182,13 @@ impl Resolver<'_> {
                         )
                     },
                 );
-                descriptions.push_str(&format!("crate::__urc_test_std::__urc_test::Test {{ name:{}, function:{alias}, ignored:{ignored}, should_panic:{}, expected:{expected} }},",quoted(name),panic_attr.is_some()));
+                descriptions.push_str(&format!("{driver}::Test {{ name:{}, function:{alias}, ignored:{ignored}, should_panic:{}, expected:{expected} }},",quoted(name),panic_attr.is_some()));
             }
-            self.generated(root,&format!("fn __urc_test_main() {{ crate::__urc_test_std::__urc_test::run(&[{descriptions}]); }}"),Span::DUMMY);
+            self.generated(
+                root,
+                &format!("fn __urc_test_main() {{ {driver}::run(&[{descriptions}]); }}"),
+                Span::DUMMY,
+            );
             if let Some(binding) = self.modules[&root].resolutions.get(&(
                 Symbol::intern("__urc_test_main"),
                 Ns::Value,

@@ -128,6 +128,8 @@ pub struct Options {
     /// `-l [kind=]name`
     pub link_libs: Vec<(String, String)>,
     pub test: bool,
+    /// Native test runner source supplied by the compiler driver.
+    pub upstream_test_driver: Option<&'static str>,
     pub verbose: bool,
     /// `-Z` / `-C` options urc doesn't use, kept for reporting.
     pub ignored: Vec<String>,
@@ -175,6 +177,7 @@ impl Default for Options {
             metadata: Vec::new(),
             link_libs: Vec::new(),
             test: false,
+            upstream_test_driver: None,
             verbose: false,
             ignored: Vec::new(),
             threads: 0,

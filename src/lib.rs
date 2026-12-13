@@ -236,6 +236,7 @@ pub(crate) fn compile_jobs(
     if opts.sysroot.is_none() && !dev.interface_only {
         opts.sysroot = active_sysroot();
     }
+    opts.upstream_test_driver = Some(include_str!("../library/std/src/__urc_test.rs"));
     let sess = Session::new(opts);
     if sess
         .opts
