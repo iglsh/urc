@@ -1409,6 +1409,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         for (f, &i) in fields.iter().zip(&indices) {
             if i != usize::MAX && !self.is_closure_or_ref(f.expr) {
                 let fty = self.normalize(variant.fields[i].ty.subst(args));
+                let fty = self.instantiate_opaques(fty, self.span(f.expr));
                 self.check_expr_coercible_to(f.expr, fty);
             }
         }
@@ -1416,6 +1417,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         for (f, &i) in fields.iter().zip(&indices) {
             if i != usize::MAX && self.is_closure_or_ref(f.expr) {
                 let fty = self.normalize(variant.fields[i].ty.subst(args));
+                let fty = self.instantiate_opaques(fty, self.span(f.expr));
                 self.check_expr_coercible_to(f.expr, fty);
             } else if i == usize::MAX {
                 self.check_expr(f.expr);
