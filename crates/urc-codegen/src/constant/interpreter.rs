@@ -1400,14 +1400,19 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     };
                     return self.scalar(ty, bits & mask);
                 }
-                name @ ("floorf32"
+                name @ ("floor"
+                | "floorf32"
                 | "floorf64"
+                | "ceil"
                 | "ceilf32"
                 | "ceilf64"
+                | "round"
                 | "roundf32"
                 | "roundf64"
+                | "trunc"
                 | "truncf32"
                 | "truncf64"
+                | "round_ties_even"
                 | "round_ties_even_f32"
                 | "round_ties_even_f64")
                     if inputs.len() == 1 =>
@@ -1419,13 +1424,13 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                         ($float:ty) => {{
                             let value = <$float>::from_bits(bits as _);
                             let rounded = match name {
-                                "floorf32" | "floorf64" => value.floor(),
-                                "ceilf32" | "ceilf64" => value.ceil(),
-                                "roundf32" | "roundf64" => value.round(),
-                                "truncf32" | "truncf64" => value.trunc(),
-                                "round_ties_even_f32" | "round_ties_even_f64" => {
-                                    value.round_ties_even()
-                                }
+                                "floor" | "floorf32" | "floorf64" => value.floor(),
+                                "ceil" | "ceilf32" | "ceilf64" => value.ceil(),
+                                "round" | "roundf32" | "roundf64" => value.round(),
+                                "trunc" | "truncf32" | "truncf64" => value.trunc(),
+                                "round_ties_even"
+                                | "round_ties_even_f32"
+                                | "round_ties_even_f64" => value.round_ties_even(),
                                 _ => unreachable!("checked rounding intrinsic"),
                             };
                             rounded.to_bits() as u128

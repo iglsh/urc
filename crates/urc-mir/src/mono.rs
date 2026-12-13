@@ -552,6 +552,8 @@ pub fn uses_intrinsic_fallback(tcx: &TyCtxt<'_>, def: DefId, item: &hir::Item) -
             "core::intrinsics::unchecked_funnel_shl"
                 | "core::intrinsics::unchecked_funnel_shr"
                 | "core::intrinsics::carryless_mul"
+                | "core::intrinsics::integer_min"
+                | "core::intrinsics::integer_max"
         )
 }
 

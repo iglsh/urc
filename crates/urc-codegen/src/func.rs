@@ -3732,34 +3732,32 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         span: Span,
     ) -> Result<(), String> {
         let name = self.cx.tcx.hir.name(def);
-        if let Some(function) = name
+        let function = name
             .as_str()
             .strip_suffix("f32")
             .or_else(|| name.as_str().strip_suffix("f64"))
-            .filter(|function| {
-                matches!(
-                    *function,
-                    "sqrt"
-                        | "sin"
-                        | "cos"
-                        | "pow"
-                        | "exp"
-                        | "exp2"
-                        | "log"
-                        | "log10"
-                        | "log2"
-                        | "fma"
-                        | "floor"
-                        | "ceil"
-                        | "trunc"
-                        | "round"
-                )
-            })
-        {
-            // These intrinsics have the platform libm calling convention on
-            // both supported ISAs: scalar floats in successive FP registers.
-            let double = name.as_str().ends_with("f64");
-            for (index, operand) in args.iter().enumerate() {
+            .unwrap_or(name.as_str());
+        let function = if function == "powf" { "pow" } else { function };
+        if matches!(
+            function,
+            "sqrt"
+                | "sin"
+                | "cos"
+                | "pow"
+                | "exp"
+                | "exp2"
+                | "log"
+                | "log10"
+                | "log2"
+                | "fma"
+                | "floor"
+                | "ceil"
+                | "trunc"
+                | "round"
+        ) {
+            // Scalar libm arguments and the result use the platform FP registers.
+            let double = self.load_float(&args[0], Xmm(0))?;
+            for (index, operand) in args.iter().enumerate().skip(1) {
                 self.load_float(operand, Xmm(index as u8))?;
             }
             self.a
@@ -3769,7 +3767,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             return Ok(());
         }
         match name.as_str() {
-            "round_ties_even_f32" | "round_ties_even_f64" => {
+            "round_ties_even" | "round_ties_even_f32" | "round_ties_even_f64" => {
                 let double = self.load_float(&args[0], Xmm(0))?;
                 self.a.movq_from_xmm(double, Reg::Rax, Xmm(0));
                 self.round_ties_even(double);
@@ -3778,7 +3776,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.a.store_f(double, d.mem(0), Xmm(0));
                 Ok(())
             }
-            "powif32" | "powif64" => {
+            "powi" | "powif32" | "powif64" => {
                 let double = self.load_float(&args[0], Xmm(0))?;
                 self.load_scalar(&args[1], Reg::Rax)?;
                 // Widen before taking the absolute value, including i32::MIN.
@@ -5204,7 +5202,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 );
                 self.store_result(dest, 8)
             }
-            "abort" | "unreachable" => {
+            "abort" | "abort_immediate" | "unreachable" => {
                 self.a.ud2();
                 Ok(())
             }

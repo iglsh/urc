@@ -2,7 +2,7 @@
 """Prepare a checked, source-backed upstream std sysroot for urc.
 
 Requires rust-src and Cargo. The current recipe targets Unix hosts with aborting
-panics and uses the pinned source dependencies in tests/fixtures/upstream_std_deps.
+panics and uses version-matched registry sources or vendored rust-src dependencies.
 No installed toolchain files are modified. Output retains absolute source paths;
 it is a local development sysroot, not a relocatable binary distribution.
 """
@@ -58,8 +58,10 @@ def main():
 
     try:
         report["rustc"] = execute("rustc version", [args.rustc, "-vV"])
-        if "release: 1.98.1" not in report["rustc"].splitlines():
-            raise RuntimeError("this source/dependency recipe requires Rust 1.98.1; select that toolchain before preparing std")
+        release = re.search(r"^release: (.+)$", report["rustc"], re.M).group(1)
+        vendored = release in ("1.101.0-beta.1", "1.102.0-nightly")
+        if release != "1.98.1" and not vendored:
+            raise RuntimeError(f"no upstream std source recipe for Rust {release}")
         host = re.search(r"^host: (.+)$", report["rustc"], re.M).group(1)
         sysroot = Path(execute("rust source sysroot", [args.rustc, "--print", "sysroot"]).strip())
         library = sysroot / "lib/rustlib/src/rust/library"
@@ -69,30 +71,42 @@ def main():
         if "unix" not in cfg.splitlines():
             raise RuntimeError("this upstream std recipe currently supports Unix targets")
         arch = re.search(r'^target_arch="([^"]+)"$', cfg, re.M).group(1)
-        fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/upstream_std_deps"
-        # Resolve outside the source checkout to avoid writing Cargo's target
-        # directory or lockfile into either repository or installed rust-src.
-        deps = output / "dependencies"
-        shutil.copytree(fixture, deps, ignore=shutil.ignore_patterns("target"))
-        metadata_command = ["cargo", "metadata", "--format-version=1", "--locked",
-                            "--manifest-path", deps / "Cargo.toml", "--filter-platform", host]
-        if args.offline:
-            metadata_command.append("--offline")
-        metadata = json.loads(execute("resolve pinned std sources", metadata_command))
-        packages = {package["name"]: package for package in metadata["packages"]}
+        if vendored:
+            packages = {
+                name: library / "vendor" / f"{name}-{version}"
+                for name, version in [
+                    ("cfg-if", "1.0.4"), ("hashbrown", "0.17.1"),
+                    ("libc", "0.2.191"), ("rustc-demangle", "0.1.28"),
+                ]
+            }
+            if missing := [name for name, path in packages.items() if not (path / "Cargo.toml").is_file()]:
+                raise RuntimeError(f"rust-src is missing vendored sources: {', '.join(missing)}")
+        else:
+            fixture = Path(__file__).resolve().parents[1] / "tests/fixtures/upstream_std_deps"
+            deps = output / "dependencies"
+            shutil.copytree(fixture, deps, ignore=shutil.ignore_patterns("target"))
+            metadata_command = ["cargo", "metadata", "--format-version=1", "--locked",
+                                "--manifest-path", deps / "Cargo.toml", "--filter-platform", host]
+            if args.offline:
+                metadata_command.append("--offline")
+            metadata = json.loads(execute("resolve pinned std sources", metadata_command))
+            packages = {
+                package["name"]: Path(package["manifest_path"]).parent
+                for package in metadata["packages"]
+            }
         interface_dir = output / "lib/rustlib" / host / "lib"
         interface_dir.mkdir(parents=True)
         entries = [
             ("core", library / "core", [], {}),
             ("alloc", library / "alloc", [], {"core": "core"}),
-            ("cfg_if", Path(packages["cfg-if"]["manifest_path"]).parent,
+            ("cfg_if", packages["cfg-if"],
              ["rustc-dep-of-std"], {"core": "core"}),
-            ("hashbrown", Path(packages["hashbrown"]["manifest_path"]).parent,
+            ("hashbrown", packages["hashbrown"],
              ["rustc-dep-of-std", "rustc-internal-api", "nightly", "core", "alloc"],
              {"core": "core", "alloc": "alloc"}),
-            ("libc", Path(packages["libc"]["manifest_path"]).parent,
+            ("libc", packages["libc"],
              ["rustc-dep-of-std"], {"rustc_std_workspace_core": "core"}),
-            ("rustc_demangle", Path(packages["rustc-demangle"]["manifest_path"]).parent,
+            ("rustc_demangle", packages["rustc-demangle"],
              ["rustc-dep-of-std"], {"core": "core"}),
             ("std_detect", library / "std_detect", [], {"core": "core", "alloc": "alloc", "libc": "libc"}),
             ("unwind", library / "unwind", [], {"core": "core", "libc": "libc"}),
