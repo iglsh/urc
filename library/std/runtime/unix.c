@@ -4,6 +4,7 @@
 #include <sys/types.h>
 #ifdef __APPLE__
 #include <sys/attr.h>
+#include <mach/thread_info.h>
 #endif
 #include <dirent.h>
 #include <errno.h>
@@ -144,6 +145,25 @@ static void thread_state_done(void *pointer) {
 }
 static void create_thread_state_key(void) {
     if (pthread_key_create(&thread_state_key,thread_state_done)) abort();
+}
+void __urc_thread_set_os_name(void *pointer) {
+    const struct urc_thread_state *state = pointer;
+    if (!state->name) return;
+#ifdef __APPLE__
+    char name[MAXTHREADNAMESIZE];
+#else
+    /* Linux includes the terminating NUL in its 16-byte comm limit. */
+    char name[16];
+#endif
+    size_t length = state->name_length;
+    if (length >= sizeof(name)) length = sizeof(name) - 1;
+    memcpy(name, state->name, length);
+    name[length] = '\0';
+#ifdef __APPLE__
+    (void)pthread_setname_np(name);
+#elif defined(__linux__)
+    (void)pthread_setname_np(pthread_self(), name);
+#endif
 }
 void __urc_thread_state_set(void *pointer) {
     if (pthread_once(&thread_state_once,create_thread_state_key)) abort();

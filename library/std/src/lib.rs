@@ -4694,7 +4694,11 @@ pub mod thread {
         let start = unsafe { &*data.cast::<Start<F>>() };
         unsafe extern "C" { fn __urc_set_thread_id(id: usize); }
         unsafe { __urc_set_thread_id(start.2.id.0); }
-        #[cfg(unix)] start.2.parker.install();
+        #[cfg(unix)]
+        {
+            start.2.parker.install();
+            start.2.parker.set_os_name();
+        }
         let start = unsafe { Box::from_raw(data.cast::<Start<F>>()) };
         let Start(f, finished, _thread) = *start;
         let result = Box::into_raw(Box::new(f())).cast::<c_void>();

@@ -6,6 +6,7 @@ unsafe extern "C" {
     fn __urc_thread_state_new(name: *const u8, length: usize) -> *mut c_void;
     fn __urc_thread_state_current() -> *mut c_void;
     fn __urc_thread_state_set(state: *mut c_void);
+    fn __urc_thread_set_os_name(state: *mut c_void);
     fn __urc_thread_state_retain(state: *mut c_void);
     fn __urc_thread_state_release(state: *mut c_void);
     fn __urc_thread_state_name(state: *mut c_void, length: *mut usize) -> *const u8;
@@ -46,6 +47,9 @@ impl Parker {
     }
     pub(super) fn install(&self) {
         unsafe { __urc_thread_state_set(self.0) };
+    }
+    pub(super) fn set_os_name(&self) {
+        unsafe { __urc_thread_set_os_name(self.0) };
     }
     pub(super) fn name(&self) -> Option<&str> {
         let mut length = 0;

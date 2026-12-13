@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,20 @@ impl Drop for AtExit {
     }
 }
 thread_local! { static AT_EXIT: AtExit = AtExit(thread::current().id()); }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn assert_os_name(expected: &[u8]) {
+    unsafe extern "C" {
+        fn pthread_self() -> usize;
+        fn pthread_getname_np(thread: usize, name: *mut u8, len: usize) -> i32;
+    }
+
+    let mut name = [0; 64];
+    let status = unsafe { pthread_getname_np(pthread_self(), name.as_mut_ptr(), name.len()) };
+    assert_eq!(status, 0);
+    let len = name.iter().position(|byte| *byte == 0).unwrap();
+    assert_eq!(&name[..len], expected);
+}
 
 fn wait_for_timeout() {
     // park_timeout may return spuriously. Retry a controlled wait rather than
@@ -80,6 +94,8 @@ fn main() {
         .spawn(move || {
             let own_handle = thread::current();
             assert_eq!(own_handle.name(), Some("park-worker"));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            assert_os_name(b"park-worker");
             AT_EXIT.with(|_| ());
             ready_tx.send(own_handle.clone()).unwrap();
             for turn in 1..=256 {
@@ -126,7 +142,7 @@ fn main() {
 
     for name in [
         "",
-        "worker 🦀 with a name longer than the platform thread-name limit",
+        "12345678901234🦀 with a name much longer than the platform thread-name limit",
     ] {
         let expected = name.to_string();
         let worker_name = expected.clone();
@@ -134,6 +150,12 @@ fn main() {
             .name(expected.clone())
             .spawn(move || {
                 assert_eq!(thread::current().name(), Some(worker_name.as_str()));
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                {
+                    let bytes = worker_name.as_bytes();
+                    let limit = if cfg!(target_os = "linux") { 15 } else { 63 };
+                    assert_os_name(&bytes[..bytes.len().min(limit)]);
+                }
             })
             .unwrap();
         assert_eq!(handle.thread().name(), Some(expected.as_str()));
@@ -148,6 +170,8 @@ fn main() {
             .stack_size(32 * 1024 * 1024)
             .spawn_scoped(scope, || {
                 assert_eq!(thread::current().name(), Some("scoped-worker"));
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                assert_os_name(b"scoped-worker");
                 assert_eq!(scoped_stack_work(256), 257 * 7);
                 thread::current()
             })
@@ -156,10 +180,12 @@ fn main() {
         let retained = handle.join().unwrap();
         retained.unpark();
         assert_eq!(retained.name(), Some("scoped-worker"));
-        assert!(thread::Builder::new()
-            .stack_size(usize::MAX)
-            .spawn_scoped(scope, || ())
-            .is_err());
+        assert!(
+            thread::Builder::new()
+                .stack_size(usize::MAX)
+                .spawn_scoped(scope, || ())
+                .is_err()
+        );
     });
     println!("thread parking ok");
 }
