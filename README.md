@@ -186,7 +186,9 @@ Supported flags include:
 - [x] Milestone 4: Frontend checking and source-backed metadata for `alloc` (historical snapshot: ~1.2s).
 - [x] Milestone 5: Standalone binary executable generation with direct AArch64/x86-64 machine code and `#[panic_handler]`.
 - [x] Configured upstream `std` source sysroot and native workload execution (macOS arm64, aborting panics).
+- [x] Selected upstream std integration tests execute with the native test harness.
 - [ ] Milestone 6: Complete std conformance and serialized checked multi-crate metadata.
+- [ ] Build and execute Bun and rustc with Igel and URC. See the [upstream build checkpoints](ROADMAP.md#upstream-build-checkpoints).
 - [ ] Milestone 7: Top 100 crates.io packages compiling natively.
 - [x] Milestone 8: Native AArch64 machine code generation on macOS.
 - [x] Demand-driven native emission and initial hyprlift optimization tier, including native staticlib output.

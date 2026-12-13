@@ -190,6 +190,43 @@ Earlier evidence: [partial enum cleanup](docs/enum-cleanup-2026-11-06.md),
 [runtime correctness](docs/runtime-correctness-2026-11-06.md) and
 [release follow-up](docs/release-readiness-2026-11-06.md).
 
+## Upstream build checkpoints
+
+These checks use the Apple Silicon host. Keep each upstream revision and the
+toolchain used for host build scripts and proc macros with the results.
+
+- [x] Run selected integration tests from Rust 1.98.1's own standard-library
+  sources against the prepared upstream sysroot. The
+  [upstream std test gate](tools/upstream_std_tests.py) compares test names and
+  outcomes with rustc. The initial gate passes 96 tests with one ignored in
+  the harness, number, error, path, thread and time suites.
+- [x] Preserve metadata through nested unsized tails. The upstream path
+  suite now exercises `Box<Path>`, `Rc<Path>`, `Arc<Path>` and
+  `CloneToUninit` without corrupting the call frame. The native DST fixture
+  checks slice lengths and vtable size and alignment.
+- [ ] Build and run rustc. Igel's locked `-p rustc-main` probe at Rust
+  `5ec8cf47b045e3edffe3b65a1df6f3271c15833f` disagrees with the upstream
+  lockfile. A retry in the scratch checkout with its pinned
+  `beta-2026-11-10` host compiler got past `wasmparser` after URC fixed
+  textual macro shadowing. The next failures include the newer std API
+  `std::alloc::AllocatorClone` and bootstrap-provided environment variables.
+  Prepare a version-matched upstream std source sysroot and reproduce the
+  bootstrap environment before comparing cold and incremental builds.
+- [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
+  Bun's build script fetched its pinned Rust path dependencies and ran
+  code generation with its WebKit inputs. The Igel probe uses the
+  `bun_executable` Rust library package with host nightly `2026-11-14`.
+  Complete the Rust build and link Bun with its C/C++ and WebKit outputs,
+  then execute Bun's tests and measure clean and incremental builds.
+- [ ] Run the broader upstream std test suites, including cases with dev
+  dependencies and in-tree library tests. The upstream test adapter
+  records abort-mode panics through a child-local panic hook. Tests that
+  replace that hook or require panic recovery still need coverage and
+  runtime support.
+- [ ] Compile a pinned snapshot of the top 100 crates.io crates after the
+  upstream build and std gates. Record the ranking metric and snapshot date,
+  package versions, feature sets, target, toolchain and per-crate outcomes.
+
 ## Release blockers, in priority order
 
 | Priority | Work | Completion gate |
