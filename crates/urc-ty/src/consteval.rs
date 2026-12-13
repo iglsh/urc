@@ -8,7 +8,7 @@ use crate::lower_ty::TyLowerer;
 use crate::ty::*;
 use std::sync::Arc;
 use urc_hir as hir;
-use urc_hir::{BinOpKind, BodyId, DefKind, Res, UnOp};
+use urc_hir::{BinOpKind, BodyId, CtorOf, DefId, DefKind, Res, UnOp};
 use urc_span::FxHashMap;
 use urc_syntax::token::LitKind;
 
@@ -497,6 +497,44 @@ impl TyCtxt<'_> {
             _ => None,
         }
     }
+    fn eval_unit_variant_discriminant(&self, variant: DefId, depth: u32) -> Option<u128> {
+        let item = self.hir.get_item(self.hir.parent(variant)?)?;
+        let hir::ItemKind::Enum { variants, .. } = &item.kind else {
+            return None;
+        };
+        if variants
+            .iter()
+            .any(|variant| variant.data.kind != hir::CtorShape::Unit)
+        {
+            return None;
+        }
+        let repr = item
+            .attrs
+            .repr
+            .int
+            .map_or(Ty::ISIZE, crate::lower_ty::prim_ty);
+        let mut bits = 0;
+        for current in variants {
+            if let Some(discriminant) = current.discr {
+                let body = self.hir.body(discriminant);
+                let Val::Bits(value, _) = self.eval(body, body.value, repr, Args::EMPTY, depth)?
+                else {
+                    return None;
+                };
+                bits = mask(value, repr, self.pointer_width);
+            }
+            if current.def == variant {
+                return Some(if repr.is_signed() {
+                    sext(bits, repr, self.pointer_width) as u128
+                } else {
+                    bits
+                });
+            }
+            bits = mask(bits.wrapping_add(1), repr, self.pointer_width);
+        }
+        None
+    }
+
     fn const_size_of(&self, ty: Ty) -> Option<u128> {
         let bytes = match *ty.kind() {
             TyKind::Bool | TyKind::Int(hir::IntTy::I8) | TyKind::Uint(hir::UintTy::U8) => 1,
@@ -780,6 +818,13 @@ impl TyCtxt<'_> {
                         .lower(t)
                         .subst(args)
                 };
+                if target.is_integral()
+                    && let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = &b.expr(*inner).kind
+                    && let Res::Def(DefKind::Ctor(CtorOf::Variant, _), variant) = path.res
+                {
+                    let bits = self.eval_unit_variant_discriminant(variant, depth + 1)?;
+                    return Some(Val::Bits(mask(bits, target, pw), target));
+                }
                 let Val::Bits(v, from) =
                     // Cast hints depend on the operand expression: a literal
                     // and a binary expression can infer different precisions.
