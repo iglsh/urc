@@ -20,6 +20,7 @@ struct Capture {
 }
 unsafe extern "C" {
     fn __urc_test_active() -> i32;
+    fn _exit(status: i32) -> !;
     fn __urc_test_panic(data: *const u8, len: usize);
     fn __urc_test_run(
         function: unsafe extern "C" fn(*mut c_void) -> i32,
@@ -30,14 +31,21 @@ unsafe extern "C" {
     ) -> i32;
     fn free(data: *mut c_void);
 }
-pub(crate) fn record_panic(info: &core::panic::PanicInfo<'_>) {
+pub(crate) fn record_panic(message: core::fmt::Arguments<'_>) {
     if unsafe { __urc_test_active() } != 0 {
-        let message = alloc_crate::format!("{info}");
+        let message = alloc_crate::fmt::format(message);
         unsafe {
             __urc_test_panic(message.as_ptr(), message.len());
         }
     }
 }
+// Finish separately so installed hooks run after recording the original panic.
+pub(crate) fn finish_panic() {
+    if unsafe { __urc_test_active() } != 0 {
+        unsafe { _exit(101) }
+    }
+}
+
 pub fn outcome<R: crate::process::Termination>(value: R) -> i32 {
     value.report().to_i32()
 }

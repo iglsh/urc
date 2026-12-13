@@ -137,3 +137,45 @@ fn dependency_tests_are_not_enabled_by_a_test_consumer() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn native_hook_and_expected_panic_share_one_formatted_message() {
+    let root = std::env::temp_dir().join(format!("urc-test-hook-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("hook.rs");
+    let exe = root.join("hook");
+    std::fs::write(
+        &source,
+        r#"
+struct Message;
+impl std::fmt::Display for Message {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        eprintln!("DISPLAY_CALLED");
+        f.write_str("message from Display")
+    }
+}
+
+#[test]
+#[should_panic(expected = "message from Display")]
+fn hook_and_harness() {
+    std::panic::set_hook(Box::new(|info| {
+        if let Some(message) = info.payload().downcast_ref::<String>() {
+            eprintln!("HOOK_PAYLOAD: {message}");
+        }
+    }));
+    panic!("{}", Message);
+}
+"#,
+    )
+    .unwrap();
+    compile(&source, &exe, "2", &[]);
+    let output = run(&exe, &["--nocapture"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(stderr.matches("DISPLAY_CALLED").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains("HOOK_PAYLOAD: message from Display"),
+        "{stderr}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}

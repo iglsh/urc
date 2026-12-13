@@ -11,7 +11,6 @@ void __urc_test_panic(const unsigned char *message,size_t length) {
         if (n<0) { if (errno==EINTR) continue; break; }
         message+=n; length-=n;
     }
-    _exit(101);
 }
 int __urc_test_run(int (*function)(void *),void *data,struct urc_capture *capture,int *status,int nocapture) {
     int output[2],panic_pipe[2];

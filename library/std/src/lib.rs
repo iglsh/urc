@@ -16,13 +16,17 @@ pub use alloc_crate::*;
 // this symbol through their `panic_impl` declaration.
 #[panic_handler]
 fn panic_impl(info: &core::panic::PanicInfo<'_>) -> ! {
-    #[cfg(unix)]
-    __urc_test::record_panic(info);
-    static PRINTING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-    if !PRINTING.swap(true, core::sync::atomic::Ordering::Relaxed) {
+    if panic::begin() && !panic::run_hook(info) {
+        #[cfg(unix)]
+        {
+            __urc_test::record_panic(format_args!("{info}"));
+            __urc_test::finish_panic();
+        }
         use io::Write;
         let _ = io::stderr().write_fmt(format_args!("{info}\n"));
     }
+    #[cfg(unix)]
+    __urc_test::finish_panic();
     process::abort()
 }
 
@@ -805,10 +809,67 @@ pub mod panic {
     }
 
     type Hook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync + 'static>;
-    static HOOK: crate::sync::Mutex<Option<Hook>> = crate::sync::Mutex::new(None);
-    pub fn set_hook(hook: Hook) { *HOOK.lock().unwrap() = Some(hook); }
+    static HOOK: crate::sync::RwLock<Option<Hook>> = crate::sync::RwLock::new(None);
+
+    #[cfg(unix)]
+    unsafe extern "C" {
+        fn __urc_panic_begin() -> bool;
+        fn __urc_panic_active() -> bool;
+    }
+
+    #[cfg(not(unix))]
+    static PANICKING: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+
+    pub(crate) fn begin() -> bool {
+        #[cfg(unix)]
+        { unsafe { __urc_panic_begin() } }
+        #[cfg(not(unix))]
+        { !PANICKING.swap(true, core::sync::atomic::Ordering::Relaxed) }
+    }
+
+    pub(crate) fn active() -> bool {
+        #[cfg(unix)]
+        { unsafe { __urc_panic_active() } }
+        #[cfg(not(unix))]
+        { PANICKING.load(core::sync::atomic::Ordering::Relaxed) }
+    }
+
+    pub(crate) fn run_hook(info: &core::panic::PanicInfo<'_>) -> bool {
+        let hook = HOOK.read().unwrap();
+        let Some(hook) = hook.as_ref() else { return false };
+        let location = info.location();
+        let message = info.message();
+        if let Some(message) = message.as_str() {
+            invoke_hook(hook, &message, message, location);
+        } else {
+            let message = alloc_crate::format!("{message}");
+            invoke_hook(hook, &message, &message, location);
+        }
+        true
+    }
+
+    fn invoke_hook(
+        hook: &Hook,
+        payload: &(dyn Any + Send),
+        #[allow(unused_variables)] message: &str,
+        location: Option<&core::panic::Location<'_>>,
+    ) {
+        #[cfg(unix)]
+        crate::__urc_test::record_panic(format_args!("{message}"));
+        hook(&PanicHookInfo { payload, location });
+    }
+
+    pub fn set_hook(hook: Hook) {
+        assert!(!active(), "cannot modify the panic hook from a panicking thread");
+        let previous = HOOK.write().unwrap().replace(hook);
+        drop(previous);
+    }
+
     pub fn take_hook() -> Hook {
-        HOOK.lock().unwrap().take().unwrap_or_else(|| Box::new(|info| crate::eprintln!("{info}")))
+        assert!(!active(), "cannot modify the panic hook from a panicking thread");
+        let previous = HOOK.write().unwrap().take();
+        previous.unwrap_or_else(|| Box::new(|info| crate::eprintln!("{info}")))
     }
 
     // These are the same core auto traits and wrapper that Rust std exports.
@@ -4661,7 +4722,7 @@ pub mod thread {
     }
 
     pub fn panicking() -> bool {
-        false
+        crate::panic::active()
     }
 
     pub fn yield_now() {

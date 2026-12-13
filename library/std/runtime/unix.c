@@ -19,6 +19,20 @@
 #include <string.h>
 #include <stdio.h>
 
+/* Abort mode never returns from the panic handler. Thread-local state lets
+ * a hook query its own thread and prevents recursive hooks from taking locks. */
+static _Thread_local _Bool panic_active;
+
+_Bool __urc_panic_begin(void) {
+    if (panic_active) return 0;
+    panic_active = 1;
+    return 1;
+}
+
+_Bool __urc_panic_active(void) {
+    return panic_active;
+}
+
 int __urc_tls_key_new(void (*destroy)(void *),uintptr_t *out) {
     pthread_key_t key;
     int result=pthread_key_create(&key,destroy);
