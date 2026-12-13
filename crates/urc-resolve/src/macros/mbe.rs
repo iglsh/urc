@@ -61,7 +61,12 @@ impl FragKind {
     fn wrapped(self) -> bool {
         matches!(
             self,
-            FragKind::Expr | FragKind::Expr2021 | FragKind::Ty | FragKind::Pat | FragKind::PatParam
+            FragKind::Expr
+                | FragKind::Expr2021
+                | FragKind::Ty
+                | FragKind::Path
+                | FragKind::Pat
+                | FragKind::PatParam
         )
     }
 }
