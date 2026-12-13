@@ -29,12 +29,12 @@ correct executable behavior.
   workspace validation: 220 compiled units, no cache hits, three generated
   tools link and answer `--version`. Host build scripts and proc macros still
   run through rustc; this is not compiler self-hosting.
-- [x] 113 native program fixtures at O0 and O2: 226 compile/execute checks.
+- [x] 153 native program fixtures at O0 and O2: 306 compile/execute checks.
   Coverage includes generics, trait objects, async state machines, closures,
   boxed `FnOnce`, partial moves, destructors, allocation cleanup and constants.
 - [x] 54 compile regressions, compiler unit tests, 12 native ABI tests and
   invalid-program comparisons with rustc. Full compiler workspace/all-targets
-  validation passes 163 test functions; the separate Igel native suite passes
+  validation passes 167 test functions; the separate Igel native suite passes
   19 and igel-common passes 91.
 - [x] Checked Rust 1.98.1 source sysroot for upstream core/alloc/std and exact
   dependency interfaces. Native workloads pass with aborting panics on macOS
