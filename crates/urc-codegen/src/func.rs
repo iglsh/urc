@@ -1594,6 +1594,16 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         self.store_result(p, size)
     }
 
+    /// Compute a two-limb operation in Rax:Rdx and leave its flags live.
+    fn alu128(&mut self, lhs: i32, rhs: i32, low: Alu, high: Alu) {
+        self.a.load(Size::B64, Reg::Rax, mem(Reg::Rbp, lhs));
+        self.a.load(Size::B64, Reg::Rdx, mem(Reg::Rbp, lhs + 8));
+        self.a.load(Size::B64, Reg::Rcx, mem(Reg::Rbp, rhs));
+        self.a.load(Size::B64, Reg::Rsi, mem(Reg::Rbp, rhs + 8));
+        self.a.alu_rr(low, Size::B64, Reg::Rax, Reg::Rcx);
+        self.a.alu_rr(high, Size::B64, Reg::Rdx, Reg::Rsi);
+    }
+
     fn binary128(
         &mut self,
         p: &Place,
@@ -1625,10 +1635,6 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
         match op {
             BinOp::Add | BinOp::Sub | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                self.a.load(Size::B64, Reg::Rax, mem(Reg::Rbp, lhs));
-                self.a.load(Size::B64, Reg::Rdx, mem(Reg::Rbp, lhs + 8));
-                self.a.load(Size::B64, Reg::Rcx, mem(Reg::Rbp, rhs));
-                self.a.load(Size::B64, Reg::Rsi, mem(Reg::Rbp, rhs + 8));
                 let low = match op {
                     BinOp::Add => Alu::Add,
                     BinOp::Sub => Alu::Sub,
@@ -1641,8 +1647,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     BinOp::Sub => Alu::Sbb,
                     _ => low,
                 };
-                self.a.alu_rr(low, Size::B64, Reg::Rax, Reg::Rcx);
-                self.a.alu_rr(high, Size::B64, Reg::Rdx, Reg::Rsi);
+                self.alu128(lhs, rhs, low, high);
                 if checked {
                     self.a
                         .setcc(if signed { Cond::O } else { Cond::B }, Reg::Rcx);
@@ -3300,6 +3305,51 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         self.a.bind(done);
     }
 
+    fn saturating_integer128(
+        &mut self,
+        dest: &Place,
+        args: &[Operand],
+        signed: bool,
+        add: bool,
+    ) -> Result<(), String> {
+        let lhs = self.alloc(16, 16);
+        let rhs = self.alloc(16, 16);
+        self.store_operand(mem(Reg::Rbp, lhs), &args[0], 16)?;
+        self.store_operand(mem(Reg::Rbp, rhs), &args[1], 16)?;
+        let (low, high) = if add {
+            (Alu::Add, Alu::Adc)
+        } else {
+            (Alu::Sub, Alu::Sbb)
+        };
+        self.alu128(lhs, rhs, low, high);
+        let done = self.a.new_label();
+        self.a.jcc(if signed { Cond::No } else { Cond::Ae }, done);
+        if signed {
+            // For either operation, the original left operand's sign selects
+            // the bound when the signed result overflows.
+            let negative = self.a.new_label();
+            self.a.load(Size::B64, Reg::R8, mem(Reg::Rbp, lhs + 8));
+            self.a.test_rr(Size::B64, Reg::R8, Reg::R8);
+            self.a.jcc(Cond::L, negative);
+            self.a.mov_ri(Reg::Rax, u64::MAX);
+            self.a.mov_ri(Reg::Rdx, i64::MAX as u64);
+            self.a.jmp(done);
+            self.a.bind(negative);
+            self.a.mov_ri(Reg::Rax, 0);
+            self.a.mov_ri(Reg::Rdx, 1 << 63);
+        } else {
+            let bound = if add { u64::MAX } else { 0 };
+            self.a.mov_ri(Reg::Rax, bound);
+            self.a.mov_ri(Reg::Rdx, bound);
+        }
+        self.a.bind(done);
+        self.a.store(Size::B64, mem(Reg::Rbp, lhs), Reg::Rax);
+        self.a.store(Size::B64, mem(Reg::Rbp, lhs + 8), Reg::Rdx);
+        let output = self.place(dest, DEST)?;
+        self.copy_mem(output.mem(0), mem(Reg::Rbp, lhs), 16);
+        Ok(())
+    }
+
     fn simd_shape(&self, ty: Ty) -> Result<(Ty, u64, u64), String> {
         if let TyKind::Adt(def, args) = *ty.kind() {
             let adt = self.cx.tcx.adt_def(def);
@@ -4654,11 +4704,14 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             "saturating_add" | "saturating_sub" => {
                 let ty = self.operand_ty(&args[0]);
                 let size = self.layout(ty)?.size;
-                if !ty.is_integral() || size > 8 {
-                    return Err("128-bit saturating arithmetic isn't supported yet".into());
+                if !ty.is_integral() {
+                    return Err(format!("{name} requires an integer operand, got {ty}"));
                 }
                 let signed = ty.is_signed();
                 let add = name.as_str() == "saturating_add";
+                if size == 16 {
+                    return self.saturating_integer128(dest, args, signed, add);
+                }
                 self.load_scalar(&args[0], Reg::Rax)?;
                 self.a.push(Reg::Rax);
                 self.load_scalar(&args[1], Reg::Rcx)?;

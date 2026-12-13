@@ -16,6 +16,27 @@ std::thread_local! {
     static LOCAL: (std::cell::Cell<u32>, Guard) = (std::cell::Cell::new(0), Guard);
 }
 
+fn wide_saturating_arithmetic() {
+    use std::hint::black_box;
+
+    const LIMB: u128 = 1 << 64;
+    const SIGNED_BOUND: i128 = i128::MIN.saturating_sub(1);
+    const UNSIGNED_BOUND: u128 = u128::MAX.saturating_add(1);
+
+    assert_eq!(SIGNED_BOUND, i128::MIN);
+    assert_eq!(UNSIGNED_BOUND, u128::MAX);
+    assert_eq!(black_box(i128::MAX).saturating_add(1), i128::MAX);
+    assert_eq!(black_box(i128::MIN).saturating_add(-1), i128::MIN);
+    assert_eq!(black_box(i128::MAX).saturating_sub(-1), i128::MAX);
+    assert_eq!(black_box(i128::MIN).saturating_sub(1), i128::MIN);
+    assert_eq!(black_box(i128::MIN).saturating_sub(i128::MIN), 0);
+    assert_eq!(black_box(i128::MAX).saturating_add(i128::MIN), -1);
+    assert_eq!(black_box(u128::MAX).saturating_add(1), u128::MAX);
+    assert_eq!(black_box(LIMB - 1).saturating_sub(LIMB), 0);
+    assert_eq!(black_box(LIMB - 1).saturating_add(1), LIMB);
+    assert_eq!(black_box(LIMB).saturating_sub(1), LIMB - 1);
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args();
     let _executable = args.next().unwrap();
@@ -28,6 +49,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         panic!("expected abort");
     }
     assert_eq!(mode, "exercise");
+    wide_saturating_arithmetic();
     const EVEN: f32 = 2.5_f32.round_ties_even();
     const NEGATIVE_ZERO: u64 = (-0.5_f64).round_ties_even().to_bits();
     assert_eq!(EVEN, 2.0);
