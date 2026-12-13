@@ -112,6 +112,11 @@ Evidence: [float correctness](../docs/compiler-floating-point-2026-11-06.md),
 - [ ] Complete thread API semantics: foreign-thread and unusual teardown
   combinations, initializer panic recovery once unwinding exists, and the wider
   platform matrix need further validation.
+- [x] Bundled abort-mode panics invoke installed hooks with literal or
+  formatted payloads. Unix hooks observe per-thread panic state and recursive
+  panics terminate without re-entering the hook. Native test capture shares the
+  formatted message with the hook. Differential execution covers macOS arm64
+  at O0/O2 in Rust 2021/2024, including worker threads and hook removal.
 - [x] Preserve custom io::Error payloads, messages, types and source chains.
   Mutation, extraction, consuming downcasts, thread transfer and destruction
   agree with rustc in tested cases; invalid payload bounds reject before emission.
@@ -166,7 +171,7 @@ Earlier evidence: [partial enum cleanup](docs/enum-cleanup-2026-11-06.md),
 | --- | --- | --- |
 | P0 | Wrong code, memory safety and runtime stubs | Differential executable tests cover the fix at O0/O2; no invented success values for unsupported operations. Audit bundled std modules and classify each API as implemented, explicitly unsupported or unimplemented. |
 | P0 | Borrow checking, lifetimes and aliasing | Accept valid programs and reject invalid programs across an explicitly versioned rustc comparison corpus, including NLL, reborrows, variance, move paths and drop checking. Current type checking is insufficient. |
-| P0 | Panic and cleanup semantics | Implement unwinding and cleanup, or define and enforce an abort-only supported mode without pretending `catch_unwind` provides recovery. Cover panic in destructors, callbacks, threads and tests. |
+| P0 | Panic and cleanup semantics | Complete abort-mode coverage for destructors, callbacks, threads and tests. Accurate caller locations, native unwinding, teardown during unwinding and panic recovery remain open. |
 | P0 | Standard library compatibility | Extend the configured upstream source sysroot and native workloads to the complete std test suite and each claimed target; close native TLS, panic and remaining intrinsic/const gaps. Current macOS abort-mode execution does not meet the complete gate. |
 | P1 | Language completeness | Expand coverage for trait solving, higher-ranked bounds, generic associated types, generic opaque aliases, coercions, const generics/evaluation, async closures, generators and all supported editions. Track minimized failures individually. |
 | P1 | ABI and platform correctness | Rust/C aggregate returns, varargs, unwinding boundaries, SIMD, atomics, TLS, alignment, relocations and dynamic libraries pass execution tests on each advertised target. Cross-linking alone does not count as execution. |
