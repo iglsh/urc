@@ -436,26 +436,12 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
 
     /// The metadata of a pointer to `pointee`: `None` for thin pointers.
     pub fn pointee_metadata(&self, pointee: Ty) -> Option<Scalar> {
-        match *pointee.kind() {
+        match *self.tcx.pointee_tail(pointee)?.kind() {
             TyKind::Slice(_) | TyKind::Str => Some(Scalar::full(
                 Primitive::Int(self.usize_int(), false),
                 self.ptr,
             )),
             TyKind::Dynamic(_) => Some(self.ptr_scalar(true)),
-            TyKind::Adt(d, args) => {
-                // A struct whose last field is unsized has that field's metadata.
-                let adt = self.tcx.adt_def(d);
-                if adt.is_struct()
-                    && let Some(last) = adt.variants.first().and_then(|v| v.fields.last())
-                {
-                    let t = last.ty.subst(args);
-                    if t != pointee {
-                        return self.pointee_metadata(t);
-                    }
-                }
-                None
-            }
-            TyKind::Tuple(ts) => ts.as_slice().last().and_then(|&t| self.pointee_metadata(t)),
             _ => None,
         }
     }

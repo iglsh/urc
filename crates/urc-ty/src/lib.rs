@@ -80,6 +80,29 @@ thread_local! {
 }
 
 impl<'h> TyCtxt<'h> {
+    /// The final field that determines metadata for pointers to a DST.
+    pub fn pointee_tail(&self, mut ty: Ty) -> Option<Ty> {
+        for _ in 0..64 {
+            let next = match *ty.kind() {
+                TyKind::Adt(def, args) => {
+                    let adt = self.adt_def(def);
+                    if !adt.is_struct() {
+                        return Some(ty);
+                    }
+                    adt.non_enum_variant()
+                        .fields
+                        .last()
+                        .map(|field| field.ty.subst(args))
+                }
+                TyKind::Tuple(fields) => fields.as_slice().last().copied(),
+                _ => return Some(ty),
+            };
+            let Some(next) = next else { return Some(ty) };
+            ty = next;
+        }
+        None
+    }
+
     pub fn new(hir: &'h hir::Crate, dcx: &'h DiagCtxt, pointer_width: u32) -> TyCtxt<'h> {
         let n = hir.items.len();
         let paths = Arc::new(hir.definition_paths());

@@ -1,3 +1,5 @@
+#![feature(ptr_metadata)]
+
 use core::mem::{align_of_val, size_of_val, transmute};
 use core::mem::ManuallyDrop;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -37,6 +39,7 @@ fn main() {
     };
     let pointer: *const Header<[u8]> =
         unsafe { transmute((&value as *const _ as *const (), 5usize)) };
+    assert_eq!(core::ptr::metadata(pointer), 5usize);
     println!(
         "bytes {} {}",
         size_of_val(unsafe { &*pointer }),
@@ -51,6 +54,7 @@ fn main() {
     };
     let pointer: *const Header<Header<[u16]>> =
         unsafe { transmute((&nested as *const _ as *const (), 3usize)) };
+    assert_eq!(core::ptr::metadata(pointer), 3usize);
     println!(
         "nested {} {}",
         size_of_val(unsafe { &*pointer }),
@@ -74,6 +78,9 @@ fn main() {
     let (_, vtable): (*const (), *const ()) = unsafe { transmute(object) };
     let pointer: *const Header<dyn Value> =
         unsafe { transmute((&aligned as *const _ as *const (), vtable)) };
+    let metadata = core::ptr::metadata(pointer);
+    assert_eq!(metadata.size_of(), core::mem::size_of::<Aligned>());
+    assert_eq!(metadata.align_of(), core::mem::align_of::<Aligned>());
     println!(
         "dynamic {} {} {}",
         size_of_val(unsafe { &*pointer }),

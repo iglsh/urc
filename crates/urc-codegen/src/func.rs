@@ -1229,8 +1229,11 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
     }
 
-    /// Stores rax (and rdx for pairs) to a destination place, by size.
+    /// Stores a scalar result to its destination.
     fn store_result(&mut self, p: &Place, size: u64) -> Result<(), String> {
+        if size == 0 {
+            return Ok(());
+        }
         let d = self.place(p, DEST)?;
         self.store_sized(d.mem(0), Reg::Rax, size.min(8));
         Ok(())
@@ -5160,6 +5163,16 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 }
                 self.population_count();
                 self.store_result(dest, 4)
+            }
+            "vtable_size" | "vtable_align" => {
+                self.load_scalar(&args[0], Reg::Rax)?;
+                let offset = if name.as_str() == "vtable_size" {
+                    8
+                } else {
+                    16
+                };
+                self.a.load(Size::B64, Reg::Rax, mem(Reg::Rax, offset));
+                self.store_result(dest, 8)
             }
             "size_of_val" | "align_of_val" => {
                 let ty = iargs.ty(0);

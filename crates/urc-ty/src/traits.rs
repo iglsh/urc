@@ -2149,17 +2149,25 @@ impl<'a, 'h> Solver<'a, 'h> {
             }
         }
         if self.tcx.lang_item("metadata_type") == Some(alias.def) {
-            let meta = match *self_ty.kind() {
-                TyKind::Slice(_) | TyKind::Str => Some(Ty::USIZE),
-                TyKind::Dynamic(_) => self
-                    .tcx
-                    .lang_item("dyn_metadata")
-                    .map(|d| Ty::adt(d, Args::from_tys(&[self_ty]))),
-                TyKind::Param(..) | TyKind::Alias(..) | TyKind::Infer(_) => None,
-                _ => Some(Ty::UNIT),
-            };
-            if let Some(m) = meta {
-                return Projected::Normalized(m, Vec::new());
+            let mut obligations = Vec::new();
+            if let Some(tail) = self.tcx.pointee_tail(self_ty) {
+                let normalized = self.normalize(tail, &mut obligations);
+                let tail = self.tcx.pointee_tail(normalized).unwrap_or(normalized);
+                let meta = match *tail.kind() {
+                    TyKind::Slice(_) | TyKind::Str => Some(Ty::USIZE),
+                    TyKind::Dynamic(_) => self
+                        .tcx
+                        .lang_item("dyn_metadata")
+                        .map(|d| Ty::adt(d, Args::from_tys(&[tail]))),
+                    TyKind::Alias(..) if self.sized_components(tail).is_some() => Some(Ty::UNIT),
+                    TyKind::Param(..) | TyKind::Alias(..) | TyKind::Infer(_) | TyKind::Error => {
+                        None
+                    }
+                    _ => Some(Ty::UNIT),
+                };
+                if let Some(m) = meta {
+                    return Projected::Normalized(m, obligations);
+                }
             }
         }
         if self.tcx.lang_item("discriminant_type") == Some(alias.def) {

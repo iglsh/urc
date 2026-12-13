@@ -517,7 +517,7 @@ impl TyCtxt<'_> {
             | TyKind::Uint(hir::UintTy::Usize)
             | TyKind::FnPtr(_) => (self.pointer_width / 8) as u128,
             TyKind::Ref(pointee, _) | TyKind::RawPtr(pointee, _) => {
-                self.const_pointer_words(pointee, 0)? * (self.pointer_width / 8) as u128
+                self.const_pointer_words(pointee)? * (self.pointer_width / 8) as u128
             }
             TyKind::Never => 0,
             TyKind::Tuple(ts) if ts.as_slice().is_empty() => 0,
@@ -529,26 +529,9 @@ impl TyCtxt<'_> {
         Some(bytes)
     }
 
-    fn const_pointer_words(&self, pointee: Ty, depth: u32) -> Option<u128> {
-        if depth > 64 {
-            return None;
-        }
-        match *pointee.kind() {
+    fn const_pointer_words(&self, pointee: Ty) -> Option<u128> {
+        match *self.pointee_tail(pointee)?.kind() {
             TyKind::Str | TyKind::Slice(_) | TyKind::Dynamic(_) => Some(2),
-            TyKind::Adt(def, args) => {
-                let adt = self.adt_def(def);
-                if adt.is_struct()
-                    && let Some(last) = adt.non_enum_variant().fields.last()
-                {
-                    self.const_pointer_words(last.ty.subst(args), depth + 1)
-                } else {
-                    Some(1)
-                }
-            }
-            TyKind::Tuple(fields) => match fields.as_slice().last() {
-                Some(&last) => self.const_pointer_words(last, depth + 1),
-                None => Some(1),
-            },
             TyKind::Param(..) | TyKind::Infer(_) | TyKind::Alias(..) | TyKind::Error => None,
             _ => Some(1),
         }
