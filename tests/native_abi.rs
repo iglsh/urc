@@ -186,7 +186,7 @@ fn inline_constants_and_shuffle_indices_fail_before_object_emission() {
         (
             "unit",
             "fn main() { const { assert!(false, \"invalid unit constant\"); }; }",
-            "constant",
+            "constant evaluation failed",
         ),
         (
             "loop",
@@ -207,6 +207,16 @@ fn inline_constants_and_shuffle_indices_fail_before_object_emission() {
             "index",
             "fn main() { let _ = const { let a=[1,2]; let mut i=0; while i<3 { i+=1; } a[i] }; }",
             "constant",
+        ),
+        (
+            "assume",
+            "#![feature(core_intrinsics)] fn main() { const { unsafe { core::intrinsics::assume(false); } }; }",
+            "constant evaluation violated an intrinsic assumption",
+        ),
+        (
+            "disjoint_bitor",
+            "#![feature(core_intrinsics)] fn main() { const { let _ = unsafe { core::intrinsics::disjoint_bitor(3u32, 1) }; }; }",
+            "disjoint_bitor operands overlap during constant evaluation",
         ),
         (
             "shuffle",

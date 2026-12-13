@@ -1126,6 +1126,27 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             }) => (def, args),
             _ => (def, args),
         };
+        let tcx = self.cx.tcx;
+        let literal_panic = tcx.lang_item("panic") == Some(def);
+        if literal_panic
+            || tcx.lang_item("panic_fmt") == Some(def)
+            || tcx.lang_item("panic_display") == Some(def)
+        {
+            // Evaluation stops here. Executing core's runtime panic handler
+            // would reach non-const hooks and obscure the original failure.
+            let span = self.caller.unwrap_or(span);
+            let mut reason = format!("constant evaluation failed at {span:?}: program panics");
+            if literal_panic
+                && let Some(message) = inputs.first()
+                && let Ok(text) = self.cx.deref_image(message, Ty::STR)
+                && let Ok(message) = std::str::from_utf8(&text.bytes)
+            {
+                reason.push_str(": ");
+                reason.push_str(message);
+            }
+            return Err(reason);
+        }
+
         let Some(
             item @ hir::Item {
                 kind: hir::ItemKind::Fn(f),
