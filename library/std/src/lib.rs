@@ -18,16 +18,13 @@ pub use alloc_crate::*;
 fn panic_impl(info: &core::panic::PanicInfo<'_>) -> ! {
     if panic::begin() && !panic::run_hook(info) {
         #[cfg(unix)]
-        {
-            __urc_test::record_panic(format_args!("{info}"));
+        if __urc_test::record_panic(format_args!("{info}")) {
             __urc_test::finish_panic();
         }
         use io::Write;
         let _ = io::stderr().write_fmt(format_args!("{info}\n"));
     }
-    #[cfg(unix)]
-    __urc_test::finish_panic();
-    process::abort()
+    panic::finish()
 }
 
 #[rustc_builtin_macro]
@@ -787,6 +784,16 @@ pub mod panic {
 
     impl PanicHookInfo<'_> {
         pub fn payload(&self) -> &(dyn Any + Send) { self.payload }
+        pub fn payload_as_str(&self) -> Option<&str> {
+            if let Some(message) = self.payload.downcast_ref::<&str>() {
+                Some(message)
+            } else {
+                self.payload
+                    .downcast_ref::<alloc_crate::string::String>()
+                    .map(|message| message.as_str())
+            }
+        }
+
         pub fn location(&self) -> Option<&core::panic::Location<'_>> { self.location }
     }
 
@@ -794,12 +801,8 @@ pub mod panic {
         fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
             f.write_str("panicked")?;
             if let Some(location) = self.location { write!(f, " at {location}")?; }
-            if let Some(message) = self.payload.downcast_ref::<&str>() {
-                write!(f, ": {message}")?;
-            } else if let Some(message) = self.payload.downcast_ref::<alloc_crate::string::String>() {
-                write!(f, ": {message}")?;
-            }
-            Ok(())
+            let message = self.payload_as_str().unwrap_or("Box<dyn Any>");
+            write!(f, ": {message}")
         }
     }
     impl core::fmt::Debug for PanicHookInfo<'_> {
@@ -835,29 +838,53 @@ pub mod panic {
         { PANICKING.load(core::sync::atomic::Ordering::Relaxed) }
     }
 
+    pub(crate) fn finish() -> ! {
+        #[cfg(unix)]
+        crate::__urc_test::finish_panic();
+        crate::process::abort()
+    }
+
     pub(crate) fn run_hook(info: &core::panic::PanicInfo<'_>) -> bool {
         let hook = HOOK.read().unwrap();
         let Some(hook) = hook.as_ref() else { return false };
         let location = info.location();
         let message = info.message();
         if let Some(message) = message.as_str() {
-            invoke_hook(hook, &message, message, location);
+            invoke_hook(hook, PanicHookInfo { payload: &message, location });
         } else {
             let message = alloc_crate::format!("{message}");
-            invoke_hook(hook, &message, &message, location);
+            invoke_hook(hook, PanicHookInfo { payload: &message, location });
         }
         true
     }
 
-    fn invoke_hook(
-        hook: &Hook,
-        payload: &(dyn Any + Send),
-        #[allow(unused_variables)] message: &str,
-        location: Option<&core::panic::Location<'_>>,
-    ) {
+    fn invoke_hook(hook: &Hook, info: PanicHookInfo<'_>) {
+        record_payload(info.payload_as_str());
+        hook(&info);
+    }
+
+    fn record_payload(message: Option<&str>) -> bool {
         #[cfg(unix)]
-        crate::__urc_test::record_panic(format_args!("{message}"));
-        hook(&PanicHookInfo { payload, location });
+        { crate::__urc_test::record_panic(format_args!("{}", message.unwrap_or(""))) }
+        #[cfg(not(unix))]
+        { let _ = message; false }
+    }
+
+    #[track_caller]
+    pub fn panic_any<M: Any + Send + 'static>(message: M) -> ! {
+        if begin() {
+            let info = PanicHookInfo {
+                payload: &message,
+                location: Some(core::panic::Location::caller()),
+            };
+            let hook = HOOK.read().unwrap();
+            if let Some(hook) = hook.as_ref() {
+                invoke_hook(hook, info);
+            } else if !record_payload(info.payload_as_str()) {
+                crate::eprintln!("{info}");
+            }
+        }
+        finish()
     }
 
     pub fn set_hook(hook: Hook) {
@@ -882,8 +909,13 @@ pub mod panic {
     }
 
     pub fn resume_unwind(payload: Box<dyn Any + Send + 'static>) -> ! {
-        drop(payload);
-        crate::process::abort()
+        // In abort mode the payload is never unwound or destroyed.
+        let payload = core::mem::ManuallyDrop::new(payload);
+        if begin() {
+            let info = PanicHookInfo { payload: &**payload, location: None };
+            record_payload(info.payload_as_str());
+        }
+        finish()
     }
 }
 

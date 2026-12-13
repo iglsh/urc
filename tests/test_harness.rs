@@ -165,6 +165,19 @@ fn hook_and_harness() {
     }));
     panic!("{}", Message);
 }
+
+#[test]
+#[should_panic(expected = "owned panic")]
+fn owned_panic() {
+    std::panic::panic_any(String::from("owned panic"));
+}
+
+#[test]
+#[should_panic(expected = "resumed panic")]
+fn resumed_panic() {
+    std::panic::set_hook(Box::new(|_| eprintln!("UNEXPECTED_HOOK")));
+    std::panic::resume_unwind(Box::new("resumed panic"));
+}
 "#,
     )
     .unwrap();
@@ -172,6 +185,8 @@ fn hook_and_harness() {
     let output = run(&exe, &["--nocapture"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{output:?}");
+    assert!(!stderr.contains("UNEXPECTED_HOOK"), "{stderr}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("3 passed; 0 failed"));
     assert_eq!(stderr.matches("DISPLAY_CALLED").count(), 1, "{stderr}");
     assert!(
         stderr.contains("HOOK_PAYLOAD: message from Display"),

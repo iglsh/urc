@@ -20,6 +20,14 @@ fn aborting_hooks_match_rustc() {
     std::fs::write(
         &source,
         r#"
+struct Payload(u32);
+
+impl Drop for Payload {
+    fn drop(&mut self) {
+        eprintln!("unexpected payload destructor");
+    }
+}
+
 fn main() {
     let mode = std::env::args().nth(1).unwrap();
     assert!(!std::thread::panicking());
@@ -30,7 +38,9 @@ fn main() {
     let worker = mode == "worker";
     std::panic::set_hook(Box::new(move |info| {
         assert!(std::thread::panicking());
-        assert!(info.location().is_some());
+        let location = info.location().unwrap();
+        assert!(location.file().ends_with("hook.rs"));
+        assert!(location.line() > 0 && location.column() > 0);
         if recursive {
             eprintln!("entering recursive hook");
             panic!("nested panic");
@@ -43,9 +53,14 @@ fn main() {
             assert!(std::thread::spawn(|| !std::thread::panicking()).join().unwrap());
         }
         if let Some(message) = info.payload().downcast_ref::<&str>() {
+            assert_eq!(info.payload_as_str(), Some(*message));
             eprintln!("literal: {message}");
         } else if let Some(message) = info.payload().downcast_ref::<String>() {
+            assert_eq!(info.payload_as_str(), Some(message.as_str()));
             eprintln!("formatted: {message}");
+        } else {
+            assert_eq!(info.payload_as_str(), None);
+            eprintln!("typed: {}", info.payload().downcast_ref::<Payload>().unwrap().0);
         }
     }));
     match mode.as_str() {
@@ -57,6 +72,13 @@ fn main() {
                 panic!("worker value {value}");
             }).join().unwrap();
         }
+        "bounds" => {
+            let index = std::hint::black_box(5);
+            let _ = std::hint::black_box([1, 2])[index];
+        }
+        "typed" => std::panic::panic_any(Payload(37)),
+        "typed-string" => std::panic::panic_any(String::from("owned")),
+        "resume" => std::panic::resume_unwind(Box::new(Payload(40))),
         "default" => {
             drop(std::panic::take_hook());
             panic!("restored default");
@@ -93,6 +115,14 @@ fn main() {
                 for (case, expected, exact) in [
                     ("literal", "literal: panic literal\n", true),
                     ("worker", "formatted: worker value 42\n", true),
+                    (
+                        "bounds",
+                        "formatted: index out of bounds: the len is 2 but the index is 5\n",
+                        true,
+                    ),
+                    ("typed", "typed: 37\n", true),
+                    ("typed-string", "formatted: owned\n", true),
+                    ("resume", "", true),
                     ("recursive", "entering recursive hook\n", false),
                     (
                         "mutating",

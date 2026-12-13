@@ -31,13 +31,15 @@ unsafe extern "C" {
     ) -> i32;
     fn free(data: *mut c_void);
 }
-pub(crate) fn record_panic(message: core::fmt::Arguments<'_>) {
-    if unsafe { __urc_test_active() } != 0 {
-        let message = alloc_crate::fmt::format(message);
-        unsafe {
-            __urc_test_panic(message.as_ptr(), message.len());
-        }
+pub(crate) fn record_panic(message: core::fmt::Arguments<'_>) -> bool {
+    if unsafe { __urc_test_active() } == 0 {
+        return false;
     }
+    let message = alloc_crate::fmt::format(message);
+    unsafe {
+        __urc_test_panic(message.as_ptr(), message.len());
+    }
+    true
 }
 // Finish separately so installed hooks run after recording the original panic.
 pub(crate) fn finish_panic() {
