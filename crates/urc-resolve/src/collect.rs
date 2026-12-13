@@ -723,15 +723,8 @@ impl<'s> Resolver<'s> {
                 let exported = cfg::has_attr(&item.attrs, "macro_export");
                 self.nodes[id.0 as usize] = ItemNode::Item(item);
                 if macro_rules {
-                    if self.edition_of(module).at_least_2018() {
-                        self.define_def(
-                            module,
-                            ident,
-                            Ns::Macro,
-                            Res::Def(DefKind::Macro(MacroKind::Bang), id),
-                            vis,
-                        );
-                    }
+                    // A macro_rules definition enters textual scope. A use or
+                    // #[macro_export] can also introduce a path binding.
                     if exported {
                         let root = self.crate_root_of(module);
                         self.define_def(
