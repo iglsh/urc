@@ -548,7 +548,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
             K::Fn(f) => {
                 let scope = self.generic_scope_of(def, item);
                 self.generics.push(scope);
-                ItemKind::Fn(self.lower_fn(def, f, None, false))
+                ItemKind::Fn(self.lower_fn(def, f, &item.vis, None, false))
             }
             K::Const(c) => {
                 let scope = self.generic_scope_of(def, item);
@@ -685,7 +685,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
             ast::AssocItemKind::Fn(f) => {
                 let scope = self.fn_scope(def, &f.generics, parent_count);
                 self.generics.push(scope);
-                ItemKind::Fn(self.lower_fn(def, f, parent, false))
+                ItemKind::Fn(self.lower_fn(def, f, &item.vis, parent, false))
             }
             ast::AssocItemKind::Const(c) => {
                 let scope = self.fn_scope(def, &c.generics, parent_count);
@@ -749,7 +749,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
             ast::ForeignItemKind::Fn(f) => {
                 let scope = self.fn_scope(def, &f.generics, 0);
                 self.generics.push(scope);
-                let mut f = self.lower_fn(def, f, None, true);
+                let mut f = self.lower_fn(def, f, &item.vis, None, true);
                 f.foreign = true;
                 // Foreign fns take the block's ABI.
                 if let Some(parent) = self.r.def(def).parent
@@ -785,6 +785,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
         &mut self,
         def: DefId,
         f: &ast::Fn,
+        visibility: &ast::Visibility,
         container: Option<DefId>,
         foreign: bool,
     ) -> FnItem {
@@ -874,6 +875,11 @@ impl<'a, 's> LowerCtx<'a, 's> {
             f.body.as_ref().map(|b| self.lower_fn_body(&f.sig.decl, b))
         };
         FnItem {
+            sig_span: if matches!(visibility.kind, ast::VisibilityKind::Inherited) {
+                f.sig.span
+            } else {
+                visibility.span.to(f.sig.span)
+            },
             sig,
             generics,
             body,

@@ -406,6 +406,8 @@ fn allocation_drop_and_closure_shims_link_for_both_apple_architectures() {
         "const_generic_constructor",
         "dst_layout",
         "wide_carry",
+        "caller_locations",
+        "integer_intrinsic_fallbacks",
         "scalar_widen",
         "constructor_functions",
         "static_unsize",

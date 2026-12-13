@@ -16,6 +16,7 @@ struct Frame<'c, 'a, 'h, 'b> {
     addresses: Vec<Option<String>>,
     fuel: &'b mut u64,
     depth: u32,
+    caller: Option<urc_span::Span>,
 }
 
 impl CodegenCx<'_, '_> {
@@ -56,7 +57,7 @@ impl CodegenCx<'_, '_> {
         let mut fuel = SCALAR_STEP_LIMIT
             .max(output.size.saturating_mul(TABLE_STEPS_PER_BYTE))
             .min(MAX_STEP_LIMIT);
-        Frame::run(self, &mir, args, Vec::new(), &mut fuel, depth)
+        Frame::run(self, &mir, args, Vec::new(), &mut fuel, depth, None)
     }
 }
 
@@ -68,6 +69,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         inputs: Vec<Image>,
         fuel: &'b mut u64,
         depth: u32,
+        caller: Option<urc_span::Span>,
     ) -> Result<Image, String> {
         if depth > 64 {
             return Err("constant evaluation recursion limit".into());
@@ -83,6 +85,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             addresses: vec![None; body.locals.len()],
             fuel,
             depth,
+            caller,
         };
         for (i, value) in inputs.into_iter().enumerate() {
             frame.values[i + 1] = Some(value);
@@ -107,12 +110,11 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     _ => return Err("unsupported constant MIR statement".into()),
                 }
             }
-            let term = &data
+            let term = data
                 .terminator
                 .as_ref()
-                .ok_or("constant block has no terminator")?
-                .kind;
-            block = match term {
+                .ok_or("constant block has no terminator")?;
+            block = match &term.kind {
                 TerminatorKind::Goto(next) => *next,
                 TerminatorKind::SwitchInt {
                     discr,
@@ -157,7 +159,13 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                         .iter()
                         .map(|arg| frame.operand(arg))
                         .collect::<Result<Vec<_>, _>>()?;
-                    let result = frame.call(def, call_args, inputs, frame.place_ty(destination))?;
+                    let result = frame.call(
+                        def,
+                        call_args,
+                        inputs,
+                        frame.place_ty(destination),
+                        term.span,
+                    )?;
                     frame.write_place(destination, result)?;
                     target.ok_or("diverging constant call returned")?
                 }
@@ -1109,6 +1117,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         args: Args,
         inputs: Vec<Image>,
         ty: Ty,
+        span: urc_span::Span,
     ) -> Result<Image, String> {
         let (def, args) = match self.cx.resolve(def, args) {
             Some(Instance {
@@ -1129,8 +1138,33 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         if !f.sig.is_const && !item.attrs.rustc_intrinsic {
             return Err(format!("non-const call to `{}`", self.cx.tcx.def_path(def)));
         }
-        if item.attrs.rustc_intrinsic {
+        if item.attrs.rustc_intrinsic
+            && !urc_mir::mono::uses_intrinsic_fallback(self.cx.tcx, def, item)
+        {
             match self.cx.tcx.hir.name(def).as_str() {
+                "assume" if inputs.len() == 1 => {
+                    if inputs[0].bits() != Some(1) {
+                        return Err("constant evaluation violated an intrinsic assumption".into());
+                    }
+                    return self.cx.empty_image(ty);
+                }
+                "disjoint_bitor" if inputs.len() == 2 => {
+                    let a = inputs[0]
+                        .bits()
+                        .ok_or("non-scalar disjoint_bitor operand")?;
+                    let b = inputs[1]
+                        .bits()
+                        .ok_or("non-scalar disjoint_bitor operand")?;
+                    if a & b != 0 {
+                        return Err(
+                            "disjoint_bitor operands overlap during constant evaluation".into()
+                        );
+                    }
+                    return self.scalar(ty, a | b);
+                }
+                "caller_location" if inputs.is_empty() => {
+                    return self.cx.caller_location_image(self.caller.unwrap_or(span));
+                }
                 "assert_inhabited" if inputs.is_empty() => {
                     let layout = self
                         .cx
@@ -1486,7 +1520,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                             inputs[0].field(layout.field_offset(i), self.cx.empty_image(ty)?)
                         })
                         .collect::<Result<Vec<_>, String>>()?;
-                    return self.call(callee, callee_args, parameters, ty);
+                    return self.call(callee, callee_args, parameters, ty, span);
                 }
                 "type_id" if inputs.is_empty() => {
                     return self.scalar(ty, self.cx.type_id(args.ty(0))?);
@@ -1527,6 +1561,16 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         }
         let body = f.body.ok_or("constant function has no body")?;
         let mir = self.cx.mcx.mir(urc_mir::mono::MirKey::Body(body));
-        Frame::run(self.cx, &mir, args, inputs, self.fuel, self.depth + 1)
+        Frame::run(
+            self.cx,
+            &mir,
+            args,
+            inputs,
+            self.fuel,
+            self.depth + 1,
+            self.cx
+                .tracked_definition(Instance::item(def, args))
+                .map(|_| self.caller.unwrap_or(span)),
+        )
     }
 }

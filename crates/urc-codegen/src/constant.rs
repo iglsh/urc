@@ -139,6 +139,75 @@ impl CodegenCx<'_, '_> {
         output.bytes.copy_from_slice(&result.to_le_bytes()[..size]);
         Ok(output)
     }
+    pub(crate) fn caller_location_image(&self, mut span: urc_span::Span) -> Result<Image, String> {
+        // Follow expansions to their invocation, including synthetic proc-macro files.
+        for _ in 0..64 {
+            let outer = span.ctxt.outer_expn();
+            let origin = if outer != urc_span::hygiene::ExpnId::ROOT {
+                Some(outer.data().call_site)
+            } else {
+                urc_span::source_map()
+                    .file_of(span.lo)
+                    .and_then(|file| file.expansion_origin.get().copied())
+            };
+            match origin {
+                Some(origin) if !origin.is_dummy() && origin != span => span = origin,
+                _ => break,
+            }
+        }
+        let location = (!span.is_dummy())
+            .then(|| urc_span::source_map().lookup(span.lo))
+            .flatten();
+        let (file, line, col) = location.as_ref().map_or(("", 0, 0), |loc| {
+            (loc.file.name.as_str(), loc.line as u32, loc.col as u32)
+        });
+        let mut filename = file.as_bytes().to_vec();
+        filename.push(0);
+        let filename = self.intern_const_image(Image {
+            bytes: filename,
+            align: 1,
+            relocs: Vec::new(),
+        });
+        let def = self
+            .tcx
+            .lang_item("panic_location")
+            .ok_or("missing panic_location lang item")?;
+        let location_ty = self.tcx.type_of(def);
+        let layout = self
+            .lcx
+            .layout_of(location_ty)
+            .map_err(|e| format!("panic location layout: {e:?}"))?;
+        let mut image = self.empty_image(location_ty)?;
+        let name = layout.field_offset(0) as usize;
+        let line_offset = layout.field_offset(1) as usize;
+        let col_offset = layout.field_offset(2) as usize;
+        if !matches!(&layout.fields, urc_mir::layout::FieldsShape::Arbitrary { offsets } if offsets.len() >= 3)
+            || name + 16 > image.bytes.len()
+            || line_offset + 4 > image.bytes.len()
+            || col_offset + 4 > image.bytes.len()
+        {
+            return Err("unsupported panic location layout".into());
+        }
+        image.relocs.push(Reloc {
+            offset: name as u64,
+            symbol: filename,
+            kind: RelocKind::Abs64,
+            addend: 0,
+        });
+        image.bytes[name + 8..name + 16].copy_from_slice(&(file.len() as u64).to_le_bytes());
+        image.bytes[line_offset..line_offset + 4].copy_from_slice(&line.to_le_bytes());
+        image.bytes[col_offset..col_offset + 4].copy_from_slice(&col.to_le_bytes());
+        let symbol = self.intern_const_image(image);
+        let mut pointer = self.empty_image(Ty::reference(location_ty, hir::Mutability::Not))?;
+        pointer.relocs.push(Reloc {
+            offset: 0,
+            symbol,
+            kind: RelocKind::Abs64,
+            addend: 0,
+        });
+        Ok(pointer)
+    }
+
     pub(crate) fn type_name_image(&self, ty: Ty) -> Result<Image, String> {
         if let Some(value) = self.constants.lock().unwrap().type_names.get(&ty).cloned() {
             return Ok(value);

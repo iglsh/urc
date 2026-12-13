@@ -372,6 +372,7 @@ pub enum ItemKind {
 
 #[derive(Clone, Debug)]
 pub struct FnItem {
+    pub sig_span: Span,
     pub sig: FnSig,
     pub generics: Generics,
     pub body: Option<BodyId>,

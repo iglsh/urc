@@ -691,6 +691,12 @@ impl Asm {
         });
     }
 
+    pub fn jmp_r(&mut self, r: Reg) {
+        self.rex(false, false, r.ext(), false);
+        self.byte(0xFF);
+        self.modrm_reg(4, r as u8);
+    }
+
     pub fn call_r(&mut self, r: Reg) {
         self.rex(false, false, r.ext(), false);
         self.byte(0xFF);

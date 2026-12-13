@@ -48,7 +48,7 @@ struct VTable {
     name: String,
     size: u64,
     align: u64,
-    methods: Vec<Instance>,
+    methods: Vec<String>,
     upcasts: Vec<String>,
     drop: Option<String>,
 }
@@ -104,6 +104,29 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
         let s = mangle::symbol_name(self.tcx, inst);
         self.symbols.insert(inst, s.clone());
         s
+    }
+
+    pub(crate) fn tracked_definition(&self, inst: Instance) -> Option<urc_span::Span> {
+        let def = match inst.kind {
+            InstanceKind::Item(def) | InstanceKind::VtableShim(def) => def,
+            _ => return None,
+        };
+        let item = self.tcx.hir.get_item(def)?;
+        let hir::ItemKind::Fn(function) = &item.kind else {
+            return None;
+        };
+        if self.tcx.lang_item("panic_location").is_none() || self.tcx.fn_sig(def).abi != Abi::Rust {
+            return None;
+        }
+        let inherited = || {
+            function
+                .container
+                .and_then(|container| self.tcx.impl_trait_ref(container))
+                .and_then(|tr| self.tcx.assoc_item(tr.def, item.name, true))
+                .and_then(|method| self.tcx.hir.get_item(method))
+                .is_some_and(|method| method.attrs.track_caller)
+        };
+        (item.attrs.track_caller || inherited()).then_some(function.sig_span)
     }
 
     /// Does the instance's symbol need to be visible outside this object?
@@ -197,7 +220,14 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                 };
             }
             self.request(inst);
-            methods.push(inst);
+            let symbol = self.symbol_for(inst);
+            methods.push(
+                if self.tracked_definition(Instance::item(def, args)).is_some() {
+                    func::tracked_symbol(&symbol)
+                } else {
+                    symbol
+                },
+            );
         }
         let upcasts = urc_mir::vtable::upcasts(self.tcx, object)
             .into_iter()
@@ -936,7 +966,8 @@ pub fn codegen(
     }
     let compile_all =
         |list: &[Instance]| -> Result<Vec<func::CompiledFn>, Option<(Instance, String)>> {
-            list.par_iter()
+            let pairs: Vec<_> = list
+                .par_iter()
                 .filter(|i| cx.mcx.has_body(**i))
                 .map(|&inst| {
                     if cx.tcx.dcx.has_errors() {
@@ -953,7 +984,11 @@ pub fn codegen(
                         .compile()
                         .map_err(|e| Some((inst, e)))
                 })
-                .collect()
+                .collect::<Result<_, _>>()?;
+            Ok(pairs
+                .into_iter()
+                .flat_map(|(body, wrapper)| std::iter::once(body).chain(wrapper))
+                .collect())
         };
     // Result's parallel collector cancels unstarted work after the first
     // backend error. Do not compile thousands of unusable functions, drain
@@ -1264,14 +1299,14 @@ pub fn codegen(
         }
         obj.data.extend_from_slice(&table.size.to_le_bytes());
         obj.data.extend_from_slice(&table.align.to_le_bytes());
-        for &method in &table.methods {
+        for method in &table.methods {
             let offset = obj.data.len() as u64;
             obj.data.extend_from_slice(&0u64.to_le_bytes());
             obj.relocs.push((
                 Section::Data,
                 Reloc {
                     offset,
-                    symbol: cx.symbol_for(method),
+                    symbol: method.clone(),
                     kind: RelocKind::Abs64,
                     addend: 0,
                 },

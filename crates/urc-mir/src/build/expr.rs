@@ -662,7 +662,11 @@ impl<'a, 'h> Builder<'a, 'h> {
                 self.path_into(dest, block, e, q, ty, span)
             }
             ExprKind::Call(f, args) => self.call_into(dest, block, e, *f, args, span),
-            ExprKind::MethodCall { receiver, args, .. } => {
+            ExprKind::MethodCall {
+                receiver,
+                args,
+                segment,
+            } => {
                 let Some(callee) = self.tr.type_dependent.get(&e).copied() else {
                     self.terminate(block, TerminatorKind::Unreachable, span);
                     return self.new_block();
@@ -682,7 +686,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     dest,
                     Operand::constant(Ty::fn_def(callee.def, callee.args), ConstValue::ZeroSized),
                     ops,
-                    span,
+                    segment.ident.span,
                 )
             }
             ExprKind::Binary(op, l, r) => self.binary_into(dest, block, e, *op, *l, *r, ty, span),

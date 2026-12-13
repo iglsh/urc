@@ -245,6 +245,9 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
         let item = tcx.hir.get_item(def);
         if let Some(it) = item {
             if it.attrs.rustc_intrinsic {
+                if uses_intrinsic_fallback(tcx, def, it) {
+                    return Some(Instance::item(def, args));
+                }
                 return Some(Instance {
                     kind: InstanceKind::Intrinsic(def),
                     args,
@@ -538,6 +541,18 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
             }
         }
     }
+}
+
+/// Use core's reference implementations where their Rust bodies provide the
+/// complete semantics and URC has no architecture-specific lowering.
+pub fn uses_intrinsic_fallback(tcx: &TyCtxt<'_>, def: DefId, item: &hir::Item) -> bool {
+    matches!(&item.kind, hir::ItemKind::Fn(f) if f.body.is_some())
+        && matches!(
+            tcx.def_path(def).as_str(),
+            "core::intrinsics::unchecked_funnel_shl"
+                | "core::intrinsics::unchecked_funnel_shr"
+                | "core::intrinsics::carryless_mul"
+        )
 }
 
 /// The type of a place in a (generic) body.

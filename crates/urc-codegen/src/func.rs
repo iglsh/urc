@@ -18,6 +18,7 @@ use urc_hir::DefKind;
 use urc_mir::layout::{Abi, Layout, TagEncoding, Variants};
 use urc_mir::mir::*;
 use urc_mir::mono::{Instance, InstanceKind};
+use urc_span::Span;
 use urc_ty::{Abi as FnAbi, Ty, TyKind};
 
 #[derive(Clone, Copy, Debug)]
@@ -97,7 +98,12 @@ pub(crate) struct FnGen<'c, 'a, 'h> {
     max_outgoing: u32,
     ret_mode: PassMode,
     c_abi: bool,
+    caller_slot: Option<i32>,
     mono_types: RefCell<urc_span::FxHashMap<Ty, Ty>>,
+}
+
+pub(crate) fn tracked_symbol(symbol: &str) -> String {
+    format!(".Lurc.caller.{symbol}")
 }
 
 fn align_up(x: i32, a: i32) -> i32 {
@@ -120,6 +126,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             max_outgoing: 0,
             ret_mode: PassMode::Ignore,
             c_abi: false,
+            caller_slot: None,
             mono_types: RefCell::new(urc_span::FxHashMap::default()),
         }
     }
@@ -272,7 +279,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     // ---------------------------------------------------------------------------------------
     // The function
 
-    pub(crate) fn compile(mut self) -> Result<CompiledFn, String> {
+    pub(crate) fn compile(mut self) -> Result<(CompiledFn, Option<CompiledFn>), String> {
         // Inline consts are evaluated even when their result occupies no stack
         // space. Otherwise `const { assert!(false) }` could disappear as a ZST.
         let validate = |op: &Operand| -> Result<(), String> {
@@ -359,6 +366,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
         // Prologue; the frame size is patched in at the end.
         self.frame_patch = self.a.prologue();
+        let tracked = self.cx.tracked_definition(self.inst);
+        if tracked.is_some() {
+            let slot = self.alloc(8, 8);
+            self.a
+                .store(Size::B64, mem(Reg::Rbp, slot), self.caller_register());
+            self.caller_slot = Some(slot);
+        }
         // Slots.
         let ret_layout = self.layout(self.tys[0])?;
         self.ret_mode = self.classify(self.tys[0], &ret_layout);
@@ -495,13 +509,53 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         self.a.finish();
         let frame = align_up(self.max_frame + self.max_outgoing as i32, 16);
         self.a.patch_frame(self.frame_patch, frame);
+        let (entry, wrapper) = if let Some(span) = tracked {
+            let entry = tracked_symbol(&symbol);
+            let caller = self.cx.caller_location_image(span)?;
+            let mut thunk = Asm::new(self.cx.target.arch);
+            thunk.lea_rip(self.caller_register(), &caller.relocs[0].symbol, 0);
+            let target = if self.arm() { Reg::Rbx } else { Reg::R11 };
+            thunk.lea_rip(target, &entry, 0);
+            thunk.jmp_r(target);
+            let (code, relocs) = thunk.parts();
+            (
+                entry,
+                Some(CompiledFn {
+                    symbol,
+                    code,
+                    relocs,
+                    global,
+                }),
+            )
+        } else {
+            (symbol, None)
+        };
         let (code, relocs) = self.a.parts();
-        Ok(CompiledFn {
-            symbol,
-            code,
-            relocs,
-            global,
-        })
+        Ok((
+            CompiledFn {
+                symbol: entry,
+                code,
+                relocs,
+                global: global && wrapper.is_none(),
+            },
+            wrapper,
+        ))
+    }
+
+    // The Rust-only location argument is passed outside the normal argument
+    // register bank. Reified function pointers still use the ordinary ABI.
+    fn caller_register(&self) -> Reg {
+        if self.arm() { Reg::Rcx } else { Reg::R10 }
+    }
+
+    fn load_caller_location(&mut self, reg: Reg, span: Span) -> Result<(), String> {
+        if let Some(slot) = self.caller_slot {
+            self.a.load(Size::B64, reg, mem(Reg::Rbp, slot));
+        } else {
+            let location = self.cx.caller_location_image(span)?;
+            self.a.lea_rip(reg, &location.relocs[0].symbol, 0);
+        }
+        Ok(())
     }
 
     /// The offset and size of the `k`-th of `n` register pieces of a value passed in
@@ -2549,7 +2603,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 destination,
                 target,
             } => {
-                self.call(func, args, destination)?;
+                self.call(func, args, destination, t.span)?;
                 match target {
                     Some(b) => {
                         let l = self.labels[b.index()];
@@ -2598,7 +2652,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.a.test_rr(Size::B8, Reg::Rax, Reg::Rax);
                 let l = self.labels[target.index()];
                 self.a.jcc(if *expected { Cond::Ne } else { Cond::E }, l);
-                self.panic_for(msg)?;
+                self.panic_for(msg, t.span)?;
             }
             TerminatorKind::InlineAsm {
                 template,
@@ -2676,7 +2730,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     }
 
     /// A failed assertion: the core panic function for it if there is one, else a trap.
-    fn panic_for(&mut self, msg: &AssertKind) -> Result<(), String> {
+    fn panic_for(&mut self, msg: &AssertKind, span: Span) -> Result<(), String> {
         let name = match msg {
             AssertKind::BoundsCheck { .. } => "panic_bounds_check",
             AssertKind::Overflow(BinOp::Add) => "panic_const_add_overflow",
@@ -2697,16 +2751,18 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             self.a.ud2();
             return Ok(());
         };
-        // The panic function, with the index and length for bounds checks. (`#[track_caller]`
-        // locations aren't passed: urc doesn't implement them on either side yet.)
         let inst = Instance::item(def, urc_ty::Args::EMPTY);
-        let sym = self.cx.symbol_for(inst);
+        let mut sym = self.cx.symbol_for(inst);
         self.cx.request(inst);
         if let AssertKind::BoundsCheck { len, index } = msg {
             self.load_scalar(index, Reg::Rax)?;
             self.a.push(Reg::Rax);
-            self.load_scalar(len, Reg::Rsi)?;
-            self.a.pop(Reg::Rdi);
+            self.load_scalar(len, self.arg_regs()[1])?;
+            self.a.pop(self.arg_regs()[0]);
+        }
+        if self.cx.tracked_definition(inst).is_some() {
+            self.load_caller_location(self.caller_register(), span)?;
+            sym = tracked_symbol(&sym);
         }
         self.a.call_sym(&sym);
         self.a.ud2();
@@ -2750,12 +2806,19 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         Ok(())
     }
 
-    fn call(&mut self, func: &Operand, args: &[Operand], dest: &Place) -> Result<(), String> {
+    fn call(
+        &mut self,
+        func: &Operand,
+        args: &[Operand],
+        dest: &Place,
+        span: Span,
+    ) -> Result<(), String> {
         let fty = self.operand_ty(func);
         enum Target {
             Sym(String),
+            Tracked(String),
             Ptr,
-            Virtual(usize),
+            Virtual { index: usize, tracked: bool },
         }
         let (target, sig_abi, c_variadic, fixed_count) = match *fty.kind() {
             TyKind::FnDef(def, fargs) => {
@@ -2831,7 +2894,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     ));
                 };
                 if let InstanceKind::Intrinsic(d) = inst.kind {
-                    return self.intrinsic(d, inst.args, args, dest);
+                    return self.intrinsic(d, inst.args, args, dest, span);
                 }
                 if let InstanceKind::Foreign(_) = inst.kind {
                     let symbol = self.cx.symbol_for(inst);
@@ -3026,10 +3089,21 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                                 self.cx.tcx.def_path(method)
                             )
                         })?;
-                    Target::Virtual(slot)
+                    Target::Virtual {
+                        index: slot,
+                        tracked: self
+                            .cx
+                            .tracked_definition(Instance::item(method, fargs))
+                            .is_some(),
+                    }
                 } else {
                     self.cx.request(inst);
-                    Target::Sym(self.cx.symbol_for(inst))
+                    let symbol = self.cx.symbol_for(inst);
+                    if self.cx.tracked_definition(inst).is_some() {
+                        Target::Tracked(tracked_symbol(&symbol))
+                    } else {
+                        Target::Sym(symbol)
+                    }
                 };
                 let sig = self.cx.tcx.fn_sig(def);
                 (target, sig.abi, sig.c_variadic, sig.inputs().len())
@@ -3058,7 +3132,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             ret_mode = PassMode::Indirect;
         }
         // 1. Every argument into a frame temporary (the function pointer too).
-        let receiver_slot = if matches!(target, Target::Virtual(_)) {
+        let receiver_slot = if matches!(target, Target::Virtual { .. }) {
             let receiver = args.first().ok_or("virtual call without a receiver")?;
             let s = self.alloc(16, 8);
             self.store_virtual_receiver(s, receiver)?;
@@ -3066,7 +3140,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         } else {
             None
         };
-        let fptr_slot = if let Target::Virtual(index) = target {
+        let fptr_slot = if let Target::Virtual { index, .. } = target {
             let s = receiver_slot.unwrap();
             self.a.load(Size::B64, Reg::Rax, mem(Reg::Rbp, s + 8));
             self.a.load(
@@ -3092,7 +3166,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         for (index, a) in args.iter().enumerate() {
             // The implementation takes &Concrete; the vtable pointer stays at
             // the call site, and only the receiver's data pointer is passed.
-            let t = if index == 0 && matches!(target, Target::Virtual(_)) {
+            let t = if index == 0 && matches!(target, Target::Virtual { .. }) {
                 Ty::ptr(Ty::UNIT, urc_hir::Mutability::Mut)
             } else {
                 self.operand_ty(a)
@@ -3228,8 +3302,15 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         // 4. The call.
         match target {
             Target::Sym(s) => self.a.call_sym(&s),
-            Target::Ptr | Target::Virtual(_) => {
-                let reg = if self.arm() { Reg::Rbx } else { Reg::R10 };
+            Target::Tracked(s) => {
+                self.load_caller_location(self.caller_register(), span)?;
+                self.a.call_sym(&s);
+            }
+            Target::Ptr | Target::Virtual { .. } => {
+                if matches!(target, Target::Virtual { tracked: true, .. }) {
+                    self.load_caller_location(self.caller_register(), span)?;
+                }
+                let reg = if self.arm() { Reg::Rbx } else { Reg::R11 };
                 self.a
                     .load(Size::B64, reg, mem(Reg::Rbp, fptr_slot.unwrap()));
                 self.a.call_r(reg);
@@ -3645,6 +3726,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         iargs: urc_ty::Args,
         args: &[Operand],
         dest: &Place,
+        span: Span,
     ) -> Result<(), String> {
         let name = self.cx.tcx.hir.name(def);
         if let Some(function) = name
@@ -5022,7 +5104,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         return Err("const_eval_select runtime closure is not supported yet".into());
                     }
                 }
-                self.call(&args[2], &operands, dest)
+                self.call(&args[2], &operands, dest, span)
             }
             "aggregate_raw_ptr" => {
                 self.load_scalar(&args[0], Reg::Rax)?;
@@ -5123,8 +5205,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 Ok(())
             }
             "caller_location" => {
-                let sym = self.cx.rodata_symbol(&[0u8; 24]);
-                self.a.lea_rip(Reg::Rax, &sym, 0);
+                self.load_caller_location(Reg::Rax, span)?;
                 self.store_result(dest, 8)
             }
             "ptr_metadata" => {

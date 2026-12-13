@@ -960,6 +960,9 @@ impl Asm {
         });
         self.emit(0x94000000);
     }
+    pub fn jmp_r(&mut self, r: Reg) {
+        self.emit(0xd61f0000 | (reg(r) << 5));
+    }
     pub fn call_r(&mut self, r: Reg) {
         self.emit(0xd63f0000 | (reg(r) << 5));
     }

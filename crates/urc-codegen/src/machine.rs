@@ -124,6 +124,7 @@ impl Asm {
         jcc(c: Cond, l: Label);
         call_sym(symbol: &str);
         call_r(r: Reg);
+        jmp_r(r: Reg);
         push(r: Reg);
         pop(r: Reg);
         ud2();
