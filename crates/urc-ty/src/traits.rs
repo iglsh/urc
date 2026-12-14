@@ -727,17 +727,37 @@ impl<'a, 'h> Solver<'a, 'h> {
         if self_ty.is_ty_var() {
             return SelectResult::Ambiguous;
         }
-        // A projection on unknown types (`<?X as IntoIterator>::IntoIter`) stands for a type
-        // not known yet either.
+        if self.has_unresolved_projection(self_ty) {
+            return SelectResult::Ambiguous;
+        }
+        let mut candidates = self.assemble(tr, self_ty);
         if tr
             .args
             .as_slice()
             .iter()
             .any(|a| a.as_ty().is_some_and(|t| self.has_unresolved_projection(t)))
         {
-            return SelectResult::Ambiguous;
+            // A known self type can determine a parameter whose projection
+            // appears in another argument. Use an exact impl match only if
+            // no other candidate could match after those projections resolve.
+            let [Candidate::Impl(exact)] = candidates.as_slice() else {
+                return SelectResult::Ambiguous;
+            };
+            let unique = self.infcx.probe(|| {
+                let mut extractor = ExtractProjections {
+                    infcx: self.infcx,
+                    obligations: Vec::new(),
+                };
+                let relaxed = crate::fold::fold_trait_ref(tr, &mut extractor);
+                matches!(
+                    self.assemble(relaxed, self_ty).as_slice(),
+                    [Candidate::Impl(possible)] if possible == exact
+                )
+            });
+            if !unique {
+                return SelectResult::Ambiguous;
+            }
         }
-        let mut candidates = self.assemble(tr, self_ty);
         if candidates.is_empty() {
             return SelectResult::Err;
         }
