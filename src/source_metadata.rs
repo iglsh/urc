@@ -25,6 +25,20 @@ pub(crate) fn enabled(session: &Session) -> bool {
 }
 
 pub(crate) fn path(session: &Session, name: &str) -> PathBuf {
+    if let Some((_, Some(path))) = session
+        .opts
+        .emit
+        .iter()
+        .rev()
+        .find(|(kind, _)| *kind == EmitKind::Metadata)
+    {
+        return path.clone();
+    }
+    if let [(EmitKind::Metadata, None)] = session.opts.emit.as_slice()
+        && let Some(path) = &session.opts.output
+    {
+        return path.clone();
+    }
     session
         .opts
         .out_dir

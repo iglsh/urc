@@ -168,9 +168,18 @@ fn metadata_only_does_not_emit_an_unrequested_library_archive() {
         "#[no_mangle] pub extern \"C\" fn answer()->i32 {42}",
         true,
     );
-    success(f.compile("2", &["--crate-type=lib", "--emit=metadata"], "unused"));
-    assert!(f.0.join("libexample.rmeta").is_file());
+    success(f.compile(
+        "2",
+        &["--crate-type=lib", "--emit=metadata"],
+        "custom.rmeta",
+    ));
+    assert!(f.0.join("custom.rmeta").is_file());
     assert!(!f.0.join("libexample.rlib").exists());
+    assert!(!f.0.join("libexample.rmeta").exists());
+
+    let explicit = format!("--emit=metadata={}", f.0.join("explicit.rmeta").display());
+    success(f.compile("2", &["--crate-type=lib", &explicit], "unused"));
+    assert!(f.0.join("explicit.rmeta").is_file());
     assert!(!f.0.join("unused").exists());
 }
 
