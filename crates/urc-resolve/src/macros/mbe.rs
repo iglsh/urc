@@ -293,7 +293,7 @@ impl DefParser<'_> {
                 self.pos += 1;
                 if next.kind == TokenKind::Ident && next.sym == kw::Crate {
                     // `$crate`: one identifier, resolved to the macro's crate.
-                    let span = dollar.span.to(next.span);
+                    let span = dollar.span.to(next.span).with_ctxt(next.span.ctxt);
                     return Ok(TTree::Token(Token {
                         kind: TokenKind::Ident,
                         sym: kw::DollarCrate,
@@ -1095,6 +1095,14 @@ struct Transcriber<'a> {
 impl Transcriber<'_> {
     fn mark(&mut self, mut t: Token) -> Token {
         let ctxt = t.span.ctxt;
+        // A generated macro may already carry the defining crate of this
+        // token. Keep that identity when the helper expands downstream.
+        if t.kind == TokenKind::Ident
+            && t.sym == kw::DollarCrate
+            && ctxt.dollar_crate_expn() != ExpnId::ROOT
+        {
+            return t;
+        }
         let marked = match self.marks.get(&ctxt) {
             Some(&c) => c,
             None => {

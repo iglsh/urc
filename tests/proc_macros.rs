@@ -121,6 +121,10 @@ fn host_macros_generate_items_and_report_panics() {
             };
             format!("impl {name} {{ pub fn derived() -> u32 {{ 7 }} }}").parse().unwrap()
         }
+        #[proc_macro_derive(Helper)]
+        pub fn helper(_: TokenStream) -> TokenStream {
+            "macro_rules! helper { () => { $crate::Origin }; }".parse().unwrap()
+        }
         // Familiar derive names must still execute the registered host macro.
         #[proc_macro_derive(Serialize)]
         pub fn serialize(input: TokenStream) -> TokenStream { derive(input) }
@@ -159,6 +163,15 @@ fn host_macros_generate_items_and_report_panics() {
         pub struct WithQualifiedStability;
         #[doc(hidden)]
         pub use host_macros::echo;
+        pub use host_macros::Helper;
+        #[macro_export]
+        macro_rules! origin_from_derive {
+            () => {{
+                #[derive($crate::Helper)]
+                struct Marker;
+                helper!()
+            }};
+        }
         pub struct Origin;
         #[macro_export]
         macro_rules! define_from_origin {
@@ -319,6 +332,7 @@ fn host_macros_generate_items_and_report_panics() {
         consumer::define_from_origin!();
         pub fn generated() -> consumer::Generated { consumer::Generated }
         pub fn verify_origin() -> consumer::Origin { from_origin() }
+        pub fn verify_derive_origin() -> consumer::Origin { consumer::origin_from_derive!() }
         "#,
     )
     .unwrap();
