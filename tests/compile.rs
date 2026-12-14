@@ -4,6 +4,14 @@ use std::time::Duration;
 mod support;
 
 #[test]
+fn plain_transmute_proofs_reject_invalid_bits_padding_and_sizes() {
+    let output = compile("tests/compile-fail/plain_transmute_proofs.rs");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("error[E0277]").count(), 5, "{stderr}");
+}
+
+#[test]
 fn boxed_closures_receive_the_nested_trait_object_signature() {
     let output = compile("tests/compile-pass/nested_boxed_once.rs");
     assert!(
