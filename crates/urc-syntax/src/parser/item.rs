@@ -26,7 +26,8 @@ impl Parser<'_> {
         mut attrs: Vec<Attribute>,
         ctx: ItemCtx,
     ) -> PResult<Option<P<Item>>> {
-        if self.eat(TokenKind::Open(Delim::Invisible)) {
+        if self.check(TokenKind::Open(Delim::Invisible)) && !self.is_macro_call_start() {
+            self.bump();
             attrs.extend(self.parse_outer_attributes()?);
             let item = self
                 .parse_item_with_attrs(attrs, ctx)?
@@ -592,8 +593,12 @@ impl Parser<'_> {
     /// lookalikes, which are errors anyway).
     pub(crate) fn is_macro_call_start(&self) -> bool {
         let mut i = 0;
-        if self.look_kind(0) == TokenKind::PathSep {
-            i = 1;
+        while self.look_kind(i) == TokenKind::Open(Delim::Invisible) {
+            i += 1;
+        }
+        let mut wrappers = i;
+        if self.look_kind(i) == TokenKind::PathSep {
+            i += 1;
         }
         loop {
             let t = self.look(i);
@@ -603,10 +608,17 @@ impl Parser<'_> {
             {
                 return false;
             }
-            match self.look_kind(i + 1) {
-                TokenKind::PathSep => i += 2,
-                TokenKind::Not => {
-                    return matches!(self.look_kind(i + 2), TokenKind::Open(_));
+            i += 1;
+            // A forwarded `$path:path` ends before the bang. An invisible
+            // group containing an entire item is handled by the item parser.
+            while wrappers > 0 && self.look_kind(i) == TokenKind::Close(Delim::Invisible) {
+                i += 1;
+                wrappers -= 1;
+            }
+            match self.look_kind(i) {
+                TokenKind::PathSep => i += 1,
+                TokenKind::Not if wrappers == 0 => {
+                    return matches!(self.look_kind(i + 1), TokenKind::Open(_));
                 }
                 _ => return false,
             }
