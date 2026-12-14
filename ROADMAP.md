@@ -216,9 +216,12 @@ toolchain used for host build scripts and proc macros with the results.
   iterator alias in the `rustc_data_structures` constructor are resolved.
   With `CFG_RELEASE` set, the build gets past `object`, `unic-langid-macros`
   and `rustc_apfloat` after fixes to enum discriminant casts, derive input
-  and shift inference. The current blockers are the `wasm-encoder` prelude
-  import, `gimli` projection bounds, `objc2` macro expansion and
-  `rustc_ast` dereference patterns.
+  and shift inference. The latest incremental probe gets past the forwarded
+  macro path in `objc2` and stops on a `gimli` projection bound. A standalone
+  reproduction isolates inference of a generic parameter from a bound with
+  an associated-type default. A clean build still needs verification,
+  including the earlier `wasm-encoder` prelude and `rustc_ast` dereference
+  pattern errors.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
