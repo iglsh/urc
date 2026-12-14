@@ -26,6 +26,7 @@ struct Shape {
     /// Field names (`a`, or `0` for tuple fields), as written in source.
     fields: Vec<String>,
     is_default: bool,
+    all_fields_defaulted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -74,6 +75,7 @@ fn shape_of(
         name,
         kind,
         fields,
+        all_fields_defaulted: data.fields().iter().all(|field| field.default.is_some()),
         is_default: attrs
             .iter()
             .any(|a| a.name().is_some_and(|n| n.as_str() == "default")),
@@ -417,6 +419,17 @@ pub(crate) fn expand(
                 ]),
                 ItemShape::Enum(vs) => match vs.iter().find(|v| v.is_default) {
                     Some(v) if v.kind == FieldsKind::Unit => v.path.clone(),
+                    Some(v)
+                        if v.kind == FieldsKind::Named
+                            && v.all_fields_defaulted
+                            && r.crate_features.get(&r.def(item).krate).is_some_and(
+                                |features| {
+                                    features.contains(&Symbol::intern("default_field_values"))
+                                },
+                            ) =>
+                    {
+                        format!("{} {{ .. }}", v.path)
+                    }
                     Some(_) => {
                         return Err(err(
                             span,
@@ -521,6 +534,48 @@ pub(crate) fn finish(r: &Resolver<'_>, item: DefId, items: &mut [P<ast::Item>]) 
             continue;
         }
         let span = imp.self_ty.span;
+        if let ast::ItemKind::Enum(def, _) = &it.kind
+            && imp
+                .of_trait
+                .as_ref()
+                .and_then(|tr| tr.path.segments.last())
+                .is_some_and(|segment| segment.ident.as_str() == "Default")
+            && let Some(variant) = def
+                .variants
+                .iter()
+                .find(|variant| crate::cfg::has_attr(&variant.attrs, "default"))
+            && let ast::VariantData::Struct { fields } = &variant.data
+            && let [method] = imp.items.as_mut_slice()
+            && let ast::AssocItemKind::Fn(function) = &mut method.kind
+            && let Some(block) = &mut function.body
+            && let [statement] = block.stmts.as_mut_slice()
+            && let ast::StmtKind::Expr(body) = &mut statement.kind
+            && let ast::ExprKind::Struct(value) = &mut body.kind
+            && matches!(value.rest, ast::StructRest::Rest(_))
+        {
+            value.fields = fields
+                .iter()
+                .filter_map(|field| {
+                    let default = field.default.clone()?;
+                    let ident = field.ident?;
+                    let span = default.value.span;
+                    Some(ast::ExprField {
+                        attrs: Vec::new(),
+                        id: ast::NodeId::DUMMY,
+                        span,
+                        ident,
+                        expr: Box::new(ast::Expr {
+                            id: ast::NodeId::DUMMY,
+                            kind: ast::ExprKind::ConstBlock(default),
+                            span,
+                            attrs: Vec::new(),
+                        }),
+                        is_shorthand: false,
+                    })
+                })
+                .collect();
+            value.rest = ast::StructRest::None;
+        }
         let bound_path = imp.of_trait.as_ref().and_then(|t| {
             // An enum's unit default constructs no fields, so no type
             // parameter or field projection needs to implement Default.
