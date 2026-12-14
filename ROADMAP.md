@@ -238,10 +238,16 @@ toolchain used for host build scripts and proc macros with the results.
   dependencies and in-tree library tests. The upstream test adapter
   records abort-mode panics through a child-local panic hook. An expanded
   Rust 1.98.1 probe matched rustc on 14 additional tests, including the
-  panic, volatile fat-pointer and unsized `type_name` tests. Several files
-  require dev dependencies or execution outside the test harness. Tests
-  that replace the hook or require panic recovery still need coverage and
-  runtime support.
+  panic, volatile fat-pointer and unsized `type_name` tests. A test-only
+  Cargo package copied `create_dir_all_bare`, `env`, `env_modify`,
+  `process_spawning`, `switch-stdout` and their shared `common` module
+  from the same std source tree. With `rand` 0.9.5 (alloc only) and
+  `rand_xorshift` 0.4.0, both stock Cargo and
+  `igl test --compiler urc --no-doc --no-fail-fast --test-threads 1`
+  passed 18 tests with one ignored. The URC run used the prepared std
+  sysroot and abort-mode panics. Files run outside the test harness and
+  tests that replace the hook or require panic recovery still need coverage
+  and runtime support.
 - [ ] Compile a pinned snapshot of the top 100 crates.io crates after the
   upstream build and std gates. Record the ranking metric and snapshot date,
   package versions, feature sets, target, toolchain and per-crate outcomes.
