@@ -91,13 +91,28 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             let mut t = self.structurally_resolve(expected);
             let mut bm = def_bm;
             let mut peeled = Vec::new();
-            while let TyKind::Ref(inner, m) = *t.kind() {
-                peeled.push(t);
-                bm = match (bm, m) {
-                    (DefaultBm::Move, m) => DefaultBm::Ref(m),
-                    (DefaultBm::Ref(Mutability::Mut), m) => DefaultBm::Ref(m),
-                    (DefaultBm::Ref(Mutability::Not), _) => DefaultBm::Ref(Mutability::Not),
+            let peel_box = self.tcx.hir.has_feature_for(self.owner, "deref_patterns");
+            loop {
+                let inner = match *t.kind() {
+                    TyKind::Ref(inner, m) => {
+                        bm = match (bm, m) {
+                            (DefaultBm::Move | DefaultBm::Ref(Mutability::Mut), m) => {
+                                DefaultBm::Ref(m)
+                            }
+                            (DefaultBm::Ref(Mutability::Not), _) => DefaultBm::Ref(Mutability::Not),
+                        };
+                        inner
+                    }
+                    TyKind::Adt(def, args)
+                        if peel_box && self.tcx.lang_item("owned_box") == Some(def) =>
+                    {
+                        // Box has a native dereference projection in MIR.
+                        // Peeling it preserves the current binding mode.
+                        args.ty(0)
+                    }
+                    _ => break,
                 };
+                peeled.push(t);
                 t = self.structurally_resolve(inner);
             }
             if !peeled.is_empty() {
