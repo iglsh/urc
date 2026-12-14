@@ -224,8 +224,10 @@ toolchain used for host build scripts and proc macros with the results.
   selection. Igel now recognizes the legacy `proc_macro` manifest key.
   URC preserves both expanded input to block-local derives and the defining
   crate of a generated helper's `$crate` references. A standalone Igel build
-  using `unic-langid` 0.9.6 now compiles and prints `en-US`. Full compiler
-  bootstrap and a clean, locked build remain open.
+  using `unic-langid` 0.9.6 now compiles and prints `en-US`. The incremental
+  rustc build gets past `rustc_errors` and reaches `rustc_type_ir` and
+  `rustc_target`. Full compiler bootstrap and a clean, locked build remain
+  open.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
