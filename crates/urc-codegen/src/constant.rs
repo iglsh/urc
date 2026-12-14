@@ -212,7 +212,7 @@ impl CodegenCx<'_, '_> {
         if let Some(value) = self.constants.lock().unwrap().type_names.get(&ty).cloned() {
             return Ok(value);
         }
-        let bytes = ty.to_string().into_bytes();
+        let bytes = urc_ty::print::type_name(self.tcx, ty).into_bytes();
         let len = bytes.len() as u64;
         let symbol = self.intern_const_image(Image {
             bytes,

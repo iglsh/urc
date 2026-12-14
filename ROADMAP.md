@@ -233,11 +233,11 @@ toolchain used for host build scripts and proc macros with the results.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
   records abort-mode panics through a child-local panic hook. An expanded
-  Rust 1.98.1 probe matched rustc on 13 additional tests, including the
-  panic and volatile fat-pointer tests. The function-item `type_name`
-  assertion fails, and several files require dev dependencies or execution
-  outside the test harness. Tests that replace the hook or require panic
-  recovery still need coverage and runtime support.
+  Rust 1.98.1 probe matched rustc on 14 additional tests, including the
+  panic, volatile fat-pointer and unsized `type_name` tests. Several files
+  require dev dependencies or execution outside the test harness. Tests
+  that replace the hook or require panic recovery still need coverage and
+  runtime support.
 - [ ] Compile a pinned snapshot of the top 100 crates.io crates after the
   upstream build and std gates. Record the ranking metric and snapshot date,
   package versions, feature sets, target, toolchain and per-crate outcomes.
