@@ -585,20 +585,21 @@ impl TyCtxt<'_> {
                     return None;
                 };
                 let repr = &item.attrs.repr;
-                if !(repr.c || repr.transparent)
-                    || repr.align.is_some()
-                    || repr.packed.is_some()
-                    || repr.simd
-                {
+                if !(repr.c || repr.transparent) || repr.packed.is_some() || repr.simd {
                     return None;
                 }
                 let [field] = data.fields.as_slice() else {
                     return None;
                 };
-                // With a single field and no explicit alignment the struct
-                // has the field's size, including any padding in that field.
                 let ty = TyLowerer::new(self, def).lower(&field.ty).subst(args);
-                self.const_size_of(ty, depth + 1)?
+                let size = self.const_size_of(ty, depth + 1)?;
+                // The field's size includes its own padding. Explicit
+                // alignment can add trailing padding to the wrapper.
+                let align = u128::from(repr.align.unwrap_or(1));
+                if !align.is_power_of_two() {
+                    return None;
+                }
+                size.checked_next_multiple_of(align)?
             }
             _ => return None,
         };
