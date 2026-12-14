@@ -482,6 +482,62 @@ pub(crate) fn expand(
     run().map_err(|error| Diag::error(error).span(span, "procedural macro expansion failed"))
 }
 
+/// Helper attributes are absent from the host server's macro list. Recover
+/// declarations from the producer source named by rustc's dep-info.
+pub(crate) fn derive_helpers(
+    library: &Path,
+) -> urc_span::FxHashMap<urc_span::Symbol, urc_span::FxHashSet<urc_span::Symbol>> {
+    use urc_span::{FxHashMap, FxHashSet};
+    let read_source = || {
+        let filename = library.file_stem()?.to_str()?;
+        let dep_info = library.with_file_name(format!(
+            "{}.d",
+            filename.strip_prefix("lib").unwrap_or(filename),
+        ));
+        let deps = std::fs::read_to_string(dep_info).ok()?;
+        let source = deps.split_whitespace().find(|path| path.ends_with(".rs"))?;
+        std::fs::read_to_string(source).ok()
+    };
+    let Some(source) = read_source() else {
+        return FxHashMap::default();
+    };
+    let dcx = DiagCtxt::buffered();
+    let tokens = urc_syntax::tokenize(&source, 0, &dcx);
+    let mut helpers = FxHashMap::<_, FxHashSet<_>>::default();
+    for (i, token) in tokens.iter().enumerate() {
+        if !token.is_ident() || token.sym.as_str() != "proc_macro_derive" {
+            continue;
+        }
+        let [open, name, tail @ ..] = &tokens[i + 1..] else {
+            continue;
+        };
+        if open.kind != TokenKind::Open(Delim::Paren) || !name.is_ident() {
+            continue;
+        }
+        let names = match tail {
+            [comma, attributes, open, rest @ ..]
+                if comma.kind == TokenKind::Comma
+                    && attributes.sym.as_str() == "attributes"
+                    && open.kind == TokenKind::Open(Delim::Paren) =>
+            {
+                rest.iter()
+                    .take_while(|token| token.kind != TokenKind::Close(Delim::Paren))
+                    .filter(|token| token.is_ident())
+                    .map(|token| token.sym)
+                    .collect()
+            }
+            _ => FxHashSet::default(),
+        };
+        // If cfg_attr declares different sets, keep the names guaranteed
+        // across declarations when the producer's cfg is unavailable.
+        helpers
+            .entry(name.sym)
+            .and_modify(|previous| previous.retain(|name| names.contains(name)))
+            .or_insert(names);
+    }
+    helpers
+}
+
 /// Serialize the configured attributes rather than passing the original
 /// `cfg_attr` spelling to a procedural macro, which cannot evaluate cfg itself.
 pub(crate) fn item_input(
@@ -601,7 +657,13 @@ pub(crate) fn item_input(
                     .path
                     .segments
                     .iter()
-                    .map(|s| s.ident.to_string())
+                    .map(|segment| {
+                        if segment.ident.name == kw::PathRoot {
+                            String::new()
+                        } else {
+                            segment.ident.to_string()
+                        }
+                    })
                     .collect::<Vec<_>>()
                     .join("::");
                 let args = match &data.args {

@@ -121,7 +121,7 @@ fn host_macros_generate_items_and_report_panics() {
             };
             format!("impl {name} {{ pub fn derived() -> u32 {{ 7 }} }}").parse().unwrap()
         }
-        #[proc_macro_derive(Helper)]
+        #[proc_macro_derive(Helper, attributes(configured))]
         pub fn helper(_: TokenStream) -> TokenStream {
             "macro_rules! helper { () => { $crate::Origin }; }".parse().unwrap()
         }
@@ -141,8 +141,11 @@ fn host_macros_generate_items_and_report_panics() {
             "--crate-name=host_macros",
         ])
         .arg(dir.join("macros.rs"))
-        .arg("-o")
-        .arg(&library)
+        .arg(format!(
+            "--emit=dep-info={},link={}",
+            dir.join("host_macros.d").display(),
+            library.display()
+        ))
         .output()
         .unwrap();
     assert!(
@@ -160,6 +163,7 @@ fn host_macros_generate_items_and_report_panics() {
         #[host_macros::configured]
         pub struct ConfiguredGenerics<#[cfg(any())] Disabled, T>(T);
         #[host_macros::stable]
+        #[::host_macros::test]
         pub struct WithQualifiedStability;
         #[doc(hidden)]
         pub use host_macros::echo;
@@ -168,6 +172,7 @@ fn host_macros_generate_items_and_report_panics() {
         macro_rules! origin_from_derive {
             () => {{
                 #[derive($crate::Helper)]
+                #[configured]
                 struct Marker;
                 helper!()
             }};
@@ -241,6 +246,7 @@ fn host_macros_generate_items_and_report_panics() {
             let _ = Configured::derived();
             let _ = HostSerialize::derived();
             let _ = from_stable_macro();
+            generated_by_test();
             let _ = FromDeclarativeMacro::derived();
             let _ = body_derived!(u32);
             (Original, Generated, generated(), Derived::derived())

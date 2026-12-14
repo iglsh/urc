@@ -28,6 +28,7 @@ pub(crate) fn new_resolver<'s>(
         test_harnesses: Default::default(),
         crate_features: Default::default(),
         attribute_macro_names: Default::default(),
+        derive_helpers: Default::default(),
         crate_no_main: Default::default(),
         sess,
         edition,
@@ -624,6 +625,7 @@ impl<'s> Resolver<'s> {
         expn: ExpnId,
         first_attr: usize,
     ) -> ScopeId {
+        let helpers = std::cell::OnceCell::new();
         let attribute = item
             .attrs
             .iter()
@@ -638,6 +640,25 @@ impl<'s> Resolver<'s> {
                     return None;
                 }
                 if !self.attribute_macro_names.contains(&name) {
+                    return None;
+                }
+                if data.path.segments.len() == 1
+                    && !self.derive_helpers.is_empty()
+                    && helpers
+                        .get_or_init(|| {
+                            let mut names = FxHashSet::default();
+                            for (path, _, _) in derive_paths(&item.attrs) {
+                                if let crate::expand::MacroLookup::Found(def) =
+                                    self.resolve_macro_path(&path, module, scope, false)
+                                    && let Some(helpers) = self.derive_helpers.get(&def)
+                                {
+                                    names.extend(helpers.iter().copied());
+                                }
+                            }
+                            names
+                        })
+                        .contains(&name)
+                {
                     return None;
                 }
                 let is_harness_attr = crate::test_harness::named(attr, "test")
@@ -2090,6 +2111,7 @@ impl<'s> Resolver<'s> {
                 }
             }
         }
+        let helpers = crate::proc_macro::derive_helpers(_dylib_path);
         match crate::proc_macro::list(self.sess.opts.sysroot.as_deref(), _dylib_path) {
             Ok(macros) => {
                 for (name, kind) in macros {
@@ -2113,6 +2135,13 @@ impl<'s> Resolver<'s> {
                         vis: Vis::Public,
                     });
                     self.nodes.push(ItemNode::None);
+                    if kind == MacroKind::Derive
+                        && let Some(names) = helpers.get(&symbol)
+                        && !names.is_empty()
+                    {
+                        self.derive_helpers.insert(def, names.clone());
+                    }
+
                     self.macros.insert(
                         def,
                         crate::MacroData {

@@ -177,6 +177,7 @@ pub struct Resolver<'s> {
     pub test_harnesses: FxHashMap<DefId, DefId>,
     pub crate_features: FxHashMap<CrateNum, FxHashSet<Symbol>>,
     attribute_macro_names: FxHashSet<Symbol>,
+    derive_helpers: FxHashMap<DefId, FxHashSet<Symbol>>,
     pub crate_no_main: FxHashSet<CrateNum>,
     pub interface_crates: FxHashSet<CrateNum>,
     pub checked_crates: FxHashSet<CrateNum>,
