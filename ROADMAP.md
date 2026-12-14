@@ -216,12 +216,12 @@ toolchain used for host build scripts and proc macros with the results.
   iterator alias in the `rustc_data_structures` constructor are resolved.
   With `CFG_RELEASE` set, the build gets past `object`, `unic-langid-macros`
   and `rustc_apfloat` after fixes to enum discriminant casts, derive input
-  and shift inference. The latest incremental probe gets past the forwarded
-  macro path in `objc2` and stops on a `gimli` projection bound. A standalone
-  reproduction isolates inference of a generic parameter from a bound with
-  an associated-type default. A clean build still needs verification,
-  including the earlier `wasm-encoder` prelude and `rustc_ast` dereference
-  pattern errors.
+  and shift inference. Subsequent probes get past `gimli` with associated
+  type default inference, `wasm-encoder` with sysroot prelude resolution,
+  `bstr` with corrected `include_bytes!` reference depth, and `rustc_ast`
+  with implicit `Box` patterns. The latest incremental probe stops at
+  `objc2`'s const-generic method family selection. Full compiler bootstrap
+  and a clean, locked build remain open.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
@@ -231,7 +231,8 @@ toolchain used for host build scripts and proc macros with the results.
   forwarded macro path as one fragment, which gets past `konst_macro_rules`.
   Ignoring doc comments in macro matchers gets past `konst`. The retry
   compiles `bun_malloc` after fixes to C callback coercions and wrapper
-  sizes in array patterns. It stops at `bun_pod` transmutability checking.
+  sizes in array patterns. Explicit generic const calls now resolve the
+  byte-array sizes in `bun_pod`. Its transmutability checks still fail.
   The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
