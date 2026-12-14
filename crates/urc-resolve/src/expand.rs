@@ -923,10 +923,8 @@ impl Resolver<'_> {
                         for b in bytes {
                             text.push_str(&format!("\\x{b:02x}"));
                         }
-                        Ok(vec![
-                            Token::new(TokenKind::And, span),
-                            builtin::lit(LitKind::ByteStr, &text, span),
-                        ])
+                        // A byte string literal already has type `&[u8; N]`.
+                        Ok(vec![builtin::lit(LitKind::ByteStr, &text, span)])
                     }
                     _ => {
                         let file = urc_span::source_map().load_file(&path).map_err(|e| {
