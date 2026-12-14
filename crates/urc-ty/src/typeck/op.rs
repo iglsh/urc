@@ -147,6 +147,16 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
             return if op.is_comparison() { Ty::BOOL } else { lt_s };
         }
+        if matches!(op, BinOpKind::Shl | BinOpKind::Shr) {
+            let integral =
+                |ty: Ty| ty.is_integral() || matches!(ty.kind(), TyKind::Infer(InferTy::IntVar(_)));
+            if integral(lt_s) && integral(rt_s) {
+                return lt_s;
+            }
+            // The shift count and result have independent types. An unknown
+            // left operand still needs its own trait obligation.
+            return self.check_overloaded_binop(e, op, l, r, lt, rt, span);
+        }
         // Integer variables against a concrete type through a trait (`1 + x` where `x: u8`).
         if (lt_s.is_ty_var() || rt_s.is_ty_var()) && !op.is_comparison() {
             // Wait for more information: assume built-in if one side is numeric.
