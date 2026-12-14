@@ -101,7 +101,14 @@ fn host_macros_generate_items_and_report_panics() {
         }
         #[proc_macro_derive(GeneratedTrait)]
         pub fn derive(input: TokenStream) -> TokenStream {
-            assert!(!input.to_string().contains("missing_type"));
+            let source = input.to_string();
+            assert!(!source.contains("missing_type"));
+            assert!(!source.contains("GeneratedTrait"));
+            assert!(!source.contains("Serialize)"));
+            if source.contains("WithLaterDerive") {
+                assert!(!source.contains("Copy"));
+                assert!(source.contains("Clone"));
+            }
             let mut tokens = input.into_iter();
             let name = loop {
                 if matches!(tokens.next(), Some(TokenTree::Ident(id)) if id.to_string() == "struct" || id.to_string() == "enum") {
@@ -161,6 +168,10 @@ fn host_macros_generate_items_and_report_panics() {
         pub struct Derived(#[cfg(any())] missing_type);
         #[derive(host_macros::Serialize)]
         pub struct HostSerialize;
+        #[derive(Copy)]
+        #[derive(host_macros::GeneratedTrait)]
+        #[derive(Clone)]
+        pub struct WithLaterDerive;
         #[derive(host_macros::GeneratedTrait)]
         pub enum Configured {
             Kept,

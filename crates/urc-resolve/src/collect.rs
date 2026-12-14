@@ -649,7 +649,7 @@ impl<'s> Resolver<'s> {
                 ))
             });
         if let Some((index, attr_span, path, args, is_harness_attr)) = attribute {
-            match crate::proc_macro::item_input(&item, Some(index), &self.sess.dcx) {
+            match crate::proc_macro::item_input(&item, |i, _| i == index, &self.sess.dcx) {
                 Ok(body) => {
                     let args = match args {
                         ast::AttrArgs::Delimited(args) => args.tokens.tokens().to_vec(),
@@ -812,13 +812,14 @@ impl<'s> Resolver<'s> {
         let mut scope = scope;
         let derives = derive_paths(&item.attrs);
         self.nodes[id.0 as usize] = ItemNode::Item(item);
-        for (path, is_const) in derives {
+        for (path, is_const, attr_index) in derives {
             let span = path.span;
             scope = self.push_invocation(
                 InvocKind::Derive {
                     path,
                     item: id,
                     is_const,
+                    attr_index,
                 },
                 module,
                 scope,
@@ -1291,31 +1292,21 @@ fn ctor_kind(data: &VariantData) -> Option<CtorKind> {
     }
 }
 
-/// The paths in `#[derive(A, B)]` and `#[derive_const(A, B)]` attributes, in order, with
-/// whether they're `derive_const`.
-pub(crate) fn derive_paths(attrs: &[ast::Attribute]) -> Vec<(ast::Path, bool)> {
+pub(crate) fn derive_attribute(attr: &ast::Attribute) -> Option<(&ast::AttrItem, bool)> {
+    let item = cfg::attr_item(attr)?;
+    let name = item.path.segments.last()?.ident.name;
+    match name.as_str() {
+        "derive" => Some((item, false)),
+        "derive_const" => Some((item, true)),
+        _ => None,
+    }
+}
+
+/// Derive paths in expansion order, with their constness and attribute index.
+pub(crate) fn derive_paths(attrs: &[ast::Attribute]) -> Vec<(ast::Path, bool, usize)> {
     let mut out = Vec::new();
-    for a in attrs {
-        let is_const = match &a.kind {
-            ast::AttrKind::Normal(item) => item
-                .path
-                .segments
-                .last()
-                .is_some_and(|s| s.ident.name.as_str() == "derive_const"),
-            _ => false,
-        };
-        let is_derive = match &a.kind {
-            ast::AttrKind::Normal(item) => item
-                .path
-                .segments
-                .last()
-                .is_some_and(|s| s.ident.name == sym::derive),
-            _ => false,
-        };
-        if !is_derive && !is_const {
-            continue;
-        }
-        let Some(item) = cfg::attr_item(a) else {
+    for (attr_index, a) in attrs.iter().enumerate() {
+        let Some((item, is_const)) = derive_attribute(a) else {
             continue;
         };
         let ast::AttrArgs::Delimited(args) = &item.args else {
@@ -1333,7 +1324,7 @@ pub(crate) fn derive_paths(attrs: &[ast::Attribute]) -> Vec<(ast::Path, bool)> {
             let dcx = urc_span::DiagCtxt::buffered();
             let mut p = urc_syntax::Parser::new(&toks, urc_span::Edition::E2021, &dcx);
             if let Ok(path) = p.parse_path(urc_syntax::PathStyle::Mod) {
-                out.push((path, is_const));
+                out.push((path, is_const, attr_index));
             }
         }
     }

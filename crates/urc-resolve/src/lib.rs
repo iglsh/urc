@@ -137,6 +137,7 @@ pub enum InvocKind {
         path: ast::Path,
         item: DefId,
         is_const: bool,
+        attr_index: usize,
     },
 }
 

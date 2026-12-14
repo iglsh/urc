@@ -486,7 +486,7 @@ pub(crate) fn expand(
 /// `cfg_attr` spelling to a procedural macro, which cannot evaluate cfg itself.
 pub(crate) fn item_input(
     item: &urc_syntax::ast::Item,
-    skip: Option<usize>,
+    skip: impl Fn(usize, &urc_syntax::ast::Attribute) -> bool,
     dcx: &DiagCtxt,
 ) -> Result<Vec<Token>, Diag> {
     use urc_syntax::ast::{AttrArgs, AttrKind, ExprKind};
@@ -589,7 +589,7 @@ pub(crate) fn item_input(
     }
     let mut configured = String::new();
     for (attr_index, attr) in item.attrs.iter().enumerate() {
-        if Some(attr_index) == skip {
+        if skip(attr_index, attr) {
             continue;
         }
         match &attr.kind {

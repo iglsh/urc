@@ -175,7 +175,7 @@ pub(crate) fn expand(
         .any(|p| !matches!(p.kind, ast::GenericParamKind::Lifetime));
     let derives_copy = crate::collect::derive_paths(&it.attrs)
         .iter()
-        .any(|(p, _)| {
+        .any(|(p, ..)| {
             p.segments
                 .last()
                 .is_some_and(|s| s.ident.name.as_str() == "Copy")

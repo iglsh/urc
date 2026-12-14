@@ -444,12 +444,14 @@ impl Resolver<'_> {
                 path,
                 item,
                 is_const,
+                attr_index,
             } => {
-                let r = self.expand_derive(def, item, call_site, expn, is_const);
+                let r = self.expand_derive(def, item, call_site, expn, is_const, attr_index);
                 self.invocations[i].kind = InvocKind::Derive {
                     path,
                     item,
                     is_const,
+                    attr_index,
                 };
                 r
             }
@@ -673,6 +675,7 @@ impl Resolver<'_> {
         span: Span,
         expn: ExpnId,
         is_const: bool,
+        attr_index: usize,
     ) -> Expansion {
         let (kind, ..) = self.macro_impl(def);
         if let MacroImpl::Builtin(b) = kind {
@@ -682,7 +685,13 @@ impl Resolver<'_> {
             let ItemNode::Item(input) = &self.nodes[item.0 as usize] else {
                 return Err(Diag::error("expected an item for procedural derive").span(span, ""));
             };
-            let tokens = crate::proc_macro::item_input(input, None, &self.sess.dcx)?;
+            let tokens = crate::proc_macro::item_input(
+                input,
+                |index, attr| {
+                    index <= attr_index && crate::collect::derive_attribute(attr).is_some()
+                },
+                &self.sess.dcx,
+            )?;
             return crate::proc_macro::expand(
                 self.sess.opts.sysroot.as_deref(),
                 self.source_environment(),
