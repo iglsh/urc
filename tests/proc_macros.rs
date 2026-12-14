@@ -109,6 +109,10 @@ fn host_macros_generate_items_and_report_panics() {
                 assert!(!source.contains("Copy"));
                 assert!(source.contains("Clone"));
             }
+            if source.contains("BlockDerived") {
+                assert!(source.contains("u32"));
+                assert!(!source.contains('$'));
+            }
             let mut tokens = input.into_iter();
             let name = loop {
                 if matches!(tokens.next(), Some(TokenTree::Ident(id)) if id.to_string() == "struct" || id.to_string() == "enum") {
@@ -212,12 +216,20 @@ fn host_macros_generate_items_and_report_panics() {
         impl GroupedItem for Original {
             host_macros::grouped_item!(fn answer(&self) -> u32 { 42 });
         }
+        macro_rules! body_derived {
+            ($field:ty) => {{
+                #[derive(host_macros::GeneratedTrait)]
+                struct BlockDerived($field);
+                BlockDerived::derived()
+            }};
+        }
         pub fn check() -> (Original, Generated, u32, u32) {
             let _ = literal(1);
             let _ = Configured::derived();
             let _ = HostSerialize::derived();
             let _ = from_stable_macro();
             let _ = FromDeclarativeMacro::derived();
+            let _ = body_derived!(u32);
             (Original, Generated, generated(), Derived::derived())
         }
     "##,

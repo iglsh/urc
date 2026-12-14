@@ -197,6 +197,9 @@ impl BodyExpander<'_, '_> {
         tokens.push(Token::new(TokenKind::Eof, span.shrink_to_hi()));
         let dcx = &self.r.sess.dcx;
         let mut p = Parser::new(&tokens, edition, dcx);
+        // Block-local items may be inputs to a procedural macro. Their
+        // expanded tokens can come from several unrelated source spans.
+        p.capture_expanded_items = true;
         let out = match frag {
             Frag::Stmts => Some(FragOut::Stmts(p.parse_stmts_fragment())),
             Frag::Expr => match p.parse_expr() {
