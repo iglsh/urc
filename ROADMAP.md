@@ -212,11 +212,11 @@ toolchain used for host build scripts and proc macros with the results.
   `5ec8cf47b045e3edffe3b65a1df6f3271c15833f` disagrees with the upstream
   lockfile. The scratch checkout reaches URC compilation with its pinned
   `beta-2026-11-10` host compiler and a matching prepared std source sysroot.
-  Textual macro shadowing and the `AllocatorClone` import are resolved.
-  Remaining failures include opaque iterator aliases in
-  `rustc_data_structures`, an array `Default` bound in `object`, expansion of
-  `ProcMacroHack` in `unic-langid-macros` and bootstrap-provided settings
-  such as `CFG_RELEASE`.
+  Textual macro shadowing, the `AllocatorClone` import and the opaque
+  iterator alias in the `rustc_data_structures` constructor are resolved.
+  With `CFG_RELEASE` set, the build gets past `object` after URC evaluates
+  enum discriminant casts in array lengths. The latest full probe stops
+  at `ProcMacroHack` expansion in `unic-langid-macros`.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
@@ -224,9 +224,10 @@ toolchain used for host build scripts and proc macros with the results.
   a matching prepared std source sysroot. Igel now discovers implicit
   workspace path members such as `bun_css_derive`. URC now preserves a
   forwarded macro path as one fragment, which gets past `konst_macro_rules`.
-  The per-crate retry finds remaining blockers in `konst` macro expansion,
-  `bun_pod` transmutability checking and `bun_malloc` array-reference
-  inference. The full native link and build timings remain open.
+  Ignoring doc comments in macro matchers gets past `konst`. The retry
+  still finds `bun_pod` transmutability and `bun_malloc` array-reference
+  blockers. The C callback coercions in `bun_malloc` pass in the Bun retry.
+  The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
   records abort-mode panics through a child-local panic hook. Tests that
