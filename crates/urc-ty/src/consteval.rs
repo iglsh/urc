@@ -191,36 +191,170 @@ enum Val {
     Bits(u128, Ty),
     /// A const parameter.
     Param(Const),
-    /// String and byte string literals passed through const function calls.
-    Bytes(Arc<[u8]>, LitKind),
+    /// Immutable string and byte slices passed through const function calls.
+    Bytes(ByteSlice, LitKind),
+    ByteRef(u8),
+    Tuple(Vec<Val>),
+    Return(Box<Val>),
+    Break(hir::LoopId, Box<Val>),
+}
+
+impl Val {
+    fn is_control_flow(&self) -> bool {
+        matches!(self, Self::Return(_) | Self::Break(..))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ByteSlice {
+    storage: Arc<[u8]>,
+    range: std::ops::Range<usize>,
+}
+
+impl ByteSlice {
+    fn new(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
+        Self {
+            storage: bytes.into(),
+            range: 0..len,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.storage[self.range.clone()]
+    }
+
+    fn middle(&self, before: usize, after: usize) -> Self {
+        Self {
+            storage: self.storage.clone(),
+            range: self.range.start + before..self.range.end - after,
+        }
+    }
 }
 
 type ConstLayout<'a> = &'a dyn Fn(Ty) -> Option<(u128, u128)>;
 
-#[derive(Clone, Default)]
+const EARLY_CONST_FUEL: u32 = 16_384;
+
 struct EvalContext<'a> {
     locals: FxHashMap<hir::LocalId, Val>,
     layout: Option<ConstLayout<'a>>,
+    return_ty: Option<Ty>,
+    fuel: &'a std::cell::Cell<u32>,
 }
 
-fn bind_value(
+impl<'a> EvalContext<'a> {
+    fn new(fuel: &'a std::cell::Cell<u32>) -> Self {
+        Self {
+            locals: FxHashMap::default(),
+            layout: None,
+            return_ty: None,
+            fuel,
+        }
+    }
+}
+
+fn match_value(
     body: &hir::Body,
     pat: hir::PatId,
-    value: Val,
-    context: &mut EvalContext<'_>,
-) -> Option<()> {
+    value: &Val,
+    bindings: &mut FxHashMap<hir::LocalId, Val>,
+    depth: u32,
+) -> Option<bool> {
+    if depth > 64 {
+        return None;
+    }
     match &body.pat(pat).kind {
-        hir::PatKind::Wild => Some(()),
+        hir::PatKind::Wild => Some(true),
         hir::PatKind::Binding {
             mode: hir::BindingMode::Value { .. },
             local,
-            sub: None,
+            sub,
         } => {
-            context.locals.insert(*local, value);
-            Some(())
+            if let Some(sub) = sub
+                && !match_value(body, *sub, value, bindings, depth + 1)?
+            {
+                return Some(false);
+            }
+            bindings.insert(*local, value.clone());
+            Some(true)
+        }
+        hir::PatKind::Lit(expr) => {
+            let hir::ExprKind::Lit(literal) = &body.expr(*expr).kind else {
+                return None;
+            };
+            let (bits, ty) = match *value {
+                Val::ByteRef(byte) => (u128::from(byte), Ty::U8),
+                Val::Bits(bits, ty) => (bits, ty),
+                _ => return None,
+            };
+            let expected = match literal.kind {
+                LitKind::Bool if ty == Ty::BOOL => u128::from(literal.symbol == urc_span::kw::True),
+                LitKind::Byte if ty == Ty::U8 => {
+                    u128::from(parse_char_lit(literal.symbol.as_str())?)
+                }
+                LitKind::Char if ty == Ty::CHAR => {
+                    u128::from(parse_char_lit(literal.symbol.as_str())?)
+                }
+                LitKind::Integer if ty.is_integral() && lit_ty(literal, ty) == ty => {
+                    parse_int_lit(literal.symbol.as_str())?
+                }
+                _ => return None,
+            };
+            Some(bits == expected)
+        }
+        hir::PatKind::Tuple { pats, rest: None } => {
+            if pats.is_empty() && matches!(value, Val::Bits(0, Ty::UNIT)) {
+                return Some(true);
+            }
+            let Val::Tuple(values) = value else {
+                return None;
+            };
+            if pats.len() != values.len() {
+                return None;
+            }
+            for (&pat, value) in pats.iter().zip(values) {
+                if !match_value(body, pat, value, bindings, depth + 1)? {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        }
+        hir::PatKind::Slice {
+            before,
+            rest,
+            after,
+            has_rest,
+        } => {
+            let Val::Bytes(bytes, LitKind::ByteStr | LitKind::ByteStrRaw(_)) = value else {
+                return None;
+            };
+            let fixed = before.len() + after.len();
+            let slice = bytes.as_bytes();
+            if slice.len() < fixed || (!has_rest && slice.len() != fixed) {
+                return Some(false);
+            }
+            let prefix = &slice[..before.len()];
+            let suffix = &slice[slice.len() - after.len()..];
+            for (&pat, &byte) in before.iter().zip(prefix).chain(after.iter().zip(suffix)) {
+                if !match_value(body, pat, &Val::ByteRef(byte), bindings, depth + 1)? {
+                    return Some(false);
+                }
+            }
+            if let Some(rest) = rest {
+                let remainder =
+                    Val::Bytes(bytes.middle(before.len(), after.len()), LitKind::ByteStr);
+                return match_value(body, *rest, &remainder, bindings, depth + 1);
+            }
+            Some(true)
         }
         _ => None,
     }
+}
+
+fn untyped_integer(body: &hir::Body, expr: hir::ExprId) -> bool {
+    matches!(&body.expr(expr).kind, hir::ExprKind::Lit(lit)
+        if lit.kind == LitKind::Integer && lit.suffix == urc_span::kw::Empty)
 }
 
 fn mask(v: u128, ty: Ty, pointer_width: u32) -> u128 {
@@ -384,16 +518,17 @@ impl TyCtxt<'_> {
         locals: &[(hir::LocalId, Const)],
         layout: ConstLayout<'_>,
     ) -> Option<u128> {
+        let fuel = std::cell::Cell::new(EARLY_CONST_FUEL);
         let mut context = EvalContext {
-            locals: FxHashMap::default(),
             layout: Some(layout),
+            ..EvalContext::new(&fuel)
         };
         for &(local, value) in locals {
             context
                 .locals
                 .insert(local, Val::Bits(value.try_to_bits()?, value.ty()));
         }
-        match self.eval_in(&context, self.hir.body(body), expr, ty, args, 0)? {
+        match self.eval_in(&mut context, self.hir.body(body), expr, ty, args, 0)? {
             Val::Bits(value, _) => Some(mask(value, ty, self.pointer_width)),
             _ => None,
         }
@@ -645,7 +780,8 @@ impl TyCtxt<'_> {
 
     /// Evaluates a body as a constant of type `ty`. Generic or too complex: unevaluated.
     pub fn eval_const_body(&self, body: BodyId, ty: Ty, args: Args) -> Const {
-        self.eval_const_body_in(&EvalContext::default(), body, ty, args)
+        let fuel = std::cell::Cell::new(EARLY_CONST_FUEL);
+        self.eval_const_body_in(&EvalContext::new(&fuel), body, ty, args)
     }
 
     pub(crate) fn eval_const_argument(
@@ -660,7 +796,7 @@ impl TyCtxt<'_> {
                 ConstKind::Value(mask(bits, ty, self.pointer_width)),
             )),
             Val::Param(param) => Some(param),
-            Val::Bytes(..) => None,
+            _ => None,
         }
     }
 
@@ -672,10 +808,11 @@ impl TyCtxt<'_> {
         args: Args,
         layout: ConstLayout<'_>,
     ) -> Const {
+        let fuel = std::cell::Cell::new(EARLY_CONST_FUEL);
         self.eval_const_body_in(
             &EvalContext {
-                locals: FxHashMap::default(),
                 layout: Some(layout),
+                ..EvalContext::new(&fuel)
             },
             body,
             ty,
@@ -699,9 +836,9 @@ impl TyCtxt<'_> {
         if cacheable && let Some(value) = self.const_values.read().unwrap().get(&key).copied() {
             return value;
         }
-        let context = &EvalContext {
-            locals: FxHashMap::default(),
+        let mut context = EvalContext {
             layout: context.layout,
+            ..EvalContext::new(context.fuel)
         };
         let b = self.hir.body(body);
         let owner = b.owner;
@@ -724,7 +861,7 @@ impl TyCtxt<'_> {
             true
         });
         let r = if entered {
-            let result = self.eval_in(context, b, b.value, ty, args, 0);
+            let result = self.eval_in(&mut context, b, b.value, ty, args, 0);
             ACTIVE_CONSTS.with(|active| active.borrow_mut().pop());
             result
         } else {
@@ -739,7 +876,7 @@ impl TyCtxt<'_> {
                 value
             }
             Some(Val::Param(c)) => c,
-            None | Some(Val::Bytes(..)) => Const::new(
+            _ => Const::new(
                 ty,
                 ConstKind::Unevaluated {
                     def: owner,
@@ -758,21 +895,69 @@ impl TyCtxt<'_> {
         args: Args,
         depth: u32,
     ) -> Option<Val> {
-        self.eval_in(&EvalContext::default(), b, e, expected, args, depth)
+        let fuel = std::cell::Cell::new(EARLY_CONST_FUEL);
+        self.eval_in(&mut EvalContext::new(&fuel), b, e, expected, args, depth)
+    }
+
+    fn eval_block(
+        &self,
+        context: &mut EvalContext<'_>,
+        body: &hir::Body,
+        block: &hir::Block,
+        expected: Ty,
+        args: Args,
+        depth: u32,
+    ) -> Option<Val> {
+        for statement in &block.stmts {
+            match &statement.kind {
+                hir::StmtKind::Let {
+                    pat,
+                    ty,
+                    init: Some(init),
+                    els: None,
+                    ..
+                } => {
+                    let ty = match ty {
+                        Some(ty) => TyLowerer::new(self, body.owner).lower(ty).subst(args),
+                        None if untyped_integer(body, *init) => return None,
+                        None => Ty::ERROR,
+                    };
+                    let value = self.eval_in(context, body, *init, ty, args, depth + 1)?;
+                    if value.is_control_flow() {
+                        return Some(value);
+                    }
+                    if !match_value(body, *pat, &value, &mut context.locals, depth + 1)? {
+                        return None;
+                    }
+                }
+                hir::StmtKind::Expr(expr) => {
+                    let value = self.eval_in(context, body, *expr, Ty::UNIT, args, depth + 1)?;
+                    if value.is_control_flow() {
+                        return Some(value);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        match block.tail {
+            Some(tail) => self.eval_in(context, body, tail, expected, args, depth + 1),
+            None => Some(Val::Bits(0, Ty::UNIT)),
+        }
     }
 
     fn eval_in(
         &self,
-        context: &EvalContext<'_>,
+        context: &mut EvalContext<'_>,
         b: &hir::Body,
         e: hir::ExprId,
         expected: Ty,
         args: Args,
         depth: u32,
     ) -> Option<Val> {
-        if depth > 64 {
+        if depth > 64 || context.fuel.get() == 0 {
             return None;
         }
+        context.fuel.set(context.fuel.get() - 1);
         let pw = self.pointer_width;
         let expr = b.expr(e);
         match &expr.kind {
@@ -781,7 +966,10 @@ impl TyCtxt<'_> {
                     l.kind,
                     LitKind::Str | LitKind::StrRaw(_) | LitKind::ByteStr | LitKind::ByteStrRaw(_)
                 ) {
-                    return Some(Val::Bytes(self.byte_data(b, e, depth + 1)?.into(), l.kind));
+                    return Some(Val::Bytes(
+                        ByteSlice::new(self.byte_data(b, e, depth + 1)?),
+                        l.kind,
+                    ));
                 }
                 let ty = lit_ty(l, expected);
                 let v = if ty.is_float() {
@@ -798,11 +986,13 @@ impl TyCtxt<'_> {
                 Some(Val::Bits(v, ty))
             }
             hir::ExprKind::Unary(op, inner) => {
-                let Val::Bits(v, ty) =
-                    self.eval_in(context, b, *inner, expected, args, depth + 1)?
-                else {
-                    return None;
-                };
+                let value = self.eval_in(context, b, *inner, expected, args, depth + 1)?;
+                if let Val::ByteRef(byte) = value
+                    && *op == UnOp::Deref
+                {
+                    return Some(Val::Bits(u128::from(byte), Ty::U8));
+                }
+                let Val::Bits(v, ty) = value else { return None };
                 if ty.is_float() {
                     let sign = match ty {
                         Ty::F32 => 31,
@@ -885,44 +1075,75 @@ impl TyCtxt<'_> {
                 };
                 Some(Val::Bits(mask(v, target, pw), target))
             }
-            hir::ExprKind::Block(blk, _) => {
-                let mut scope = context.clone();
-                for statement in &blk.stmts {
-                    match &statement.kind {
-                        hir::StmtKind::Let {
-                            pat,
-                            ty,
-                            init: Some(init),
-                            els: None,
-                            ..
-                        } => {
-                            let expected = match ty {
-                                Some(ty) => TyLowerer::new(self, b.owner).lower(ty).subst(args),
-                                None => {
-                                    // An unsuffixed local literal may be inferred from a later
-                                    // use. Leave that case for typed MIR rather than guessing.
-                                    if matches!(&b.expr(*init).kind, hir::ExprKind::Lit(lit)
-                                        if lit.kind == LitKind::Integer && lit.suffix == urc_span::kw::Empty)
-                                    {
-                                        return None;
-                                    }
-                                    Ty::ERROR
-                                }
-                            };
-                            let value =
-                                self.eval_in(&scope, b, *init, expected, args, depth + 1)?;
-                            bind_value(b, *pat, value, &mut scope)?;
+            hir::ExprKind::Block(block, None) => {
+                self.eval_block(context, b, block, expected, args, depth + 1)
+            }
+            hir::ExprKind::Loop { body, id, .. } => loop {
+                // Charge empty iterations too.
+                if context.fuel.get() == 0 {
+                    return None;
+                }
+                context.fuel.set(context.fuel.get() - 1);
+                match self.eval_block(context, b, body, Ty::UNIT, args, depth + 1)? {
+                    Val::Break(target, value) if target == *id => return Some(*value),
+                    flow if flow.is_control_flow() => return Some(flow),
+                    _ => {}
+                }
+            },
+            hir::ExprKind::Break {
+                target: Some(target),
+                value: None,
+            } => Some(Val::Break(*target, Box::new(Val::Bits(0, Ty::UNIT)))),
+            hir::ExprKind::Return(value) => {
+                let ty = context.return_ty?;
+                let value = match value {
+                    Some(expr) => self.eval_in(context, b, *expr, ty, args, depth + 1)?,
+                    None => Val::Bits(0, Ty::UNIT),
+                };
+                if value.is_control_flow() {
+                    Some(value)
+                } else {
+                    Some(Val::Return(Box::new(value)))
+                }
+            }
+            hir::ExprKind::Assign(place, rhs) => {
+                let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = &b.expr(*place).kind
+                else {
+                    return None;
+                };
+                let Res::Local(local) = path.res else {
+                    return None;
+                };
+                let local = hir::LocalId(local);
+                let ty = match context.locals.get(&local)? {
+                    Val::Bits(_, ty) => *ty,
+                    _ => Ty::ERROR,
+                };
+                let value = self.eval_in(context, b, *rhs, ty, args, depth + 1)?;
+                if value.is_control_flow() {
+                    return Some(value);
+                }
+                context.locals.insert(local, value);
+                Some(Val::Bits(0, Ty::UNIT))
+            }
+            hir::ExprKind::Match {
+                scrutinee, arms, ..
+            } => {
+                let value = self.eval_in(context, b, *scrutinee, Ty::ERROR, args, depth + 1)?;
+                if value.is_control_flow() {
+                    return Some(value);
+                }
+                for arm in arms {
+                    let mut bindings = FxHashMap::default();
+                    if match_value(b, arm.pat, &value, &mut bindings, depth + 1)? {
+                        if arm.guard.is_some() {
+                            return None;
                         }
-                        hir::StmtKind::Expr(expr) => {
-                            self.eval_in(&scope, b, *expr, Ty::UNIT, args, depth + 1)?;
-                        }
-                        _ => return None,
+                        context.locals.extend(bindings);
+                        return self.eval_in(context, b, arm.body, expected, args, depth + 1);
                     }
                 }
-                match blk.tail {
-                    Some(tail) => self.eval_in(&scope, b, tail, expected, args, depth + 1),
-                    None => Some(Val::Bits(0, Ty::UNIT)),
-                }
+                None
             }
             hir::ExprKind::If { cond, then, els } => {
                 let Val::Bits(value, Ty::BOOL) =
@@ -939,6 +1160,25 @@ impl TyCtxt<'_> {
                 }
             }
             hir::ExprKind::Tuple(elements) if elements.is_empty() => Some(Val::Bits(0, Ty::UNIT)),
+            hir::ExprKind::Tuple(elements) => {
+                let hints = match *expected.kind() {
+                    TyKind::Tuple(types) => types.as_slice(),
+                    _ => &[],
+                };
+                let mut values = Vec::with_capacity(elements.len());
+                for (i, &element) in elements.iter().enumerate() {
+                    let ty = hints.get(i).copied().unwrap_or(Ty::ERROR);
+                    if ty.is_error() && untyped_integer(b, element) {
+                        return None;
+                    }
+                    let value = self.eval_in(context, b, element, ty, args, depth + 1)?;
+                    if value.is_control_flow() {
+                        return Some(value);
+                    }
+                    values.push(value);
+                }
+                Some(Val::Tuple(values))
+            }
             hir::ExprKind::Index(base, index) => {
                 let Val::Bytes(bytes, LitKind::ByteStr | LitKind::ByteStrRaw(_)) =
                     self.eval_in(context, b, *base, Ty::ERROR, args, depth + 1)?
@@ -950,7 +1190,7 @@ impl TyCtxt<'_> {
                 else {
                     return None;
                 };
-                let byte = *bytes.get(usize::try_from(index).ok()?)?;
+                let byte = *bytes.as_bytes().get(usize::try_from(index).ok()?)?;
                 Some(Val::Bits(u128::from(byte), Ty::U8))
             }
             hir::ExprKind::ConstBlock(inner) => {
@@ -972,10 +1212,19 @@ impl TyCtxt<'_> {
                             return Some(Val::Bytes(bytes.clone(), LitKind::ByteStr));
                         }
                         ("len", Some(Val::Bytes(bytes, _))) => {
-                            return Some(Val::Bits(bytes.len() as u128, Ty::USIZE));
+                            return Some(Val::Bits(bytes.as_bytes().len() as u128, Ty::USIZE));
                         }
                         ("is_empty", Some(Val::Bytes(bytes, _))) => {
-                            return Some(Val::Bits(u128::from(bytes.is_empty()), Ty::BOOL));
+                            return Some(Val::Bits(
+                                u128::from(bytes.as_bytes().is_empty()),
+                                Ty::BOOL,
+                            ));
+                        }
+                        ("is_ascii_lowercase", Some(Val::ByteRef(byte))) => {
+                            return Some(Val::Bits(
+                                u128::from(byte.is_ascii_lowercase()),
+                                Ty::BOOL,
+                            ));
                         }
                         ("is_ascii_lowercase", Some(Val::Bits(byte, Ty::U8))) => {
                             let byte = u8::try_from(*byte).ok()?;
@@ -1228,21 +1477,32 @@ impl TyCtxt<'_> {
                 let mut call = EvalContext {
                     locals: FxHashMap::default(),
                     layout: context.layout,
+                    return_ty: Some(sig.output()),
+                    fuel: context.fuel,
                 };
                 for ((&argument, &param), &ty) in
                     call_args.iter().zip(&fn_body.params).zip(sig.inputs())
                 {
                     let value = self.eval_in(context, b, argument, ty, args, depth + 1)?;
-                    bind_value(fn_body, param, value, &mut call)?;
+                    if value.is_control_flow() {
+                        return Some(value);
+                    }
+                    if !match_value(fn_body, param, &value, &mut call.locals, depth + 1)? {
+                        return None;
+                    }
                 }
-                self.eval_in(
-                    &call,
+                match self.eval_in(
+                    &mut call,
                     fn_body,
                     fn_body.value,
                     sig.output(),
                     call_args_ty,
                     depth + 1,
-                )
+                )? {
+                    Val::Return(value) => Some(*value),
+                    Val::Break(..) => None,
+                    value => Some(value),
+                }
             }
             hir::ExprKind::Path(hir::QPath::Resolved(base, path)) => match path.res {
                 Res::Local(local) => context.locals.get(&hir::LocalId(local)).cloned(),
