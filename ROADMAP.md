@@ -221,9 +221,11 @@ toolchain used for host build scripts and proc macros with the results.
   `bstr` with corrected `include_bytes!` reference depth, and `rustc_ast`
   with implicit `Box` patterns. Bounded const evaluation of byte-slice
   matches and loops gets past `objc2`'s const-generic method family
-  selection. The incremental build now stops in `rustc_errors` when an
-  external derive-generated macro cannot be found. Full compiler bootstrap
-  and a clean, locked build remain open.
+  selection. Igel now recognizes the legacy `proc_macro` manifest key.
+  URC preserves both expanded input to block-local derives and the defining
+  crate of a generated helper's `$crate` references. A standalone Igel build
+  using `unic-langid` 0.9.6 now compiles and prints `en-US`. Full compiler
+  bootstrap and a clean, locked build remain open.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
