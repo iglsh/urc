@@ -535,7 +535,24 @@ impl TyCtxt<'_> {
         None
     }
 
-    fn const_size_of(&self, ty: Ty) -> Option<u128> {
+    fn const_size_of(&self, ty: Ty, depth: u32) -> Option<u128> {
+        if depth > 64 {
+            return None;
+        }
+        let ty = if ty.has_aliases() && !ty.has_params() && !ty.has_infer() {
+            use crate::traits::{NoClosures, ParamEnv, Solver};
+            let infcx = crate::infer::InferCtxt::new();
+            let env = ParamEnv::empty();
+            let solver = Solver::new(self, &infcx, &env, &NoClosures);
+            let mut pending = Vec::new();
+            let ty = solver.normalize(ty, &mut pending);
+            if !pending.is_empty() || ty.has_infer() {
+                return None;
+            }
+            ty
+        } else {
+            ty
+        };
         let bytes = match *ty.kind() {
             TyKind::Bool | TyKind::Int(hir::IntTy::I8) | TyKind::Uint(hir::UintTy::U8) => 1,
             TyKind::Int(hir::IntTy::I16)
@@ -559,8 +576,29 @@ impl TyCtxt<'_> {
             }
             TyKind::Never => 0,
             TyKind::Tuple(ts) if ts.as_slice().is_empty() => 0,
-            TyKind::Array(elem, len) => {
-                self.const_size_of(elem)?.checked_mul(len.try_to_bits()?)?
+            TyKind::Array(elem, len) => self
+                .const_size_of(elem, depth + 1)?
+                .checked_mul(len.try_to_bits()?)?,
+            TyKind::Adt(def, args) => {
+                let item = self.hir.get_item(def)?;
+                let hir::ItemKind::Struct { data, .. } = &item.kind else {
+                    return None;
+                };
+                let repr = &item.attrs.repr;
+                if !(repr.c || repr.transparent)
+                    || repr.align.is_some()
+                    || repr.packed.is_some()
+                    || repr.simd
+                {
+                    return None;
+                }
+                let [field] = data.fields.as_slice() else {
+                    return None;
+                };
+                // With a single field and no explicit alignment the struct
+                // has the field's size, including any padding in that field.
+                let ty = TyLowerer::new(self, def).lower(&field.ty).subst(args);
+                self.const_size_of(ty, depth + 1)?
             }
             _ => return None,
         };
@@ -1139,7 +1177,7 @@ impl TyCtxt<'_> {
                             ));
                         }
                         if fn_name == "size_of" {
-                            return Some(Val::Bits(self.const_size_of(ty)?, Ty::USIZE));
+                            return Some(Val::Bits(self.const_size_of(ty, depth + 1)?, Ty::USIZE));
                         } else {
                             return Some(Val::Bits(self.const_align_of(ty)?, Ty::USIZE));
                         }
