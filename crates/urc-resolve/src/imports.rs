@@ -35,6 +35,8 @@ pub(crate) enum ImportKind {
     Glob {
         /// `#[prelude_import]`: the standard prelude, not an ordinary glob.
         is_prelude: bool,
+        /// The sysroot crate selected for a compiler-generated prelude import.
+        extern_root: Option<DefId>,
         target: Option<DefId>,
     },
 }
@@ -304,9 +306,18 @@ impl Resolver<'_> {
         let module = self.imports[idx].module;
         let path = self.imports[idx].path.clone();
         self.set_current_import(Some(idx));
-        let mut target = self.resolve_path(&path, Ns::Type, module, true);
+        let extern_root = match self.imports[idx].kind {
+            ImportKind::Glob { extern_root, .. } => extern_root,
+            _ => unreachable!("expected a glob import"),
+        };
+        let mut target = match extern_root {
+            Some(root) => self.resolve_path_from(&path[1..], Ns::Type, module, true, Some(root)),
+            None => self.resolve_path(&path, Ns::Type, module, true),
+        };
         self.set_current_import(None);
-        if !matches!(target, PathResult::Module(_) | PathResult::NonModule { .. }) {
+        if extern_root.is_none()
+            && !matches!(target, PathResult::Module(_) | PathResult::NonModule { .. })
+        {
             if let Some(first) = path.first().map(|id| id.name) {
                 if !first.is_path_segment_keyword()
                     && !first.is_reserved(true)

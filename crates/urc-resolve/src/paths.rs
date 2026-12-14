@@ -271,7 +271,17 @@ impl Resolver<'_> {
     /// `import`: resolving a `use` path. In 2015 such paths start at the crate root; in 2018
     /// and later they start in the current scope or at a crate name.
     pub fn resolve_path(&self, path: &[Ident], ns: Ns, scope: DefId, import: bool) -> PathResult {
-        let mut module: Option<DefId> = None;
+        self.resolve_path_from(path, ns, scope, import, None)
+    }
+
+    pub(crate) fn resolve_path_from(
+        &self,
+        path: &[Ident],
+        ns: Ns,
+        scope: DefId,
+        import: bool,
+        mut module: Option<DefId>,
+    ) -> PathResult {
         let mut i = 0;
         while i < path.len() {
             let seg = path[i];

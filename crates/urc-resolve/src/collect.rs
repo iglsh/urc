@@ -222,7 +222,8 @@ pub(crate) fn new_resolver<'s>(
             None
         };
         if let Some(krate_sym) = prelude_crate {
-            if let Some(extern_root) = r.extern_crate_for(krate_sym, root) {
+            let extern_root = r.extern_crate_for(krate_sym, root);
+            if let Some(extern_root) = extern_root {
                 r.add_macro_use(extern_root);
                 r.define(
                     root,
@@ -254,6 +255,7 @@ pub(crate) fn new_resolver<'s>(
                 ],
                 kind: ImportKind::Glob {
                     is_prelude: true,
+                    extern_root,
                     target: None,
                 },
                 expn: ExpnId::ROOT,
@@ -1265,6 +1267,7 @@ impl<'s> Resolver<'s> {
                     path,
                     kind: ImportKind::Glob {
                         is_prelude,
+                        extern_root: None,
                         target: None,
                     },
                     vis,
@@ -1876,7 +1879,8 @@ impl<'s> Resolver<'s> {
                 }
                 sym::core
             };
-            if let Some(extern_root) = self.extern_crate_for(prelude_crate, root) {
+            let extern_root = self.extern_crate_for(prelude_crate, root);
+            if let Some(extern_root) = extern_root {
                 self.add_macro_use(extern_root);
                 self.define(
                     root,
@@ -1908,6 +1912,7 @@ impl<'s> Resolver<'s> {
                 ],
                 kind: ImportKind::Glob {
                     is_prelude: true,
+                    extern_root,
                     target: None,
                 },
                 expn: ExpnId::ROOT,
