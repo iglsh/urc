@@ -214,9 +214,11 @@ toolchain used for host build scripts and proc macros with the results.
   `beta-2026-11-10` host compiler and a matching prepared std source sysroot.
   Textual macro shadowing, the `AllocatorClone` import and the opaque
   iterator alias in the `rustc_data_structures` constructor are resolved.
-  With `CFG_RELEASE` set, the build gets past `object` after URC evaluates
-  enum discriminant casts in array lengths. The latest full probe stops
-  at `ProcMacroHack` expansion in `unic-langid-macros`.
+  With `CFG_RELEASE` set, the build gets past `object`, `unic-langid-macros`
+  and `rustc_apfloat` after fixes to enum discriminant casts, derive input
+  and shift inference. The current blockers are the `wasm-encoder` prelude
+  import, `gimli` projection bounds, `objc2` macro expansion and
+  `rustc_ast` dereference patterns.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
@@ -225,14 +227,17 @@ toolchain used for host build scripts and proc macros with the results.
   workspace path members such as `bun_css_derive`. URC now preserves a
   forwarded macro path as one fragment, which gets past `konst_macro_rules`.
   Ignoring doc comments in macro matchers gets past `konst`. The retry
-  still finds `bun_pod` transmutability and `bun_malloc` array-reference
-  blockers. The C callback coercions in `bun_malloc` pass in the Bun retry.
+  compiles `bun_malloc` after fixes to C callback coercions and wrapper
+  sizes in array patterns. It stops at `bun_pod` transmutability checking.
   The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
-  records abort-mode panics through a child-local panic hook. Tests that
-  replace that hook or require panic recovery still need coverage and
-  runtime support.
+  records abort-mode panics through a child-local panic hook. An expanded
+  Rust 1.98.1 probe matched rustc on 13 additional tests, including the
+  panic and volatile fat-pointer tests. The function-item `type_name`
+  assertion fails, and several files require dev dependencies or execution
+  outside the test harness. Tests that replace the hook or require panic
+  recovery still need coverage and runtime support.
 - [ ] Compile a pinned snapshot of the top 100 crates.io crates after the
   upstream build and std gates. Record the ranking metric and snapshot date,
   package versions, feature sets, target, toolchain and per-crate outcomes.
