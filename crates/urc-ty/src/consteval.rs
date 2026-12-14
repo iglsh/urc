@@ -1188,11 +1188,39 @@ impl TyCtxt<'_> {
                 let hir::ItemKind::Fn(function) = &item.kind else {
                     return None;
                 };
-                if !function.sig.is_const || self.generics_of(def).count() != 0 {
+                if !function.sig.is_const {
                     return None;
                 }
+                let generic_count = self.generics_of(def).count() as usize;
+                let call_args_ty = if generic_count == 0 {
+                    Args::EMPTY
+                } else {
+                    let written = path.segments.last()?.args.as_deref()?;
+                    if written
+                        .args
+                        .iter()
+                        .filter(|arg| !matches!(arg, hir::GenericArg::Lifetime))
+                        .count()
+                        != generic_count
+                    {
+                        return None;
+                    }
+                    let lowered = TyLowerer::new(self, b.owner)
+                        .lower_args(def, Some(written), &[], None, path.span)
+                        .subst(args);
+                    if lowered.has_infer()
+                        || lowered.has_params()
+                        || lowered.as_slice().iter().any(|arg| match *arg {
+                            GenericArg::Ty(t) => t.has_errors(),
+                            GenericArg::Const(c) => !matches!(c.kind(), ConstKind::Value(_)),
+                        })
+                    {
+                        return None;
+                    }
+                    lowered
+                };
                 let fn_body = self.hir.body(function.body?);
-                let sig = self.fn_sig(def);
+                let sig = self.fn_sig(def).subst(call_args_ty);
                 if call_args.len() != sig.inputs().len() || fn_body.params.len() != call_args.len()
                 {
                     return None;
@@ -1212,7 +1240,7 @@ impl TyCtxt<'_> {
                     fn_body,
                     fn_body.value,
                     sig.output(),
-                    Args::EMPTY,
+                    call_args_ty,
                     depth + 1,
                 )
             }
