@@ -219,8 +219,10 @@ toolchain used for host build scripts and proc macros with the results.
   and shift inference. Subsequent probes get past `gimli` with associated
   type default inference, `wasm-encoder` with sysroot prelude resolution,
   `bstr` with corrected `include_bytes!` reference depth, and `rustc_ast`
-  with implicit `Box` patterns. The latest incremental probe stops at
-  `objc2`'s const-generic method family selection. Full compiler bootstrap
+  with implicit `Box` patterns. Bounded const evaluation of byte-slice
+  matches and loops gets past `objc2`'s const-generic method family
+  selection. The incremental build now stops in `rustc_errors` when an
+  external derive-generated macro cannot be found. Full compiler bootstrap
   and a clean, locked build remain open.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
@@ -232,8 +234,10 @@ toolchain used for host build scripts and proc macros with the results.
   Ignoring doc comments in macro matchers gets past `konst`. The retry
   compiles `bun_malloc` after fixes to C callback coercions and wrapper
   sizes in array patterns. Explicit generic const calls now resolve the
-  byte-array sizes in `bun_pod`. Its transmutability checks still fail.
-  The full native link and build timings remain open.
+  byte-array sizes in `bun_pod`. Proven transmutations among primitive
+  values and byte arrays cut the reported trait errors from 54 to 20.
+  Remaining failures include ABI-struct sizes and transmutability. The
+  full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
   records abort-mode panics through a child-local panic hook. An expanded
