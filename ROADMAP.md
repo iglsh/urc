@@ -253,7 +253,12 @@ toolchain used for host build scripts and proc macros with the results.
   sizes in array patterns. Explicit generic const calls now resolve the
   byte-array sizes in `bun_pod`. Proven transmutations among primitive
   values and byte arrays cut the reported trait errors from 54 to 20.
-  Remaining failures include ABI-struct sizes and transmutability. The
+  Early layout evaluation now resolves the byte-array lengths for all
+  20 reported ABI-struct cases on Apple Silicon, including
+  `sockaddr_storage` with transparent `MaybeUninit` fields. Proving
+  that padding-free C structs can be read as bytes drops the retry to
+  17 errors. The remaining proofs convert bytes into ABI structs and
+  must account for destination validity and safety assumptions. The
   full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
