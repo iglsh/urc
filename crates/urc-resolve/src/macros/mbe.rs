@@ -1210,8 +1210,12 @@ impl Transcriber<'_> {
                     Some(idx) => match self.lookup(idx).clone() {
                         NamedMatch::Single(frag) => {
                             if frag.kind.wrapped() {
-                                self.out
-                                    .push(Token::new(TokenKind::Open(Delim::Invisible), frag.span));
+                                let open = if frag.kind == FragKind::Path {
+                                    Token::invisible_path(frag.span)
+                                } else {
+                                    Token::new(TokenKind::Open(Delim::Invisible), frag.span)
+                                };
+                                self.out.push(open);
                                 self.out.extend_from_slice(&frag.tokens);
                                 self.out.push(Token::new(
                                     TokenKind::Close(Delim::Invisible),

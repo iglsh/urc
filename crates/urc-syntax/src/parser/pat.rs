@@ -83,6 +83,10 @@ impl Parser<'_> {
             TokenKind::Open(Delim::Bracket) => {
                 PatKind::Slice(self.parse_pat_list(Delim::Bracket)?.0)
             }
+            TokenKind::Open(Delim::Invisible) if t.is_invisible_path() => {
+                let path = self.parse_path(PathStyle::Expr)?;
+                return self.parse_pat_after_path(None, path, lo, allow_range);
+            }
             TokenKind::Open(Delim::Invisible) => {
                 self.bump();
                 let p = self.parse_pat_allow_top_alt()?;

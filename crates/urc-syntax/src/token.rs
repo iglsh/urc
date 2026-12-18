@@ -137,6 +137,17 @@ impl Token {
         }
     }
 
+    /// An opaque macro path can still be followed by constructor pattern syntax.
+    pub fn invisible_path(span: Span) -> Self {
+        let mut token = Self::new(TokenKind::Open(Delim::Invisible), span);
+        token.sym = Symbol::intern("path");
+        token
+    }
+
+    pub fn is_invisible_path(self) -> bool {
+        self.kind == TokenKind::Open(Delim::Invisible) && self.sym.as_str() == "path"
+    }
+
     pub const fn ident(sym: Symbol, span: Span) -> Token {
         Token {
             kind: TokenKind::Ident,
