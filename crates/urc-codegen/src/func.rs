@@ -2956,7 +2956,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         | "llvm.aarch64.neon.addp.v2i32"
                         | "llvm.aarch64.neon.uaddlp.v4i32.v8i16"
                         | "llvm.aarch64.neon.uaddlp.v8i16.v16i8"
-                        | "llvm.aarch64.neon.tbl1.v16i8" => {
+                        | "llvm.aarch64.neon.tbl1.v16i8"
+                        | "llvm.aarch64.neon.pmull64" => {
                             let (size, count, instruction) = match symbol.as_str() {
                                 "llvm.aarch64.crypto.sha256h" => (16, 3, 0x5e1d43fe),
                                 "llvm.aarch64.crypto.sha256h2" => (16, 3, 0x5e1d53fe),
@@ -2969,7 +2970,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                                 "llvm.aarch64.neon.addp.v2i32" => (8, 2, 0x0ebfbfde),
                                 "llvm.aarch64.neon.uaddlp.v4i32.v8i16" => (16, 1, 0x6e602bde),
                                 "llvm.aarch64.neon.tbl1.v16i8" => (16, 2, 0x4e1f03de),
+                                "llvm.aarch64.neon.pmull64" => (16, 2, 0x0effe3de),
                                 _ => (16, 1, 0x6e202bde),
+                            };
+                            let input_size = if symbol == "llvm.aarch64.neon.pmull64" {
+                                8
+                            } else {
+                                size
                             };
                             let output_ty =
                                 self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, dest));
@@ -2979,15 +2986,15 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                                 || args.iter().any(|arg| {
                                     !self
                                         .layout(self.operand_ty(arg))
-                                        .is_ok_and(|layout| layout.size == size)
+                                        .is_ok_and(|layout| layout.size == input_size)
                                 })
                             {
-                                return Err("invalid ARM hash/reduction intrinsic signature".into());
+                                return Err("invalid ARM NEON intrinsic signature".into());
                             }
                             let mut sources = Vec::with_capacity(count);
                             for argument in args {
-                                let slot = self.alloc(size, 16);
-                                self.store_operand(mem(Reg::Rbp, slot), argument, size)?;
+                                let slot = self.alloc(input_size, 16);
+                                self.store_operand(mem(Reg::Rbp, slot), argument, input_size)?;
                                 sources.push(mem(Reg::Rbp, slot));
                             }
                             let result = self.alloc(size, 16);
@@ -2997,7 +3004,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                             a.neon_operation(
                                 mem(Reg::Rbp, result),
                                 &sources,
-                                size,
+                                input_size,
                                 size,
                                 instruction,
                             );
