@@ -257,9 +257,14 @@ toolchain used for host build scripts and proc macros with the results.
   20 reported ABI-struct cases on Apple Silicon, including
   `sockaddr_storage` with transparent `MaybeUninit` fields. Proving
   that padding-free C structs can be read as bytes drops the retry to
-  17 errors. The remaining proofs convert bytes into ABI structs and
-  must account for destination validity and safety assumptions. The
-  full native link and build timings remain open.
+  17 errors. Evaluating the caller's safety assumption and checking
+  destination bit validity now lets Igel build `bun_pod` with URC.
+  The broader build gets past `derive_more`, `bun_alloc`, `bun_hpack`,
+  and `bun_highway` after fixes for macro-generated imports, nested
+  slice receivers, and static access. A borrowed integer shift fix
+  reduces `bun_webp` to one accumulator type mismatch. The same
+  broader build also exposed import failures in `bun_core` and
+  `bun_icu`. The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
   records abort-mode panics through a child-local panic hook. An expanded
