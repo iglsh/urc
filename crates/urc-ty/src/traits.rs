@@ -222,6 +222,16 @@ fn pred_has_aliases(p: &Predicate) -> bool {
     }
 }
 
+fn projection_root(mut ty: Ty) -> Ty {
+    while let TyKind::Alias(AliasKind::Projection, alias) = *ty.kind() {
+        let Some(self_ty) = alias.args.get(0).and_then(|arg| arg.as_ty()) else {
+            break;
+        };
+        ty = self_ty;
+    }
+    ty
+}
+
 /// Adds supertrait predicates (transitively) and associated-type bounds of traits.
 pub fn elaborate(tcx: &TyCtxt<'_>, preds: &mut Vec<Predicate>) {
     let mut i = 0;
@@ -229,10 +239,11 @@ pub fn elaborate(tcx: &TyCtxt<'_>, preds: &mut Vec<Predicate>) {
         if let Predicate::Trait(tr) = preds[i] {
             let trait_self = Ty::param(tcx.generics_of(tr.def).parent_count, kw::SelfUpper);
             for p in tcx.predicates_of(tr.def).iter() {
-                // Supertraits: `Self: Super` in the trait's predicates.
+                // A trait implies its supertraits and bounds on associated
+                // types of Self declared in the supertrait list.
                 if let Predicate::Trait(sup) = p
                     && sup.def != tr.def
-                    && sup.self_ty() == trait_self
+                    && projection_root(sup.self_ty()) == trait_self
                 {
                     let sup = Predicate::Trait(sup.subst(tr.args));
                     if !preds.contains(&sup) && preds.len() < 4096 {
@@ -240,7 +251,10 @@ pub fn elaborate(tcx: &TyCtxt<'_>, preds: &mut Vec<Predicate>) {
                     }
                 }
                 if let Predicate::Projection(a, t) = p
-                    && a.args.get(0) == Some(GenericArg::Ty(trait_self))
+                    && a.args
+                        .get(0)
+                        .and_then(|arg| arg.as_ty())
+                        .is_some_and(|ty| projection_root(ty) == trait_self)
                 {
                     let proj = Predicate::Projection(
                         AliasTy {
