@@ -538,11 +538,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         // At a by-value &T candidate, inherent methods declared on T with
         // receiver &self are already candidates. Do not defer them until
         // after trait methods on that same &T receiver.
-        if let TyKind::Ref(pointee, _) = *adjusted.kind()
-            && let Some(st) = simplify(self.structurally_resolve(pointee))
-            && !simps.contains(&st)
-        {
-            simps.push(st);
+        let mut receiver = adjusted;
+        // An arbitrary receiver such as `&mut &[T]` belongs to the
+        // slice impl before any references are dereferenced at the call site.
+        for _ in 0..16 {
+            let TyKind::Ref(pointee, _) = *receiver.kind() else {
+                break;
+            };
+            receiver = self.structurally_resolve(pointee);
+            if let Some(st) = simplify(receiver)
+                && !simps.contains(&st)
+            {
+                simps.push(st);
+            }
         }
         if let Some(pin) = self.tcx.lang_item("pin")
             && let TyKind::Adt(d, args) = *step_ty.kind()
