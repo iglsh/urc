@@ -716,6 +716,11 @@ impl TyCtxt<'_> {
                 .checked_mul(len.try_to_bits()?)?,
             TyKind::Adt(def, args) => {
                 let item = self.hir.get_item(def)?;
+                if self.native_c_layout
+                    && let Some((size, _)) = self.const_repr_layout(def, args, depth)
+                {
+                    return Some(size);
+                }
                 let hir::ItemKind::Struct { data, .. } = &item.kind else {
                     return None;
                 };
@@ -749,7 +754,79 @@ impl TyCtxt<'_> {
         }
     }
 
-    fn const_align_of(&self, ty: Ty) -> Option<u128> {
+    // Match MIR's C field placement and transparent wrappers on native targets.
+    pub(crate) fn const_repr_layout(
+        &self,
+        def: hir::DefId,
+        args: Args,
+        depth: u32,
+    ) -> Option<(u128, u128)> {
+        if depth > 64 {
+            return None;
+        }
+        let item = self.hir.get_item(def)?;
+        let repr = &item.attrs.repr;
+        let data = match &item.kind {
+            hir::ItemKind::Struct { data, .. } if repr.c || repr.transparent => data,
+            hir::ItemKind::Union { data, .. } if repr.transparent => data,
+            _ => return None,
+        };
+        if repr.simd {
+            return None;
+        }
+        let mut size = 0u128;
+        let mut align = u128::from(repr.align.unwrap_or(1));
+        let lowerer = TyLowerer::new(self, def);
+        for field in &data.fields {
+            let ty = lowerer.lower(&field.ty).subst(args);
+            let (field_size, field_align) = self.const_repr_field_layout(ty, depth + 1)?;
+            if repr.transparent && (field_size, field_align) != (0, 1) {
+                if (size, align) != (0, 1) {
+                    return None;
+                }
+                size = field_size;
+                align = field_align;
+                continue;
+            }
+            let field_align = repr
+                .packed
+                .map_or(field_align, |pack| field_align.min(u128::from(pack)));
+            if !field_align.is_power_of_two() {
+                return None;
+            }
+            size = size.checked_next_multiple_of(field_align)?;
+            size = size.checked_add(field_size)?;
+            align = align.max(field_align);
+        }
+        if !align.is_power_of_two() {
+            return None;
+        }
+        let size = size.checked_next_multiple_of(align)?;
+        let max_size = (1u128 << (self.pointer_width - 1)) - 1;
+        (size <= max_size).then_some((size, align))
+    }
+
+    fn const_repr_field_layout(&self, ty: Ty, depth: u32) -> Option<(u128, u128)> {
+        if depth > 64 {
+            return None;
+        }
+        match *ty.kind() {
+            TyKind::Adt(def, args) => self.const_repr_layout(def, args, depth),
+            TyKind::Array(element, len) => {
+                let (size, align) = self.const_repr_field_layout(element, depth + 1)?;
+                Some((size.checked_mul(len.try_to_bits()?)?, align))
+            }
+            _ => Some((
+                self.const_size_of(ty, depth)?,
+                self.const_align_of(ty, depth)?,
+            )),
+        }
+    }
+
+    fn const_align_of(&self, ty: Ty, depth: u32) -> Option<u128> {
+        if depth > 64 {
+            return None;
+        }
         let align = match *ty.kind() {
             TyKind::Bool | TyKind::Int(hir::IntTy::I8) | TyKind::Uint(hir::UintTy::U8) => 1,
             TyKind::Int(hir::IntTy::I16)
@@ -772,7 +849,10 @@ impl TyCtxt<'_> {
             | TyKind::FnPtr(_) => (self.pointer_width / 8) as u128,
             TyKind::Never => 1,
             TyKind::Tuple(ts) if ts.as_slice().is_empty() => 1,
-            TyKind::Array(elem, _) => self.const_align_of(elem)?,
+            TyKind::Array(elem, _) => self.const_align_of(elem, depth + 1)?,
+            TyKind::Adt(def, args) if self.native_c_layout => {
+                self.const_repr_layout(def, args, depth)?.1
+            }
             _ => return None,
         };
         Some(align)
@@ -1429,7 +1509,7 @@ impl TyCtxt<'_> {
                         if fn_name == "size_of" {
                             return Some(Val::Bits(self.const_size_of(ty, depth + 1)?, Ty::USIZE));
                         } else {
-                            return Some(Val::Bits(self.const_align_of(ty)?, Ty::USIZE));
+                            return Some(Val::Bits(self.const_align_of(ty, depth + 1)?, Ty::USIZE));
                         }
                     }
                 }

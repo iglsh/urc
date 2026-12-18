@@ -413,6 +413,7 @@ pub(crate) fn compile_jobs(
             }
         }
         let mut tcx = urc_ty::TyCtxt::new(&krate, &sess.dcx, sess.target().pointer_width);
+        tcx.native_c_layout = urc_codegen::supports_target(sess.target());
         tcx.overflow_checks = sess.opts.overflow_checks;
         if let Some(progress) = sess.opts.progress {
             let mut interfaces = vec![None; krate.checked_crates.len()];
