@@ -25,10 +25,10 @@ correct executable behavior.
 - [x] Native AArch64 and x86-64 Mach-O emission; x86-64 ELF backend exists.
   Latest execution validation is on macOS arm64; cross-linking is also tested
   for macOS x86-64. Linux and Windows release readiness is not established.
-- [x] Igel source-interface batching and native workspace builds. Latest clean
-  workspace validation: 220 compiled units, no cache hits, three generated
-  tools link and answer `--version`. Host build scripts and proc macros still
-  run through rustc; this is not compiler self-hosting.
+- [x] Igel source-interface batching and native workspace builds. On Apple
+  Silicon, `target/debug/igl b --compiler urc` built 237 units with no cache
+  hits using embedded URC. The generated Igel binary reports its version.
+  Host build scripts and proc macros still run through rustc.
 - [x] 155 native program fixtures at O0 and O2: 310 compile/execute checks.
   Coverage includes generics, trait objects, async state machines, closures,
   boxed `FnOnce`, partial moves, destructors, allocation cleanup and constants.
