@@ -262,9 +262,13 @@ toolchain used for host build scripts and proc macros with the results.
   The broader build gets past `derive_more`, `bun_alloc`, `bun_hpack`,
   and `bun_highway` after fixes for macro-generated imports, nested
   slice receivers, and static access. Fixes for borrowed integer shifts
-  allow the separate `bun_webp` package build to finish. The earlier
-  broader build also exposed import failures in `bun_core` and
-  `bun_icu`. The full native link and build timings remain open.
+  allow the separate `bun_webp` package build to finish. The next
+  retry resolves `bun_core`'s cyclic public re-export and proves its
+  transparent half-float wrapper can be read as bytes. Crate-level
+  configuration excludes Bun's bundled ICU implementation on macOS.
+  With `BUN_CODEGEN_DIR` pointing to Bun's generated files, the full
+  package build reaches `bun_ptr` and stops at `#[derive(CoercePointee)]`.
+  The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
   records abort-mode panics through a child-local panic hook. An expanded
