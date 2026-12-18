@@ -186,11 +186,13 @@ pub(crate) fn new_resolver<'s>(
     }
     let ast::Crate {
         mut attrs,
-        items,
+        mut items,
         span,
     } = parsed.krate;
     r.defs[root.0 as usize].span = span;
-    cfg::expand_cfg_attrs(sess, edition, &mut attrs);
+    if !cfg::process_attrs(sess, edition, &mut attrs) {
+        items.clear();
+    }
     r.read_crate_attrs(&attrs);
     r.crate_features
         .insert(crate::CrateNum::LOCAL, r.features.clone());
@@ -1844,16 +1846,18 @@ impl<'s> Resolver<'s> {
         }
         let ast::Crate {
             mut attrs,
-            items,
+            mut items,
             span,
         } = parsed.krate;
         self.defs[root.0 as usize].span = span;
-        cfg::expand_cfg_attrs_ctx(
+        if !cfg::process_attrs_ctx(
             &self.active_cfg_context(),
             &self.sess.dcx,
             self.edition,
             &mut attrs,
-        );
+        ) {
+            items.clear();
+        }
         let mut module = new_module(root, None, root, dir.clone());
         if cfg::has_attr(&attrs, "no_main") {
             self.crate_no_main.insert(krate);

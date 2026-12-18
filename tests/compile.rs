@@ -4,6 +4,16 @@ use std::time::Duration;
 mod support;
 
 #[test]
+fn crate_level_cfg_disables_collection_and_expansion() {
+    let output = compile("tests/compile-pass/disabled_crate.rs");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn plain_transmute_proofs_reject_invalid_bits_padding_and_sizes() {
     let output = compile("tests/compile-fail/plain_transmute_proofs.rs");
     assert!(!output.status.success());
