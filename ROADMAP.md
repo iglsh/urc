@@ -229,8 +229,12 @@ toolchain used for host build scripts and proc macros with the results.
   `rustc_target`. A standalone Igel build using `derive-where` 1.7.0 now
   runs after fixes for absolute attribute paths and derive helper attributes.
   Regression programs also verify named enum field defaults and declarative
-  derive rules at both optimization levels. Full compiler bootstrap and a
-  clean, locked build remain open.
+  derive rules at both optimization levels. The subsequent rustc build
+  reaches `rustc_hir` and `rustc_next_trait_solver`. A standalone reduction
+  of the `rustc_type_ir` diagnostics now verifies method lookup and
+  associated-type equality inherited through supertraits. The full retry
+  remains open, including the `std::iter::iter!` builtin in `rustc_hir`,
+  compiler bootstrap and a clean, locked build.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
