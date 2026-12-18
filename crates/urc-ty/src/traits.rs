@@ -1212,7 +1212,11 @@ impl<'a, 'h> Solver<'a, 'h> {
         }
         if self.is_lang(def, "transmute_trait") {
             if let Some(source) = tr.args.get(1).and_then(|arg| arg.as_ty())
-                && self.proves_plain_transmute(source, self_ty)
+                && self.proves_plain_transmute(
+                    source,
+                    self_ty,
+                    tr.args.get(2).and_then(|a| a.as_const()),
+                )
             {
                 out.push(Candidate::Builtin(Vec::new()));
             }
@@ -1292,21 +1296,69 @@ impl<'a, 'h> Solver<'a, 'h> {
         }
     }
 
-    /// Prove equal-sized, fully initialized values without references or padding.
-    /// The destination must be a scalar or array with known validity rules.
-    fn proves_plain_transmute(&self, source: Ty, destination: Ty) -> bool {
+    /// Prove a byte conversion from a fully initialized source without references.
+    /// A caller accepting library safety invariants can also target ABI structs.
+    fn proves_plain_transmute(&self, source: Ty, destination: Ty, assume: Option<Const>) -> bool {
         let Some((source_size, source_bits)) = self.plain_transmute_layout(source, 0, true) else {
             return false;
         };
-        let Some((destination_size, destination_bits)) =
+        if let Some((destination_size, destination_bits)) =
             self.plain_transmute_layout(destination, 0, false)
-        else {
-            return false;
-        };
-        source_size == destination_size
+            && source_size == destination_size
             && (destination_bits == TransmuteBits::Any
                 || (destination_bits == TransmuteBits::Restricted
                     && source_bits == TransmuteBits::Zero))
+        {
+            return true;
+        }
+
+        self.tcx.native_c_layout
+            && matches!(destination.kind(), TyKind::Adt(..) | TyKind::Array(..))
+            && matches!(source_bits, TransmuteBits::Any | TransmuteBits::Zero)
+            && assume.and_then(|assume| {
+                self.tcx
+                    .const_bool_field(assume, urc_span::Symbol::intern("safety"))
+            }) == Some(true)
+            && self.byte_destination_size(destination, source_bits, 0) == Some(source_size)
+    }
+
+    /// The caller assumes library safety invariants. Fields still have to
+    /// admit the input bits, but destination padding does not impose validity.
+    fn byte_destination_size(&self, ty: Ty, bits: TransmuteBits, depth: u32) -> Option<u128> {
+        if depth >= 64 {
+            return None;
+        }
+        let ty = self.infcx.shallow_resolve(ty);
+        match *ty.kind() {
+            TyKind::Array(element, len) => self
+                .byte_destination_size(element, bits, depth + 1)?
+                .checked_mul(len.try_to_bits()?),
+            TyKind::Adt(def, args) => {
+                if bits == TransmuteBits::Zero
+                    && let Some((size, _)) = self.single_zero_variant(ty)
+                {
+                    return Some(size);
+                }
+                let (size, _) = self.tcx.const_repr_layout(def, args, depth)?;
+                let adt = self.tcx.adt_def(def);
+                let fields = &adt.variants.first()?.fields;
+                if adt.is_struct() {
+                    fields.iter().try_for_each(|field| {
+                        self.byte_destination_size(field.ty.subst(args), bits, depth + 1)
+                            .map(|_| ())
+                    })?;
+                } else if !adt.is_union()
+                    || !fields.iter().any(|field| field.ty.subst(args).is_unit())
+                {
+                    return None;
+                }
+                Some(size)
+            }
+            _ => {
+                let (size, valid) = self.plain_transmute_layout(ty, depth, false)?;
+                (valid == TransmuteBits::Any || bits == TransmuteBits::Zero).then_some(size)
+            }
+        }
     }
 
     fn plain_transmute_layout(

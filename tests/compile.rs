@@ -8,7 +8,15 @@ fn plain_transmute_proofs_reject_invalid_bits_padding_and_sizes() {
     let output = compile("tests/compile-fail/plain_transmute_proofs.rs");
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(stderr.matches("error[E0277]").count(), 5, "{stderr}");
+    let native_layout = cfg!(any(
+        all(
+            target_arch = "x86_64",
+            any(target_os = "linux", target_os = "macos")
+        ),
+        all(target_arch = "aarch64", target_os = "macos"),
+    ));
+    let expected = if native_layout { 8 } else { 5 };
+    assert_eq!(stderr.matches("error[E0277]").count(), expected, "{stderr}");
 }
 
 #[test]

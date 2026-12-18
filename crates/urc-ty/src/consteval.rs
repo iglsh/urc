@@ -858,6 +858,92 @@ impl TyCtxt<'_> {
         Some(align)
     }
 
+    /// Reads a bool field of a closed struct constant without treating its
+    /// aggregate representation as a scalar.
+    pub(crate) fn const_bool_field(&self, value: Const, field: urc_span::Symbol) -> Option<bool> {
+        let ConstKind::Unevaluated { body, args, .. } = value.kind() else {
+            return None;
+        };
+        if args.has_params() || args.has_infer() {
+            return None;
+        }
+        let body = self.hir.body(BodyId(body));
+        self.const_bool_field_expr(body, body.value, value.ty(), field, args, 0)
+    }
+
+    fn const_bool_field_expr(
+        &self,
+        body: &hir::Body,
+        expr: hir::ExprId,
+        expected: Ty,
+        field: urc_span::Symbol,
+        args: Args,
+        depth: u32,
+    ) -> Option<bool> {
+        if depth >= 64 {
+            return None;
+        }
+        let next = match &body.expr(expr).kind {
+            hir::ExprKind::Block(block, None) if block.stmts.is_empty() => {
+                return self.const_bool_field_expr(
+                    body,
+                    block.tail?,
+                    expected,
+                    field,
+                    args,
+                    depth + 1,
+                );
+            }
+            hir::ExprKind::ConstBlock(expr) => {
+                return self.const_bool_field_expr(body, *expr, expected, field, args, depth + 1);
+            }
+            hir::ExprKind::Struct { fields, tail, .. } => {
+                if let Some(value) = fields.iter().find(|value| value.name.name == field) {
+                    return match self.eval(body, value.expr, Ty::BOOL, args, depth + 1)? {
+                        Val::Bits(0, Ty::BOOL) => Some(false),
+                        Val::Bits(1, Ty::BOOL) => Some(true),
+                        _ => None,
+                    };
+                }
+                let hir::StructTail::Base(base) = tail else {
+                    return None;
+                };
+                return self.const_bool_field_expr(body, *base, expected, field, args, depth + 1);
+            }
+            hir::ExprKind::Path(hir::QPath::Resolved(_, path)) => match path.res {
+                Res::Def(DefKind::Const | DefKind::AssocConst, def) => def,
+                _ => return None,
+            },
+            hir::ExprKind::Path(hir::QPath::TypeRelative(base, segment)) => {
+                let base = TyLowerer::new(self, body.owner).lower(base).subst(args);
+                if base != expected {
+                    return None;
+                }
+                let key = crate::collect::simplify(base)?;
+                self.inherent_impls(key, segment.ident.name)
+                    .into_iter()
+                    .find_map(|imp| {
+                        if !self.identity_args(imp).is_empty() || self.type_of(imp) != base {
+                            return None;
+                        }
+                        self.assoc_item(imp, segment.ident.name, true)
+                    })?
+            }
+            _ => return None,
+        };
+        if self.type_of(next) != expected || !self.identity_args(next).is_empty() {
+            return None;
+        }
+        let hir::ItemKind::Const {
+            body: Some(next), ..
+        } = &self.hir.get_item(next)?.kind
+        else {
+            return None;
+        };
+        let next = self.hir.body(*next);
+        self.const_bool_field_expr(next, next.value, expected, field, Args::EMPTY, depth + 1)
+    }
+
     /// Evaluates a body as a constant of type `ty`. Generic or too complex: unevaluated.
     pub fn eval_const_body(&self, body: BodyId, ty: Ty, args: Args) -> Const {
         let fuel = std::cell::Cell::new(EARLY_CONST_FUEL);

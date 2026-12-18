@@ -26,3 +26,37 @@ fn main() {
     proof::<u32, u64>();
     proof::<[One; 4], char>();
 }
+
+#[cfg(any(
+    all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")),
+    all(target_arch = "aarch64", target_os = "macos"),
+))]
+fn destination_proofs() {
+    use std::mem::{Assume, MaybeUninit};
+
+    #[repr(u8)]
+    enum Zero {
+        Zero = 0,
+    }
+
+    #[repr(C)]
+    struct Flag {
+        tag: bool,
+        value: u32,
+    }
+
+    #[repr(C)]
+    struct Storage {
+        bytes: [u8; 3],
+        reserved: MaybeUninit<[u8; 5]>,
+    }
+
+    fn with_safety<A, B: TransmuteFrom<A, { Assume::SAFETY }>>() {}
+    fn without_safety<A, B: TransmuteFrom<A, { Assume::NOTHING }>>() {}
+
+    with_safety::<[Zero; 8], Flag>();
+    with_safety::<[u8; 8], Storage>();
+    with_safety::<[u8; 8], Flag>(); // Arbitrary bytes cannot initialize bool.
+    with_safety::<[u8; 2], Storage>(); // The initialized prefix is larger.
+    without_safety::<[u8; 8], Storage>();
+}
