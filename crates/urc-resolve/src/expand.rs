@@ -677,13 +677,14 @@ impl Resolver<'_> {
         is_const: bool,
         attr_index: usize,
     ) -> Expansion {
-        let (kind, ..) = self.macro_impl(def);
+        let (kind, macro_2_0, _, krate) = self.macro_impl(def);
         if let MacroImpl::Builtin(b) = kind {
             return crate::derive::expand(self, b, item, span, expn, is_const);
         }
-        if let MacroImpl::Procedural { library, name } = kind {
+        let declarative = matches!(&kind, MacroImpl::Rules(rules) if rules.has_derive_rules());
+        if declarative || matches!(kind, MacroImpl::Procedural { .. }) {
             let ItemNode::Item(input) = &self.nodes[item.0 as usize] else {
-                return Err(Diag::error("expected an item for procedural derive").span(span, ""));
+                return Err(Diag::error("expected an item for derive").span(span, ""));
             };
             let tokens = crate::proc_macro::item_input(
                 input,
@@ -692,15 +693,35 @@ impl Resolver<'_> {
                 },
                 &self.sess.dcx,
             )?;
-            return crate::proc_macro::expand(
-                self.sess.opts.sysroot.as_deref(),
-                self.source_environment(),
-                &library,
-                &name,
-                &tokens,
-                None,
-                span,
-            );
+            return match kind {
+                MacroImpl::Procedural { library, name } => crate::proc_macro::expand(
+                    self.sess.opts.sysroot.as_deref(),
+                    self.source_environment(),
+                    &library,
+                    &name,
+                    &tokens,
+                    None,
+                    span,
+                ),
+                MacroImpl::Rules(rules) => {
+                    if !self
+                        .crate_features
+                        .get(&krate)
+                        .is_some_and(|features| features.contains(&Symbol::intern("macro_derive")))
+                    {
+                        return Err(
+                            Diag::error("`macro_rules!` derives are unstable").span(span, "")
+                        );
+                    }
+                    rules.expand_derive(
+                        &tokens,
+                        span,
+                        expn,
+                        self.macro_transparency(def, macro_2_0),
+                    )
+                }
+                _ => unreachable!(),
+            };
         }
         let name = self.def(def).name;
         if let Some(src) = self.synthesize_derive_src(name.as_str(), item) {

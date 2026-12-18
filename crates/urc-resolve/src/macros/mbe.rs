@@ -149,6 +149,7 @@ enum Loc {
 }
 
 pub struct Rule {
+    derive: bool,
     locs: Vec<Loc>,
     /// Variable names in matcher order (their index is their slot in the matches).
     vars: Vec<Symbol>,
@@ -448,7 +449,23 @@ pub fn compile(body: &[Token], edition: Edition, macro_2_0: bool) -> Result<Macr
         TokenKind::Semi
     };
     while pos < body.len() {
-        let open = body[pos];
+        let derive = body[pos].is_ident() && body[pos].sym.as_str() == "derive";
+        if derive {
+            let keyword = body[pos];
+            pos += 1;
+            if body.get(pos).map(|token| token.kind) != Some(TokenKind::Open(Delim::Paren))
+                || body.get(pos + 1).map(|token| token.kind) != Some(TokenKind::Close(Delim::Paren))
+            {
+                return Err(err(
+                    keyword.span,
+                    "expected empty parentheses after `derive`",
+                ));
+            }
+            pos += 2;
+        }
+        let Some(&open) = body.get(pos) else {
+            return Err(err(Span::DUMMY, "expected a macro rule matcher"));
+        };
         let TokenKind::Open(_) = open.kind else {
             return Err(err(open.span, "expected a macro rule `(…) => {…}`"));
         };
@@ -504,6 +521,7 @@ pub fn compile(body: &[Token], edition: Edition, macro_2_0: bool) -> Result<Macr
         compute_locs(&matcher, &mut locs, &mut vars, 0);
         locs.push(Loc::Eof);
         rules.push(Rule {
+            derive,
             locs,
             vars,
             transcriber,
@@ -1379,6 +1397,20 @@ fn desugar_doc_comments(args: &[Token]) -> Vec<Token> {
 }
 
 impl MacroRules {
+    pub fn has_derive_rules(&self) -> bool {
+        self.rules.iter().any(|rule| rule.derive)
+    }
+
+    pub fn expand_derive(
+        &self,
+        args: &[Token],
+        call_span: Span,
+        expn: ExpnId,
+        transparency: Transparency,
+    ) -> Result<Vec<Token>, Diag> {
+        self.expand_kind(args, call_span, expn, transparency, true)
+    }
+
     /// Expands a call: tries each rule in order; the first that matches is transcribed with
     /// its tokens marked by `expn`.
     pub fn expand(
@@ -1388,10 +1420,21 @@ impl MacroRules {
         expn: ExpnId,
         transparency: Transparency,
     ) -> Result<Vec<Token>, Diag> {
+        self.expand_kind(args, call_span, expn, transparency, false)
+    }
+
+    fn expand_kind(
+        &self,
+        args: &[Token],
+        call_span: Span,
+        expn: ExpnId,
+        transparency: Transparency,
+        derive: bool,
+    ) -> Result<Vec<Token>, Diag> {
         let mut input = desugar_doc_comments(args);
         input.push(Token::new(TokenKind::Eof, call_span.shrink_to_hi()));
         let mut best: Option<(MatchError, usize)> = None;
-        for rule in &self.rules {
+        for rule in self.rules.iter().filter(|rule| rule.derive == derive) {
             let mut input_rule = input.clone();
             match rule.matches(&mut input_rule, self.edition) {
                 Ok(matches) => {
