@@ -32,7 +32,14 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     pub(crate) fn check_closure(&self, e: ExprId, id: ClosureId, expected: Expectation) -> Ty {
         let data = &self.body.closures[id.index()];
         let span = self.span(e);
+        let pending_before = self.obligations.borrow().len();
         let (exp_inputs, exp_output) = self.deduce_closure_sig(expected, data.params.len());
+        // A projected input such as Map<I, F>::Item can introduce a new
+        // variable constrained by F's output. Resolve that constraint before
+        // the closure body can infer a different type from a coercion.
+        if self.obligations.borrow().len() > pending_before {
+            self.select_where_possible();
+        }
         let exp_output = if data.kind == hir::ClosureKind::Async {
             expected
                 .only_has_type()
