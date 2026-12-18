@@ -2500,6 +2500,14 @@ pub mod path {
             Self { inner: String::new() }
         }
 
+        pub fn with_capacity(capacity: usize) -> Self {
+            Self { inner: String::with_capacity(capacity) }
+        }
+
+        pub fn clear(&mut self) {
+            self.inner.clear();
+        }
+
         pub fn into_boxed_path(self) -> alloc_crate::boxed::Box<Path> {
             let raw = alloc_crate::boxed::Box::leak(self.inner.into_boxed_str());
             unsafe { alloc_crate::boxed::Box::from_raw(Path::new(raw) as *const Path as *mut Path) }
