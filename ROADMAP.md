@@ -261,8 +261,8 @@ toolchain used for host build scripts and proc macros with the results.
   destination bit validity now lets Igel build `bun_pod` with URC.
   The broader build gets past `derive_more`, `bun_alloc`, `bun_hpack`,
   and `bun_highway` after fixes for macro-generated imports, nested
-  slice receivers, and static access. A borrowed integer shift fix
-  reduces `bun_webp` to one accumulator type mismatch. The same
+  slice receivers, and static access. Fixes for borrowed integer shifts
+  allow the separate `bun_webp` package build to finish. The earlier
   broader build also exposed import failures in `bun_core` and
   `bun_icu`. The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev

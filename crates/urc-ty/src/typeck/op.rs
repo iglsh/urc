@@ -156,15 +156,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             // The shift count and result have independent types. An unknown
             // left operand still needs its own trait obligation.
             let result = self.check_overloaded_binop(e, op, l, r, lt, rt, span);
+            let primitive = |ty: Ty| match *ty.kind() {
+                TyKind::Ref(inner, _) => inner,
+                _ => ty,
+            };
+            let left = primitive(lt_s);
             if !self.tcx.hir.no_core
-                && matches!(lt_s.kind(), TyKind::Infer(InferTy::IntVar(_)))
-                && let TyKind::Ref(count, _) = *rt_s.kind()
-                && count.is_integral()
+                && integral(left)
+                && integral(primitive(rt_s))
                 && self.shallow(result).is_ty_var()
             {
-                // Core's borrowed integer shift forwards to the primitive shift.
-                // Keep later constraints on the result tied to the left literal.
-                self.demand_eq(span, lt_s, result);
+                // Core's borrowed integer shift returns the left integer type,
+                // even while the count's integer type is still being inferred.
+                self.demand_eq(span, left, result);
             }
             return result;
         }
