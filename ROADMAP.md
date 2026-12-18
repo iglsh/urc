@@ -263,9 +263,12 @@ toolchain used for host build scripts and proc macros with the results.
   `rand_xorshift` 0.4.0, both stock Cargo and
   `igl test --compiler urc --no-doc --no-fail-fast --test-threads 1`
   passed 18 tests with one ignored. The URC run used the prepared std
-  sysroot and abort-mode panics. Files run outside the test harness and
-  tests that replace the hook or require panic recovery still need coverage
-  and runtime support.
+  sysroot and abort-mode panics. The standalone std runner now also accepts
+  `--program` for files with their own `main`. On Apple Silicon with Rust
+  1.98.1, `ambiguous-hash_map` and `pipe_subprocess` match rustc's output
+  and exit status. The selected harness suites match on 110 passing tests
+  and one ignored test. Tests that replace the hook or require panic
+  recovery still need coverage and runtime support.
 - [ ] Compile a pinned snapshot of the top 100 crates.io crates after the
   upstream build and std gates. Record the ranking metric and snapshot date,
   package versions, feature sets, target, toolchain and per-crate outcomes.
