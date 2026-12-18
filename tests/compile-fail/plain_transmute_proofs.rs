@@ -1,9 +1,11 @@
-#![feature(transmutability)]
+#![feature(f16, f128, transmutability)]
 use std::mem::TransmuteFrom;
 #[repr(C)]
 struct Padded(u8, u32);
 #[repr(C)]
 struct Bytes(u16, u16);
+#[repr(transparent)]
+struct HalfBits(u16);
 #[repr(C, packed)]
 struct Packed(u8, u32);
 #[repr(u8)]
@@ -12,12 +14,17 @@ enum One {
 }
 fn proof<A, B: TransmuteFrom<A>>() {}
 fn main() {
+    proof::<f16, [u8; 2]>();
+    proof::<[u8; 2], f16>();
+    proof::<f128, [u8; 16]>();
+    proof::<[u8; 16], f128>();
     #[cfg(any(
         all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos")),
         all(target_arch = "aarch64", target_os = "macos"),
     ))]
     {
         proof::<Bytes, [u8; 4]>();
+        proof::<HalfBits, [u8; 2]>();
         proof::<Packed, [u8; 5]>();
     }
     proof::<[u8; 1], bool>();

@@ -1376,8 +1376,10 @@ impl<'a, 'h> Solver<'a, 'h> {
                 let bytes = crate::consteval::int_bits(ty, self.tcx.pointer_width) / 8;
                 Some((u128::from(bytes), TransmuteBits::Any))
             }
+            TyKind::Float(hir::FloatTy::F16) => Some((2, TransmuteBits::Any)),
             TyKind::Float(hir::FloatTy::F32) => Some((4, TransmuteBits::Any)),
             TyKind::Float(hir::FloatTy::F64) => Some((8, TransmuteBits::Any)),
+            TyKind::Float(hir::FloatTy::F128) => Some((16, TransmuteBits::Any)),
             TyKind::Bool => Some((1, TransmuteBits::Restricted)),
             TyKind::Char => Some((4, TransmuteBits::Restricted)),
             TyKind::Tuple(types) if types.as_slice().is_empty() => Some((0, TransmuteBits::Any)),
@@ -1388,7 +1390,7 @@ impl<'a, 'h> Solver<'a, 'h> {
             }
             TyKind::Adt(def, args) if source && self.tcx.native_c_layout => {
                 let adt = self.tcx.adt_def(def);
-                if adt.is_struct() && adt.repr.c {
+                if adt.is_struct() && (adt.repr.c || adt.repr.transparent) {
                     let (size, _) = self.tcx.const_repr_layout(def, args, depth)?;
                     let variant = adt.variants.first()?;
                     let field_bytes = variant.fields.iter().try_fold(0u128, |bytes, field| {
