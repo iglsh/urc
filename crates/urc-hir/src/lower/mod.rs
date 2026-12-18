@@ -572,6 +572,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     mutable: s.mutability == Mutability::Mut,
                     body,
                     foreign: false,
+                    foreign_safe: false,
                 }
             }
             K::Struct(data, g) | K::Union(data, g) => {
@@ -774,6 +775,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     mutable: s.mutability == Mutability::Mut,
                     body: None,
                     foreign: true,
+                    foreign_safe: matches!(s.safety, ast::Safety::Safe(_)),
                 }
             }
             ast::ForeignItemKind::TyAlias(_) => ItemKind::ForeignTy,

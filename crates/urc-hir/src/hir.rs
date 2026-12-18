@@ -341,6 +341,7 @@ pub enum ItemKind {
         mutable: bool,
         body: Option<BodyId>,
         foreign: bool,
+        foreign_safe: bool,
     },
     Struct {
         data: VariantData,

@@ -318,9 +318,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             DefKind::Static { mutable } => {
                 let foreign = matches!(
                     self.tcx.hir.get_item(def).map(|i| &i.kind),
-                    Some(hir::ItemKind::Static { foreign: true, .. })
+                    Some(hir::ItemKind::Static {
+                        foreign: true,
+                        foreign_safe: false,
+                        ..
+                    })
                 );
-                if mutable || foreign {
+                if (mutable || foreign) && self.raw_borrow_place.get() != Some(e) {
                     self.require_unsafe(
                         span,
                         if mutable {

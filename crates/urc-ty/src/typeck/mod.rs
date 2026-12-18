@@ -205,6 +205,7 @@ pub(crate) struct FnCtxt<'a, 'h> {
     /// The exact place being written or addressed, rather than read. This must
     /// not suppress checks on other expressions used to compute that place.
     union_place: Cell<Option<ExprId>>,
+    raw_borrow_place: Cell<Option<ExprId>>,
     /// Closure signatures and kinds while checking (indexed like `body.closures`).
     closure_info: RefCell<Vec<Option<(FnSig, Option<ClosureKind>, Ty)>>>,
     /// Type variables created for `!` (they fall back to `()`).
@@ -274,6 +275,7 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
         diverges: Cell::new(false),
         in_unsafe: Cell::new(0),
         union_place: Cell::new(None),
+        raw_borrow_place: Cell::new(None),
         closure_info: RefCell::new(vec![None; body.closures.len()]),
         diverging_vars: RefCell::new(Vec::new()),
         opaques: RefCell::new(Vec::new()),

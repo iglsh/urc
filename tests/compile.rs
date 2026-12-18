@@ -552,6 +552,16 @@ fn source_metadata_carries_transitive_dependencies() {
 }
 
 #[test]
+fn raw_static_addresses_and_safe_foreign_statics_follow_rust_safety() {
+    let output = compile_with_edition("tests/compile-fail/static_access.rs", "2024");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert_eq!(stderr.matches("error[E0133]").count(), 2, "{stderr}");
+    assert!(stderr.contains("use of mutable static"), "{stderr}");
+    assert!(stderr.contains("use of extern static"), "{stderr}");
+}
+
+#[test]
 fn unsafe_operations_require_unsafe_context() {
     let output = compile("tests/compile-fail/unsafe_inline_asm.rs");
 

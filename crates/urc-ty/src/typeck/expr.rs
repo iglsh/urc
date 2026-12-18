@@ -172,7 +172,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     None => self.check_expr(*x),
                 };
                 let t = if *kind == BorrowKind::Raw {
-                    self.with_union_place(*x, check)
+                    let previous = self.raw_borrow_place.replace(Some(*x));
+                    let ty = self.with_union_place(*x, check);
+                    self.raw_borrow_place.set(previous);
+                    ty
                 } else {
                     check()
                 };
