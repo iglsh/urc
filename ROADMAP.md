@@ -226,8 +226,11 @@ toolchain used for host build scripts and proc macros with the results.
   crate of a generated helper's `$crate` references. A standalone Igel build
   using `unic-langid` 0.9.6 now compiles and prints `en-US`. The incremental
   rustc build gets past `rustc_errors` and reaches `rustc_type_ir` and
-  `rustc_target`. Full compiler bootstrap and a clean, locked build remain
-  open.
+  `rustc_target`. A standalone Igel build using `derive-where` 1.7.0 now
+  runs after fixes for absolute attribute paths and derive helper attributes.
+  Regression programs also verify named enum field defaults and declarative
+  derive rules at both optimization levels. Full compiler bootstrap and a
+  clean, locked build remain open.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
