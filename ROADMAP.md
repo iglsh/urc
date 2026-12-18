@@ -236,9 +236,11 @@ toolchain used for host build scripts and proc macros with the results.
   compiles `rustc_type_ir`. On the same revision, Igel now also builds
   `rustc_parse` after resolving projected closure parameter types before
   checking the body, and `rustc_next_trait_solver` after normalizing
-  associated-type defaults during call checking. `rustc_hir` still needs
-  the `std::iter::iter!` builtin and generator support. Compiler bootstrap
-  and a clean, locked build remain open.
+  associated-type defaults during call checking. The full `rustc-main`
+  retry reported one compiler error in `rustc_hir`: the
+  `std::iter::iter!` builtin needs generator support. A standalone
+  iterator that yields from a loop reproduces the failure with the matched
+  beta sysroot. Compiler bootstrap and a clean, locked build remain open.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
