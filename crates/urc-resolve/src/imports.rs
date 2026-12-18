@@ -52,6 +52,10 @@ pub(crate) fn ns_index(ns: Ns) -> usize {
 impl Resolver<'_> {
     /// One pass over the unresolved imports. Returns whether anything changed.
     pub(crate) fn resolve_imports_round(&mut self) -> bool {
+        self.resolve_imports_round_with_cycles(false)
+    }
+
+    pub(crate) fn resolve_imports_round_with_cycles(&mut self, break_cycles: bool) -> bool {
         let mut progress = false;
         // Imports only transition from pending to resolved. Keep that frontier
         // rather than rescanning all imports after every macro expansion.
@@ -64,7 +68,7 @@ impl Resolver<'_> {
                 continue;
             }
             progress |= match self.imports[idx].kind {
-                ImportKind::Single { .. } => self.resolve_single_import(idx),
+                ImportKind::Single { .. } => self.resolve_single_import(idx, break_cycles),
                 ImportKind::Glob { .. } => self.resolve_glob_import(idx),
             };
             if !self.imports[idx].resolved {
@@ -93,7 +97,7 @@ impl Resolver<'_> {
         }
     }
 
-    fn resolve_single_import(&mut self, idx: usize) -> bool {
+    fn resolve_single_import(&mut self, idx: usize, break_cycles: bool) -> bool {
         let (source, target, type_only) = match &self.imports[idx].kind {
             ImportKind::Single {
                 source,
@@ -176,7 +180,12 @@ impl Resolver<'_> {
             }
             self.set_current_import(Some(idx));
             let lookup = match scope {
-                Some(m) => self.lookup_in_module_ident(m, source, ns),
+                Some(m) => match self.lookup_in_module_ident(m, source, ns) {
+                    Lookup::Indeterminate if break_cycles => self
+                        .cyclic_import_glob(m, source, ns, idx)
+                        .map_or(Lookup::Indeterminate, Lookup::Found),
+                    lookup => lookup,
+                },
                 None if absolute_extern => match self.extern_crate_for(source.name, module) {
                     Some(root) if ns == Ns::Type => Lookup::Found(Binding {
                         res: Res::Def(DefKind::Mod, root),
@@ -300,6 +309,68 @@ impl Resolver<'_> {
             progress = true;
         }
         progress
+    }
+
+    /// An explicit re-export can depend on the very name it is supposed to
+    /// override. Follow the pending single imports in this namespace back to the
+    /// current import before using the underlying glob.
+    fn cyclic_import_glob(
+        &self,
+        mut module: DefId,
+        mut name: Ident,
+        ns: Ns,
+        current: usize,
+    ) -> Option<Binding> {
+        let key = |name: Ident| (name.name, ns, name.span.ctxt);
+        let glob = *self.modules.get(&module)?.resolutions.get(&key(name))?;
+        if !matches!(glob.kind, BindingKind::Glob(_)) || !matches!(glob.vis, Vis::Public) {
+            return None;
+        }
+        for _ in 0..64 {
+            let data = self.modules.get(&module)?;
+            if data.pending_macros > 0 || data.globs.iter().any(|&i| !self.imports[i].resolved) {
+                return None;
+            }
+            if let Some(binding) = data.resolutions.get(&key(name))
+                && (!matches!(binding.kind, BindingKind::Glob(_)) || binding.res != glob.res)
+            {
+                return None;
+            }
+            let mut pending = data
+                .single_imports
+                .get(&(name.name, name.span.ctxt))?
+                .iter()
+                .filter_map(|&idx| {
+                    let import = &self.imports[idx];
+                    let ImportKind::Single {
+                        source,
+                        type_only,
+                        results,
+                        ..
+                    } = &import.kind
+                    else {
+                        return None;
+                    };
+                    (!import.resolved
+                        && !import.failed
+                        && (!type_only || ns == Ns::Type)
+                        && results[ns_index(ns)].is_none())
+                    .then_some((idx, *source))
+                });
+            let (idx, source) = pending.next()?;
+            if pending.next().is_some() {
+                return None;
+            }
+            if idx == current {
+                return Some(glob);
+            }
+            if !matches!(self.imports[idx].vis, Vis::Public) {
+                return None;
+            }
+            module = self.import_source_scope(idx).ok()??;
+            name = source;
+        }
+        None
     }
 
     fn resolve_glob_import(&mut self, idx: usize) -> bool {

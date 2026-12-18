@@ -35,6 +35,10 @@ impl Resolver<'_> {
                 forced = false;
                 continue;
             }
+            if self.resolve_imports_round_with_cycles(true) {
+                forced = false;
+                continue;
+            }
             if forced {
                 break;
             }
