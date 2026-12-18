@@ -663,7 +663,7 @@ impl Parser<'_> {
                 span: lo.to(self.prev_token.span),
             });
         }
-        prefix = self.parse_path_until_use_glob()?;
+        prefix = self.parse_path(PathStyle::Mod)?;
         let kind = if self.eat(TokenKind::PathSep) {
             self.parse_use_tree_glob_or_nested()?
         } else if self.eat_keyword(kw::As) {
@@ -699,34 +699,6 @@ impl Parser<'_> {
     }
 
     /// A `use` path: segments up to (not including) a `::` followed by `*` or `{`.
-    fn parse_path_until_use_glob(&mut self) -> PResult<Path> {
-        let lo = self.token.span;
-        let mut segments = Vec::new();
-        if self.eat(TokenKind::PathSep) {
-            segments.push(PathSegment::from_ident(Ident::new(
-                kw::PathRoot,
-                self.prev_token.span,
-            )));
-        }
-        loop {
-            segments.push(PathSegment::from_ident(self.parse_path_segment_ident()?));
-            if self.check(TokenKind::PathSep)
-                && !matches!(
-                    self.look_kind(1),
-                    TokenKind::Star | TokenKind::Open(Delim::Brace)
-                )
-            {
-                self.bump();
-            } else {
-                break;
-            }
-        }
-        Ok(Path {
-            span: lo.to(self.prev_token.span),
-            segments,
-        })
-    }
-
     // -----------------------------------------------------------------------------------------
     // Functions
 
