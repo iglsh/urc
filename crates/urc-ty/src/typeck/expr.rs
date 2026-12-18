@@ -1012,7 +1012,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         }
                         Some(want) if want != t => {
                             self.check_expr_coercible_to(a, want);
-                            self.demand_eq(self.span(a), t, want);
+                            self.demand_eq(self.span(a), self.normalize(t), self.normalize(want));
                         }
                         _ => {
                             self.check_expr_coercible_to(a, t);

@@ -419,11 +419,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
 
     /// Normalizes projections (registering obligations for those not decidable yet).
     pub(crate) fn normalize(&self, t: Ty) -> Ty {
+        // An inference variable can already be bound to a projection.
+        let t = self.resolve(t);
         if !t.has_aliases() {
             return t;
         }
         let mut pending = Vec::new();
-        let n = self.solver().normalize(self.resolve(t), &mut pending);
+        let n = self.solver().normalize(t, &mut pending);
         for p in pending {
             self.register(p, Span::DUMMY);
         }
