@@ -645,7 +645,9 @@ pub(crate) fn item_input(
     }
     let mut configured = String::new();
     for (attr_index, attr) in item.attrs.iter().enumerate() {
-        if skip(attr_index, attr) {
+        // The resolver already tested cfg on this item. Host macros see
+        // the configured item without its consumed outer cfg attributes.
+        if skip(attr_index, attr) || attr.name().is_some_and(|name| name.as_str() == "cfg") {
             continue;
         }
         match &attr.kind {

@@ -51,7 +51,7 @@ fn host_macros_generate_items_and_report_panics() {
             // cfg_attr must be expanded before the host sees this input.
             let text = input.to_string();
             assert!(text.contains("allow"));
-            assert!(!text.contains("cfg_attr"));
+            assert!(!text.contains("cfg"));
             input.extend(format!("pub struct {args}; pub fn generated() -> u32 {{ 42 }}")
                 .parse::<TokenStream>().unwrap());
             input
@@ -156,6 +156,7 @@ fn host_macros_generate_items_and_report_panics() {
     std::fs::write(
         dir.join("consumer.rs"),
         r##"
+        #[cfg(all())]
         #[host_macros::create(Generated)]
         #[cfg_attr(all(), allow(dead_code))]
         /// Original documentation includes `punctuation`.
