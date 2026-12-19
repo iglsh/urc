@@ -58,6 +58,10 @@ fn destination_proofs() {
         reserved: MaybeUninit<[u8; 5]>,
     }
 
+    struct Reference(&'static u64, u64);
+
+    struct Uniform(u64, u64);
+
     fn with_safety<A, B: TransmuteFrom<A, { Assume::SAFETY }>>() {}
     fn without_safety<A, B: TransmuteFrom<A, { Assume::NOTHING }>>() {}
 
@@ -66,4 +70,6 @@ fn destination_proofs() {
     with_safety::<[u8; 8], Flag>(); // Arbitrary bytes cannot initialize bool.
     with_safety::<[u8; 2], Storage>(); // The initialized prefix is larger.
     without_safety::<[u8; 8], Storage>();
+    with_safety::<[Zero; 16], Reference>();
+    with_safety::<[Zero; 8], Uniform>();
 }

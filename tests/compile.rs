@@ -35,7 +35,7 @@ fn plain_transmute_proofs_reject_invalid_bits_padding_and_sizes() {
         ),
         all(target_arch = "aarch64", target_os = "macos"),
     ));
-    let expected = if native_layout { 8 } else { 5 };
+    let expected = if native_layout { 10 } else { 5 };
     assert_eq!(stderr.matches("error[E0277]").count(), expected, "{stderr}");
 }
 

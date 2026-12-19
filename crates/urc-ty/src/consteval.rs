@@ -844,7 +844,8 @@ impl TyCtxt<'_> {
         }
     }
 
-    // Match MIR's C field placement and transparent wrappers on native targets.
+    // Match MIR's C field placement, transparent wrappers, and default
+    // structs whose size and alignment are independent of field order.
     pub(crate) fn const_repr_layout(
         &self,
         def: hir::DefId,
@@ -856,8 +857,9 @@ impl TyCtxt<'_> {
         }
         let item = self.hir.get_item(def)?;
         let repr = &item.attrs.repr;
+        let unordered = *repr == hir::Repr::default();
         let data = match &item.kind {
-            hir::ItemKind::Struct { data, .. } if repr.c || repr.transparent => data,
+            hir::ItemKind::Struct { data, .. } if repr.c || repr.transparent || unordered => data,
             hir::ItemKind::Union { data, .. } if repr.transparent => data,
             _ => return None,
         };
@@ -866,10 +868,19 @@ impl TyCtxt<'_> {
         }
         let mut size = 0u128;
         let mut align = u128::from(repr.align.unwrap_or(1));
+        let mut common_field_align = None;
         let lowerer = TyLowerer::new(self, def);
         for field in &data.fields {
             let ty = lowerer.lower(&field.ty).subst(args);
             let (field_size, field_align) = self.const_repr_field_layout(ty, depth + 1)?;
+            if unordered
+                && (field_size, field_align) != (0, 1)
+                && common_field_align
+                    .replace(field_align)
+                    .is_some_and(|a| a != field_align)
+            {
+                return None;
+            }
             if repr.transparent && (field_size, field_align) != (0, 1) {
                 if (size, align) != (0, 1) {
                     return None;

@@ -1350,6 +1350,9 @@ impl<'a, 'h> Solver<'a, 'h> {
                 }
                 let (size, _) = self.tcx.const_repr_layout(def, args, depth)?;
                 let adt = self.tcx.adt_def(def);
+                if !(adt.repr.c || adt.repr.transparent) && bits != TransmuteBits::Zero {
+                    return None;
+                }
                 let fields = &adt.variants.first()?.fields;
                 if adt.is_struct() {
                     fields.iter().try_for_each(|field| {
