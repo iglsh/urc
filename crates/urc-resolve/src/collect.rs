@@ -333,7 +333,7 @@ impl<'s> Resolver<'s> {
     }
 
     /// The visibility an item written with `vis` in `module` has.
-    pub(crate) fn resolve_vis(&mut self, vis: &ast::Visibility, module: DefId) -> Vis {
+    pub fn resolve_vis(&self, vis: &ast::Visibility, module: DefId) -> Vis {
         let normal = self.parent_module(module);
         match &vis.kind {
             ast::VisibilityKind::Public => Vis::Public,
@@ -360,8 +360,8 @@ impl<'s> Resolver<'s> {
                 // crate root (2018) or relative to it (2015) like any absolute path.
                 let segs: Vec<Ident> = path.segments.iter().map(|s| s.ident).collect();
                 match self.resolve_module_path_now(&segs, normal) {
-                    Some(m) => Vis::Restricted(m),
-                    None => {
+                    Some(m) if self.is_descendant_of(normal, m) => Vis::Restricted(m),
+                    _ => {
                         self.sess.dcx.emit(
                             Diag::error("visibilities can only be restricted to ancestor modules")
                                 .code("E0742")

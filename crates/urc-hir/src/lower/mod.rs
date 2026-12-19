@@ -929,7 +929,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     .ident
                     .map_or_else(|| Symbol::intern(&i.to_string()), |i| i.name),
                 span: f.span,
-                vis: lower_vis(self.r, &f.vis, module),
+                vis: self.r.resolve_vis(&f.vis, module),
                 ty: self.lower_ty(&f.ty),
             })
             .collect();
@@ -1740,23 +1740,5 @@ fn lower_abi(abi: Option<Symbol>) -> Abi {
         Some("C-unwind") => Abi::CUnwind,
         Some("Rust") => Abi::Rust,
         Some(other) => Abi::Other(Symbol::intern(other)),
-    }
-}
-
-pub(crate) fn lower_vis(r: &Resolver<'_>, vis: &ast::Visibility, module: DefId) -> Vis {
-    match &vis.kind {
-        ast::VisibilityKind::Public => Vis::Public,
-        ast::VisibilityKind::Inherited => Vis::Restricted(module),
-        ast::VisibilityKind::Restricted { path, .. } => {
-            match path.segments.first().map(|s| s.ident.name) {
-                Some(kw::Crate) => Vis::Restricted(r.crate_root_of(module)),
-                Some(kw::Super) => Vis::Restricted(
-                    r.module(module)
-                        .parent
-                        .map_or(module, |p| r.parent_module(p)),
-                ),
-                _ => Vis::Restricted(module),
-            }
-        }
     }
 }
