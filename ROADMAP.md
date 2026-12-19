@@ -285,9 +285,13 @@ toolchain used for host build scripts and proc macros with the results.
   and `bun_spawn_sys` with a `WinRusage` zero-initialization proof.
   The zero-initialization proof covers default-layout
   structs where field reordering cannot change their size or alignment.
-  The retry stops in `bun_sema` with mismatched types, in
-  `bun_sema_parser` with a constant slice length used as an array bound,
-  and in `bun_lint` with unresolved value imports.
+  The next retry passes `bun_sema_parser` after evaluating lengths
+  through aliases of borrowed constant array literals. Tracking pending
+  globs during named imports fixes missing values in `bun_lint`.
+  Updating downstream globs when their source binding changes fixes
+  stale type imports in `bun_sema`, reducing its diagnostics from 1,296
+  to eight. Standalone regressions cover the remaining restricted field
+  visibility and constant unit-enum array lengths.
   The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
