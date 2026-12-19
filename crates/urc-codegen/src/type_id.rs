@@ -2,11 +2,11 @@
 //! indices and global DefIds depend on the order in which crates were loaded;
 //! they must not become part of a TypeId.
 use crate::CodegenCx;
-use rustc_hash::FxHashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 use urc_hir::DefId;
+use urc_span::FxHashMap;
 use urc_ty::{Args, GenericArg, Ty, TyKind};
 
 struct Hash128(DefaultHasher, DefaultHasher);
@@ -53,8 +53,11 @@ impl TypeIds {
 
 fn definition_keys(cx: &CodegenCx<'_, '_>) -> Vec<u128> {
     let hir = cx.tcx.hir;
-    let mut siblings = FxHashMap::default();
-    let mut ordinals = Vec::new();
+    // The bundled std map scans its entries. Keep this pass over every
+    // definition on the same hash table as the compiler's other interners.
+    let mut siblings =
+        FxHashMap::with_capacity_and_hasher(hir.def_names.len(), urc_span::FxBuildHasher);
+    let mut ordinals = Vec::with_capacity(hir.def_names.len());
     for index in 0..hir.def_names.len() {
         let def = DefId(index as u32);
         let ordinal = siblings
