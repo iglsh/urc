@@ -4,6 +4,65 @@ use std::time::Duration;
 mod support;
 
 #[test]
+fn custom_receiver_conflicts_are_ambiguous() {
+    let output = compile("tests/compile-fail/arbitrary_self_ambiguous.rs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("error[E0034]"), "{stderr}");
+}
+
+#[test]
+fn custom_receiver_calls_do_not_require_the_feature_in_the_consumer() {
+    let dir = std::env::temp_dir().join(format!("urc-custom-receiver-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("producer.rs"),
+        r#"
+        #![feature(arbitrary_self_types)]
+        use std::ops::Deref;
+        pub struct Ptr<T>(pub T);
+        impl<T> Deref for Ptr<T> {
+            type Target = T;
+            fn deref(&self) -> &T { &self.0 }
+        }
+        pub struct Value;
+        impl Value {
+            pub fn get(self: &Ptr<Self>) {}
+        }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("consumer.rs"),
+        "pub fn call() { producer::Ptr(producer::Value).get(); }",
+    )
+    .unwrap();
+    let build = |args: &[&str]| {
+        support::output(
+            Command::new(env!("CARGO_BIN_EXE_urc"))
+                .current_dir(&dir)
+                .args(["--edition=2021", "--crate-type=lib", "--emit=metadata"])
+                .args(args),
+            Duration::from_secs(120),
+        )
+        .unwrap()
+    };
+    let producer = build(&["producer.rs"]);
+    assert!(
+        producer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&producer.stderr)
+    );
+    let consumer = build(&["consumer.rs", "--extern", "producer=libproducer.rmeta"]);
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(
+        consumer.status.success(),
+        "{}",
+        String::from_utf8_lossy(&consumer.stderr)
+    );
+}
+
+#[test]
 fn coerce_pointee_rejects_invalid_wrapper_layouts() {
     let output = compile("tests/compile-fail/coerce_pointee_layout.rs");
     let stderr = String::from_utf8_lossy(&output.stderr);

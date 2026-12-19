@@ -1,7 +1,7 @@
 //! Autoderef and method calls.
 
 use super::{Adjust, Adjustment, Callee, Expectation, FnCtxt, OverloadedDeref};
-use crate::collect::simplify;
+use crate::collect::{SimplifiedType, simplify};
 use crate::lower_ty::TyLowerer;
 use crate::traits::Eval;
 use crate::ty::*;
@@ -367,12 +367,37 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             if step_ty.is_ty_var() {
                 return None;
             }
+            // A custom receiver can name a method on a deref target while
+            // the call still passes the original pointer (or borrows it).
+            let receiver_targets = if !unsize { &steps[i + 1..] } else { &[] };
+            // Virtual calls split the receiver into a data pointer and
+            // vtable. Only extend that ABI to validated transparent wrappers.
+            let object_target = receiver_targets
+                .iter()
+                .map(|&(ty, _)| self.shallow(ty))
+                .find(|ty| matches!(ty.kind(), TyKind::Dynamic(_)))
+                .filter(|_| {
+                    matches!(step_ty.kind(), TyKind::Adt(..))
+                        && self
+                            .tcx
+                            .lang_item("coerce_pointee_validated")
+                            .is_some_and(|marker| {
+                                let tr = TraitRef::new(marker, Args::from_tys(&[step_ty]));
+                                self.evaluate(Predicate::Trait(tr)) == Eval::Holds
+                            })
+                });
             for autoref in [None, Some(Mutability::Not), Some(Mutability::Mut)] {
                 let adjusted = match autoref {
                     None => step_ty,
                     Some(m) => Ty::reference(step_ty, m),
                 };
-                let inherent = self.probe_inherent(step_ty, adjusted, name, arg_count);
+                let inherent =
+                    self.probe_inherent(step_ty, adjusted, receiver_targets, name, arg_count, span);
+                let object_target = if autoref.is_none() {
+                    object_target
+                } else {
+                    None
+                };
                 let pick = match inherent {
                     Some((method, _))
                         if self.tcx.hir.def_krates[method.0 as usize]
@@ -389,11 +414,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     {
                         // An unstable library extension must not shadow an
                         // available trait method in a dependent crate.
-                        self.probe_traits(step_ty, adjusted, name, arg_count, span)
+                        self.probe_traits(step_ty, adjusted, object_target, name, arg_count, span)
                             .or(inherent)
                     }
                     Some(_) => inherent,
-                    None => self.probe_traits(step_ty, adjusted, name, arg_count, span),
+                    None => {
+                        self.probe_traits(step_ty, adjusted, object_target, name, arg_count, span)
+                    }
                 };
                 if let Some((method, container)) = pick {
                     return Some(Pick {
@@ -528,8 +555,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         &self,
         step_ty: Ty,
         adjusted: Ty,
+        receiver_targets: &[Step],
         name: Symbol,
         arg_count: Option<usize>,
+        span: Span,
     ) -> Option<(DefId, DefId)> {
         let mut simps = Vec::new();
         if let Some(st) = simplify(step_ty) {
@@ -584,6 +613,20 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 }
             }
         }
+        let mut custom_targets = false;
+        for &(target, _) in receiver_targets {
+            if let Some(key @ (SimplifiedType::Adt(def) | SimplifiedType::Dyn(Some(def)))) =
+                simplify(self.structurally_resolve(target))
+                && !simps.contains(&key)
+                // This gate belongs to the method's defining crate. A
+                // downstream caller can use the method without a feature.
+                && (self.tcx.hir.has_feature_for(def, "arbitrary_self_types")
+                    || self.tcx.hir.has_feature_for(def, "arbitrary_self_types_pointers"))
+            {
+                simps.push(key);
+                custom_targets = true;
+            }
+        }
         let mut found = None;
         for st in simps {
             for imp in self.tcx.inherent_impls(st, name) {
@@ -593,9 +636,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         .method_match(m, imp, step_ty, adjusted, arg_count, None)
                         .is_some()
                 {
-                    if found.is_some() {
-                        // Several inherent impls with the method (e.g. for `Foo<u8>` and
-                        // `Foo<u16>`): the first that applies.
+                    if let Some((previous, _)) = found {
+                        if custom_targets && previous != m {
+                            self.emit(
+                                Diag::error(format!(
+                                    "multiple applicable items in scope: `{name}`"
+                                ))
+                                .code("E0034")
+                                .span(span, format!("multiple `{name}` found"))
+                                .label(self.tcx.hir.item(previous).span, "first candidate")
+                                .label(self.tcx.hir.item(m).span, "second candidate"),
+                            );
+                            return found;
+                        }
                         break;
                     }
                     found = Some((m, imp));
@@ -609,6 +662,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         &self,
         step_ty: Ty,
         adjusted: Ty,
+        object_target: Option<Ty>,
         name: Symbol,
         arg_count: Option<usize>,
         span: Span,
@@ -620,7 +674,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         // `self: Box<Self>` consumes the box rather than its dereferenced value.
         let object_ty = match *self.shallow(step_ty).kind() {
             TyKind::Adt(def, args) if self.tcx.adt_def(def).is_box => args.ty(0),
-            _ => step_ty,
+            _ => object_target.unwrap_or(step_ty),
         };
         if let TyKind::Dynamic(preds) = *object_ty.kind() {
             for t in self.solver().object_traits(object_ty, preds) {
