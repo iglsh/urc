@@ -292,10 +292,10 @@ toolchain used for host build scripts and proc macros with the results.
   stale type imports in `bun_sema`, reducing its diagnostics from 1,296
   to eight. The subsequent build passes `bun_sema` after resolving
   restricted field visibility and evaluating constant unit-enum array
-  lengths. It stops in `bun_format` on array element coercion after `?`
-  and in `bun_spawn` and `bun_http` on smart-pointer method lookup.
-  A standalone regression verifies that a later `?` expression can
-  widen an inferred array element type from an array reference to a slice.
+  lengths. The full build also reports smart-pointer method lookup
+  failures in `bun_spawn` and `bun_http`. A separate `bun_format` build
+  passes after allowing a later `?` expression to widen an inferred
+  array element type from an array reference to a slice.
   The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
