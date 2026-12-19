@@ -108,7 +108,11 @@ impl Resolver<'_> {
                 kind: BindingKind::Def,
             }));
         }
-        let pending_glob = m.globs.iter().any(|&g| !self.imports[g].resolved);
+        let current = self.current_import();
+        let pending_glob = m
+            .globs
+            .iter()
+            .any(|&g| Some(g) != current && !self.imports[g].resolved && !self.imports[g].failed);
         if m.pending_macros > 0 || pending_glob {
             Err(Undetermined::Weak)
         } else {

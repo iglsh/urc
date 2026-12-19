@@ -429,7 +429,6 @@ impl Resolver<'_> {
             self.has_prelude_import = true;
             return true;
         }
-        self.modules.get_mut(&module).unwrap().globs.push(idx);
         self.modules
             .get_mut(&target)
             .unwrap()

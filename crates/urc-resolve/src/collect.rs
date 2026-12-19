@@ -431,7 +431,13 @@ impl<'s> Resolver<'s> {
                     } else {
                         false
                     }
-                } else if old_glob && !new_glob {
+                } else if old_glob && !new_glob
+                    || matches!((old.kind, binding.kind),
+                        (BindingKind::Glob(old_import), BindingKind::Glob(new_import))
+                            if old_import == new_import)
+                {
+                    // A glob tracks its source scope when a stronger binding replaces
+                    // the source's earlier resolution.
                     m.resolutions.insert(key, binding);
                     true
                 } else if !old_glob && new_glob {
@@ -1285,6 +1291,13 @@ impl<'s> Resolver<'s> {
                 });
             }
             UseTreeKind::Glob => {
+                if !is_prelude {
+                    self.modules
+                        .get_mut(&module)
+                        .unwrap()
+                        .globs
+                        .push(self.imports.len());
+                }
                 self.imports.push(Import {
                     module,
                     path,
