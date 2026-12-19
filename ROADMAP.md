@@ -244,7 +244,9 @@ toolchain used for host build scripts and proc macros with the results.
   retry reported one compiler error in `rustc_hir`: the
   `std::iter::iter!` builtin needs generator support. A standalone
   iterator that yields from a loop reproduces the failure with the matched
-  beta sysroot. Compiler bootstrap and a clean, locked build remain open.
+  beta sysroot. The upstream use in `rustc_hir::UseTree::resolutions`
+  captures a borrowed tree and suspends in nested loops over recursive
+  child iterators. Compiler bootstrap and a clean, locked build remain open.
 - [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
   Bun's build script fetched its pinned Rust path dependencies and ran
   code generation with its WebKit inputs. The Igel probe uses the
@@ -278,9 +280,11 @@ toolchain used for host build scripts and proc macros with the results.
   `cfg` attributes removed, matching rustc’s input for `bun_sys`.
   The next build reaches `bun_lsquic_sys`, `bun_sql`, and `bun_spawn_sys`.
   Safe C-ABI function items and pointers now pass the callback trait
-  check used by `bun_lsquic_sys`. The two remaining diagnostics from
-  that build are discarded `Result` output inference in `bun_sql` and
-  the `WinRusage` zero-initialization proof in `bun_spawn_sys`.
+  check used by `bun_lsquic_sys`. The full package retry passes
+  `bun_sql` with edition-aware never fallback for a discarded `Result`
+  and `bun_spawn_sys` with a `WinRusage` zero-initialization proof.
+  The zero-initialization proof covers default-layout
+  structs where field reordering cannot change their size or alignment.
   The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
