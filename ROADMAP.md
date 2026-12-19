@@ -271,7 +271,11 @@ toolchain used for host build scripts and proc macros with the results.
   transparent half-float wrapper can be read as bytes. Crate-level
   configuration excludes Bun's bundled ICU implementation on macOS.
   With `BUN_CODEGEN_DIR` pointing to Bun's generated files, the full
-  package build reaches `bun_ptr` and stops at `#[derive(CoercePointee)]`.
+  package build gets past `bun_ptr` with `#[derive(CoercePointee)]` support
+  for transparent wrappers with one `?Sized` type parameter. Evaluating
+  named constant array lengths in derived field types lets `bun_dns_client`
+  build. Host attribute macros now receive items with evaluated outer
+  `cfg` attributes removed, matching rustc’s input for `bun_sys`.
   The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
