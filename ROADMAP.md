@@ -290,8 +290,10 @@ toolchain used for host build scripts and proc macros with the results.
   globs during named imports fixes missing values in `bun_lint`.
   Updating downstream globs when their source binding changes fixes
   stale type imports in `bun_sema`, reducing its diagnostics from 1,296
-  to eight. Standalone regressions cover the remaining restricted field
-  visibility and constant unit-enum array lengths.
+  to eight. The subsequent build passes `bun_sema` after resolving
+  restricted field visibility and evaluating constant unit-enum array
+  lengths. It stops in `bun_format` on array element coercion after `?`
+  and in `bun_spawn` and `bun_http` on smart-pointer method lookup.
   The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
