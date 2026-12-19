@@ -1,7 +1,7 @@
 //! Writing ELF64 relocatable objects (x86-64).
 
 use crate::x86_64::asm::{Reloc, RelocKind};
-use rustc_hash::FxHashMap;
+use urc_span::FxHashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Section {
@@ -256,7 +256,7 @@ impl Object {
         shdrs[4].size = self.bss_size;
         let symtab_index = 5 + [Section::Text, Section::Rodata, Section::Data]
             .iter()
-            .filter(|s| rela.contains_key(s))
+            .filter(|s| rela.contains_key(*s))
             .count() as u32;
         for (sec, name) in [
             (Section::Text, ".rela.text"),

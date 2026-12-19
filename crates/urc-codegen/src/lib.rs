@@ -14,13 +14,13 @@ mod type_id;
 pub mod x86_64;
 
 use elf::{Object, Section, SymKind, Symbol};
-use rustc_hash::FxHashMap;
 use std::sync::Mutex;
 use urc_hir as hir;
 use urc_hir::DefId;
 use urc_mir::layout::LayoutCx;
 use urc_mir::mono::{Instance, InstanceKind, MonoCtxt};
 use urc_span::target::{Arch, Target};
+use urc_span::{FxHashMap, FxHashSet};
 use urc_ty::{Abi, Args, Const, ConstKind, Ty, TyCtxt, TyKind};
 use x86_64::asm::{Reloc, RelocKind};
 
@@ -993,7 +993,7 @@ pub fn codegen(
     // Result's parallel collector cancels unstarted work after the first
     // backend error. Do not compile thousands of unusable functions, drain
     // their late requests, or assemble an object that cannot be linked.
-    let mut done = rustc_hash::FxHashSet::default();
+    let mut done = FxHashSet::default();
     let roots: Vec<_> = instances
         .iter()
         .copied()
@@ -1003,12 +1003,12 @@ pub fn codegen(
         Ok(functions) => functions,
         Err(error) => return codegen_failure(cx, error),
     };
-    let mut all_statics: rustc_hash::FxHashSet<DefId> = statics.iter().copied().collect();
+    let mut all_statics: FxHashSet<DefId> = statics.iter().copied().collect();
     // Reserve every root before emission so recursion and repeated requests
     // cannot schedule it twice. The same set lives through every frontier.
-    let mut glues_done = rustc_hash::FxHashSet::default();
+    let mut glues_done = FxHashSet::default();
     let mut static_images = FxHashMap::default();
-    let mut statics_done = rustc_hash::FxHashSet::default();
+    let mut statics_done = FxHashSet::default();
     loop {
         all_statics.extend(std::mem::take(&mut *cx.requested_statics.lock().unwrap()));
         let mut pending_statics: Vec<_> = all_statics
@@ -1240,7 +1240,7 @@ pub fn codegen(
                 .flat_map(|(_, image)| image.relocs.iter().map(|reloc| reloc.symbol.clone())),
         )
         .collect();
-    let mut live = rustc_hash::FxHashSet::default();
+    let mut live = FxHashSet::default();
     while let Some(symbol) = work.pop() {
         if let Some(&index) = allocation_index.get(symbol.as_str())
             && live.insert(index)

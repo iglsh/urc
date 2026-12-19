@@ -181,7 +181,7 @@ pub(crate) fn extend_call_range(code: &mut Vec<u8>, relocs: &mut Vec<Reloc>) -> 
     if original_len % 4 != 0 {
         return Err("unaligned arm64 function".into());
     }
-    let mut veneers = rustc_hash::FxHashMap::default();
+    let mut veneers = urc_span::FxHashMap::default();
     let mut rewritten = Vec::with_capacity(relocs.len());
     for relocation in std::mem::take(relocs) {
         if relocation.kind != RelocKind::ArmBranch26 {
