@@ -790,6 +790,18 @@ impl TyCtxt<'_> {
             ..EvalContext::new(context.fuel)
         };
         for &value in elements {
+            if let TyKind::Adt(adt, _) = *element.kind()
+                && let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) =
+                    &body.expr(value).kind
+                && let Res::Def(DefKind::Ctor(CtorOf::Variant, hir::CtorKind::Const), variant) =
+                    path.res
+                && self.hir.parent(variant) == Some(adt)
+                && self
+                    .eval_unit_variant_discriminant(variant, depth + 1)
+                    .is_some()
+            {
+                continue;
+            }
             if self
                 .eval_in(
                     &mut initializer_context,
