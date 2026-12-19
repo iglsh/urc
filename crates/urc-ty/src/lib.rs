@@ -273,9 +273,102 @@ impl<'h> TyCtxt<'h> {
             .clone()
     }
 
+    /// Validate the two coercion impls generated for a transparent pointer.
+    fn validate_coerce_pointee(&self) {
+        let (Some(marker), Some(coerce), Some(dispatch)) = (
+            self.lang_item("coerce_pointee_validated"),
+            self.lang_item("coerce_unsized"),
+            self.lang_item("dispatch_from_dyn"),
+        ) else {
+            return;
+        };
+        let mut wrappers = urc_span::FxHashSet::default();
+        let mut coercions = Vec::new();
+        for &def in &self.hir.impls {
+            if !self.hir.is_checked(def) {
+                continue;
+            }
+            let item = self.hir.item(def);
+            let hir::ItemKind::Impl(imp) = &item.kind else {
+                continue;
+            };
+            let Some(hir::Res::Def(_, trait_)) = imp.of_trait.as_ref().map(|tr| tr.path.res) else {
+                continue;
+            };
+            if trait_ != marker && trait_ != coerce && trait_ != dispatch {
+                continue;
+            }
+            let Some(tr) = self.impl_trait_ref(def) else {
+                continue;
+            };
+            if let TyKind::Adt(wrapper, _) = *tr.self_ty().kind() {
+                if trait_ == marker {
+                    wrappers.insert(wrapper);
+                } else {
+                    coercions.push((def, wrapper, tr));
+                }
+            }
+        }
+        let mut rejected = urc_span::FxHashSet::default();
+        for (def, wrapper, tr) in coercions {
+            if !wrappers.contains(&wrapper) {
+                continue;
+            }
+            let adt = self.adt_def(wrapper);
+            let valid = adt.is_struct()
+                && adt.repr.transparent
+                && !adt.repr.c
+                && !adt.repr.simd
+                && adt.repr.int.is_none()
+                && adt.repr.align.is_none()
+                && adt.repr.packed.is_none()
+                && tr.args.get(1).and_then(|arg| arg.as_ty()).is_some_and(|target| {
+                    let TyKind::Adt(source_def, source) = *tr.self_ty().kind() else {
+                        return false;
+                    };
+                    let TyKind::Adt(target_def, target) = *target.kind() else {
+                        return false;
+                    };
+                    if source_def != target_def {
+                        return false;
+                    }
+                    let mut fields = adt.variants[0].fields.iter().filter(|field| {
+                        !matches!(*field.ty.kind(), TyKind::Adt(d, _) if self.adt_def(d).is_phantom_data)
+                    });
+                    let Some(field) = fields.next() else {
+                        return false;
+                    };
+                    if fields.next().is_some() {
+                        return false;
+                    }
+                    let from = field.ty.subst(source);
+                    let to = field.ty.subst(target);
+                    if from == to {
+                        return false;
+                    }
+                    let env = traits::ParamEnv::for_item(self, def);
+                    let infcx = infer::InferCtxt::new();
+                    let solver = traits::Solver::new(self, &infcx, &env, &traits::NoClosures);
+                    solver.evaluate(Predicate::Trait(TraitRef::new(
+                        tr.def,
+                        Args::from_tys(&[from, to]),
+                    ))) == traits::Eval::Holds
+                });
+            if !valid && rejected.insert(wrapper) {
+                self.emit(
+                    Diag::error(
+                        "CoercePointee requires a transparent struct with one coercible field",
+                    )
+                    .span(self.hir.item(wrapper).span, "invalid pointer wrapper"),
+                );
+            }
+        }
+    }
+
     /// Type-checks every local crate body, on all cores.
     pub fn typeck_all(&self) {
         use rayon::prelude::*;
+        self.validate_coerce_pointee();
         (0..self.hir.bodies.len()).into_par_iter().for_each(|i| {
             let body = self.hir.body(BodyId(i as u32));
             if self.hir.is_checked(body.owner) {
@@ -370,6 +463,7 @@ impl<'h> TyCtxt<'h> {
     pub fn typeck_all_with_progress(&self, checked: impl Fn(u32, bool) + Sync) {
         use rayon::prelude::*;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        self.validate_coerce_pointee();
         let mut counts = vec![0; self.hir.checked_crates.len()];
         for body in &self.hir.bodies {
             if self.hir.is_checked(body.owner) {

@@ -136,6 +136,9 @@ pub(crate) fn expand(
             "`derive` may only be applied to `struct`s, `enum`s and `union`s",
         ));
     };
+    if matches!(b, BuiltinMacro::DeriveCoercePointee) {
+        return coerce_pointee(it, span, is_const);
+    }
     let name = ident_src(it.ident);
     let (shape, generics) = match &it.kind {
         ast::ItemKind::Struct(data, g) => (
@@ -448,6 +451,71 @@ pub(crate) fn expand(
                 format!("`#[derive({b:?})]` isn't supported by urc yet"),
             ));
         }
+    }
+    Ok(tokens_of(&src, span))
+}
+
+/// Generate coercions for one possibly-unsized type parameter and any
+/// unbounded lifetimes. Type checking validates the actual field types.
+fn coerce_pointee(it: &ast::Item, span: Span, is_const: bool) -> Expansion {
+    let unsupported = || {
+        err(
+            span,
+            "CoercePointee requires a struct with one `T: ?Sized` parameter and optional unbounded lifetimes",
+        )
+    };
+    let ast::ItemKind::Struct(_, generics) = &it.kind else {
+        return Err(unsupported());
+    };
+    if is_const || !generics.where_clause.predicates.is_empty() {
+        return Err(unsupported());
+    }
+    let mut pointee = None;
+    let mut lifetimes = Vec::new();
+    for param in &generics.params {
+        match (&param.kind, param.bounds.as_slice()) {
+            (ast::GenericParamKind::Lifetime, []) => {
+                lifetimes.push(format!(
+                    "'{}",
+                    param.ident.name.as_str().trim_start_matches('\'')
+                ));
+            }
+            (ast::GenericParamKind::Type { default: None }, [ast::GenericBound::Trait(bound)])
+                if matches!(bound.modifiers.polarity, ast::BoundPolarity::Maybe(_))
+                    && bound
+                        .trait_ref
+                        .path
+                        .segments
+                        .last()
+                        .is_some_and(|s| s.ident.as_str() == "Sized")
+                    && pointee.is_none() =>
+            {
+                pointee = Some(ident_src(param.ident));
+            }
+            _ => return Err(unsupported()),
+        }
+    }
+    let pointee = pointee.ok_or_else(unsupported)?;
+    let target = if pointee == "__URCTarget" {
+        "__URCUnsized"
+    } else {
+        "__URCTarget"
+    };
+    let mut prefix = lifetimes.join(", ");
+    if !prefix.is_empty() {
+        prefix.push_str(", ");
+    }
+    let name = ident_src(it.ident);
+    let from = format!("{name}<{prefix}{pointee}>");
+    let to = format!("{name}<{prefix}{target}>");
+    let mut src = format!(
+        "impl<{prefix}{pointee}: ?Sized> ::core::marker::CoercePointeeValidated for {from} {{}}"
+    );
+    for trait_ in ["CoerceUnsized", "DispatchFromDyn"] {
+        let _ = write!(
+            src,
+            "impl<{prefix}{pointee}: ?Sized + ::core::marker::Unsize<{target}>, {target}: ?Sized> ::core::ops::{trait_}<{to}> for {from} {{}}"
+        );
     }
     Ok(tokens_of(&src, span))
 }

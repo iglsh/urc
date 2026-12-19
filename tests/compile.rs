@@ -4,6 +4,16 @@ use std::time::Duration;
 mod support;
 
 #[test]
+fn coerce_pointee_rejects_invalid_wrapper_layouts() {
+    let output = compile("tests/compile-fail/coerce_pointee_layout.rs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("invalid pointer wrapper"), "{stderr}");
+    assert!(stderr.contains("NotTransparent"), "{stderr}");
+    assert!(stderr.contains("TwoPointers"), "{stderr}");
+}
+
+#[test]
 fn crate_level_cfg_disables_collection_and_expansion() {
     let output = compile("tests/compile-pass/disabled_crate.rs");
     assert!(
