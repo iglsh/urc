@@ -296,6 +296,16 @@ toolchain used for host build scripts and proc macros with the results.
   failures in `bun_spawn` and `bun_http`. A separate `bun_format` build
   passes after allowing a later `?` expression to widen an inferred
   array element type from an array reference to a slice.
+  Custom receiver lookup now searches the pointer's dereference targets
+  for methods while passing the pointer itself to the call. The build
+  proceeds past `bun_spawn` and `bun_http`. A standalone regression
+  exercises virtual calls through a validated transparent pointer
+  wrapper. Caching host toolchain
+  discovery per producer directory lowers the number of `rustc --print
+  sysroot` invocations from 61 to one in a 60-expansion macro probe.
+  The next blockers are an array bound in `bun_resolver`, inherent
+  associated types in `bun_bundler`, and inference and transmutability
+  checks in `bun_aot`.
   The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
