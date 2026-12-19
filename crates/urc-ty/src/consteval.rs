@@ -730,23 +730,70 @@ impl TyCtxt<'_> {
             return None;
         };
         let initializer = self.hir.body(*initializer);
-        let hir::ExprKind::Array(values) = &initializer.expr(initializer.value).kind else {
-            return None;
-        };
-        let len = len.try_to_bits()?;
-        if len != values.len() as u128 {
+        let declared_len = len.try_to_bits()?;
+        self.const_array_literal_len(context, initializer, initializer.value, element, depth)
+            .filter(|&len| len == declared_len)
+    }
+
+    fn const_slice_len(
+        &self,
+        context: &mut EvalContext<'_>,
+        def: DefId,
+        slice_ref: Ty,
+        depth: u32,
+    ) -> Option<u128> {
+        if depth > 64 || !self.identity_args(def).is_empty() || self.type_of(def) != slice_ref {
             return None;
         }
-        // Do not turn a failing array initializer into a successful constant.
+        let TyKind::Ref(slice, hir::Mutability::Not) = *slice_ref.kind() else {
+            return None;
+        };
+        let TyKind::Slice(element) = *slice.kind() else {
+            return None;
+        };
+        let hir::ItemKind::Const {
+            body: Some(initializer),
+            ..
+        } = self.hir.get_item(def)?.kind
+        else {
+            return None;
+        };
+        let body = self.hir.body(initializer);
+        match &body.expr(body.value).kind {
+            hir::ExprKind::Path(hir::QPath::Resolved(None, path)) => {
+                let Res::Def(DefKind::Const, next) = path.res else {
+                    return None;
+                };
+                self.const_slice_len(context, next, slice_ref, depth + 1)
+            }
+            hir::ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, array) => {
+                self.const_array_literal_len(context, body, *array, element, depth)
+            }
+            _ => None,
+        }
+    }
+
+    fn const_array_literal_len(
+        &self,
+        context: &EvalContext<'_>,
+        body: &hir::Body,
+        array: hir::ExprId,
+        element: Ty,
+        depth: u32,
+    ) -> Option<u128> {
+        let hir::ExprKind::Array(elements) = &body.expr(array).kind else {
+            return None;
+        };
+        // A length query must still validate construction of the array.
         let mut initializer_context = EvalContext {
             layout: context.layout,
             ..EvalContext::new(context.fuel)
         };
-        for &value in values {
+        for &value in elements {
             if self
                 .eval_in(
                     &mut initializer_context,
-                    initializer,
+                    body,
                     value,
                     element,
                     Args::EMPTY,
@@ -757,7 +804,7 @@ impl TyCtxt<'_> {
                 return None;
             }
         }
-        Some(len)
+        Some(elements.len() as u128)
     }
 
     fn const_size_of(&self, ty: Ty, depth: u32) -> Option<u128> {
@@ -1507,9 +1554,23 @@ impl TyCtxt<'_> {
                     let len = if let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) =
                         &b.expr(*receiver).kind
                         && let Res::Def(DefKind::Const, def) = path.res
-                        && matches!(self.type_of(def).kind(), TyKind::Array(..))
                     {
-                        self.const_array_len(context, b, def, depth + 1)?
+                        let ty = self.type_of(def);
+                        match *ty.kind() {
+                            TyKind::Array(..) => {
+                                self.const_array_len(context, b, def, depth + 1)?
+                            }
+                            TyKind::Ref(slice, hir::Mutability::Not)
+                                if matches!(slice.kind(), TyKind::Slice(..)) =>
+                            {
+                                self.const_slice_len(context, def, ty, depth + 1)
+                                    .or_else(|| {
+                                        self.byte_data(b, *receiver, depth + 1)
+                                            .map(|bytes| bytes.len() as u128)
+                                    })?
+                            }
+                            _ => self.byte_data(b, *receiver, depth + 1)?.len() as u128,
+                        }
                     } else {
                         self.byte_data(b, *receiver, depth + 1)?.len() as u128
                     };
