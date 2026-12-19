@@ -276,6 +276,11 @@ toolchain used for host build scripts and proc macros with the results.
   named constant array lengths in derived field types lets `bun_dns_client`
   build. Host attribute macros now receive items with evaluated outer
   `cfg` attributes removed, matching rustc’s input for `bun_sys`.
+  The next build reaches `bun_lsquic_sys`, `bun_sql`, and `bun_spawn_sys`.
+  Safe C-ABI function items and pointers now pass the callback trait
+  check used by `bun_lsquic_sys`. The two remaining diagnostics from
+  that build are discarded `Result` output inference in `bun_sql` and
+  the `WinRusage` zero-initialization proof in `bun_spawn_sys`.
   The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
