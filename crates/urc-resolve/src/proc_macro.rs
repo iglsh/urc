@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use urc_span::{Diag, DiagCtxt, Span, kw};
+use urc_span::{Diag, DiagCtxt, FxHashMap, Span, kw};
 use urc_syntax::token::{Delim, LitKind, Token, TokenKind, token_text};
 
 struct Server {
@@ -74,6 +74,31 @@ impl Server {
     }
 }
 
+fn host_sysroot() -> Result<PathBuf, String> {
+    // Rustup can select different toolchains for different workspace jobs.
+    // Cache successful discovery for each producer directory.
+    static ROOTS: OnceLock<Mutex<FxHashMap<PathBuf, PathBuf>>> = OnceLock::new();
+    let directory = std::env::current_dir().map_err(|e| e.to_string())?;
+    let mut roots = ROOTS
+        .get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(root) = roots.get(&directory) {
+        return Ok(root.clone());
+    }
+    let result = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .current_dir(&directory)
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !result.status.success() {
+        return Err("cannot locate the host Rust toolchain's macro server".into());
+    }
+    let root = PathBuf::from(String::from_utf8_lossy(&result.stdout).trim());
+    roots.insert(directory, root.clone());
+    Ok(root)
+}
+
 fn request(sysroot: Option<&Path>, message: Value) -> Result<Value, String> {
     static SERVER: OnceLock<Mutex<Option<(PathBuf, Server)>>> = OnceLock::new();
     let server_name = format!(
@@ -84,16 +109,7 @@ fn request(sysroot: Option<&Path>, message: Value) -> Result<Value, String> {
     // Proc macros still use the installed rustc toolchain's server and ABI.
     let root = match sysroot.filter(|path| path.join("libexec").join(&server_name).is_file()) {
         Some(path) => path.to_path_buf(),
-        None => {
-            let result = Command::new("rustc")
-                .args(["--print", "sysroot"])
-                .output()
-                .map_err(|e| e.to_string())?;
-            if !result.status.success() {
-                return Err("cannot locate the host Rust toolchain's macro server".into());
-            }
-            PathBuf::from(String::from_utf8_lossy(&result.stdout).trim())
-        }
+        None => host_sysroot()?,
     };
     let path = root.join("libexec").join(server_name);
     let mut slot = SERVER
