@@ -705,15 +705,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     } else {
                         let t = self.check_expr_with(*init, Expectation::None);
                         if self.shallow(t).is_never() {
-                            // `let x = return;`: `x` gets a fresh (fallback `()`) type.
-                            self.add_adjustments(
-                                *init,
-                                vec![Adjustment {
-                                    kind: Adjust::NeverToAny,
-                                    target: decl,
-                                }],
-                            );
-                            self.diverging_vars.borrow_mut().push(decl);
+                            self.demand_coerce(*init, t, decl);
                         } else {
                             self.demand_eq(self.span(*init), decl, t);
                         }

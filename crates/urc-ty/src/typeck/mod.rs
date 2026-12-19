@@ -208,7 +208,7 @@ pub(crate) struct FnCtxt<'a, 'h> {
     raw_borrow_place: Cell<Option<ExprId>>,
     /// Closure signatures and kinds while checking (indexed like `body.closures`).
     closure_info: RefCell<Vec<Option<(FnSig, Option<ClosureKind>, Ty)>>>,
-    /// Type variables created for `!` (they fall back to `()`).
+    /// Variables constrained by a never coercion.
     diverging_vars: RefCell<Vec<Ty>>,
     /// Opaque types this function defines: hidden types, as variables until inferred.
     opaques: RefCell<Vec<((hir::DefId, u32), Ty)>>,
@@ -759,12 +759,18 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         self.report_ambiguities();
     }
 
-    /// Integer variables default to `i32`, floats to `f64`, `!`-variables to `()`.
+    /// Default numeric variables and unresolved never-coercion targets.
     fn fallback(&self) {
         self.infcx.default_numeric_vars();
+        let krate = self.tcx.hir.def_krates[self.owner.0 as usize];
+        let fallback = if self.tcx.hir.crate_editions[krate as usize] >= urc_span::Edition::E2024 {
+            Ty::NEVER
+        } else {
+            Ty::UNIT
+        };
         for &v in self.diverging_vars.borrow().iter() {
             if let TyKind::Infer(InferTy::TyVar(n)) = *self.shallow(v).kind() {
-                self.infcx.force_ty_var(n, Ty::UNIT);
+                self.infcx.force_ty_var(n, fallback);
             }
         }
     }

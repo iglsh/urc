@@ -518,16 +518,6 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
         }
         for &(e, ty) in branches {
-            if self.shallow(ty).is_never() {
-                self.add_adjustments(
-                    e,
-                    vec![Adjustment {
-                        kind: Adjust::NeverToAny,
-                        target,
-                    }],
-                );
-                continue;
-            }
             if self.try_coerce(e, ty, target).is_err() {
                 let (t1, t2) = (self.resolve(target), self.resolve(ty));
                 if !t1.has_errors() && !t2.has_errors() {

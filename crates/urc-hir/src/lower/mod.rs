@@ -94,6 +94,11 @@ pub fn lower_crate(r: &Resolver<'_>) -> Crate {
             .iter()
             .map(|root| r.crate_no_main.contains(&r.defs[root.0 as usize].krate))
             .collect(),
+        crate_editions: r
+            .crate_roots
+            .iter()
+            .map(|&root| r.edition_of(root))
+            .collect(),
         items,
         bodies: bodies
             .into_iter()

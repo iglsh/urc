@@ -41,6 +41,7 @@ pub struct Crate {
     pub source_crates: FxHashMap<std::path::PathBuf, u32>,
     pub crate_entries: Vec<Option<DefId>>,
     pub crate_no_main: Vec<bool>,
+    pub crate_editions: Vec<urc_span::Edition>,
     pub crate_features: Vec<urc_span::FxHashSet<Symbol>>,
     /// Indexed by `DefId`; `None` for definitions without an item (blocks, variants, …).
     pub items: Vec<Option<Item>>,
