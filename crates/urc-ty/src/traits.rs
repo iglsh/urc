@@ -1249,10 +1249,19 @@ impl<'a, 'h> Solver<'a, 'h> {
                     }
                 }
                 TyKind::FnDef(..) | TyKind::FnPtr(_) => {
-                    let sig = self.fn_sig_of(self_ty);
-                    if let Some(sig) = sig
+                    let has_target_features = match *self_ty.kind() {
+                        TyKind::FnDef(def, _) => self
+                            .tcx
+                            .hir
+                            .get_item(def)
+                            .is_some_and(|item| !item.attrs.target_features.is_empty()),
+                        _ => false,
+                    };
+                    if let Some(sig) = self.fn_sig_of(self_ty)
                         && !sig.unsafe_
-                        && matches!(sig.abi, Abi::Rust)
+                        && !sig.c_variadic
+                        && (sig.abi == Abi::Rust
+                            || sig.abi.uses_c_calling_convention() && !has_target_features)
                     {
                         out.push(Candidate::FnPointer);
                     }
