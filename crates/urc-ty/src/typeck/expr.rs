@@ -229,7 +229,22 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         // Preserve contextual typing from earlier elements for
                         // closures and numeric literals, without fixing the
                         // final common type to the first element.
-                        let ty = self.check_expr_with(x, Expectation::HasType(first));
+                        let hint = if matches!(
+                            &self.body.expr(x).kind,
+                            ExprKind::Match {
+                                source: hir::MatchSource::Try,
+                                ..
+                            }
+                        ) && matches!(*self.shallow(first).kind(), TyKind::Ref(inner, _)
+                            if matches!(inner.kind(), TyKind::Array(..)))
+                        {
+                            // The success arm can produce a slice that widens
+                            // the provisional array-reference element type.
+                            Expectation::None
+                        } else {
+                            Expectation::HasType(first)
+                        };
+                        let ty = self.check_expr_with(x, hint);
                         elements.push((x, ty));
                     }
                     self.coerce_branches(&elements, Expectation::None, span)
