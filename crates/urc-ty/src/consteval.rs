@@ -670,6 +670,96 @@ impl TyCtxt<'_> {
         None
     }
 
+    fn const_array_len(
+        &self,
+        context: &mut EvalContext<'_>,
+        body: &hir::Body,
+        def: DefId,
+        depth: u32,
+    ) -> Option<u128> {
+        if !self.identity_args(def).is_empty() {
+            return None;
+        }
+        let array = self.type_of(def);
+        let TyKind::Array(element, len) = *array.kind() else {
+            return None;
+        };
+        // Array-to-slice adjustment comes after trait methods on the array.
+        // Leave those calls to the normal type checker and MIR evaluator.
+        let name = urc_span::Symbol::intern("len");
+        let has_trait_len = |scope| {
+            self.hir.traits_in_scope.get(&scope).is_some_and(|traits| {
+                traits.iter().any(|&trait_| {
+                    if self.assoc_item(trait_, name, true).is_none() {
+                        return false;
+                    }
+                    let infcx = crate::infer::InferCtxt::new();
+                    let env = crate::traits::ParamEnv::empty();
+                    let solver =
+                        crate::traits::Solver::new(self, &infcx, &env, &crate::traits::NoClosures);
+                    [
+                        array,
+                        Ty::reference(array, hir::Mutability::Not),
+                        Ty::reference(array, hir::Mutability::Mut),
+                    ]
+                    .into_iter()
+                    .any(|receiver| {
+                        infcx.probe(|| {
+                            let args = solver.fresh_args(trait_);
+                            let tr = TraitRef::new(trait_, args);
+                            infcx.unify(tr.self_ty(), receiver).is_ok()
+                                && solver.evaluate(Predicate::Trait(tr))
+                                    != crate::traits::Eval::Fails
+                        })
+                    })
+                })
+            })
+        };
+        if has_trait_len(body.scope)
+            || body.exprs.iter().any(|expr| {
+                matches!(&expr.kind, hir::ExprKind::Block(block, _) if block.scope.is_some_and(has_trait_len))
+            })
+        {
+            return None;
+        }
+        let hir::ItemKind::Const {
+            body: Some(initializer),
+            ..
+        } = &self.hir.get_item(def)?.kind
+        else {
+            return None;
+        };
+        let initializer = self.hir.body(*initializer);
+        let hir::ExprKind::Array(values) = &initializer.expr(initializer.value).kind else {
+            return None;
+        };
+        let len = len.try_to_bits()?;
+        if len != values.len() as u128 {
+            return None;
+        }
+        // Do not turn a failing array initializer into a successful constant.
+        let mut initializer_context = EvalContext {
+            layout: context.layout,
+            ..EvalContext::new(context.fuel)
+        };
+        for &value in values {
+            if self
+                .eval_in(
+                    &mut initializer_context,
+                    initializer,
+                    value,
+                    element,
+                    Args::EMPTY,
+                    depth + 1,
+                )?
+                .is_control_flow()
+            {
+                return None;
+            }
+        }
+        Some(len)
+    }
+
     fn const_size_of(&self, ty: Ty, depth: u32) -> Option<u128> {
         if depth > 64 {
             return None;
@@ -1403,10 +1493,16 @@ impl TyCtxt<'_> {
                     }
                 }
                 if name == "len" && call_args.is_empty() {
-                    return Some(Val::Bits(
-                        self.byte_data(b, *receiver, depth + 1)?.len() as u128,
-                        Ty::USIZE,
-                    ));
+                    let len = if let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) =
+                        &b.expr(*receiver).kind
+                        && let Res::Def(DefKind::Const, def) = path.res
+                        && matches!(self.type_of(def).kind(), TyKind::Array(..))
+                    {
+                        self.const_array_len(context, b, def, depth + 1)?
+                    } else {
+                        self.byte_data(b, *receiver, depth + 1)?.len() as u128
+                    };
+                    return Some(Val::Bits(len, Ty::USIZE));
                 }
                 let Val::Bits(value, ty) = value? else {
                     return None;
