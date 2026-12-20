@@ -1832,7 +1832,9 @@ impl TyCtxt<'_> {
                             return Some(Val::Bits(0, ty));
                         }
                     }
-                    if matches!(expected.kind(), TyKind::Adt(..)) && seg.args.is_none() {
+                    if matches!(expected.kind(), TyKind::Adt(..) | TyKind::Alias(..))
+                        && seg.args.is_none()
+                    {
                         let mut lower =
                             TyLowerer::with_infer(self, b.owner, &|_| Ty::ERROR, &Const::error);
                         lower.value_path = true;
