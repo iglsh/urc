@@ -1132,6 +1132,15 @@ impl<'h> TyCtxt<'h> {
         shape: SimplifiedType,
         name: Symbol,
     ) -> impl Iterator<Item = DefId> + '_ {
+        self.inherent_impls_in_namespace(shape, name, true)
+    }
+
+    pub(crate) fn inherent_impls_in_namespace(
+        &self,
+        shape: SimplifiedType,
+        name: Symbol,
+        value: bool,
+    ) -> impl Iterator<Item = DefId> + '_ {
         let index = self.q.inherent_impls.get_or_init(|| {
             let mut index = InherentImpls::default();
             for &implementation in &self.hir.impls {
@@ -1163,14 +1172,14 @@ impl<'h> TyCtxt<'h> {
             .into_iter()
             .flatten()
             .copied()
-            .filter(move |&implementation| self.assoc_item(implementation, name, true).is_some())
+            .filter(move |&implementation| self.assoc_item(implementation, name, value).is_some())
             .chain(
                 index
                     .unresolved
                     .iter()
                     .copied()
                     .filter(move |&implementation| {
-                        self.assoc_item(implementation, name, true).is_some()
+                        self.assoc_item(implementation, name, value).is_some()
                             && simplify(self.type_of(implementation)) == Some(shape)
                     }),
             )

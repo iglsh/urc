@@ -372,6 +372,40 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
             return Ty::ERROR;
         }
         let name = seg.ident.name;
+        if seg.args.is_none()
+            && !base.has_params()
+            && !base.has_infer()
+            && let Some(shape) = crate::collect::simplify(base)
+        {
+            let mut candidates = self
+                .tcx
+                .inherent_impls_in_namespace(shape, name, false)
+                .filter_map(|implementation| {
+                    let assoc = self.tcx.assoc_item(implementation, name, false)?;
+                    (self.tcx.type_of(implementation) == base).then_some((implementation, assoc))
+                });
+            if let Some((implementation, assoc)) = candidates.next()
+                && candidates.next().is_none()
+                && self
+                    .tcx
+                    .hir
+                    .has_feature_for(assoc, "inherent_associated_types")
+                && self.tcx.identity_args(assoc).is_empty()
+                && self.tcx.predicates_of(implementation).is_empty()
+                && self.tcx.predicates_of(assoc).is_empty()
+            {
+                if let hir::Vis::Restricted(scope) = self.tcx.hir.item(assoc).vis
+                    && !std::iter::successors(Some(self.owner), |&def| self.tcx.hir.parent(def))
+                        .any(|def| def == scope)
+                {
+                    self.report(
+                        err(span, format!("associated type `{name}` is private")).code("E0624"),
+                    );
+                    return Ty::ERROR;
+                }
+                return self.tcx.type_of(assoc);
+            }
+        }
         let candidates = self.trait_refs_for(base, base_hir, name);
         for tr in candidates {
             if let Some((assoc, trait_args)) = self.find_assoc_ty(tr, name) {
@@ -392,7 +426,7 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
                 ));
             }
         }
-        // An inherent associated type, or an enum variant used as a type (an error).
+        // Unsupported associated type or an enum variant used as a type.
         self.report(
             err(
                 span,
