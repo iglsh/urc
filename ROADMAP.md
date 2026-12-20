@@ -303,9 +303,18 @@ toolchain used for host build scripts and proc macros with the results.
   wrapper. Caching host toolchain
   discovery per producer directory lowers the number of `rustc --print
   sysroot` invocations from 61 to one in a 60-expansion macro probe.
-  The next blockers are an array bound in `bun_resolver`, inherent
-  associated types in `bun_bundler`, and inference and transmutability
-  checks in `bun_aot`.
+  Early const evaluation now handles closed struct-valued constants
+  and constructor calls in the array bound used by `bun_resolver`.
+  Closed inherent associated types resolve through enum variant paths,
+  as used by `bun_bundler`. Fieldless integer-repr enum fields can now
+  contribute initialized bytes to a layout proof, as required by
+  `bun_standalone_graph`. The rebuild gets through all three packages.
+  Checking for a declared zero discriminant also resolves the
+  `CompileOptions` zero-initialization proof in `bun_aot`. Applying
+  the callback's expected signature to explicit `&mut [_]` annotations
+  clears the remaining closure inference error. The full rebuild now
+  stops in `bun_install` on transmutability proofs for `PackageVersion`
+  and `NpmPackage`.
   The full native link and build timings remain open.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
