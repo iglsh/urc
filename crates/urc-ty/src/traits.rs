@@ -1413,7 +1413,16 @@ impl<'a, 'h> Solver<'a, 'h> {
                     // Each field is initialized, and its bytes account for the entire struct.
                     return (size == field_bytes).then_some((size, TransmuteBits::Restricted));
                 }
-                self.single_zero_variant(ty)
+                if let Some(zero) = self.single_zero_variant(ty) {
+                    return Some(zero);
+                }
+                if let Some(tag) = self.tcx.fieldless_enum_repr(def) {
+                    let size = crate::consteval::int_bits(tag, self.tcx.pointer_width) / 8;
+                    // This proves initialized source bytes, not that every
+                    // possible bit pattern names an enum variant.
+                    return Some((u128::from(size), TransmuteBits::Restricted));
+                }
+                None
             }
             TyKind::Adt(..) => self.single_zero_variant(ty),
             _ => None,

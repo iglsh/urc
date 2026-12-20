@@ -922,6 +922,26 @@ impl TyCtxt<'_> {
         }
     }
 
+    pub(crate) fn fieldless_enum_repr(&self, def: DefId) -> Option<Ty> {
+        let item = self.hir.get_item(def)?;
+        let repr = &item.attrs.repr;
+        let hir::ItemKind::Enum { variants, .. } = &item.kind else {
+            return None;
+        };
+        if variants.is_empty()
+            || variants.iter().any(|v| v.data.kind != hir::CtorShape::Unit)
+            || repr.c
+            || repr.align.is_some()
+            || repr.packed.is_some()
+            || repr.transparent
+            || repr.simd
+        {
+            return None;
+        }
+        let ty = crate::lower_ty::prim_ty(repr.int?);
+        ty.is_integral().then_some(ty)
+    }
+
     // Match MIR's C field placement, transparent wrappers, and default
     // structs whose size and alignment are independent of field order.
     pub(crate) fn const_repr_layout(
@@ -932,6 +952,9 @@ impl TyCtxt<'_> {
     ) -> Option<(u128, u128)> {
         if depth > 64 {
             return None;
+        }
+        if let Some(tag) = self.fieldless_enum_repr(def) {
+            return self.const_repr_field_layout(tag, depth + 1);
         }
         let item = self.hir.get_item(def)?;
         let repr = &item.attrs.repr;
