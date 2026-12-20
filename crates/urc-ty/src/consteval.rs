@@ -634,7 +634,11 @@ impl TyCtxt<'_> {
             _ => None,
         }
     }
-    fn eval_unit_variant_discriminant(&self, variant: DefId, depth: u32) -> Option<u128> {
+    pub(crate) fn eval_unit_variant_discriminant(
+        &self,
+        variant: DefId,
+        depth: u32,
+    ) -> Option<u128> {
         let item = self.hir.get_item(self.hir.parent(variant)?)?;
         let hir::ItemKind::Enum { variants, .. } = &item.kind else {
             return None;

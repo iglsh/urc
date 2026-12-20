@@ -1350,6 +1350,18 @@ impl<'a, 'h> Solver<'a, 'h> {
                 }
                 let (size, _) = self.tcx.const_repr_layout(def, args, depth)?;
                 let adt = self.tcx.adt_def(def);
+                if self.tcx.fieldless_enum_repr(def).is_some() {
+                    // This is a proof about all-zero input only. Reject the
+                    // proof unless a declared variant has that discriminant.
+                    return (bits == TransmuteBits::Zero
+                        && args.is_empty()
+                        && adt.variants.iter().any(|variant| {
+                            self.tcx
+                                .eval_unit_variant_discriminant(variant.def, depth + 1)
+                                == Some(0)
+                        }))
+                    .then_some(size);
+                }
                 if !(adt.repr.c || adt.repr.transparent) && bits != TransmuteBits::Zero {
                     return None;
                 }
