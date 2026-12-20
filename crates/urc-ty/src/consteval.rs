@@ -1843,7 +1843,6 @@ impl TyCtxt<'_> {
                                 seg.ident.name,
                                 DefKind::AssocFn,
                             )
-                            && self.fn_sig(def).output() == expected
                         {
                             return self.eval_closed_call(
                                 context,
