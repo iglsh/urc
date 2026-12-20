@@ -195,6 +195,8 @@ enum Val {
     Bytes(ByteSlice, LitKind),
     ByteRef(u8),
     Tuple(Vec<Val>),
+    /// An initialized struct whose fields are not needed by this evaluation.
+    Struct,
     Return(Box<Val>),
     Break(hir::LoopId, Box<Val>),
 }
@@ -819,6 +821,23 @@ impl TyCtxt<'_> {
         Some(elements.len() as u128)
     }
 
+    // Only select closed inherent members here. Generic or ambiguous paths
+    // need the ordinary type checker to resolve their obligations.
+    fn closed_inherent_member(
+        &self,
+        base: Ty,
+        name: urc_span::Symbol,
+        kind: DefKind,
+    ) -> Option<DefId> {
+        let shape = crate::collect::simplify(base)?;
+        let mut members = self.inherent_impls(shape, name).filter_map(|imp| {
+            let item = self.assoc_item(imp, name, true)?;
+            (self.hir.def_kind(item) == kind && self.type_of(imp) == base).then_some(item)
+        });
+        let member = members.next()?;
+        (self.identity_args(member).is_empty() && members.next().is_none()).then_some(member)
+    }
+
     fn const_size_of(&self, ty: Ty, depth: u32) -> Option<u128> {
         if depth > 64 {
             return None;
@@ -1271,6 +1290,59 @@ impl TyCtxt<'_> {
         }
     }
 
+    fn eval_closed_call(
+        &self,
+        context: &mut EvalContext<'_>,
+        b: &hir::Body,
+        call_args: &[hir::ExprId],
+        args: Args,
+        callee: crate::typeck::Callee,
+        depth: u32,
+    ) -> Option<Val> {
+        let crate::typeck::Callee {
+            def,
+            args: call_args_ty,
+        } = callee;
+        let hir::ItemKind::Fn(function) = &self.hir.get_item(def)?.kind else {
+            return None;
+        };
+        if !function.sig.is_const {
+            return None;
+        }
+        let fn_body = self.hir.body(function.body?);
+        let sig = self.fn_sig(def).subst(call_args_ty);
+        if call_args.len() != sig.inputs().len() || fn_body.params.len() != call_args.len() {
+            return None;
+        }
+        let mut call = EvalContext {
+            locals: FxHashMap::default(),
+            layout: context.layout,
+            return_ty: Some(sig.output()),
+            fuel: context.fuel,
+        };
+        for ((&argument, &param), &ty) in call_args.iter().zip(&fn_body.params).zip(sig.inputs()) {
+            let value = self.eval_in(context, b, argument, ty, args, depth + 1)?;
+            if value.is_control_flow() {
+                return Some(value);
+            }
+            if !match_value(fn_body, param, &value, &mut call.locals, depth + 1)? {
+                return None;
+            }
+        }
+        match self.eval_in(
+            &mut call,
+            fn_body,
+            fn_body.value,
+            sig.output(),
+            call_args_ty,
+            depth + 1,
+        )? {
+            Val::Return(value) => Some(*value),
+            Val::Break(..) => None,
+            value => Some(value),
+        }
+    }
+
     fn eval_in(
         &self,
         context: &mut EvalContext<'_>,
@@ -1287,6 +1359,43 @@ impl TyCtxt<'_> {
         let pw = self.pointer_width;
         let expr = b.expr(e);
         match &expr.kind {
+            hir::ExprKind::Struct {
+                path: hir::QPath::Resolved(_, path),
+                fields,
+                tail: hir::StructTail::None,
+            } => {
+                let TyKind::Adt(def, type_args) = *expected.kind() else {
+                    return None;
+                };
+                let matches_struct = match path.res {
+                    Res::Def(DefKind::Struct | DefKind::Ctor(CtorOf::Struct, _), id) => id == def,
+                    Res::SelfCtor(imp) | Res::SelfTyAlias { alias_to: imp } => {
+                        self.type_of(imp).subst(args) == expected
+                    }
+                    _ => false,
+                };
+                if !matches_struct {
+                    return None;
+                }
+                let adt = self.adt_def(def);
+                if !adt.is_struct() || fields.len() != adt.non_enum_variant().fields.len() {
+                    return None;
+                }
+                for field in fields {
+                    let ty = adt
+                        .non_enum_variant()
+                        .fields
+                        .iter()
+                        .find(|f| f.name == field.name.name)?
+                        .ty
+                        .subst(type_args);
+                    let value = self.eval_in(context, b, field.expr, ty, args, depth + 1)?;
+                    if value.is_control_flow() {
+                        return Some(value);
+                    }
+                }
+                Some(Val::Struct)
+            }
             hir::ExprKind::Lit(l) => {
                 if matches!(
                     l.kind,
@@ -1700,6 +1809,32 @@ impl TyCtxt<'_> {
                             return Some(Val::Bits(0, ty));
                         }
                     }
+                    if matches!(expected.kind(), TyKind::Adt(..)) && seg.args.is_none() {
+                        let mut lower =
+                            TyLowerer::with_infer(self, b.owner, &|_| Ty::ERROR, &Const::error);
+                        lower.value_path = true;
+                        let receiver = lower.lower(base).subst(args);
+                        if !receiver.has_errors()
+                            && let Some(def) = self.closed_inherent_member(
+                                receiver,
+                                seg.ident.name,
+                                DefKind::AssocFn,
+                            )
+                            && self.fn_sig(def).output() == expected
+                        {
+                            return self.eval_closed_call(
+                                context,
+                                b,
+                                call_args,
+                                args,
+                                crate::typeck::Callee {
+                                    def,
+                                    args: Args::EMPTY,
+                                },
+                                depth,
+                            );
+                        }
+                    }
                     let width = match seg.ident.name.as_str() {
                         "repeat_u8" => 8,
                         "repeat_u16" => 16,
@@ -1724,8 +1859,15 @@ impl TyCtxt<'_> {
                 else {
                     return None;
                 };
-                let Res::Def(_, def) = path.res else {
-                    return None;
+                let def = match path.res {
+                    Res::Def(_, def) => def,
+                    Res::SelfCtor(imp) if self.type_of(imp).subst(args) == expected => {
+                        let TyKind::Adt(def, _) = *expected.kind() else {
+                            return None;
+                        };
+                        def
+                    }
+                    _ => return None,
                 };
                 if self.hir.def_kind(def) == DefKind::Struct
                     && let TyKind::Adt(adt, type_args) = *expected.kind()
@@ -1735,8 +1877,26 @@ impl TyCtxt<'_> {
                     let fields = &definition.non_enum_variant().fields;
                     // A one-field constructor starts its data at offset zero.
                     // The native layout provider validates the total representation.
-                    if call_args.len() != 1 || fields.len() != 1 {
+                    if definition.non_enum_variant().shape != hir::CtorShape::Tuple
+                        || call_args.len() != 1
+                        || fields.len() != 1
+                    {
                         return None;
+                    }
+                    if context.layout.is_none() {
+                        let value = self.eval_in(
+                            context,
+                            b,
+                            call_args[0],
+                            fields[0].ty.subst(type_args),
+                            args,
+                            depth + 1,
+                        )?;
+                        return Some(if value.is_control_flow() {
+                            value
+                        } else {
+                            Val::Struct
+                        });
                     }
                     let (size, _) = context.layout?(expected)?;
                     if size > 16 {
@@ -1814,41 +1974,17 @@ impl TyCtxt<'_> {
                     }
                     lowered
                 };
-                let fn_body = self.hir.body(function.body?);
-                let sig = self.fn_sig(def).subst(call_args_ty);
-                if call_args.len() != sig.inputs().len() || fn_body.params.len() != call_args.len()
-                {
-                    return None;
-                }
-                let mut call = EvalContext {
-                    locals: FxHashMap::default(),
-                    layout: context.layout,
-                    return_ty: Some(sig.output()),
-                    fuel: context.fuel,
-                };
-                for ((&argument, &param), &ty) in
-                    call_args.iter().zip(&fn_body.params).zip(sig.inputs())
-                {
-                    let value = self.eval_in(context, b, argument, ty, args, depth + 1)?;
-                    if value.is_control_flow() {
-                        return Some(value);
-                    }
-                    if !match_value(fn_body, param, &value, &mut call.locals, depth + 1)? {
-                        return None;
-                    }
-                }
-                match self.eval_in(
-                    &mut call,
-                    fn_body,
-                    fn_body.value,
-                    sig.output(),
-                    call_args_ty,
-                    depth + 1,
-                )? {
-                    Val::Return(value) => Some(*value),
-                    Val::Break(..) => None,
-                    value => Some(value),
-                }
+                self.eval_closed_call(
+                    context,
+                    b,
+                    call_args,
+                    args,
+                    crate::typeck::Callee {
+                        def,
+                        args: call_args_ty,
+                    },
+                    depth,
+                )
             }
             hir::ExprKind::Path(hir::QPath::Resolved(base, path)) => match path.res {
                 Res::Local(local) => context.locals.get(&hir::LocalId(local)).cloned(),
@@ -1906,6 +2042,28 @@ impl TyCtxt<'_> {
                 let base_ty = lower.lower(base).subst(args);
                 if base_ty.has_errors() {
                     return None;
+                }
+                if matches!(expected.kind(), TyKind::Adt(..))
+                    && let Some(def) =
+                        self.closed_inherent_member(base_ty, seg.ident.name, DefKind::AssocConst)
+                    && self.type_of(def) == expected
+                    && let hir::ItemKind::Const {
+                        body: Some(init), ..
+                    } = self.hir.get_item(def)?.kind
+                {
+                    let init = self.hir.body(init);
+                    let mut nested = EvalContext {
+                        layout: context.layout,
+                        ..EvalContext::new(context.fuel)
+                    };
+                    return self.eval_in(
+                        &mut nested,
+                        init,
+                        init.value,
+                        expected,
+                        Args::EMPTY,
+                        depth + 1,
+                    );
                 }
                 if seg.ident.name.as_str() == "BITS" && base_ty.is_integral() {
                     return Some(Val::Bits(int_bits(base_ty, pw) as u128, Ty::U32));
