@@ -69,12 +69,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             .params
             .iter()
             .enumerate()
-            .map(|(i, (_, ty))| match ty {
-                Some(t) => self.lower_ty(t),
-                None => exp_inputs
-                    .as_ref()
-                    .and_then(|v| v.get(i).copied())
-                    .unwrap_or_else(|| self.next_ty_var(span)),
+            .map(|(i, (_, ty))| {
+                let expected = exp_inputs.as_ref().and_then(|v| v.get(i).copied());
+                if let Some(t) = ty {
+                    let input = self.lower_ty(t);
+                    if input.has_infer()
+                        && let Some(expected) = expected
+                    {
+                        self.demand_eq(span, expected, input);
+                    }
+                    input
+                } else {
+                    expected.unwrap_or_else(|| self.next_ty_var(span))
+                }
             })
             .collect();
         let output = match &data.ret {
