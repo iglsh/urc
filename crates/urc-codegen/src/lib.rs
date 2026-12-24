@@ -188,6 +188,8 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
     /// Does the instance's symbol need to be visible outside this object?
     pub fn is_exported(&self, inst: Instance) -> bool {
         match inst.kind {
+            // hyprlnk wants a global personality routine, and rustc's is one.
+            InstanceKind::Item(d) if self.tcx.lang_item("eh_personality") == Some(d) => true,
             InstanceKind::Item(d) => self.tcx.hir.get_item(d).is_some_and(|i| {
                 i.attrs.no_mangle
                     || i.attrs.export_name.is_some()

@@ -1,5 +1,5 @@
 //! Mach-O 64-bit relocatable objects for Apple arm64 and x86_64.
-use crate::elf::{Object, Section};
+use crate::elf::{Object, Section, SymKind, Symbol};
 use crate::x86_64::asm::RelocKind;
 use urc_span::FxHashMap;
 use urc_span::target::Arch;
@@ -86,7 +86,27 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
         cursor += sizes[i];
     }
 
-    let mut symbols: Vec<_> = object.symbols.iter().collect();
+    // lld goes by the symbol of an exception table, not by its offset.
+    let mut tables: Vec<_> = object
+        .frames
+        .iter()
+        .filter_map(|frame| frame.data)
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    let tables: Vec<_> = tables
+        .into_iter()
+        .enumerate()
+        .map(|(i, offset)| Symbol {
+            name: format!("GCC_except_table{i}"),
+            global: false,
+            section: Section::LanguageData,
+            offset,
+            size: 0,
+            kind: SymKind::Object,
+        })
+        .collect();
+    let mut symbols: Vec<_> = object.symbols.iter().chain(&tables).collect();
     symbols.sort_by_key(|s| {
         if s.section == Section::Undef {
             2

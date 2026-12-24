@@ -79,6 +79,9 @@ pub fn symbol_name(tcx: &TyCtxt<'_>, inst: Instance) -> String {
                     return item.name.as_str().to_string();
                 }
             }
+            if tcx.lang_item("eh_personality") == Some(d) {
+                return "rust_eh_personality".to_owned();
+            }
             let parts = path_parts(tcx, d);
             // Debug type names omit closure captures/generic arguments. Hash
             // semantic identities, or distinct closure shims get one symbol.
