@@ -65,6 +65,8 @@ pub struct Crate {
     /// Root checking sees its complete dependency closure; dependency inference
     /// must not acquire new candidates from downstream crates.
     pub crate_dependencies: Vec<Vec<bool>>,
+    /// The crates whose impls count in the one being compiled: unused `--extern`s don't.
+    pub used_crates: Vec<bool>,
     /// Source-backed metadata and compiler/sysroot interfaces. Their headers
     /// are validated by their producer, so discovery can index HIR shapes.
     pub interface_crates: Vec<bool>,
@@ -115,6 +117,9 @@ impl Crate {
     pub fn impl_visible_from(&self, implementation: DefId, owner: DefId) -> bool {
         let from = self.def_krates[owner.0 as usize] as usize;
         let implementation = self.def_krates[implementation.0 as usize] as usize;
+        if from == 0 {
+            return self.used_crates[implementation];
+        }
         self.crate_dependencies[from][implementation]
     }
 

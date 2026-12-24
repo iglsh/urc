@@ -44,6 +44,7 @@ pub(crate) fn new_resolver<'s>(
         features: Default::default(),
         lang_items: Default::default(),
         extern_prelude: Default::default(),
+        used_externs: Default::default(),
         crate_extern_preludes: Default::default(),
         extern_artifacts: Default::default(),
         metadata_dependencies_seen: Default::default(),
@@ -982,9 +983,10 @@ impl<'s> Resolver<'s> {
                     );
                     return scope;
                 };
+                // `cfg_if! { … mod x; … }`: the file isn't the macro's.
                 let Some(parsed) = self.loader.take(
                     &path,
-                    self.edition,
+                    self.edition_of(module),
                     self.interface_crates.contains(&self.current_krate)
                         && !self.checked_crates.contains(&self.current_krate)
                         && !self.sess.opts.needs_dependency_bodies(),
@@ -1931,8 +1933,8 @@ impl<'s> Resolver<'s> {
         Some(root)
     }
 
-    pub(crate) fn load_proc_macro_crate(&mut self, name: Symbol, _dylib_path: &Path) -> DefId {
-        let artifact_key = extern_artifact_key(_dylib_path);
+    pub(crate) fn load_proc_macro_crate(&mut self, name: Symbol, library: &Path) -> DefId {
+        let artifact_key = extern_artifact_key(library);
         if let Some(root) = self.extern_artifacts.get(&artifact_key).copied() {
             self.extern_prelude.insert(name, root);
             return root;
@@ -1961,6 +1963,8 @@ impl<'s> Resolver<'s> {
                 in_block: false,
             },
         );
+        let edition = crate::proc_macro::edition(library);
+        self.crate_editions.insert(krate, edition);
         let default_macro = DefId(self.defs.len() as u32);
         self.defs.push(crate::DefData {
             kind: DefKind::Macro(crate::MacroKind::Derive),
@@ -1977,115 +1981,14 @@ impl<'s> Resolver<'s> {
                 def: default_macro,
                 kind: crate::macros::MacroImpl::Broken,
                 krate,
-                edition: urc_span::Edition::E2021,
+                edition,
                 macro_2_0: false,
             },
         );
         self.proc_macro_crates.insert(krate, default_macro);
 
-        let derives: &[&str] = match name.as_str() {
-            "serde_derive" => &["Serialize", "Deserialize"],
-            "thiserror_impl" => &["Error"],
-            "clap_derive" => &["Parser", "Args", "Subcommand", "ValueEnum"],
-            "tokio_macros" => &["main", "test", "select"],
-            "zerocopy_derive" => &["AsBytes", "FromBytes", "FromZeroes", "Unaligned"],
-            "async_trait" => &["async_trait"],
-            "paste" => &["paste"],
-            "tracing_attributes" => &["instrument"],
-            _ => &[],
-        };
-        for derive_name in derives {
-            let sym = Symbol::intern(derive_name);
-            let m_def = DefId(self.defs.len() as u32);
-            self.defs.push(crate::DefData {
-                kind: DefKind::Macro(crate::MacroKind::Derive),
-                krate,
-                parent: Some(root),
-                name: sym,
-                span: Span::DUMMY,
-                vis: Vis::Public,
-            });
-            self.nodes.push(ItemNode::None);
-            self.macros.insert(
-                m_def,
-                crate::MacroData {
-                    def: m_def,
-                    kind: crate::macros::MacroImpl::Broken,
-                    krate,
-                    edition: urc_span::Edition::E2021,
-                    macro_2_0: false,
-                },
-            );
-            md.resolutions.insert(
-                (sym, Ns::Macro, SyntaxContext::ROOT),
-                Binding {
-                    res: Res::Def(DefKind::Macro(crate::MacroKind::Derive), m_def),
-                    vis: Vis::Public,
-                    span: Span::DUMMY,
-                    kind: BindingKind::Def,
-                },
-            );
-        }
-        if derives.is_empty() {
-            let cand_d = _dylib_path.parent().map(|p| {
-                let fname = _dylib_path.file_name().unwrap().to_string_lossy();
-                let name_no_lib = fname.strip_prefix("lib").unwrap_or(&fname);
-                p.join(name_no_lib).with_extension("d")
-            });
-            if let Some(d_path) = cand_d {
-                if let Ok(d_content) = std::fs::read_to_string(d_path) {
-                    if let Some(first_file) =
-                        d_content.split_whitespace().find(|s| s.ends_with(".rs"))
-                    {
-                        if let Ok(rs_src) = std::fs::read_to_string(first_file) {
-                            for line in rs_src.lines() {
-                                if let Some(rest) = line.strip_prefix("#[proc_macro_derive(") {
-                                    if let Some(macro_name) = rest.split([',', ')', ' ']).next() {
-                                        if !macro_name.is_empty() {
-                                            let sym = Symbol::intern(macro_name);
-                                            let m_def = DefId(self.defs.len() as u32);
-                                            self.defs.push(crate::DefData {
-                                                kind: DefKind::Macro(crate::MacroKind::Derive),
-                                                krate,
-                                                parent: Some(root),
-                                                name: sym,
-                                                span: Span::DUMMY,
-                                                vis: Vis::Public,
-                                            });
-                                            self.nodes.push(ItemNode::None);
-                                            self.macros.insert(
-                                                m_def,
-                                                crate::MacroData {
-                                                    def: m_def,
-                                                    kind: crate::macros::MacroImpl::Broken,
-                                                    krate,
-                                                    edition: urc_span::Edition::E2021,
-                                                    macro_2_0: false,
-                                                },
-                                            );
-                                            md.resolutions.insert(
-                                                (sym, Ns::Macro, SyntaxContext::ROOT),
-                                                Binding {
-                                                    res: Res::Def(
-                                                        DefKind::Macro(crate::MacroKind::Derive),
-                                                        m_def,
-                                                    ),
-                                                    vis: Vis::Public,
-                                                    span: Span::DUMMY,
-                                                    kind: BindingKind::Def,
-                                                },
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let helpers = crate::proc_macro::derive_helpers(_dylib_path);
-        match crate::proc_macro::list(self.sess.opts.sysroot.as_deref(), _dylib_path) {
+        let helpers = crate::proc_macro::derive_helpers(library);
+        match crate::proc_macro::list(self.sess.opts.sysroot.as_deref(), library) {
             Ok(macros) => {
                 for (name, kind) in macros {
                     let kind = match kind.as_str() {
@@ -2120,11 +2023,11 @@ impl<'s> Resolver<'s> {
                         crate::MacroData {
                             def,
                             kind: crate::macros::MacroImpl::Procedural {
-                                library: _dylib_path.to_path_buf(),
+                                library: library.to_path_buf(),
                                 name,
                             },
                             krate,
-                            edition: urc_span::Edition::E2021,
+                            edition,
                             macro_2_0: false,
                         },
                     );
@@ -2336,6 +2239,7 @@ impl<'s> Resolver<'s> {
 /// Source interfaces in the CAS retain the producer's old output paths.
 /// A workspace pass has the exact current artifact set, including host macros;
 /// relocate by full hashed filename, never by a crate-name/version guess.
+/// Like rustc, go by the `-L` directories before a path another build left behind.
 fn source_artifact(path: &Path, session: &Session) -> PathBuf {
     if session.opts.batch_check
         && path.extension().is_some_and(|extension| {
@@ -2358,6 +2262,21 @@ fn source_artifact(path: &Path, session: &Session) -> PathBuf {
         }) {
             return current.clone();
         }
+    }
+    let mut directories = session.opts.search_paths.iter();
+    if let Some(name) = path.file_name()
+        && !directories.any(|(_, directory)| path.parent() == Some(directory))
+        && !session
+            .opts
+            .externs
+            .iter()
+            .any(|entry| entry.path.as_deref() == Some(path))
+        && let Some(current) = session.opts.search_paths.iter().find_map(|(_, directory)| {
+            let candidate = directory.join(name);
+            candidate.is_file().then_some(candidate)
+        })
+    {
+        return current;
     }
     path.to_owned()
 }

@@ -211,6 +211,8 @@ pub struct Resolver<'s> {
     /// Crates nameable without `extern crate` (`--extern`, `core`, `std`).
     pub extern_prelude: FxHashMap<Symbol, DefId>,
     /// Dependency names as used in each producer's source, including renames.
+    /// The crates that names in the crate being compiled led to. rustc loads no others.
+    pub used_externs: std::sync::RwLock<FxHashSet<DefId>>,
     pub crate_extern_preludes: FxHashMap<CrateNum, FxHashMap<Symbol, DefId>>,
     pub extern_artifacts: FxHashMap<std::path::PathBuf, DefId>,
     /// Exact source interfaces whose transitive metadata has already been read.
@@ -348,11 +350,19 @@ impl Resolver<'_> {
                 return None;
             }
         }
-        self.crate_extern_preludes
+        let found = self
+            .crate_extern_preludes
             .get(&krate)
             .and_then(|names| names.get(&name))
             .or_else(|| self.extern_prelude.get(&name))
-            .copied()
+            .copied();
+        if krate == CrateNum::LOCAL
+            && let Some(root) = found
+            && !self.used_externs.read().unwrap().contains(&root)
+        {
+            self.used_externs.write().unwrap().insert(root);
+        }
+        found
     }
 
     pub fn edition_of(&self, scope: DefId) -> Edition {

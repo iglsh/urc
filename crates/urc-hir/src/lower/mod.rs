@@ -51,6 +51,7 @@ pub fn lower_crate(r: &Resolver<'_>) -> Crate {
                 _ => None,
             })
     });
+    let (crate_dependencies, used_crates) = crate_dependencies(r);
     let native_libs_by_crate = native_library_tables(r);
     let mut native_libs = Vec::new();
     for library in native_libs_by_crate.iter().flatten() {
@@ -124,7 +125,8 @@ pub fn lower_crate(r: &Resolver<'_>) -> Crate {
         def_names: r.defs.iter().map(|d| d.name).collect(),
         def_spans: r.defs.iter().map(|d| d.span).collect(),
         def_krates: r.defs.iter().map(|d| d.krate.0).collect(),
-        crate_dependencies: crate_dependencies(r),
+        crate_dependencies,
+        used_crates,
         checked_crates: r
             .crate_roots
             .iter()
@@ -192,9 +194,20 @@ fn native_library_tables(r: &Resolver<'_>) -> Vec<Vec<(String, String)>> {
     by_crate
 }
 
-fn crate_dependencies(r: &Resolver<'_>) -> Vec<Vec<bool>> {
+/// For each crate, those it depends on; and those the crate being compiled makes use of.
+fn crate_dependencies(r: &Resolver<'_>) -> (Vec<Vec<bool>>, Vec<bool>) {
     let count = r.crate_roots.len();
     let mut reachable = vec![vec![false; count]; count];
+    let mut used = vec![false; count];
+    used[0] = true;
+    for name in ["core", "alloc", "std"] {
+        if let Some(root) = r.extern_prelude.get(&Symbol::intern(name)) {
+            used[r.defs[root.0 as usize].krate.0 as usize] = true;
+        }
+    }
+    for root in r.used_externs.read().unwrap().iter() {
+        used[r.defs[root.0 as usize].krate.0 as usize] = true;
+    }
     for (index, &root) in r.crate_roots.iter().enumerate() {
         let krate = r.defs[root.0 as usize].krate;
         let aliases = r.crate_extern_preludes.get(&krate);
@@ -228,7 +241,9 @@ fn crate_dependencies(r: &Resolver<'_>) -> Vec<Vec<bool>> {
         let from = r.defs[module.def.0 as usize].krate.0 as usize;
         for binding in module.resolutions.values() {
             if let Res::Def(_, definition) = binding.res {
-                reachable[from][r.defs[definition.0 as usize].krate.0 as usize] = true;
+                let to = r.defs[definition.0 as usize].krate.0 as usize;
+                reachable[from][to] = true;
+                used[to] |= from == 0;
             }
         }
     }
@@ -242,7 +257,14 @@ fn crate_dependencies(r: &Resolver<'_>) -> Vec<Vec<bool>> {
             }
         }
     }
-    reachable
+    for krate in 1..count {
+        if used[krate] {
+            for (visible, dependency) in used.iter_mut().zip(&reachable[krate]) {
+                *visible |= dependency;
+            }
+        }
+    }
+    (reachable, used)
 }
 
 /// For each module and block: the traits whose methods can be called there.

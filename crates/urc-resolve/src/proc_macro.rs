@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use urc_span::{Diag, DiagCtxt, FxHashMap, Span, kw};
+use urc_span::{Diag, DiagCtxt, Edition, FxHashMap, Span, kw};
 use urc_syntax::token::{Delim, LitKind, Token, TokenKind, token_text};
 
 struct Server {
@@ -498,23 +498,67 @@ pub(crate) fn expand(
     run().map_err(|error| Diag::error(error).span(span, "procedural macro expansion failed"))
 }
 
+/// The main source file of a procedural macro crate, which rustc's dep-info names first.
+fn source_of(library: &Path) -> Option<PathBuf> {
+    let filename = library.file_stem()?.to_str()?;
+    let filename = filename.strip_prefix("lib").unwrap_or(filename);
+    let dep_info = std::fs::read_to_string(library.with_file_name(format!("{filename}.d"))).ok()?;
+    let (_, sources) = dep_info.lines().next()?.split_once(": ")?;
+    let mut source = String::new();
+    let mut chars = sources.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if chars.as_str().starts_with(' ') => source.extend(chars.next()),
+            ' ' => break,
+            _ => source.push(c),
+        }
+    }
+    Some(source.into())
+}
+
+/// The edition of a procedural macro crate: what it produces is code of that edition. Its
+/// library has it only in rustc's own format, so it comes from the package's manifest.
+pub(crate) fn edition(library: &Path) -> Edition {
+    let from_manifest = || {
+        let source = source_of(library)?;
+        let manifest =
+            |directory: &Path| std::fs::read_to_string(directory.join("Cargo.toml")).ok();
+        let mut directories = source.ancestors().skip(1);
+        let package = directories.find_map(manifest)?;
+        let value = |manifest: &str, section: &str| {
+            let mut lines = manifest.lines().map(str::trim);
+            lines.find(|line| *line == section)?;
+            lines
+                .take_while(|line| !line.starts_with('['))
+                .find_map(|line| {
+                    let (key, value) = line.split_once('=')?;
+                    let key = key.trim();
+                    let value = value.split('#').next()?.trim().trim_matches(['"', '\'']);
+                    (key == "edition" || key == "edition.workspace").then(|| value.to_owned())
+                })
+        };
+        let edition = value(&package, "[lib]").or_else(|| value(&package, "[package]"));
+        let Some(edition) = edition else {
+            return Some(Edition::E2015);
+        };
+        // Else it's `workspace = true`.
+        Edition::parse(&edition).or_else(|| {
+            let mut workspaces = directories.filter_map(manifest);
+            workspaces
+                .find_map(|manifest| Edition::parse(&value(&manifest, "[workspace.package]")?))
+        })
+    };
+    from_manifest().unwrap_or(Edition::E2021)
+}
+
 /// Helper attributes are absent from the host server's macro list. Recover
 /// declarations from the producer source named by rustc's dep-info.
 pub(crate) fn derive_helpers(
     library: &Path,
 ) -> urc_span::FxHashMap<urc_span::Symbol, urc_span::FxHashSet<urc_span::Symbol>> {
     use urc_span::{FxHashMap, FxHashSet};
-    let read_source = || {
-        let filename = library.file_stem()?.to_str()?;
-        let dep_info = library.with_file_name(format!(
-            "{}.d",
-            filename.strip_prefix("lib").unwrap_or(filename),
-        ));
-        let deps = std::fs::read_to_string(dep_info).ok()?;
-        let source = deps.split_whitespace().find(|path| path.ends_with(".rs"))?;
-        std::fs::read_to_string(source).ok()
-    };
-    let Some(source) = read_source() else {
+    let Some(source) = source_of(library).and_then(|path| std::fs::read_to_string(path).ok())
+    else {
         return FxHashMap::default();
     };
     let dcx = DiagCtxt::buffered();
