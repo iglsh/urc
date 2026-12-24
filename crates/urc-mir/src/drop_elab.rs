@@ -26,10 +26,39 @@ fn overlaps(a: &Place, b: &Place) -> bool {
         && a.projection
             .iter()
             .zip(&b.projection)
-            .all(|(a, b)| match (a, b) {
-                (PlaceElem::Field(a, _), PlaceElem::Field(b, _)) => a == b,
-                _ => a == b,
-            })
+            .all(|(a, b)| same_part(a, b) || same_part(b, a))
+}
+/// Whether two projections of one place can reach the same value. Elements of an array
+/// with an ownership flag each give its length as their `min_length`.
+fn same_part(a: &PlaceElem, b: &PlaceElem) -> bool {
+    match (a, b) {
+        (PlaceElem::Field(a, _), PlaceElem::Field(b, _)) => a == b,
+        (
+            PlaceElem::ConstantIndex {
+                offset: a,
+                from_end: false,
+                ..
+            },
+            PlaceElem::ConstantIndex {
+                offset: b,
+                from_end: false,
+                ..
+            },
+        ) => a == b,
+        (
+            PlaceElem::ConstantIndex {
+                offset,
+                min_length,
+                from_end: false,
+            },
+            PlaceElem::Subslice {
+                from,
+                to,
+                from_end: false,
+            },
+        ) => (*from..min_length.saturating_sub(*to)).contains(offset),
+        _ => a == b,
+    }
 }
 fn covers(a: &Place, b: &Place) -> bool {
     a.projection.len() <= b.projection.len() && overlaps(a, b)
@@ -221,6 +250,20 @@ fn leaves(
         TyKind::Closure(_, args) if moves.below(&place, true) => {
             urc_ty::traits::closure_upvars_from_args(args)
         }
+        TyKind::Array(element, length)
+            if moves.below(&place, true)
+                && let Some(length) = length.try_to_usize() =>
+        {
+            for offset in 0..length {
+                let element_place = place.project(PlaceElem::ConstantIndex {
+                    offset,
+                    min_length: length,
+                    from_end: false,
+                });
+                leaves(tcx, lcx, element_place, element, moves, guards, out);
+            }
+            return;
+        }
         TyKind::Adt(def, args) => {
             let adt = tcx.adt_def(def);
             if adt.is_box {
@@ -311,10 +354,13 @@ pub fn elaborate(
     for (i, decl) in body.locals.iter().enumerate().skip(1) {
         tracked[i] = i <= body.arg_count || decl.name.is_some();
     }
+    // Every way out of a scope ends its locals: they are gone when the function returns.
+    let mut scoped = vec![false; count];
     for block in &body.blocks {
         for statement in &block.stmts {
             if let StatementKind::StorageDead(local) = statement.kind {
                 tracked[local.index()] = true;
+                scoped[local.index()] = true;
             }
         }
     }
@@ -476,7 +522,8 @@ pub fn elaborate(
         let span = terminator.span;
         match &mut terminator.kind {
             TerminatorKind::Return => {
-                at = cleanup(body, at, 0..flags.len(), &flags, span);
+                let left = (0..flags.len()).filter(|&i| !scoped[flags[i].place.local.index()]);
+                at = cleanup(body, at, left, &flags, span);
             }
             TerminatorKind::Call {
                 func,

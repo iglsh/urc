@@ -30,7 +30,12 @@ impl<'a, 'h> Builder<'a, 'h> {
         let join = self.new_block();
         let mut next = b;
         for arm in arms {
-            self.scopes.push(Vec::new());
+            let outer = self.enter_scope(true);
+            let arm_scope = self.scopes.len() - 1;
+            // What a guard creates lives until the end of the arm, but goes before the
+            // pattern's variables.
+            let guard_outer = self.enter_scope(true);
+            let guard_scope = self.scopes.len() - 1;
             let body_block = self.new_block();
             for choices in self.alternatives(arm.pat) {
                 let fail = self.new_block();
@@ -40,7 +45,10 @@ impl<'a, 'h> Builder<'a, 'h> {
                     let guarded =
                         self.bind_pattern_inner(ok, arm.pat, place.clone(), &choices, &mut aliases);
                     let passed = self.new_block();
-                    self.test_cond(guarded, guard, passed, fail);
+                    let failed = self.new_block();
+                    self.test_cond(guarded, guard, passed, failed);
+                    self.end_scopes(failed, guard_scope, arm.span);
+                    self.goto(failed, fail, arm.span);
                     for (local, previous) in aliases.unwrap().into_iter().rev() {
                         match previous {
                             Some(place) => {
@@ -55,13 +63,15 @@ impl<'a, 'h> Builder<'a, 'h> {
                 } else {
                     ok
                 };
+                self.variables = arm_scope;
                 let ok = self.bind_pattern(ok, arm.pat, place.clone(), &choices);
+                self.variables = guard_scope;
                 self.goto(ok, body_block, arm.span);
                 next = fail;
             }
             let end = self.expr_into(dest.clone(), body_block, arm.body);
-            self.end_scopes(end, self.scopes.len() - 1, arm.span);
-            self.scopes.pop();
+            self.leave_scope(end, guard_outer, arm.span);
+            self.leave_scope(end, outer, arm.span);
             self.goto(end, join, arm.span);
         }
         self.terminate(next, TerminatorKind::Unreachable, span);

@@ -40,103 +40,11 @@ impl<'a, 'h> Builder<'a, 'h> {
         false
     }
 
-    /// Expressions eligible for static promotion. Ordinary calls and locals
-    /// keep their normal temporary allocation and lifetime.
-    fn promotion_candidate(&mut self, e: ExprId) -> bool {
-        match self.hir.expr(e).kind.clone() {
-            ExprKind::Lit(_) => true,
-            ExprKind::Path(path) => {
-                let ty = self.expr_ty(e);
-                if matches!(self.path_operand(e, &path, ty), Some(Operand::Constant(c))
-                    if matches!(c.kind, ConstValue::Item(..) | ConstValue::ZeroSized))
-                {
-                    return true;
-                }
-                let res = match &path {
-                    hir::QPath::Resolved(_, path) => path.res,
-                    hir::QPath::TypeRelative(..) => self
-                        .tr
-                        .type_dependent
-                        .get(&e)
-                        .map_or(Res::Err, |c| Res::Def(self.tcx.hir.def_kind(c.def), c.def)),
-                    hir::QPath::LangItem(name, _) => self
-                        .tcx
-                        .lang_items()
-                        .get(name)
-                        .map_or(Res::Err, |&def| Res::Def(self.tcx.hir.def_kind(def), def)),
-                };
-                if matches!(
-                    res,
-                    Res::Def(
-                        DefKind::Ctor(_, hir::CtorKind::Const) | DefKind::Variant | DefKind::Struct,
-                        _
-                    ) | Res::SelfCtor(_)
-                ) && let TyKind::Adt(def, _) = *ty.kind()
-                {
-                    let adt = self.tcx.adt_def(def);
-                    let variant = if adt.is_enum() {
-                        res.def_id().and_then(|def| adt.variant_index(def))
-                    } else {
-                        Some(0)
-                    };
-                    return variant.is_some_and(|index| adt.variants[index].fields.is_empty());
-                }
-                false
-            }
-            ExprKind::Tuple(items) | ExprKind::Array(items) => {
-                items.iter().all(|e| self.promotion_candidate(*e))
-            }
-            ExprKind::Call(callee, inputs) => {
-                let TyKind::FnDef(def, _) = *self.expr_ty(callee).kind() else {
-                    return false;
-                };
-                let Some(item) = self.tcx.hir.get_item(def) else {
-                    return false;
-                };
-                matches!(&item.kind, hir::ItemKind::Fn(function) if function.sig.is_const)
-                    && item
-                        .attrs
-                        .rustc
-                        .contains(&urc_span::Symbol::intern("rustc_promotable"))
-                    && inputs.iter().all(|&input| {
-                        self.promotion_candidate(input)
-                            && self.promotable_constant(self.expr_ty(input))
-                    })
-            }
-            ExprKind::Repeat(inner, _) | ExprKind::Cast(inner, _) | ExprKind::Type(inner, _) => {
-                self.promotion_candidate(inner)
-            }
-            ExprKind::Unary(hir::UnOp::Neg, inner)
-                if self.expr_ty(inner).is_float() && !self.tr.overloaded.contains_key(&e) =>
-            {
-                self.promotion_candidate(inner)
-            }
-            ExprKind::Binary(_, left, right)
-                if self.expr_ty(left).is_float() && !self.tr.overloaded.contains_key(&e) =>
-            {
-                // IEEE float arithmetic and comparisons do not trap. Keep
-                // integer operations on their existing runtime path.
-                self.promotion_candidate(left) && self.promotion_candidate(right)
-            }
-            ExprKind::Struct { fields, tail, .. } => {
-                let supported = matches!(*self.expr_ty(e).kind(), TyKind::Adt(def, _) if !self.tcx.adt_def(def).is_enum());
-                supported
-                    && fields.iter().all(|f| self.promotion_candidate(f.expr))
-                    && match tail {
-                        hir::StructTail::None => true,
-                        hir::StructTail::Base(e) => self.promotion_candidate(e),
-                        hir::StructTail::Defaults => false,
-                    }
-            }
-            _ => false,
-        }
-    }
-
     fn span_of(&self, e: ExprId) -> Span {
         self.hir.expr(e).span
     }
 
-    fn adjustments(&self, e: ExprId) -> Vec<Adjustment> {
+    pub(super) fn adjustments(&self, e: ExprId) -> Vec<Adjustment> {
         self.tr.adjustments.get(&e).cloned().unwrap_or_default()
     }
 
@@ -174,7 +82,9 @@ impl<'a, 'h> Builder<'a, 'h> {
         match v {
             Val::Place(p) => (b, p),
             Val::Op(o) => {
-                let t = self.temp(ty, self.span_of(e));
+                let t = self.new_local(ty, None, self.span_of(e), true);
+                let scope = self.scope_of(e);
+                self.scopes[scope].push(t);
                 self.assign(b, Place::local(t), Rvalue::Use(o), self.span_of(e));
                 (b, Place::local(t))
             }
@@ -207,8 +117,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             && adjs
                 .first()
                 .is_some_and(|a| matches!(a.kind, Adjust::Borrow(Mutability::Not)))
-            && self.promotion_candidate(e)
-            && self.promotable_constant(self.expr_ty(e));
+            && self.promotable(e, false);
         let (mut b, mut v) = if promoted {
             (
                 block,
@@ -235,12 +144,12 @@ impl<'a, 'h> Builder<'a, 'h> {
             let target = self.norm(a.target);
             match a.kind {
                 Adjust::Deref(None) => {
-                    let (nb, p) = self.val_to_place(b, v, span);
+                    let (nb, p) = self.val_to_place(b, v, e);
                     b = nb;
                     v = Val::Place(p.deref());
                 }
                 Adjust::Deref(Some(o)) => {
-                    let (nb, p) = self.val_to_place(b, v, span);
+                    let (nb, p) = self.val_to_place(b, v, e);
                     b = nb;
                     let (nb, p) = self.overloaded_deref(
                         b,
@@ -255,14 +164,14 @@ impl<'a, 'h> Builder<'a, 'h> {
                     v = Val::Place(p);
                 }
                 Adjust::Borrow(m) => {
-                    let (nb, p) = self.val_to_place(b, v, span);
+                    let (nb, p) = self.val_to_place(b, v, e);
                     b = nb;
                     let t = self.temp(target, span);
                     self.assign(b, Place::local(t), Rvalue::Ref(m, p), span);
                     v = Val::Place(Place::local(t));
                 }
                 Adjust::RawBorrow(m) => {
-                    let (nb, p) = self.val_to_place(b, v, span);
+                    let (nb, p) = self.val_to_place(b, v, e);
                     b = nb;
                     let t = self.temp(target, span);
                     self.assign(b, Place::local(t), Rvalue::RawPtr(m, p), span);
@@ -295,7 +204,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     if let Val::Op(Operand::Constant(c)) = &v
                         && matches!(c.kind, ConstValue::Expr(..))
                     {
-                        let (next, _) = self.val_to_place(b, v, span);
+                        let (next, _) = self.val_to_place(b, v, e);
                         b = next;
                     }
                     let t = self.temp(target, span);
@@ -306,7 +215,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         (b, v)
     }
 
-    fn val_to_place(&mut self, block: BasicBlock, v: Val, span: Span) -> (BasicBlock, Place) {
+    fn val_to_place(&mut self, block: BasicBlock, v: Val, e: ExprId) -> (BasicBlock, Place) {
         match v {
             Val::Place(p) => (block, p),
             Val::Op(o) => {
@@ -314,7 +223,10 @@ impl<'a, 'h> Builder<'a, 'h> {
                     Operand::Constant(c) => c.ty,
                     _ => Ty::ERROR,
                 };
-                let t = self.temp(ty, span);
+                let span = self.span_of(e);
+                let t = self.new_local(ty, None, span, true);
+                let scope = self.scope_of(e);
+                self.scopes[scope].push(t);
                 self.assign(block, Place::local(t), Rvalue::Use(o), span);
                 (block, Place::local(t))
             }
@@ -485,14 +397,12 @@ impl<'a, 'h> Builder<'a, 'h> {
                 if let Some(op) = self.path_operand(e, q, ty) {
                     return (block, Val::Op(op));
                 }
-                let t = self.temp(ty, span);
-                let b = self.expr_into_unadjusted(Place::local(t), block, e);
-                (b, Val::Place(Place::local(t)))
+                let (b, place) = self.value_temp(block, e, ty);
+                (b, Val::Place(place))
             }
             _ => {
-                let t = self.temp(ty, span);
-                let b = self.expr_into_unadjusted(Place::local(t), block, e);
-                (b, Val::Place(Place::local(t)))
+                let (b, place) = self.value_temp(block, e, ty);
+                (b, Val::Place(place))
             }
         }
     }
@@ -589,7 +499,7 @@ impl<'a, 'h> Builder<'a, 'h> {
     }
 
     /// Paths that are constants: function items, unit structs and variants, constants.
-    fn path_operand(&mut self, e: ExprId, q: &hir::QPath, ty: Ty) -> Option<Operand> {
+    pub(super) fn path_operand(&mut self, e: ExprId, q: &hir::QPath, ty: Ty) -> Option<Operand> {
         let ty = self.norm(ty);
         match *ty.kind() {
             TyKind::FnDef(..) => return Some(Operand::constant(ty, ConstValue::ZeroSized)),
@@ -792,8 +702,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             ExprKind::AddrOf(kind, m, x) => {
                 if *m == Mutability::Not
                     && !matches!(kind, BorrowKind::Raw)
-                    && self.promotion_candidate(*x)
-                    && self.promotable_constant(self.expr_ty(*x))
+                    && self.promotable(*x, true)
                 {
                     // A borrow of an immutable constant aggregate can outlive this
                     // frame. Materialize its allocation in the constant pool,
@@ -848,12 +757,21 @@ impl<'a, 'h> Builder<'a, 'h> {
             ExprKind::If { cond, then, els } => {
                 let then_block = self.new_block();
                 let else_block = self.new_block();
+                // The variables of `if let` are gone in the `else` branch, and since the
+                // 2024 edition the condition's temporaries are too.
+                let outer = if self.drops_temporaries_early(span) {
+                    self.enter_scope(true)
+                } else {
+                    self.enter_variable_scope()
+                };
                 self.test_cond(block, *cond, then_block, else_block);
+                self.end_scopes(else_block, self.scopes.len() - 1, span);
                 let join = self.new_block();
-                let t_end = self.expr_into(dest.clone(), then_block, *then);
+                let t_end = self.terminating_into(dest.clone(), then_block, *then);
+                self.leave_scope(t_end, outer, span);
                 self.goto(t_end, join, span);
                 let e_end = match els {
-                    Some(x) => self.expr_into(dest, else_block, *x),
+                    Some(x) => self.terminating_into(dest, else_block, *x),
                     None => else_block,
                 };
                 self.goto(e_end, join, span);
@@ -876,7 +794,9 @@ impl<'a, 'h> Builder<'a, 'h> {
                     },
                 );
                 let tmp = self.temp(Ty::UNIT, span);
+                let outer = self.enter_scope(false);
                 let end = self.block_into(Place::local(tmp), head, body);
+                self.leave_scope(end, outer, span);
                 self.goto(end, head, span);
                 self.loops.remove(id);
                 exit
@@ -1032,11 +952,13 @@ impl<'a, 'h> Builder<'a, 'h> {
                         block
                     }
                 };
+                self.end_scopes_for_return(b, span);
                 self.terminate(b, TerminatorKind::Return, span);
                 self.new_block()
             }
             ExprKind::Become(x) => {
                 let b = self.expr_into(Place::ret(), block, *x);
+                self.end_scopes_for_return(b, span);
                 self.terminate(b, TerminatorKind::Return, span);
                 self.new_block()
             }
@@ -1619,144 +1541,110 @@ impl<'a, 'h> Builder<'a, 'h> {
         block: BasicBlock,
         blk: &hir::Block,
     ) -> BasicBlock {
-        self.scopes.push(Vec::new());
+        let outer = self.enter_variable_scope();
         let mut b = block;
         for s in &blk.stmts {
-            let depth = self.scopes.len() - 1;
-            let first_local = self.scopes[depth].len();
             b = self.stmt(b, s);
-            if matches!(s.kind, hir::StmtKind::Let { super_: true, .. }) {
-                // A super-let binding outlives this block, including exits
-                // through a labelled break such as the one in core's pin!.
-                let locals = self.scopes[depth].split_off(first_local);
-                self.scopes[depth - 1].extend(locals);
-            }
         }
         let end = match blk.tail {
+            Some(t) if self.drops_temporaries_early(blk.span) => self.terminating_into(dest, b, t),
             Some(t) => self.expr_into(dest, b, t),
             None => {
                 self.assign(b, dest, Rvalue::Use(Operand::unit()), blk.span);
                 b
             }
         };
-        self.end_scopes(end, self.scopes.len() - 1, blk.span);
-        self.scopes.pop();
+        self.leave_scope(end, outer, blk.span);
         end
     }
 
     fn stmt(&mut self, block: BasicBlock, s: &hir::Stmt) -> BasicBlock {
-        let temporary_start = self.locals.len();
         match &s.kind {
-            hir::StmtKind::Let { pat, init, els, .. } => {
+            hir::StmtKind::Let {
+                pat,
+                init,
+                els,
+                super_,
+                ..
+            } => {
                 let Some(init) = init else {
                     // `let x;`: declared now, assigned later.
                     self.declare_bindings(*pat);
                     return block;
                 };
-                if let Some(els) = els {
-                    // `let pat = init else { … };`
-                    let (b, place) = self.as_place(block, *init, false);
-                    let yes = self.new_block();
-                    let no = self.new_block();
-                    self.test_and_bind(b, *pat, place, yes, no);
-                    let tmp = self.temp(Ty::UNIT, s.span);
-                    let end = self.block_into(Place::local(tmp), no, els);
-                    self.terminate(end, TerminatorKind::Unreachable, s.span);
-                    if !self.extends_temporary(*init) && !self.pattern_borrows(*pat) {
-                        self.end_temporaries(yes, temporary_start, s.span);
+                if *super_ {
+                    // It behaves like a temporary of the expression the block is in, or
+                    // like the variables of the `let` that expression initializes.
+                    let extended = self.extended_super_lets.get(pat).copied();
+                    let scope = extended.unwrap_or(self.temporaries);
+                    let variables = std::mem::replace(&mut self.variables, scope);
+                    if extended.is_some() {
+                        self.extend_initializer(*init, Some(*pat), scope);
                     }
-                    return yes;
-                }
-                // A plain binding: evaluate straight into the variable.
-                if let hir::PatKind::Binding {
-                    mode: hir::BindingMode::Value { .. },
-                    local,
-                    sub: None,
-                } = &self.hir.pat(*pat).kind
-                    && !self.tr.pat_adjustments.contains_key(pat)
-                {
-                    let p = self.var_place(*local);
-                    let end = self.expr_into(p.clone(), block, *init);
-                    // The binding is destroyed before temporaries whose
-                    // lifetime its initializer extends (e.g. borrowed strings).
-                    let scope = self.scopes.last_mut().unwrap();
-                    scope.retain(|local| *local != p.local);
-                    scope.push(p.local);
-                    if !self.extends_temporary(*init) {
-                        self.end_temporaries(end, temporary_start, s.span);
-                    }
+                    let end = self.let_into(block, *pat, *init);
+                    self.variables = variables;
                     return end;
                 }
+                let scope = self.variables;
+                let first = self.scopes[scope].len();
+                self.extend_initializer(*init, Some(*pat), scope);
+                let outer = self.enter_scope(false);
+                let Some(els) = els else {
+                    let end = self.let_into(block, *pat, *init);
+                    self.leave_scope(end, outer, s.span);
+                    return end;
+                };
+                // `let pat = init else { … };`: no temporary is left in the `else` block.
                 let (b, place) = self.as_place(block, *init, false);
-                let end = self.bind_irrefutable(b, *pat, place);
-                if !self.extends_temporary(*init) && !self.pattern_borrows(*pat) {
-                    self.end_temporaries(end, temporary_start, s.span);
+                let extended = self.scopes[scope][first..].to_vec();
+                let yes = self.new_block();
+                let no = self.new_block();
+                self.test_and_bind(b, *pat, place, yes, no);
+                self.end_scopes(no, self.scopes.len() - 1, s.span);
+                self.leave_scope(yes, outer, s.span);
+                for local in extended.into_iter().rev() {
+                    self.push(no, StatementKind::StorageDead(local), s.span);
                 }
-                end
+                let tmp = self.temp(Ty::UNIT, s.span);
+                let outer = self.enter_scope(false);
+                let end = self.block_into(Place::local(tmp), no, els);
+                self.forget_scope(outer);
+                self.terminate(end, TerminatorKind::Unreachable, s.span);
+                yes
             }
             hir::StmtKind::Expr(x) => {
-                let ty = self.expr_ty(*x);
-                let t = self.temp(ty, s.span);
-                let end = self.expr_into(Place::local(t), block, *x);
-                self.end_temporaries(end, temporary_start, s.span);
+                let outer = self.enter_scope(false);
+                let ty = self.expr_ty_adjusted(*x);
+                let value = self.new_local(ty, None, s.span, true);
+                let end = self.expr_into(Place::local(value), block, *x);
+                let scope = self.temporaries;
+                self.scopes[scope].push(value);
+                self.leave_scope(end, outer, s.span);
                 end
             }
         }
     }
 
-    fn end_temporaries(&mut self, block: BasicBlock, start: usize, span: Span) {
-        for index in (start..self.locals.len()).rev() {
-            if self.locals[index].name.is_none() {
-                self.push(block, StatementKind::StorageDead(Local(index as u32)), span);
-            }
+    /// Evaluates an initializer and binds an irrefutable pattern to it.
+    fn let_into(&mut self, block: BasicBlock, pat: hir::PatId, init: ExprId) -> BasicBlock {
+        // A plain binding: evaluate straight into the variable.
+        if let hir::PatKind::Binding {
+            mode: hir::BindingMode::Value { .. },
+            local,
+            sub: None,
+        } = self.hir.pat(pat).kind
+            && !self.tr.pat_adjustments.contains_key(&pat)
+        {
+            let place = self.var_place(local);
+            let end = self.expr_into(place.clone(), block, init);
+            // It's dropped before what it borrows from.
+            let scope = &mut self.scopes[self.variables];
+            scope.retain(|local| *local != place.local);
+            scope.push(place.local);
+            return end;
         }
-    }
-
-    fn extends_temporary(&self, expr: ExprId) -> bool {
-        match &self.hir.expr(expr).kind {
-            ExprKind::AddrOf(..) => true,
-            ExprKind::Tuple(fields) | ExprKind::Array(fields) => {
-                fields.iter().any(|&field| self.extends_temporary(field))
-            }
-            ExprKind::Struct { fields, .. } => fields
-                .iter()
-                .any(|field| self.extends_temporary(field.expr)),
-            ExprKind::Block(block, _) => {
-                block.tail.is_some_and(|tail| self.extends_temporary(tail))
-            }
-            _ => false,
-        }
-    }
-
-    fn pattern_borrows(&self, pat: hir::PatId) -> bool {
-        use hir::PatKind;
-        match &self.hir.pat(pat).kind {
-            PatKind::Binding {
-                mode: hir::BindingMode::Ref { .. },
-                ..
-            } => true,
-            PatKind::Binding { sub: Some(pat), .. }
-            | PatKind::Ref(pat, _)
-            | PatKind::Box(pat)
-            | PatKind::Deref(pat) => self.pattern_borrows(*pat),
-            PatKind::Struct { fields, .. } => {
-                fields.iter().any(|field| self.pattern_borrows(field.pat))
-            }
-            PatKind::Tuple { pats, .. } | PatKind::TupleStruct { pats, .. } | PatKind::Or(pats) => {
-                pats.iter().any(|&pat| self.pattern_borrows(pat))
-            }
-            PatKind::Slice {
-                before,
-                rest,
-                after,
-                ..
-            } => before
-                .iter()
-                .chain(after)
-                .chain(rest)
-                .any(|&pat| self.pattern_borrows(pat)),
-            _ => false,
-        }
+        let (b, place) = self.as_place(block, init, false);
+        self.bind_irrefutable(b, pat, place)
     }
 
     /// Branches on a condition: `if` conditions may contain `let` and `&&` chains.
@@ -1789,10 +1677,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 // scope, then release borrows/guards before taking a branch.
                 // `let` scrutinees above retain their pattern-binding lifetime.
                 let result = self.temp(Ty::BOOL, span);
-                let start = self.locals.len();
-                let (b, o) = self.as_operand(block, cond);
-                self.assign(b, Place::local(result), Rvalue::Use(o), span);
-                self.end_temporaries(b, start, span);
+                let b = self.terminating_into(Place::local(result), block, cond);
                 self.terminate(
                     b,
                     TerminatorKind::SwitchInt {

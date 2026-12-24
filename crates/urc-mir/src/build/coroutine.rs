@@ -257,10 +257,10 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     let end = match generator {
         Some(_) => {
             let unit = b.temp(Ty::UNIT, hb.span);
-            let end = b.expr_into(Place::local(unit), block, value);
+            let end = b.terminating_into(Place::local(unit), block, value);
             b.finish_generator(end, hb.span)
         }
-        None => b.expr_into(Place::ret(), block, value),
+        None => b.terminating_into(Place::ret(), block, value),
     };
     b.terminate(end, TerminatorKind::Return, hb.span);
     let pending = b.coroutine.take().unwrap().pending;

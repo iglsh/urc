@@ -274,6 +274,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 _ => None,
             };
             if let Some(sig) = direct {
+                match *st.kind() {
+                    TyKind::FnDef(d, _) if sig.unsafe_ => self.require_unsafe_call(d, span),
+                    _ if sig.unsafe_ => self.require_unsafe(span, "call to unsafe function"),
+                    _ => {}
+                }
                 self.record_autoderef(f, &steps[..=i]);
                 self.check_args(span, sig.inputs(), args, sig.c_variadic);
                 if let TyKind::Closure(c, a) = *st.kind()
@@ -282,6 +287,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     return Some(output);
                 }
                 return Some(sig.output());
+            }
+            // `&F: Fn` also holds, but calling through it would borrow (and have closures
+            // capture) the reference instead of what it points to.
+            if i == 0 && matches!(st.kind(), TyKind::Ref(..)) {
+                continue;
             }
             for (lang, method) in [
                 ("fn", "call"),

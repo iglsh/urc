@@ -7,6 +7,8 @@ mod coroutine_liveness;
 mod expr;
 mod format;
 mod matches;
+mod promote;
+mod scopes;
 
 use crate::mir::*;
 use std::sync::Arc;
@@ -68,7 +70,14 @@ pub(crate) struct Builder<'a, 'h> {
     /// them. The body is built with the stand-ins; `finish` puts in the captured places.
     outside: Vec<Local>,
     captured: Vec<Captured>,
-    pub scopes: Vec<Vec<Local>>,
+    /// The scopes being built, outermost first: what each drops, in order of creation.
+    scopes: Vec<Vec<Local>>,
+    /// Which scope new temporaries and new variables go in.
+    temporaries: usize,
+    variables: usize,
+    /// Expressions whose temporary outlives its usual scope (`let x = &temp();`).
+    extended: FxHashMap<ExprId, usize>,
+    extended_super_lets: FxHashMap<hir::PatId, usize>,
 }
 
 /// A place in a variable from outside a closure, and where the closure has it.
@@ -139,23 +148,49 @@ pub fn build(tcx: &TyCtxt<'_>, body_id: BodyId, overflow_checks: bool) -> Body {
         return b.finish(source, param_tys.len(), c_variadic);
     }
     let value = hb.value;
-    let end = b.expr_into(Place::ret(), block, value);
+    if hb.kind != hir::BodyKind::Fn {
+        // What a constant's value borrows from is never dropped.
+        b.extend_initializer(value, None, 0);
+    }
+    let end = b.terminating_into(Place::ret(), block, value);
+    if hb.kind != hir::BodyKind::Fn {
+        b.scopes[0].clear();
+    }
     b.terminate(end, TerminatorKind::Return, hb.span);
     b.finish(source, param_tys.len(), c_variadic)
 }
 
-/// Builds an inline constant without lowering the surrounding runtime function.
-pub fn build_const_expr(tcx: &TyCtxt<'_>, body_id: BodyId, expr: hir::ExprId) -> Body {
+/// Builds an inline constant without lowering the surrounding runtime function: the value
+/// of `expr`, with its adjustments if `adjusted`.
+pub fn build_const_expr(
+    tcx: &TyCtxt<'_>,
+    body_id: BodyId,
+    expr: hir::ExprId,
+    adjusted: bool,
+) -> Body {
     let hb = tcx.hir.body(body_id);
     let tr = tcx.typeck(body_id);
     if tr.tainted_by_errors {
         return failed_body(MirSource::AnonConst(hb.owner, expr.0), hb.span);
     }
-    let ret_ty = crate::normalize_in(tcx, hb.owner, tr.expr_ty_adjusted(expr));
+    let ty = if adjusted {
+        tr.expr_ty_adjusted(expr)
+    } else {
+        tr.expr_ty(expr)
+    };
+    let ret_ty = crate::normalize_in(tcx, hb.owner, ty);
     let mut b = Builder::new(tcx, hb, body_id, tr, true);
     b.new_local(ret_ty, None, hb.expr(expr).span, true);
     let start = b.new_block();
-    let end = b.expr_into(Place::ret(), start, expr);
+    b.extend_initializer(expr, None, 0);
+    let outer = b.enter_scope(false);
+    let end = if adjusted {
+        b.expr_into(Place::ret(), start, expr)
+    } else {
+        b.expr_into_unadjusted(Place::ret(), start, expr)
+    };
+    b.leave_scope(end, outer, hb.expr(expr).span);
+    b.scopes[0].clear();
     b.terminate(end, TerminatorKind::Return, hb.expr(expr).span);
     b.finish(MirSource::AnonConst(hb.owner, expr.0), 0, false)
 }
@@ -206,7 +241,7 @@ pub fn build_closure(tcx: &TyCtxt<'_>, cref: ClosureRef, overflow_checks: bool) 
     b.bind_captures(&result, &env_place, cref.by_move);
     let start = b.new_block();
     let block = b.bind_params(start, &pats, &args);
-    let end = b.expr_into(Place::ret(), block, data.body);
+    let end = b.terminating_into(Place::ret(), block, data.body);
     b.terminate(end, TerminatorKind::Return, data.span);
     b.finish(MirSource::Closure(cref), param_tys.len() + 1, false)
 }
@@ -235,6 +270,10 @@ impl<'a, 'h> Builder<'a, 'h> {
             outside: Vec::new(),
             captured: Vec::new(),
             scopes: vec![Vec::new()],
+            temporaries: 0,
+            variables: 0,
+            extended: FxHashMap::default(),
+            extended_super_lets: FxHashMap::default(),
         }
     }
 
@@ -392,12 +431,6 @@ impl<'a, 'h> Builder<'a, 'h> {
         Local(self.locals.len() as u32 - 1)
     }
 
-    pub(crate) fn temp(&mut self, ty: Ty, span: Span) -> Local {
-        let local = self.new_local(ty, None, span, true);
-        self.scopes.last_mut().unwrap().push(local);
-        local
-    }
-
     pub(crate) fn new_block(&mut self) -> BasicBlock {
         self.blocks.push(BasicBlockData {
             stmts: Vec::new(),
@@ -476,23 +509,10 @@ impl<'a, 'h> Builder<'a, 'h> {
         let data = self.hir.local(l);
         let ty = self.norm(self.tr.local_tys[l.index()]);
         let local = self.new_local(ty, Some(data.name.name), data.span, data.mutable);
-        self.scopes.last_mut().unwrap().push(local);
+        self.scopes[self.variables].push(local);
         let p = Place::local(local);
         self.var_map.insert(l, p.clone());
         p
-    }
-
-    pub(crate) fn end_scopes(&mut self, block: BasicBlock, depth: usize, span: Span) {
-        let locals: Vec<_> = self
-            .scopes
-            .iter()
-            .skip(depth)
-            .rev()
-            .flat_map(|locals| locals.iter().rev().copied())
-            .collect();
-        for local in locals {
-            self.push(block, StatementKind::StorageDead(local), span);
-        }
     }
 
     /// Is a type `Copy` (so reading a place copies rather than moves)?
@@ -527,23 +547,6 @@ impl<'a, 'h> Builder<'a, 'h> {
                 ))) == urc_ty::traits::Eval::Holds
             }
         }
-    }
-
-    pub(crate) fn promotable_constant(&self, ty: Ty) -> bool {
-        if crate::layout::LayoutCx::new(self.tcx).needs_drop(ty) {
-            return false;
-        }
-        let Some(freeze) = self.tcx.lang_item("freeze") else {
-            return false;
-        };
-        let infcx = urc_ty::infer::InferCtxt::new(self.tcx);
-        let env = urc_ty::traits::ParamEnv::for_item(self.tcx, self.hir.owner);
-        let solver =
-            urc_ty::traits::Solver::new(self.tcx, &infcx, &env, &urc_ty::traits::NoClosures);
-        solver.evaluate(urc_ty::Predicate::Trait(urc_ty::TraitRef::new(
-            freeze,
-            Args::from_tys(&[ty]),
-        ))) == urc_ty::traits::Eval::Holds
     }
 
     pub(crate) fn operand_from_place(&self, p: Place, ty: Ty) -> Operand {

@@ -1,0 +1,232 @@
+if let
+  new scrutinee
+  drop scrutinee
+  new second
+  else if
+  drop second
+  drop rest
+= 5
+chain
+  new a
+  new b
+  drop b
+  drop a
+  no chain
+= ()
+let else
+  new before
+  new init
+  drop init
+  else
+  drop before
+= 0
+match
+  new m
+  new arm1
+  new arm2
+  two arm1 arm2
+  drop arm2
+  drop arm1
+  drop m
+  after match
+= ()
+early
+  new early a
+  new early t
+  two early t early u
+  new q
+  drop q
+  drop early u
+  drop early t
+  drop early a
+= None
+if let
+  new scrutinee
+  then
+  drop scrutinee
+= 1
+chain
+  new a
+  new b
+  drop b
+  new c
+  chain 1
+  drop c
+  drop a
+= ()
+let else
+  new before
+  new init
+  drop init
+  got 1
+  drop before
+= 1
+match
+  new m
+  new guard
+  drop guard
+  new let guard
+  let guarded 1
+  drop let guard
+  drop m
+  after match
+= ()
+early
+  new early a
+  new early t
+  two early t early u
+  new q
+  drop q
+  drop early u
+  drop early t
+  new early c
+  drop early c
+  drop early a
+= Some(3)
+if let
+  new scrutinee
+  then
+  drop scrutinee
+= 2
+chain
+  new a
+  new b
+  drop b
+  new c
+  chain 1
+  drop c
+  drop a
+= ()
+let else
+  new before
+  new init
+  drop init
+  got 2
+  drop before
+= 2
+match
+  new m
+  new guard
+  drop guard
+  guarded
+  drop m
+  after match
+= ()
+early
+  new early a
+  new early t
+  two early t early u
+  new q
+  drop q
+  drop early u
+  drop early t
+  new early c
+  drop early c
+  drop early a
+= Some(4)
+tail
+  new local
+  new tail1
+  new tail2
+  two tail1 tail2
+  drop tail2
+  drop tail1
+  drop local
+= 2
+nested tail
+  new inner
+  new temp
+  drop temp
+  drop inner
+  3
+= ()
+extended
+  new extended
+  new pair
+  new some
+  new field
+  new block
+  new not1
+  new not2
+  two not1 not2
+  drop not2
+  drop not1
+  new wild
+  drop wild
+  new wild ref
+  new named
+  end extended ref some field block
+  drop named
+  drop wild ref
+  drop block
+  drop field
+  drop dropped
+  drop some
+  drop pair
+  drop ref
+  drop extended
+= ()
+loops
+  new while
+  body 2
+  new in loop
+  drop in loop
+  drop while
+  new while
+  body 1
+  new in loop
+  new late
+  new labelled
+  new l1
+  two l1 labelled
+  drop l1
+  drop labelled
+  1
+  drop late
+  drop in loop
+  drop while
+  new i1
+  new i2
+  item i1
+  drop i1
+  item i2
+  drop i2
+= ()
+order
+  new outer
+  new x
+  new y
+  holds x y
+  holds outer held
+  drop held
+  drop held
+  drop y
+  drop x
+  drop outer
+  new lhs
+  new rhs
+  drop rhs
+  drop lhs
+  new moved
+  drop moved
+  after move
+  new and1
+  drop and1
+  new and2
+  drop and2
+  new or
+  drop or
+  new arr1
+  new arr2
+  p arr1
+  drop arr1
+  drop arr2
+= ()
+closure
+  new c1
+  new c2
+  two c1 c2
+  drop c2
+  drop c1
+  3
+= ()

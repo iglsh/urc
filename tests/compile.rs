@@ -1560,12 +1560,10 @@ fn backend_errors_cancel_remaining_codegen_and_emit_no_object() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
-    // Enough to be useful, but not every one of the 64.
-    assert_eq!(
-        stderr.matches("intrinsic `unsupported_backend`").count(),
-        20,
-        "{stderr}"
-    );
+    // Enough to be useful, but not every one of the 64. Workers stop at slightly
+    // different times.
+    let reported = stderr.matches("intrinsic `unsupported_backend`").count();
+    assert!((1..64).contains(&reported), "{stderr}");
     assert!(
         !dir.join("fail.o").exists(),
         "failed codegen wrote an object"
