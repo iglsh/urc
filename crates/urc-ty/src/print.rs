@@ -2,7 +2,7 @@
 
 use crate::{TyCtxt, ty::*};
 use std::sync::{Arc, RwLock};
-use urc_hir::{DefId, DefKind, FloatTy, IntTy, Mutability, UintTy};
+use urc_hir::{DefId, DefKind, FloatTy, IntTy, ItemKind, Mutability, UintTy};
 
 type Namer = Arc<dyn Fn(DefId) -> String + Send + Sync>;
 
@@ -20,17 +20,149 @@ pub fn def_name(def: DefId) -> String {
     }
 }
 
-fn args_to_string(args: &[GenericArg], tcx: Option<&TyCtxt<'_>>) -> String {
+/// How `type_name` prints: paths in full, and lifetimes as `'_`.
+#[derive(Clone, Copy)]
+struct Names<'a, 'h> {
+    tcx: &'a TyCtxt<'h>,
+    /// Inside `fn(…)` or `Fn(…)`, where a reference's lifetime is a bound one.
+    in_signature: bool,
+}
+
+impl<'a, 'h> Names<'a, 'h> {
+    fn new(tcx: &'a TyCtxt<'h>) -> Self {
+        Names {
+            tcx,
+            in_signature: false,
+        }
+    }
+
+    fn signature(self) -> Self {
+        Names {
+            in_signature: true,
+            ..self
+        }
+    }
+
+    /// `<'_, T, Assoc = U>` for a type or trait: parameters equal to their defaults are left
+    /// out.
+    fn generic_args(self, def: DefId, args: &[GenericArg], assoc: Vec<String>) -> String {
+        let has_self = usize::from(self.tcx.is_trait(def));
+        let lifetimes = self
+            .tcx
+            .hir
+            .get_item(def)
+            .map_or(0, |item| match &item.kind {
+                ItemKind::Struct { generics, .. }
+                | ItemKind::Enum { generics, .. }
+                | ItemKind::Union { generics, .. } => generics.lifetimes,
+                ItemKind::Trait(item) => item.generics.lifetimes,
+                _ => 0,
+            });
+        // An existential trait's arguments leave `Self` out.
+        let mut own = args.len();
+        while own > 0
+            && self
+                .tcx
+                .param_default(def, (own - 1 + has_self) as u32)
+                .is_some_and(|default| {
+                    let mut all = args.to_vec();
+                    if has_self == 1 {
+                        all.insert(0, GenericArg::Ty(Ty::ERROR));
+                    }
+                    Args::new(&[default]).subst(Args::new(&all)).get(0) == Some(args[own - 1])
+                })
+        {
+            own -= 1;
+        }
+        let parts: Vec<String> = (0..lifetimes)
+            .map(|_| "'_".to_string())
+            .chain(
+                args[..own]
+                    .iter()
+                    .map(|arg| arg_to_string(*arg, Some(self))),
+            )
+            .chain(assoc)
+            .collect();
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", parts.join(", "))
+        }
+    }
+
+    /// `dyn Trait<Assoc = T> + Send`
+    fn dynamic(self, preds: &[ExistentialPredicate]) -> String {
+        let terms: Vec<(DefId, Ty)> = preds
+            .iter()
+            .filter_map(|p| match *p {
+                ExistentialPredicate::Projection { def, term, .. } => Some((def, term)),
+                _ => None,
+            })
+            .collect();
+        let parts: Vec<String> = preds
+            .iter()
+            .filter_map(|p| match *p {
+                ExistentialPredicate::Trait { def, args } => {
+                    let path = self.tcx.def_path(def);
+                    // `Fn(A) -> R`
+                    if ["fn", "fn_mut", "fn_once"]
+                        .iter()
+                        .any(|lang| self.tcx.lang_item(lang) == Some(def))
+                        && let [GenericArg::Ty(inputs)] = args.as_slice()
+                        && let TyKind::Tuple(inputs) = *inputs.kind()
+                    {
+                        let output = terms.first().map_or(Ty::UNIT, |(_, term)| *term);
+                        return Some(format!(
+                            "{path}{}",
+                            self.parenthesized(inputs.as_slice(), output)
+                        ));
+                    }
+                    let assoc = terms
+                        .iter()
+                        .map(|(def, term)| {
+                            format!(
+                                "{} = {}",
+                                self.tcx.hir.name(*def),
+                                format_type(*term, Some(self))
+                            )
+                        })
+                        .collect();
+                    Some(format!(
+                        "{path}{}",
+                        self.generic_args(def, args.as_slice(), assoc)
+                    ))
+                }
+                ExistentialPredicate::AutoTrait(def) => Some(self.tcx.def_path(def)),
+                ExistentialPredicate::Projection { .. } => None,
+            })
+            .collect();
+        format!("dyn {}", parts.join(" + "))
+    }
+
+    fn parenthesized(self, inputs: &[Ty], output: Ty) -> String {
+        let names = Some(self.signature());
+        let inputs: Vec<String> = inputs.iter().map(|t| format_type(*t, names)).collect();
+        let mut out = format!("({})", inputs.join(", "));
+        if !output.is_unit() {
+            out.push_str(" -> ");
+            out.push_str(&format_type(output, names));
+        }
+        out
+    }
+}
+
+fn arg_to_string(arg: GenericArg, names: Option<Names<'_, '_>>) -> String {
+    match arg {
+        GenericArg::Ty(t) => format_type(t, names),
+        GenericArg::Const(c) => const_to_string(c),
+    }
+}
+
+fn args_to_string(args: &[GenericArg], names: Option<Names<'_, '_>>) -> String {
     if args.is_empty() {
         return String::new();
     }
-    let parts: Vec<String> = args
-        .iter()
-        .map(|a| match *a {
-            GenericArg::Ty(t) => format_type(t, tcx),
-            GenericArg::Const(c) => const_to_string(c),
-        })
-        .collect();
+    let parts: Vec<String> = args.iter().map(|a| arg_to_string(*a, names)).collect();
     format!("<{}>", parts.join(", "))
 }
 
@@ -71,12 +203,12 @@ pub fn ty_to_string(t: Ty) -> String {
 
 /// Formats the name exposed by the `type_name` intrinsic.
 pub fn type_name(tcx: &TyCtxt<'_>, ty: Ty) -> String {
-    format_type(ty, Some(tcx))
+    format_type(ty, Some(Names::new(tcx)))
 }
 
-fn format_type(t: Ty, tcx: Option<&TyCtxt<'_>>) -> String {
-    let render = |ty| format_type(ty, tcx);
-    let name = |def| tcx.map_or_else(|| def_name(def), |tcx| tcx.def_path(def));
+fn format_type(t: Ty, names: Option<Names<'_, '_>>) -> String {
+    let render = |ty| format_type(ty, names);
+    let name = |def| names.map_or_else(|| def_name(def), |names| names.tcx.def_path(def));
     match *t.kind() {
         TyKind::Pat(base, r) => format!("({base} is {}..={})", r.start, r.end),
         TyKind::Bool => "bool".into(),
@@ -86,7 +218,14 @@ fn format_type(t: Ty, tcx: Option<&TyCtxt<'_>>) -> String {
         TyKind::Float(f) => float_name(f).into(),
         TyKind::Str => "str".into(),
         TyKind::Never => "!".into(),
-        TyKind::Adt(d, args) => format!("{}{}", name(d), args_to_string(args.as_slice(), tcx)),
+        TyKind::Adt(d, args) => match names {
+            Some(names) => format!(
+                "{}{}",
+                name(d),
+                names.generic_args(d, args.as_slice(), Vec::new())
+            ),
+            None => format!("{}{}", name(d), args_to_string(args.as_slice(), None)),
+        },
         TyKind::Foreign(d) => name(d),
         TyKind::Array(t, c) => format!("[{}; {}]", render(t), const_to_string(c)),
         TyKind::Slice(t) => format!("[{}]", render(t)),
@@ -96,12 +235,17 @@ fn format_type(t: Ty, tcx: Option<&TyCtxt<'_>>) -> String {
             render(t)
         ),
         TyKind::Ref(t, m) => format!(
-            "&{}{}",
+            "&{}{}{}",
+            if names.is_some_and(|names| names.in_signature) {
+                "'_ "
+            } else {
+                ""
+            },
             if m == Mutability::Mut { "mut " } else { "" },
             render(t)
         ),
-        TyKind::FnDef(d, args) => match tcx {
-            Some(tcx) => function_item_name(tcx, d, args),
+        TyKind::FnDef(d, args) => match names {
+            Some(names) => function_item_name(names.tcx, d, args),
             None => format!(
                 "fn item {{{}{}}}",
                 name(d),
@@ -120,6 +264,8 @@ fn format_type(t: Ty, tcx: Option<&TyCtxt<'_>>) -> String {
                 Abi::SystemUnwind => s.push_str("extern \"system-unwind\" "),
                 _ => {}
             }
+            let names = names.map(Names::signature);
+            let render = |ty| format_type(ty, names);
             let inputs: Vec<String> = sig.inputs().iter().map(|t| render(*t)).collect();
             s.push_str(&format!("fn({}", inputs.join(", ")));
             if sig.c_variadic {
@@ -131,6 +277,7 @@ fn format_type(t: Ty, tcx: Option<&TyCtxt<'_>>) -> String {
             }
             s
         }
+        TyKind::Dynamic(preds) if let Some(names) = names => names.dynamic(preds.as_slice()),
         TyKind::Dynamic(preds) => {
             let parts: Vec<String> = preds
                 .as_slice()
@@ -139,7 +286,7 @@ fn format_type(t: Ty, tcx: Option<&TyCtxt<'_>>) -> String {
                     ExistentialPredicate::Trait { def, args } => Some(format!(
                         "{}{}",
                         name(def),
-                        args_to_string(args.as_slice(), tcx)
+                        args_to_string(args.as_slice(), None)
                     )),
                     ExistentialPredicate::AutoTrait(def) => Some(name(def)),
                     ExistentialPredicate::Projection { .. } => None,
@@ -147,7 +294,7 @@ fn format_type(t: Ty, tcx: Option<&TyCtxt<'_>>) -> String {
                 .collect();
             format!("dyn {}", parts.join(" + "))
         }
-        TyKind::Closure(c, _) if tcx.is_some() => {
+        TyKind::Closure(c, _) if names.is_some() => {
             format!("{}::{{{{closure}}}}", name(c.owner))
         }
         TyKind::Closure(c, _) => format!("{{closure#{}@{}}}", c.index, name(c.owner)),
@@ -185,7 +332,7 @@ fn function_item_name(tcx: &TyCtxt<'_>, def: DefId, args: Args) -> String {
         return format!(
             "{}{}",
             tcx.def_path(def),
-            args_to_string(args.as_slice(), Some(tcx))
+            args_to_string(args.as_slice(), Some(Names::new(tcx)))
         );
     };
     let container_count = tcx.generics_of(container).count() as usize;
@@ -194,7 +341,7 @@ fn function_item_name(tcx: &TyCtxt<'_>, def: DefId, args: Args) -> String {
     };
     let render_trait = |tr: TraitRef| {
         let self_ty = type_name(tcx, tr.args.ty(0));
-        let trait_args = args_to_string(&tr.args.as_slice()[1..], Some(tcx));
+        let trait_args = args_to_string(&tr.args.as_slice()[1..], Some(Names::new(tcx)));
         format!("<{self_ty} as {}{trait_args}>", tcx.def_path(tr.def))
     };
     let parent = match tcx.hir.def_kind(container) {
@@ -207,7 +354,7 @@ fn function_item_name(tcx: &TyCtxt<'_>, def: DefId, args: Args) -> String {
     format!(
         "{parent}::{}{}",
         tcx.hir.name(def),
-        args_to_string(method_args, Some(tcx))
+        args_to_string(method_args, Some(Names::new(tcx)))
     )
 }
 

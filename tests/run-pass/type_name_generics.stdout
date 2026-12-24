@@ -1,0 +1,15 @@
+type_name_generics::A<'_>
+type_name_generics::B<'_, '_, u8>
+dyn type_name_generics::Tr<'_, u8, X = i32>
+type_name_generics::C<3, &str>
+type_name_generics::D<'_, 3>
+core::option::Option<type_name_generics::m::E<'_>>
+fn(&'_ u8, type_name_generics::A<'_>) -> type_name_generics::m::E<'_>
+core::slice::iter::Iter<'_, u8>
+dyn core::ops::function::Fn(&'_ u8) -> &'_ u8
+alloc::borrow::Cow<'_, str>
+alloc::boxed::Box<dyn core::ops::function::Fn(type_name_generics::A<'_>) + core::marker::Send>
+[type_name_generics::A<'_>; 2]
+(type_name_generics::A<'_>,)
+*const dyn core::fmt::Debug
+dyn core::iter::traits::iterator::Iterator<Item = type_name_generics::A<'_>> + core::marker::Send
