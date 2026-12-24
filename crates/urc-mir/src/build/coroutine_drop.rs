@@ -311,6 +311,7 @@ pub fn body(
         source: MirSource::Shim(c.owner),
         arg_count: 1,
         c_variadic: false,
+        unwind: None,
         span,
         locals: vec![
             LocalDecl {

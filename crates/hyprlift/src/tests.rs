@@ -34,6 +34,7 @@ fn body(blocks: Vec<BasicBlockData>) -> Body {
         blocks,
         span: Span::DUMMY,
         c_variadic: false,
+        unwind: None,
     }
 }
 

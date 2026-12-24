@@ -603,7 +603,9 @@ fn finish_compile(
     // `igl check --compiler urc` and dependency scans substantially cheaper.
     let mut assembly = None;
     let object = if needs_native {
-        let mcx = urc_mir::mono::MonoCtxt::new(&tcx, sess.opts.overflow_checks).with_crate(owner);
+        let mut mcx =
+            urc_mir::mono::MonoCtxt::new(&tcx, sess.opts.overflow_checks).with_crate(owner);
+        mcx.panic_abort = sess.opts.panic == urc_span::session::PanicStrategy::Abort;
         let roots = urc_mir::mono::roots_for_crate(&tcx, &mcx, owner);
         // Normal builds start emitting roots immediately. Eager collection is
         // only an inspection tool now, never a prerequisite to machine code.

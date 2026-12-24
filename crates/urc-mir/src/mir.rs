@@ -74,6 +74,9 @@ pub struct Body {
     pub span: Span,
     /// The C-variadic `...` parameter of an extern fn definition.
     pub c_variadic: bool,
+    /// Where a panic passing through this function goes. The blocks reachable from there
+    /// follow all others, and end in `Resume`.
+    pub unwind: Option<BasicBlock>,
 }
 
 impl Body {
@@ -369,19 +372,19 @@ pub enum ConstValue {
 }
 
 #[derive(Clone, Debug)]
-pub enum UnwindAction {
-    Continue,
-    Unreachable,
-}
-
-#[derive(Clone, Debug)]
 pub enum AssertKind {
-    BoundsCheck { len: Operand, index: Operand },
+    BoundsCheck {
+        len: Operand,
+        index: Operand,
+    },
     Overflow(BinOp),
     OverflowNeg,
     DivisionByZero,
     RemainderByZero,
     MisalignedPointerDereference,
+    /// Polling a future that returned, or panicked.
+    ResumedAfterReturn,
+    ResumedAfterPanic,
 }
 
 #[derive(Clone, Debug)]
@@ -400,6 +403,8 @@ pub enum TerminatorKind {
     },
     Return,
     Unreachable,
+    /// Continues the panic whose cleanup is done.
+    Resume,
     Call {
         func: Operand,
         args: Vec<Operand>,
@@ -492,7 +497,9 @@ impl TerminatorKind {
                 v.push(*otherwise);
                 v
             }
-            TerminatorKind::Return | TerminatorKind::Unreachable => Vec::new(),
+            TerminatorKind::Return | TerminatorKind::Unreachable | TerminatorKind::Resume => {
+                Vec::new()
+            }
             TerminatorKind::Call { target, .. } => target.iter().copied().collect(),
             TerminatorKind::Drop { target, .. } | TerminatorKind::Assert { target, .. } => {
                 vec![*target]

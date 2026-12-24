@@ -94,6 +94,7 @@ impl ShimBuilder {
             blocks: self.blocks,
             span: Span::DUMMY,
             c_variadic: false,
+            unwind: None,
         }
     }
 }

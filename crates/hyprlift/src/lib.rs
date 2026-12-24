@@ -110,10 +110,14 @@ fn fold_drop_flags(body: &mut Body, flags: &[Local], stats: &mut Statistics) {
         }
     };
     let mut incoming = vec![None; body.blocks.len()];
-    incoming[0] = Some(vec![2; flags.len()]);
-    let mut queue = VecDeque::from([0usize]);
+    let mut queue = VecDeque::new();
     let mut queued = vec![false; body.blocks.len()];
-    queued[0] = true;
+    // A panic can arrive with any combination of flags.
+    for entry in body.unwind.into_iter().chain([BasicBlock::START]) {
+        incoming[entry.index()] = Some(vec![2; flags.len()]);
+        queued[entry.index()] = true;
+        queue.push_back(entry.index());
+    }
     let mut work = 0;
     while let Some(block) = queue.pop_front() {
         work += 1;
@@ -294,7 +298,7 @@ fn edges_mut(term: &mut TerminatorKind, mut f: impl FnMut(&mut BasicBlock)) {
             labels,
             ..
         } => destination.iter_mut().chain(labels).for_each(f),
-        TerminatorKind::Return | TerminatorKind::Unreachable => {}
+        TerminatorKind::Return | TerminatorKind::Unreachable | TerminatorKind::Resume => {}
     }
 }
 
@@ -355,6 +359,10 @@ fn prune_blocks(body: &mut Body) {
     let mut live = vec![false; body.blocks.len()];
     let mut work = vec![BasicBlock::START];
     live[0] = true;
+    if let Some(unwind) = body.unwind {
+        live[unwind.index()] = true;
+        work.push(unwind);
+    }
     while let Some(block) = work.pop() {
         if let Some(term) = &mut body.blocks[block.index()].terminator {
             edges_mut(&mut term.kind, |next| {
@@ -372,6 +380,9 @@ fn prune_blocks(body: &mut Body) {
             remap[index] = BasicBlock(next);
             next += 1;
         }
+    }
+    if let Some(unwind) = &mut body.unwind {
+        *unwind = remap[unwind.index()];
     }
     let mut index = 0;
     body.blocks.retain_mut(|block| {

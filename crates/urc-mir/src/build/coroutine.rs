@@ -11,6 +11,10 @@ pub struct CoroutineBody {
     pub saved: usize,
     pub drops: Vec<super::coroutine_drop::DropNode>,
 }
+/// The states of a coroutine that is done for.
+const RETURNED: u32 = u32::MAX;
+const PANICKED: u32 = u32::MAX - 1;
+
 pub struct Suspensions {
     pub pending: Vec<(BasicBlock, BasicBlock)>,
     /// A generator's `Option` of what it yields: its result slot always holds the next
@@ -148,6 +152,7 @@ pub fn constructor(tcx: &TyCtxt<'_>, body_id: BodyId) -> Body {
         locals,
         span: hb.span,
         c_variadic: false,
+        unwind: None,
         blocks: vec![BasicBlockData {
             stmts: vec![Statement {
                 kind: StatementKind::Assign(
@@ -450,7 +455,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
             bb.stmts.push(Statement {
                 kind: StatementKind::Assign(
                     state.clone(),
-                    Rvalue::Use(scalar(Ty::U32, u32::MAX as u128)),
+                    Rvalue::Use(scalar(Ty::U32, u128::from(RETURNED))),
                 ),
                 span: hb.span,
             });
@@ -503,16 +508,35 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
             span: hb.span,
         });
     }
-    if let Some(generator) = generator {
-        // Generators are fused.
-        targets.push((u128::from(u32::MAX), BasicBlock(body.blocks.len() as u32)));
+    // Generators are fused.
+    for (state_id, message) in [
+        (RETURNED, AssertKind::ResumedAfterReturn),
+        (PANICKED, AssertKind::ResumedAfterPanic),
+    ] {
+        let block = BasicBlock(body.blocks.len() as u32);
+        targets.push((u128::from(state_id), block));
+        let (stmts, kind) = match generator {
+            Some(generator) => (
+                vec![Statement {
+                    kind: StatementKind::Assign(Place::ret(), generator.done()),
+                    span: hb.span,
+                }],
+                TerminatorKind::Return,
+            ),
+            None => (
+                Vec::new(),
+                TerminatorKind::Assert {
+                    cond: scalar(Ty::BOOL, 0),
+                    expected: true,
+                    msg: message,
+                    target: block,
+                },
+            ),
+        };
         body.blocks.push(BasicBlockData {
-            stmts: vec![Statement {
-                kind: StatementKind::Assign(Place::ret(), generator.done()),
-                span: hb.span,
-            }],
+            stmts,
             terminator: Some(Terminator {
-                kind: TerminatorKind::Return,
+                kind,
                 span: hb.span,
             }),
         });
@@ -527,7 +551,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     });
     body.blocks[0].terminator = Some(Terminator {
         kind: TerminatorKind::SwitchInt {
-            discr: Operand::Copy(state),
+            discr: Operand::Copy(state.clone()),
             targets,
             otherwise: invalid,
         },
@@ -537,13 +561,48 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         &mut body,
         &super::coroutine_drop::Cleanup {
             nodes: &paths.nodes,
-            frame: base,
+            frame: base.clone(),
             flag_base: cap.len() + 1 + saved,
             env_len,
         },
         &saved_map,
         tcx,
     );
+    // What the frame still owns when the body panics goes at once, like when it returns.
+    let entry = body.blocks.len() as u32;
+    body.unwind = Some(BasicBlock(entry));
+    body.blocks.push(BasicBlockData {
+        stmts: Vec::new(),
+        terminator: Some(Terminator {
+            kind: TerminatorKind::SwitchInt {
+                discr: Operand::Copy(state.clone()),
+                targets: vec![(u128::from(RETURNED), BasicBlock(entry + 2))],
+                otherwise: BasicBlock(entry + 1),
+            },
+            span: hb.span,
+        }),
+    });
+    body.blocks.push(BasicBlockData {
+        stmts: vec![Statement {
+            kind: StatementKind::Assign(state, Rvalue::Use(scalar(Ty::U32, u128::from(PANICKED)))),
+            span: hb.span,
+        }],
+        terminator: Some(Terminator {
+            kind: TerminatorKind::Drop {
+                place: base,
+                target: BasicBlock(entry + 2),
+                shallow: false,
+            },
+            span: hb.span,
+        }),
+    });
+    body.blocks.push(BasicBlockData {
+        stmts: Vec::new(),
+        terminator: Some(Terminator {
+            kind: TerminatorKind::Resume,
+            span: hb.span,
+        }),
+    });
     body.locals[0].ty = poll_ty;
     for i in 3..body.locals.len() {
         if saved_map[i].is_some() && !indices.contains(&Local(i as u32)) {

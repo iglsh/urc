@@ -193,6 +193,10 @@ impl Asm {
         self.labels[l.0 as usize] = Some(self.pos());
     }
 
+    pub fn offset(&self, l: Label) -> u32 {
+        self.labels[l.0 as usize].expect("bound label")
+    }
+
     /// Patches jumps to their labels; call once at the end.
     pub fn finish(&mut self) {
         for &(at, l) in &self.fixups {

@@ -62,6 +62,19 @@ impl Asm {
             }
         }
     }
+    /// Where a bound label is, once the code is finished.
+    pub fn offset(&self, l: Label) -> u32 {
+        match self {
+            Self::Arm(a) => a.offset(l),
+            Self::X86(a) => a.offset(l),
+        }
+    }
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Arm(a) => a.code.len(),
+            Self::X86(a) => a.code.len(),
+        }
+    }
     pub fn breakpoint(&mut self) {
         match self {
             Self::Arm(a) => a.emit(0xd420_0020),

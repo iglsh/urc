@@ -36,7 +36,7 @@ def main():
         parser.error("--output must be new or empty; existing artifacts are never overwritten")
     output.mkdir(parents=True, exist_ok=True)
     report = {"compiler": str(compiler), "compiler_sha256": hashlib.sha256(compiler.read_bytes()).hexdigest(),
-              "steps": [], "prepared": False, "panic": "abort",
+              "steps": [], "prepared": False, "panic": "unwind",
               "backtrace_symbolization": False, "native_tls": False}
     env = dict(os.environ)
     for key in list(env):
@@ -67,7 +67,7 @@ def main():
         library = sysroot / "lib/rustlib/src/rust/library"
         if not (library / "std/src/lib.rs").is_file():
             raise RuntimeError("rust-src is missing; install it with rustup component add rust-src")
-        cfg = execute("target configuration", [compiler, "--target", host, "--print", "cfg", "-Cpanic=abort"])
+        cfg = execute("target configuration", [compiler, "--target", host, "--print", "cfg"])
         if "unix" not in cfg.splitlines():
             raise RuntimeError("this upstream std recipe currently supports Unix targets")
         arch = re.search(r'^target_arch="([^"]+)"$', cfg, re.M).group(1)
@@ -111,9 +111,11 @@ def main():
             ("std_detect", library / "std_detect", [], {"core": "core", "alloc": "alloc", "libc": "libc"}),
             ("unwind", library / "unwind", [], {"core": "core", "libc": "libc"}),
             ("panic_abort", library / "panic_abort", [], {"core": "core"}),
+            ("panic_unwind", library / "panic_unwind", [],
+             {"core": "core", "alloc": "alloc", "libc": "libc", "unwind": "unwind"}),
             ("std", library / "std", [], {name: name for name in (
                 "core", "alloc", "cfg_if", "hashbrown", "libc", "rustc_demangle",
-                "std_detect", "unwind", "panic_abort")}),
+                "std_detect", "unwind", "panic_abort", "panic_unwind")}),
         ]
         for name, directory, features, dependencies in entries:
             manifest = (directory / "Cargo.toml").read_text()
@@ -121,7 +123,7 @@ def main():
             edition = edition_match.group(1) if edition_match else "2015"
             command = [compiler, "--sysroot", sysroot, "--target", host,
                        "--crate-name", name, "--crate-type=lib", "--emit=metadata",
-                       f"--edition={edition}", "-Cpanic=abort", "--out-dir", interface_dir,
+                       f"--edition={edition}", "--out-dir", interface_dir,
                        directory / "src/lib.rs"]
             for feature in features:
                 command += ["--cfg", f'feature="{feature}"']
@@ -137,7 +139,7 @@ def main():
                                   for name, *_ in entries})
         (output / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
         print("Prepared checked source interfaces. Compile with:")
-        print(shlex.join([str(compiler), "--sysroot", str(output), "-Cpanic=abort", "input.rs"]))
+        print(shlex.join([str(compiler), "--sysroot", str(output), "input.rs"]))
         return 0
     except (OSError, RuntimeError, ValueError, AttributeError) as error:
         print(f"upstream std preparation failed: {error}", file=sys.stderr)

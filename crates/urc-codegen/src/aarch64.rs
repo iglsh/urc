@@ -487,6 +487,9 @@ impl Asm {
     pub fn bind(&mut self, l: Label) {
         self.labels[l.0 as usize] = Some(self.code.len());
     }
+    pub fn offset(&self, l: Label) -> u32 {
+        self.labels[l.0 as usize].expect("bound label") as u32
+    }
     pub fn finish(&mut self) {
         let expanded = self.fixups.iter().any(|&(at, label, conditional)| {
             conditional

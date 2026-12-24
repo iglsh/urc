@@ -73,6 +73,7 @@ pub struct MonoCtxt<'a, 'h> {
     owner: Option<u32>,
     pub tcx: &'a TyCtxt<'h>,
     pub overflow_checks: bool,
+    pub panic_abort: bool,
     mir: Mutex<FxHashMap<MirKey, Arc<Body>>>,
     shims: Mutex<FxHashMap<Instance, Arc<Body>>>,
     resolved: urc_span::cache::ShardedCache<(DefId, Args), Instance>,
@@ -85,6 +86,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
             owner: None,
             tcx,
             overflow_checks,
+            panic_abort: false,
             mir: Mutex::new(FxHashMap::default()),
             shims: Mutex::new(FxHashMap::default()),
             resolved: Default::default(),
@@ -271,12 +273,24 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
                         // The panic runtime and std refer to each other's
                         // internal symbols through foreign declarations. Their
                         // source bodies still need demand-driven emission.
-                        if let Some(implementation) = tcx.hir.items.iter().flatten().find(|item| {
+                        let implementations = || {
+                            tcx.hir.items.iter().flatten().filter(|item| {
                             item.name == it.name
                                 && item.attrs.rustc.iter().any(|attr| attr.as_str() == "rustc_std_internal_symbol")
                                 && matches!(&item.kind, hir::ItemKind::Fn(f) if !f.foreign && f.body.is_some())
                                 && self.owner.is_none_or(|owner| tcx.hir.crate_dependencies[owner as usize][tcx.hir.def_krates[item.def.0 as usize] as usize])
-                        }) {
+                        })
+                        };
+                        // Both panic runtimes can be there: the strategy picks one.
+                        let unwanted = if self.panic_abort {
+                            "panic_unwind::"
+                        } else {
+                            "panic_abort::"
+                        };
+                        let implementation = implementations()
+                            .find(|item| !tcx.def_path(item.def).starts_with(unwanted))
+                            .or_else(|| implementations().next());
+                        if let Some(implementation) = implementation {
                             return Some(Instance::item(implementation.def, args));
                         }
                     }

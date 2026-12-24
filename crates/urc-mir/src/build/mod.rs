@@ -47,6 +47,7 @@ fn failed_body(source: MirSource, span: Span) -> Body {
         }],
         span,
         c_variadic: false,
+        unwind: None,
     }
 }
 
@@ -399,6 +400,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             blocks,
             span: self.span,
             c_variadic,
+            unwind: None,
         }
     }
 

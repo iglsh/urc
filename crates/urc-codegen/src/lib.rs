@@ -13,6 +13,7 @@ mod machine;
 pub mod macho;
 mod mangle;
 mod type_id;
+mod unwind;
 pub mod x86_64;
 
 use elf::{Object, Section, SymKind, Symbol};
@@ -52,6 +53,10 @@ pub struct CodegenCx<'a, 'h> {
     /// Fixed-budget local optimization; no whole-program optimizer is built.
     release: bool,
     panic_abort: bool,
+    /// The symbol of the personality function, if panics unwind.
+    personality: std::sync::OnceLock<Option<String>>,
+    /// Whether something calls the stub that catches panics.
+    catches: std::sync::atomic::AtomicBool,
     lift_stats: Mutex<hyprlift::Statistics>,
     rodata: Mutex<(Vec<u8>, FxHashMap<Vec<u8>, String>, Vec<(String, u64, u64)>)>,
     symbols: urc_span::cache::ShardedCache<Instance, String>,
@@ -74,6 +79,33 @@ struct VTable {
     drop: Option<String>,
 }
 
+/// The calls of drop glue.
+struct Steps {
+    /// Whether there are several: a panic then waits in `SLOT` until all of them ran.
+    exception: bool,
+    sites: Vec<unwind::Site>,
+}
+
+impl Steps {
+    const SLOT: i32 = -24;
+
+    fn call(&mut self, a: &mut machine::Asm, callee: &str) {
+        if !self.exception {
+            return a.call_sym(callee);
+        }
+        let [start, end, pad] = std::array::from_fn(|_| a.new_label());
+        a.bind(start);
+        a.call_sym(callee);
+        a.bind(end);
+        self.sites.push(unwind::Site {
+            start,
+            end,
+            pad,
+            catch: false,
+        });
+    }
+}
+
 impl<'a, 'h> CodegenCx<'a, 'h> {
     pub fn new(tcx: &'a TyCtxt<'h>, mcx: &'a MonoCtxt<'a, 'h>, target: &'a Target) -> Self {
         CodegenCx {
@@ -83,6 +115,8 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             lcx: LayoutCx::with_mono(tcx, mcx),
             release: false,
             panic_abort: false,
+            personality: std::sync::OnceLock::new(),
+            catches: std::sync::atomic::AtomicBool::new(false),
             lift_stats: Mutex::new(hyprlift::Statistics::default()),
             rodata: Mutex::new((Vec::new(), FxHashMap::default(), Vec::new())),
             symbols: Default::default(),
@@ -164,6 +198,18 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             }),
             _ => false,
         }
+    }
+
+    /// Whether a panic must not leave the function.
+    pub(crate) fn nounwind(&self, inst: Instance) -> bool {
+        let InstanceKind::Item(def) = inst.kind else {
+            return false;
+        };
+        matches!(self.tcx.fn_sig(def).abi, Abi::C | Abi::System)
+            || self.tcx.hir.get_item(def).is_some_and(|item| {
+                let mut attrs = item.attrs.rustc.iter();
+                attrs.any(|attr| attr.as_str() == "rustc_nounwind")
+            })
     }
 
     pub fn instance_abi(&self, inst: Instance) -> Abi {
@@ -305,6 +351,71 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
         Ok(Some(inst))
     }
 
+    /// Whether dropping a value can take more than one call: a panic in one of them must not
+    /// keep the others from running.
+    fn several_drops(&self, ty: Ty, shallow: bool) -> Result<bool, String> {
+        let count = |tys: &mut dyn Iterator<Item = Ty>| tys.filter(|&t| self.needs_drop(t)).count();
+        Ok(match *ty.kind() {
+            TyKind::Adt(def, args) => {
+                let adt = self.tcx.adt_def(def);
+                let own = usize::from(self.tcx.has_drop_impl(def))
+                    + usize::from(!shallow && adt.is_box && self.needs_drop(args.ty(0)));
+                let fields = adt.variants.iter().map(|variant| {
+                    count(
+                        &mut variant
+                            .fields
+                            .iter()
+                            .map(|f| urc_mir::normalize_erasing(self.tcx, f.ty.subst(args))),
+                    )
+                });
+                own + fields.max().unwrap_or(0) > 1
+            }
+            TyKind::Tuple(ts) => count(&mut ts.as_slice().iter().copied()) > 1,
+            TyKind::Closure(_, args) => {
+                let upvars = urc_ty::traits::closure_upvars_from_args(args).unwrap_or_default();
+                count(&mut upvars.into_iter()) > 1
+            }
+            TyKind::Array(_, len) => self.eval_const(len)? > 1,
+            TyKind::Slice(_) => true,
+            _ => false,
+        })
+    }
+
+    /// The end of drop glue: returns, or continues the panic one of the steps left. The pads
+    /// remember it and go on with the next step.
+    fn finish_steps(
+        &self,
+        a: &mut machine::Asm,
+        steps: Steps,
+        argument: machine::Reg,
+    ) -> Vec<unwind::Site> {
+        use machine::{Cond, Reg, Size, mem};
+        if !steps.exception {
+            a.epilogue();
+            return Vec::new();
+        }
+        let slot = mem(Reg::Rbp, Steps::SLOT);
+        let [resume, terminate] = [a.new_label(), a.new_label()];
+        a.load(Size::B64, argument, slot);
+        a.test_rr(Size::B64, argument, argument);
+        a.jcc(Cond::Ne, resume);
+        a.epilogue();
+        a.bind(resume);
+        a.call_sym(unwind::RESUME);
+        a.ud2();
+        for site in &steps.sites {
+            a.bind(site.pad);
+            a.load(Size::B64, Reg::Rcx, slot);
+            a.test_rr(Size::B64, Reg::Rcx, Reg::Rcx);
+            a.jcc(Cond::Ne, terminate);
+            a.store(Size::B64, slot, Reg::Rax);
+            a.jmp(site.end);
+        }
+        a.bind(terminate);
+        self.terminate(a, "panic_in_cleanup");
+        steps.sites
+    }
+
     fn compile_drop_glue(
         &self,
         ty: Ty,
@@ -317,6 +428,13 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
         use machine::{Asm, Reg, Size, mem};
         let mut a = Asm::new(self.target.arch);
         let frame = a.prologue();
+        let mut steps = Steps {
+            exception: self.unwinding() && self.several_drops(ty, shallow)?,
+            sites: Vec::new(),
+        };
+        if steps.exception {
+            a.store_imm(Size::B64, mem(Reg::Rbp, Steps::SLOT), 0);
+        }
         let arg = if self.target.arch == Arch::Aarch64 {
             Reg::Rax
         } else {
@@ -333,16 +451,17 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
         if wide {
             a.store(Size::B64, mem(Reg::Rbp, -16), metadata_arg);
         }
-        let call_at = |a: &mut Asm, offset: i32, callee: &str, metadata: bool| {
-            a.load(Size::B64, arg, mem(Reg::Rbp, -8));
-            if offset != 0 {
-                a.alu_ri(machine::Alu::Add, Size::B64, arg, offset);
-            }
-            if metadata {
-                a.load(Size::B64, metadata_arg, mem(Reg::Rbp, -16));
-            }
-            a.call_sym(callee);
-        };
+        let call_at =
+            |a: &mut Asm, steps: &mut Steps, offset: i32, callee: &str, metadata: bool| {
+                a.load(Size::B64, arg, mem(Reg::Rbp, -8));
+                if offset != 0 {
+                    a.alu_ri(machine::Alu::Add, Size::B64, arg, offset);
+                }
+                if metadata {
+                    a.load(Size::B64, metadata_arg, mem(Reg::Rbp, -16));
+                }
+                steps.call(a, callee);
+            };
         if let TyKind::Adt(def, args) = *ty.kind()
             && !shallow
             && self.tcx.adt_def(def).is_box
@@ -357,11 +476,11 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                 a.load(Size::B64, metadata_arg, mem(Reg::Rcx, 8));
             }
             a.load(Size::B64, arg, mem(Reg::Rcx, 0));
-            a.call_sym(&symbol);
+            steps.call(&mut a, &symbol);
         }
         if let Some(inst) = self.explicit_drop(ty)? {
             self.request(inst);
-            call_at(&mut a, 0, &self.symbol_for(inst), wide);
+            call_at(&mut a, &mut steps, 0, &self.symbol_for(inst), wide);
         }
         match *ty.kind() {
             TyKind::Adt(def, args) => {
@@ -488,11 +607,12 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                                     a.load(Size::B64, arg, mem(Reg::Rbp, -8));
                                     a.alu_rr(machine::Alu::Add, Size::B64, arg, Reg::R8);
                                     a.load(Size::B64, metadata_arg, mem(Reg::Rbp, -16));
-                                    a.call_sym(&field_symbol);
+                                    steps.call(&mut a, &field_symbol);
                                     continue;
                                 }
                                 call_at(
                                     &mut a,
+                                    &mut steps,
                                     variant_layout.field_offset(i) as i32,
                                     &field_symbol,
                                     self.lcx.pointee_metadata(field_ty).is_some(),
@@ -513,7 +633,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                     args,
                 };
                 self.request(inst);
-                call_at(&mut a, 0, &self.symbol_for(inst), false);
+                call_at(&mut a, &mut steps, 0, &self.symbol_for(inst), false);
             }
             TyKind::Tuple(_) | TyKind::Closure(..) => {
                 let fields = match *ty.kind() {
@@ -531,6 +651,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                         let field_symbol = self.drop_glue_symbol(field_ty);
                         call_at(
                             &mut a,
+                            &mut steps,
                             layout.field_offset(i) as i32,
                             &field_symbol,
                             self.lcx.pointee_metadata(field_ty).is_some(),
@@ -559,7 +680,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                     a.test_rr(Size::B64, Reg::Rcx, Reg::Rcx);
                     a.jcc(machine::Cond::E, done);
                     a.load(Size::B64, arg, mem(Reg::Rbp, -8));
-                    a.call_sym(&callee);
+                    steps.call(&mut a, &callee);
                     a.load(Size::B64, Reg::Rcx, mem(Reg::Rbp, -16));
                     a.alu_ri(machine::Alu::Sub, Size::B64, Reg::Rcx, 1);
                     a.store(Size::B64, mem(Reg::Rbp, -16), Reg::Rcx);
@@ -585,15 +706,19 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             }
             _ => return Err(format!("drop glue for `{ty}` isn't supported yet")),
         }
-        a.patch_frame(frame, 16);
-        a.epilogue();
+        a.patch_frame(frame, 32);
+        let sites = self.finish_steps(&mut a, steps, arg);
         a.finish();
+        let unwind = self
+            .unwinding()
+            .then(|| unwind::call_sites(&a, &sites, a.len()));
         let (code, relocs) = a.parts();
         Ok(func::CompiledFn {
             symbol,
             code,
             relocs,
             global: false,
+            unwind,
         })
     }
 
@@ -1152,6 +1277,9 @@ pub fn codegen(
             }
         }
     }
+    if cx.catches.load(std::sync::atomic::Ordering::Relaxed) {
+        compiled.push(cx.compile_catch());
+    }
     // Small images keep one-instruction calls. Large arm64 images can place
     // callees or import stubs beyond BL's range, so extend their calls before
     // function concatenation; all symbol/relocation offsets then follow the
@@ -1193,6 +1321,21 @@ pub fn codegen(
         }
         let off = obj.text.len() as u64;
         obj.text.extend_from_slice(&f.code);
+        if let Some(sites) = &f.unwind {
+            let data = (!sites.is_empty()).then(|| {
+                while !obj.language_data.len().is_multiple_of(4) {
+                    obj.language_data.push(0);
+                }
+                let at = obj.language_data.len() as u64;
+                unwind::language_data(sites, &mut obj.language_data);
+                at
+            });
+            obj.frames.push(elf::Frame {
+                offset: off,
+                size: f.code.len() as u64,
+                data,
+            });
+        }
         for mut r in f.relocs {
             r.offset += off;
             text_relocs.push(r);
@@ -1274,6 +1417,7 @@ pub fn codegen(
                 code,
                 relocs,
                 global: true,
+                unwind: cx.unwinding().then(Vec::new),
             },
             &mut text_relocs,
         );
@@ -1394,6 +1538,9 @@ pub fn codegen(
             kind: SymKind::Object,
         });
     }
+    if obj.frames.iter().any(|frame| frame.data.is_some()) {
+        obj.personality = cx.personality().map(str::to_owned);
+    }
     let assembly = cx.assembly.lock().unwrap();
     for symbol in &mut obj.symbols {
         symbol.global |= assembly.referenced.contains(&symbol.name);
@@ -1403,6 +1550,7 @@ pub fn codegen(
         .iter()
         .map(|r| r.symbol.clone())
         .chain(obj.relocs.iter().map(|(_, r)| r.symbol.clone()))
+        .chain(obj.personality.clone())
         .filter(|s| !defined.contains_key(s))
         .collect();
     undefined.sort();

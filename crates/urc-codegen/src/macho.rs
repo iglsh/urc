@@ -22,43 +22,59 @@ fn index(section: Section) -> usize {
     match section {
         Section::Text => 0,
         Section::Rodata => 1,
-        Section::Data => 2,
-        Section::Bss => 3,
-        Section::Undef => 4,
+        Section::LanguageData => 2,
+        Section::Data => 3,
+        Section::Frames => 4,
+        Section::Bss => 5,
+        Section::Undef => SECTIONS,
     }
 }
+const SECTIONS: usize = 6;
+/// Those with bytes in the file: all but the last.
+const STORED: usize = SECTIONS - 1;
+
+/// Every function starts with `push rbp; mov rbp, rsp` or `stp fp, lr, [sp, #-16]!;
+/// mov fp, sp` and keeps no other register, which compact unwind info has a word for.
+const RBP_FRAME: u32 = 0x0100_0000;
+const FP_FRAME: u32 = 0x0400_0000;
+const HAS_LANGUAGE_DATA: u32 = 0x4000_0000;
 
 pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
     let arm = arch == Arch::Aarch64;
     let mut data = [
         object.text.clone(),
         object.rodata.clone(),
+        object.language_data.clone(),
         object.data.clone(),
+        vec![0; object.frames.len() * 32],
         Vec::new(),
     ];
-    let sizes = [
-        data[0].len(),
-        data[1].len(),
-        data[2].len(),
-        object.bss_size as usize,
-    ];
+    let sizes: [usize; SECTIONS] = std::array::from_fn(|i| {
+        if i == STORED {
+            object.bss_size as usize
+        } else {
+            data[i].len()
+        }
+    });
     let aligns = [
         object.text_align.max(4) as usize,
         object.rodata_align.max(1) as usize,
+        4,
         object.data_align.max(1) as usize,
+        8,
         16,
     ];
-    let mut addresses = [0usize; 4];
+    let mut addresses = [0usize; SECTIONS];
     let mut end = 0;
-    for i in 0..4 {
+    for i in 0..SECTIONS {
         addresses[i] = align(end, aligns[i]);
         end = addresses[i] + sizes[i];
     }
-    // LC_SEGMENT_64 + four section_64 records, SYMTAB, DYSYMTAB, BUILD_VERSION.
-    let commands_size = 72 + 4 * 80 + 24 + 80 + 24;
-    let mut offsets = [0usize; 4];
+    // LC_SEGMENT_64 + the section_64 records, SYMTAB, DYSYMTAB, BUILD_VERSION.
+    let commands_size = 72 + SECTIONS * 80 + 24 + 80 + 24;
+    let mut offsets = [0usize; SECTIONS];
     let mut cursor = align(32 + commands_size, 16);
-    for i in 0..3 {
+    for i in 0..STORED {
         cursor = align(cursor, aligns[i]);
         offsets[i] = cursor;
         cursor += sizes[i];
@@ -87,7 +103,7 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
         .enumerate()
         .map(|(i, s)| (s.name.as_str(), i as u32))
         .collect();
-    let mut relocations: [Vec<(u32, u32)>; 4] = std::array::from_fn(|_| Vec::new());
+    let mut relocations: [Vec<(u32, u32)>; SECTIONS] = std::array::from_fn(|_| Vec::new());
     for (section, reloc) in &object.relocs {
         let sec = index(*section);
         let symbol = by_name[reloc.symbol.as_str()];
@@ -121,9 +137,39 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
             symbol | (pcrel << 24) | (length << 25) | (1 << 27) | (kind << 28),
         ));
     }
-    let mut reloc_offsets = [0usize; 4];
+    let frames = index(Section::Frames);
+    let personality = object
+        .personality
+        .as_ref()
+        .map(|name| by_name[name.as_str()]);
+    for (entry, frame) in object.frames.iter().enumerate() {
+        const ABSOLUTE: u32 = 3 << 25;
+        const EXTERNAL: u32 = 1 << 27;
+        let at = entry * 32;
+        let mut put = |offset: usize, bytes: &[u8]| {
+            data[frames][at + offset..at + offset + bytes.len()].copy_from_slice(bytes);
+        };
+        // Within this object, addresses are relocated by section.
+        let mut address = |field: usize, section: usize, offset: u64| {
+            put(field, &(addresses[section] as u64 + offset).to_le_bytes());
+            relocations[frames].push(((at + field) as u32, (section as u32 + 1) | ABSOLUTE));
+        };
+        address(0, index(Section::Text), frame.offset);
+        if let Some(offset) = frame.data {
+            address(24, index(Section::LanguageData), offset);
+        }
+        put(8, &(frame.size as u32).to_le_bytes());
+        let mut encoding = if arm { FP_FRAME } else { RBP_FRAME };
+        if frame.data.is_some() {
+            encoding |= HAS_LANGUAGE_DATA;
+            let symbol = personality.expect("a personality for the exception tables");
+            relocations[frames].push(((at + 16) as u32, symbol | ABSOLUTE | EXTERNAL));
+        }
+        put(12, &encoding.to_le_bytes());
+    }
+    let mut reloc_offsets = [0usize; SECTIONS];
     cursor = align(cursor, 8);
-    for i in 0..4 {
+    for i in 0..SECTIONS {
         relocations[i].sort_by_key(|r| std::cmp::Reverse(r.0));
         reloc_offsets[i] = cursor;
         cursor += relocations[i].len() * 8;
@@ -153,19 +199,24 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
         u32le(&mut out, value);
     }
     u32le(&mut out, 0x19);
-    u32le(&mut out, 72 + 4 * 80);
+    u32le(&mut out, 72 + SECTIONS as u32 * 80);
     name(&mut out, "");
     u64le(&mut out, 0);
     u64le(&mut out, end as u64);
     u64le(&mut out, offsets[0] as u64);
-    u64le(&mut out, (offsets[2] + sizes[2] - offsets[0]) as u64);
-    for v in [7, 7, 4, 0] {
+    u64le(
+        &mut out,
+        (offsets[STORED - 1] + sizes[STORED - 1] - offsets[0]) as u64,
+    );
+    for v in [7, 7, SECTIONS as u32, 0] {
         u32le(&mut out, v);
     }
     for (i, (sect, segment, flags)) in [
         ("__text", "__TEXT", 0x80000400),
         ("__const", "__TEXT", 0),
+        ("__gcc_except_tab", "__TEXT", 0),
         ("__data", "__DATA", 0),
+        ("__compact_unwind", "__LD", 0x0200_0000),
         ("__bss", "__DATA", 1),
     ]
     .iter()
@@ -227,11 +278,11 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
     ] {
         u32le(&mut out, v);
     }
-    for i in 0..3 {
+    for i in 0..STORED {
         out.resize(offsets[i], 0);
         out.extend_from_slice(&data[i]);
     }
-    for i in 0..4 {
+    for i in 0..SECTIONS {
         out.resize(reloc_offsets[i], 0);
         for (at, info) in &relocations[i] {
             u32le(&mut out, *at);

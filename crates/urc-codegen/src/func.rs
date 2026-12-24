@@ -86,6 +86,8 @@ pub struct CompiledFn {
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
     pub global: bool,
+    /// `None` for code without a frame of its own.
+    pub unwind: Option<crate::unwind::Unwind>,
 }
 
 pub(crate) struct FnGen<'c, 'a, 'h> {
@@ -103,6 +105,10 @@ pub(crate) struct FnGen<'c, 'a, 'h> {
     ret_mode: PassMode,
     c_abi: bool,
     caller_slot: Option<i32>,
+    /// The exception being unwound, while cleaning up.
+    exception_slot: i32,
+    /// The call that continues a panic after the cleanup.
+    resume: Option<(Label, Label)>,
     mono_types: RefCell<urc_span::FxHashMap<Ty, Ty>>,
 }
 
@@ -131,6 +137,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             ret_mode: PassMode::Ignore,
             c_abi: false,
             caller_slot: None,
+            exception_slot: 0,
+            resume: None,
             mono_types: RefCell::new(urc_span::FxHashMap::default()),
         }
     }
@@ -342,10 +350,15 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         // Coroutine lowering already tracks frame initialization and cleanup.
         // Its projected Assigns include initialization of uninitialized/moved
         // slots through Pin/raw frame pointers, not ordinary borrowed writes.
-        let drop_flags = if matches!(
-            self.inst.kind,
-            InstanceKind::CoroutinePoll(_) | InstanceKind::CoroutineDrop(_)
-        ) {
+        self.c_abi = self.cx.instance_abi(self.inst).uses_c_calling_convention();
+        let unwinding = self.cx.unwinding();
+        let nounwind = unwinding && self.cx.nounwind(self.inst);
+        let resumes = matches!(self.inst.kind, InstanceKind::CoroutinePoll(_)) && unwinding;
+        let drop_flags = if !resumes
+            && matches!(
+                self.inst.kind,
+                InstanceKind::CoroutinePoll(_) | InstanceKind::CoroutineDrop(_)
+            ) {
             Vec::new()
         } else {
             urc_mir::drop_elab::elaborate(
@@ -353,8 +366,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 &self.cx.lcx,
                 self.inst.args,
                 Arc::make_mut(&mut self.body),
+                unwinding,
             )
         };
+        if !unwinding && self.body.unwind.is_some() {
+            Arc::make_mut(&mut self.body).unwind = None;
+        }
         let stats = hyprlift::optimize_with_drop_flags(
             Arc::make_mut(&mut self.body),
             self.cx.release,
@@ -381,7 +398,6 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         let body = self.body.clone();
         let symbol = self.cx.symbol_for(self.inst);
         let global = self.cx.is_exported(self.inst);
-        self.c_abi = self.cx.instance_abi(self.inst).uses_c_calling_convention();
         for l in &body.locals {
             let t = self.mono(l.ty);
             self.tys.push(t);
@@ -394,6 +410,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             self.a
                 .store(Size::B64, mem(Reg::Rbp, slot), self.caller_register());
             self.caller_slot = Some(slot);
+        }
+        if body.unwind.is_some() {
+            self.exception_slot = self.alloc(8, 8);
         }
         // Slots.
         let ret_layout = self.layout(self.tys[0])?;
@@ -508,6 +527,10 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         for (i, bb) in body.blocks.iter().enumerate() {
             let label = self.labels[i];
             self.a.bind(label);
+            if body.unwind == Some(BasicBlock(i as u32)) {
+                self.a
+                    .store(Size::B64, mem(Reg::Rbp, self.exception_slot), Reg::Rax);
+            }
             for s in &bb.stmts {
                 // MIR locals own all values that survive a statement. Emitter
                 // spills, aggregate copies and call snapshots can reuse space.
@@ -523,7 +546,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.a.ud2();
             }
         }
+        let sites = self.landing_pads(nounwind);
         self.a.finish();
+        let unwind = unwinding.then(|| crate::unwind::call_sites(&self.a, &sites, self.a.len()));
         let frame = align_up(self.max_frame + self.max_outgoing as i32, 16);
         self.a.patch_frame(self.frame_patch, frame);
         let (entry, wrapper) = if let Some(span) = tracked {
@@ -542,6 +567,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     code,
                     relocs,
                     global,
+                    unwind: None,
                 }),
             )
         } else {
@@ -554,9 +580,58 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 code,
                 relocs,
                 global: global && wrapper.is_none(),
+                unwind,
             },
             wrapper,
         ))
+    }
+
+    /// The landing pad of all calls: the cleanup, or for a function that can't unwind the end
+    /// of the program, which it also is when the cleanup itself panics.
+    fn landing_pads(&mut self, nounwind: bool) -> Vec<crate::unwind::Site> {
+        let entry = self.body.unwind.map(|entry| self.labels[entry.index()]);
+        if entry.is_none() && !nounwind {
+            return Vec::new();
+        }
+        let terminate = self.a.new_label();
+        self.a.bind(terminate);
+        let reason = if entry.is_none() {
+            "panic_cannot_unwind"
+        } else {
+            "panic_in_cleanup"
+        };
+        self.cx.terminate(&mut self.a, reason);
+        let site = |start, end, pad| crate::unwind::Site {
+            start,
+            end,
+            pad,
+            catch: false,
+        };
+        let start = self.labels[0];
+        let Some(entry) = entry else {
+            return vec![site(start, terminate, terminate)];
+        };
+        // The cleanup comes last, but needn't start with its entry.
+        let mut cleanup = vec![self.body.unwind.unwrap()];
+        let mut first = cleanup[0];
+        let mut seen = urc_span::FxHashSet::default();
+        while let Some(block) = cleanup.pop() {
+            if seen.insert(block) {
+                first = first.min(block);
+                let terminator = self.body.blocks[block.index()].terminator.as_ref();
+                cleanup.extend(terminator.map_or(Vec::new(), |t| t.kind.successors()));
+            }
+        }
+        let first = self.labels[first.index()];
+        let mut sites = vec![site(start, first, entry)];
+        match self.resume {
+            Some((before, after)) => {
+                sites.push(site(first, before, terminate));
+                sites.push(site(after, terminate, terminate));
+            }
+            None => sites.push(site(first, terminate, terminate)),
+        }
+        sites
     }
 
     // The Rust-only location argument is passed outside the normal argument
@@ -2624,6 +2699,20 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
             TerminatorKind::Return => self.ret()?,
             TerminatorKind::Unreachable => self.a.ud2(),
+            TerminatorKind::Resume if self.cx.nounwind(self.inst) => {
+                self.cx.terminate(&mut self.a, "panic_cannot_unwind");
+            }
+            TerminatorKind::Resume => {
+                let argument = self.arg_regs()[0];
+                self.a
+                    .load(Size::B64, argument, mem(Reg::Rbp, self.exception_slot));
+                let [before, after] = [self.a.new_label(), self.a.new_label()];
+                self.a.bind(before);
+                self.a.call_sym(crate::unwind::RESUME);
+                self.a.ud2();
+                self.a.bind(after);
+                self.resume = Some((before, after));
+            }
             TerminatorKind::Call {
                 func,
                 args,
@@ -2705,6 +2794,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             AssertKind::OverflowNeg => "panic_const_neg_overflow",
             AssertKind::DivisionByZero => "panic_const_div_by_zero",
             AssertKind::RemainderByZero => "panic_const_rem_by_zero",
+            AssertKind::ResumedAfterReturn => "panic_const_async_fn_resumed",
+            AssertKind::ResumedAfterPanic => "panic_const_async_fn_resumed_panic",
             _ => "",
         };
         let Some(def) = self.cx.tcx.lang_item(name).filter(|&d| {
@@ -4854,7 +4945,24 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let size = self.layout(ty)?.size;
                 self.binary(dest, op, &args[0], &args[1], size, checked)
             }
-            "catch_unwind" if self.cx.panic_abort => {
+            "catch_unwind" if self.cx.unwinding() => {
+                let slot = self.alloc(24, 8);
+                for (i, arg) in args.iter().enumerate() {
+                    self.store_operand(mem(Reg::Rbp, slot + 8 * i as i32), arg, 8)?;
+                }
+                for (i, reg) in self.cx.argument_registers().into_iter().enumerate() {
+                    self.a
+                        .load(Size::B64, reg, mem(Reg::Rbp, slot + 8 * i as i32));
+                }
+                self.cx
+                    .catches
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                self.a.call_sym(crate::unwind::CATCH);
+                let result = urc_mir::mono::place_ty(self.cx.tcx, &self.body, dest);
+                let size = self.layout(self.mono(result))?.size;
+                self.store_result(dest, size)
+            }
+            "catch_unwind" => {
                 // With aborting panics no Rust exception can reach the catch
                 // callback. Execute the try callback and report success.
                 let callback = self.alloc(8, 8);

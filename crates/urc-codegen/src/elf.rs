@@ -7,8 +7,12 @@ use urc_span::FxHashMap;
 pub enum Section {
     Text,
     Rodata,
+    /// Exception tables (`.gcc_except_table`).
+    LanguageData,
     Data,
     Bss,
+    /// What the unwinder knows about each function.
+    Frames,
     Undef,
 }
 
@@ -29,6 +33,15 @@ pub struct Symbol {
     pub kind: SymKind,
 }
 
+/// A function in the text: every one sets up a frame pointer first thing.
+#[derive(Clone, Copy, Debug)]
+pub struct Frame {
+    pub offset: u64,
+    pub size: u64,
+    /// Where its exception table is, if a panic does more than pass through.
+    pub data: Option<u64>,
+}
+
 #[derive(Default)]
 pub struct Object {
     pub text: Vec<u8>,
@@ -38,6 +51,12 @@ pub struct Object {
     pub symbols: Vec<Symbol>,
     /// Relocations: the section they patch, and the relocation (offset within it).
     pub relocs: Vec<(Section, Reloc)>,
+    /// The functions the unwinder has to know, by offset.
+    pub frames: Vec<Frame>,
+    /// Their exception tables.
+    pub language_data: Vec<u8>,
+    /// The symbol of the function that reads those.
+    pub personality: Option<String>,
     pub text_align: u64,
     pub data_align: u64,
     pub rodata_align: u64,
@@ -110,14 +129,87 @@ fn pad_to(v: &mut Vec<u8>, align: u64) {
 }
 
 impl Object {
+    /// `.eh_frame`: how to get out of every function. They all start with `push rbp;
+    /// mov rbp, rsp` and keep no other register. `relocate` gets the relative addresses to
+    /// fill in: where, and what they are the distance to.
+    fn eh_frame(
+        &self,
+        personality: Option<u64>,
+        relocate: &mut dyn FnMut(u64, Section, u64),
+    ) -> Vec<u8> {
+        const RELATIVE: u8 = 0x1b; // pcrel | sdata4
+        const INDIRECT: u8 = 0x80;
+        let mut out = Vec::new();
+        let finish = |out: &mut Vec<u8>, start: usize| {
+            pad_to(out, 8);
+            let length = (out.len() - start - 4) as u32;
+            out[start..start + 4].copy_from_slice(&length.to_le_bytes());
+        };
+        // One common entry for functions without an exception table, one for those with.
+        let mut common = [0usize; 2];
+        for (with_data, at) in common.iter_mut().enumerate() {
+            let Some(personality) = (match with_data {
+                0 => Some(None),
+                _ => personality.map(Some),
+            }) else {
+                continue;
+            };
+            *at = out.len();
+            push_u32(&mut out, 0);
+            push_u32(&mut out, 0);
+            out.push(1);
+            out.extend_from_slice(if personality.is_some() {
+                b"zPLR\0"
+            } else {
+                b"zR\0"
+            });
+            // Code alignment 1, data alignment -8, the return address in column 16.
+            out.extend([1, 0x78, 16]);
+            if let Some(offset) = personality {
+                out.extend([7, INDIRECT | RELATIVE]);
+                relocate(out.len() as u64, Section::Data, offset);
+                push_u32(&mut out, 0);
+                out.push(RELATIVE);
+            } else {
+                out.push(1);
+            }
+            out.push(RELATIVE);
+            // The frame address is rsp + 8, the return address right below it.
+            out.extend([0x0c, 7, 8, 0x80 | 16, 1]);
+            finish(&mut out, *at);
+        }
+        for frame in &self.frames {
+            let start = out.len();
+            push_u32(&mut out, 0);
+            let distance = out.len() - common[usize::from(frame.data.is_some())];
+            push_u32(&mut out, distance as u32);
+            relocate(out.len() as u64, Section::Text, frame.offset);
+            push_u32(&mut out, 0);
+            push_u32(&mut out, frame.size as u32);
+            if let Some(data) = frame.data {
+                out.push(4);
+                relocate(out.len() as u64, Section::LanguageData, data);
+                push_u32(&mut out, 0);
+            } else {
+                out.push(0);
+            }
+            // After the push the frame address is rsp + 16 with rbp below; then rbp + 16.
+            out.extend([0x40 | 1, 0x0e, 16, 0x80 | 6, 2, 0x40 | 3, 0x0d, 6]);
+            finish(&mut out, start);
+        }
+        out
+    }
+
     pub fn write(&self) -> Vec<u8> {
-        // Section indices: 1 .text, 2 .rodata, 3 .data, 4 .bss, then the rest.
+        // Section indices: these in order, then the rest.
         let sec_index = |s: Section| -> u16 {
             match s {
                 Section::Text => 1,
                 Section::Rodata => 2,
                 Section::Data => 3,
                 Section::Bss => 4,
+                Section::LanguageData => 5,
+                Section::Frames => 6,
                 Section::Undef => 0,
             }
         };
@@ -127,13 +219,24 @@ impl Object {
         let mut order: Vec<usize> = (0..self.symbols.len())
             .filter(|&i| !self.symbols[i].global)
             .collect();
-        let first_global = order.len() + 1;
+        let first_global = order.len() + 4;
         order.extend((0..self.symbols.len()).filter(|&i| self.symbols[i].global));
         let mut sym_index: FxHashMap<&str, u32> = FxHashMap::default();
         let mut symtab = vec![0u8; 24];
+        // Symbols for sections: the unwind info refers to functions by offset.
+        for section in [Section::Text, Section::LanguageData, Section::Data] {
+            const STT_SECTION: u8 = 3;
+            push_u32(&mut symtab, 0);
+            symtab.extend([STT_SECTION, 0]);
+            push_u16(&mut symtab, sec_index(section));
+            symtab.extend([0; 16]);
+        }
+        const TEXT: u64 = 1;
+        const LANGUAGE_DATA: u64 = 2;
+        const DATA: u64 = 3;
         for (n, &i) in order.iter().enumerate() {
             let s = &self.symbols[i];
-            sym_index.insert(&s.name, n as u32 + 1);
+            sym_index.insert(&s.name, n as u32 + 4);
             let name = strtab.add(&s.name);
             let bind = if s.global { 1u8 } else { 0u8 };
             let ty = match s.kind {
@@ -163,6 +266,34 @@ impl Object {
             push_u64(out, r.offset);
             push_u64(out, ((sym as u64) << 32) | ty);
             push_u64(out, r.addend as u64);
+        }
+
+        let mut data = self.data.clone();
+        let mut frames = Vec::new();
+        if !self.frames.is_empty() {
+            let personality = self.personality.as_ref().map(|name| {
+                // Read-only sections of shared objects can't refer to it directly.
+                pad_to(&mut data, 8);
+                let at = data.len() as u64;
+                push_u64(&mut data, 0);
+                let relocs = rela.entry(Section::Data).or_default();
+                push_u64(relocs, at);
+                push_u64(relocs, u64::from(sym_index[name.as_str()]) << 32 | 1);
+                push_u64(relocs, 0);
+                at
+            });
+            let relocs = rela.entry(Section::Frames).or_default();
+            frames = self.eh_frame(personality, &mut |offset, section, addend| {
+                const R_X86_64_PC32: u64 = 2;
+                let symbol = match section {
+                    Section::Text => TEXT,
+                    Section::LanguageData => LANGUAGE_DATA,
+                    _ => DATA,
+                };
+                push_u64(relocs, offset);
+                push_u64(relocs, symbol << 32 | R_X86_64_PC32);
+                push_u64(relocs, addend);
+            });
         }
 
         let mut out = vec![0u8; 64];
@@ -234,7 +365,7 @@ impl Object {
             ".data",
             SHT_PROGBITS,
             SHF_ALLOC | SHF_WRITE,
-            &self.data,
+            &data,
             self.data_align.max(16),
             0,
             0,
@@ -254,15 +385,34 @@ impl Object {
             0,
         );
         shdrs[4].size = self.bss_size;
-        let symtab_index = 5 + [Section::Text, Section::Rodata, Section::Data]
-            .iter()
-            .filter(|s| rela.contains_key(*s))
-            .count() as u32;
-        for (sec, name) in [
+        for (name, data, align) in [
+            (".gcc_except_table", &self.language_data, 4),
+            (".eh_frame", &frames, 8),
+        ] {
+            add_section(
+                &mut out,
+                &mut shdrs,
+                name,
+                SHT_PROGBITS,
+                SHF_ALLOC,
+                data,
+                align,
+                0,
+                0,
+                0,
+            );
+        }
+        let relocated = [
             (Section::Text, ".rela.text"),
             (Section::Rodata, ".rela.rodata"),
             (Section::Data, ".rela.data"),
-        ] {
+            (Section::Frames, ".rela.eh_frame"),
+        ];
+        let symtab_index = 7 + relocated
+            .iter()
+            .filter(|(s, _)| rela.contains_key(s))
+            .count() as u32;
+        for (sec, name) in relocated {
             if let Some(data) = rela.get(&sec) {
                 add_section(
                     &mut out,

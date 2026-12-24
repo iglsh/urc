@@ -10,6 +10,8 @@ struct Flag {
     local: Local,
     shallow: bool,
     guards: Vec<VariantGuard>,
+    /// An operand on its way into a call or value: only a panic can leave it behind.
+    operand: bool,
 }
 
 #[derive(Clone)]
@@ -343,24 +345,111 @@ fn leaves(
     }
 }
 
+fn may_unwind(block: &BasicBlockData) -> bool {
+    matches!(
+        block.terminator.as_ref().map(|t| &t.kind),
+        Some(
+            TerminatorKind::Call { .. }
+                | TerminatorKind::Drop { .. }
+                | TerminatorKind::Assert { .. }
+        )
+    )
+}
+
+/// The locals that hold a value while something that can panic runs, as far as a scan of
+/// the code after each assignment tells: those used up right away aren't among them.
+fn left_by_panic(body: &Body) -> Vec<Local> {
+    let mut found = vec![false; body.locals.len()];
+    // The locals assigned since the last call, and not used since.
+    let mut fresh: Vec<Local> = Vec::new();
+    let used = |operand: &Operand, fresh: &mut Vec<Local>| {
+        if let Some(place) = operand.place()
+            && place.is_local()
+        {
+            fresh.retain(|local| *local != place.local);
+        }
+    };
+    let mut results: FxHashMap<BasicBlock, Vec<Local>> = FxHashMap::default();
+    for block in &body.blocks {
+        if let Some(Terminator {
+            kind:
+                TerminatorKind::Call {
+                    destination,
+                    target: Some(target),
+                    ..
+                },
+            ..
+        }) = &block.terminator
+        {
+            let locals = results.entry(*target).or_default();
+            locals.push(destination.local);
+        }
+    }
+    for (index, block) in body.blocks.iter().enumerate() {
+        fresh.clear();
+        fresh.extend(results.get(&BasicBlock(index as u32)).into_iter().flatten());
+        for statement in &block.stmts {
+            if let StatementKind::Assign(place, value) = &statement.kind {
+                crate::mono::for_each_operand(value, &mut |operand| used(operand, &mut fresh));
+                fresh.push(place.local);
+            }
+        }
+        if let Some(Terminator {
+            kind: TerminatorKind::Call { func, args, .. },
+            ..
+        }) = &block.terminator
+        {
+            used(func, &mut fresh);
+            args.iter().for_each(|arg| used(arg, &mut fresh));
+        }
+        if !matches!(
+            block.terminator.as_ref().map(|t| &t.kind),
+            Some(TerminatorKind::Return | TerminatorKind::Unreachable)
+        ) {
+            fresh.iter().for_each(|local| found[local.index()] = true);
+        }
+    }
+    (1..found.len())
+        .filter(|&i| found[i])
+        .map(|i| Local(i as u32))
+        .collect()
+}
+
 pub fn elaborate(
     tcx: &TyCtxt<'_>,
     lcx: &LayoutCx<'_, '_>,
     args: Args,
     body: &mut Body,
+    unwinding: bool,
 ) -> Vec<Local> {
     let count = body.locals.len();
+    // A coroutine's frame already has its drops: what it left on the stack are operands.
+    let coroutine = body.unwind;
+    let calls = body.blocks.iter().any(may_unwind);
     let mut tracked = vec![false; count];
     for (i, decl) in body.locals.iter().enumerate().skip(1) {
-        tracked[i] = i <= body.arg_count || decl.name.is_some();
+        tracked[i] = coroutine.is_none() && (i <= body.arg_count || decl.name.is_some());
     }
     // Every way out of a scope ends its locals: they are gone when the function returns.
     let mut scoped = vec![false; count];
     for block in &body.blocks {
         for statement in &block.stmts {
-            if let StatementKind::StorageDead(local) = statement.kind {
+            if let StatementKind::StorageDead(local) = statement.kind
+                && coroutine.is_none()
+            {
                 tracked[local.index()] = true;
                 scoped[local.index()] = true;
+            }
+        }
+    }
+    let mut operands = vec![false; count];
+    if unwinding && calls {
+        for local in left_by_panic(body) {
+            if !tracked[local.index()]
+                && lcx.needs_drop(crate::monomorphize(tcx, args, body.local_ty(local)))
+            {
+                tracked[local.index()] = true;
+                operands[local.index()] = true;
             }
         }
     }
@@ -401,16 +490,17 @@ pub fn elaborate(
                 local: flag,
                 shallow,
                 guards,
+                operand: operands[local],
             });
         }
     }
     drop(moves);
     if flags.is_empty()
-        && !body.blocks.iter().any(|block| block.stmts.iter().any(|statement| {
+        && (coroutine.is_some() || !body.blocks.iter().any(|block| block.stmts.iter().any(|statement| {
             matches!(&statement.kind, StatementKind::Assign(place, _)
                 if place.projection.contains(&PlaceElem::Deref)
                     && lcx.needs_drop(crate::monomorphize(tcx, args, crate::mono::place_ty(tcx, body, place))))
-        }))
+        })))
     {
         return Vec::new();
     }
@@ -423,8 +513,20 @@ pub fn elaborate(
             .collect::<Vec<_>>()
     };
     let clear_moves = |body: &mut Body, at: BasicBlock, operand: &Operand, span| {
-        if let Operand::Move(place) = operand {
+        let copied = matches!(operand, Operand::Copy(_));
+        if let Operand::Move(place) | Operand::Copy(place) = operand {
             for index in affected(place) {
+                // Operands are copied where moving them makes no difference.
+                if copied
+                    && !(flags[index].operand
+                        && lcx.needs_drop(crate::monomorphize(
+                            tcx,
+                            args,
+                            crate::mono::place_ty(tcx, body, place),
+                        )))
+                {
+                    continue;
+                }
                 if flags[index].shallow && !covers(place, &flags[index].place) {
                     continue;
                 }
@@ -456,6 +558,7 @@ pub fn elaborate(
                             .collect()
                     };
                     if writes.is_empty()
+                        && coroutine.is_none()
                         && !place.is_local()
                         && lcx.needs_drop(crate::monomorphize(
                             tcx,
@@ -465,9 +568,9 @@ pub fn elaborate(
                     {
                         let parent = owned
                             .then(|| {
-                                flags
-                                    .iter()
-                                    .find(|flag| !flag.shallow && covers(&flag.place, place))
+                                flags.iter().find(|flag| {
+                                    !flag.shallow && !flag.operand && covers(&flag.place, place)
+                                })
                             })
                             .flatten();
                         // An owned field uses its enclosing initialized flag.
@@ -498,12 +601,19 @@ pub fn elaborate(
                             at = next;
                         }
                     }
-                    at = cleanup(body, at, writes.iter().copied(), &flags, span);
+                    let old = writes.iter().copied().filter(|&i| !flags[i].operand);
+                    at = cleanup(body, at, old, &flags, span);
                     body.blocks[at.index()].stmts.push(statement.clone());
+                    // A copied `Box` or the like is there to be looked through, not to own.
+                    let copied = matches!(
+                        value,
+                        Rvalue::Use(Operand::Copy(_)) | Rvalue::CopyForDeref(_)
+                    );
                     for i in writes {
+                        let owns = !(copied && flags[i].operand);
                         body.blocks[at.index()]
                             .stmts
-                            .push(set(flags[i].local, true, span));
+                            .push(set(flags[i].local, owns, span));
                     }
                 }
                 StatementKind::StorageDead(local) => {
@@ -522,7 +632,8 @@ pub fn elaborate(
         let span = terminator.span;
         match &mut terminator.kind {
             TerminatorKind::Return => {
-                let left = (0..flags.len()).filter(|&i| !scoped[flags[i].place.local.index()]);
+                let left = (0..flags.len())
+                    .filter(|&i| !flags[i].operand && !scoped[flags[i].place.local.index()]);
                 at = cleanup(body, at, left, &flags, span);
             }
             TerminatorKind::Call {
@@ -568,5 +679,16 @@ pub fn elaborate(
         })
         .collect();
     body.blocks[0].stmts.splice(0..0, initial);
+    // Dropping one value can panic with others left.
+    if unwinding && !flags.is_empty() && (calls || flags.len() > 1) {
+        let span = body.span;
+        let entry = append(body, vec![], TerminatorKind::Unreachable, span);
+        let end = cleanup(body, entry, 0..flags.len(), &flags, span);
+        body.blocks[end.index()].terminator = Some(Terminator {
+            kind: coroutine.map_or(TerminatorKind::Resume, TerminatorKind::Goto),
+            span,
+        });
+        body.unwind = Some(entry);
+    }
     flags.into_iter().map(|flag| flag.local).collect()
 }

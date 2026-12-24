@@ -112,6 +112,7 @@ pub fn body_to_string(b: &Body) -> String {
                 }
                 TerminatorKind::Return => "return".into(),
                 TerminatorKind::Unreachable => "unreachable".into(),
+                TerminatorKind::Resume => "resume".into(),
                 TerminatorKind::Call {
                     func,
                     args,
