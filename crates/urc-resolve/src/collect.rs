@@ -30,6 +30,7 @@ pub(crate) fn new_resolver<'s>(
         attribute_macro_names: Default::default(),
         derive_helpers: Default::default(),
         crate_no_main: Default::default(),
+        expanded_bodies: Default::default(),
         sess,
         edition,
         crate_name,

@@ -65,7 +65,7 @@ impl Instance {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum MirKey {
     Body(BodyId),
-    Closure(BodyId, u32),
+    Closure(ClosureRef),
     Coroutine(ClosureRef),
 }
 
@@ -130,9 +130,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
         let body = Arc::new(match key {
             MirKey::Body(b) => build::build(self.tcx, b, self.overflow_checks),
             MirKey::Coroutine(_) => unreachable!(),
-            MirKey::Closure(b, i) => {
-                build::build_closure(self.tcx, b, urc_hir::ClosureId(i), self.overflow_checks)
-            }
+            MirKey::Closure(c) => build::build_closure(self.tcx, c, self.overflow_checks),
         });
         self.mir.lock().unwrap().entry(key).or_insert(body).clone()
     }
@@ -175,7 +173,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
                         .clone(),
                 )
             }
-            InstanceKind::Closure(c) => Some(self.mir(MirKey::Closure(BodyId(c.body), c.index))),
+            InstanceKind::Closure(c) => Some(self.mir(MirKey::Closure(c))),
             InstanceKind::ClosureCallShim(_)
             | InstanceKind::VtableShim(_)
             | InstanceKind::FnPtrCallShim(_)
@@ -380,8 +378,8 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
                     args,
                 }),
                 SelectionKind::Builtin => {
-                    if tcx.lang_item("future_trait") == Some(trait_)
-                        && let TyKind::Coroutine(c, coroutine_args) = *self_ty.kind()
+                    if let TyKind::Coroutine(c, coroutine_args) = *self_ty.kind()
+                        && build::coroutine::resume_method(tcx, c) == Some(def)
                     {
                         return Some(Instance {
                             kind: InstanceKind::CoroutinePoll(c),

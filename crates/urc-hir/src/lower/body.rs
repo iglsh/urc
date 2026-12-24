@@ -976,17 +976,26 @@ impl LowerCtx<'_, '_> {
             K::Gen(capture, b, kind) => {
                 let kind = match kind {
                     ast::GenBlockKind::Async => ClosureKind::Async,
-                    _ => ClosureKind::Gen,
+                    ast::GenBlockKind::Gen => ClosureKind::Gen,
+                    ast::GenBlockKind::AsyncGen => {
+                        self.emit(err(span, "`async gen` blocks aren't supported by urc yet"));
+                        return self.alloc_expr(ExprKind::Err, span);
+                    }
                 };
                 let saved = std::mem::take(&mut self.b().labels);
+                let saved_tries = std::mem::take(&mut self.b().try_blocks);
                 let body = self.lower_block_expr(b, None);
                 self.b().labels = saved;
+                self.b().try_blocks = saved_tries;
                 let id = ClosureId(self.b().closures.len() as u32);
                 self.b().closures.push(ClosureData {
                     params: Vec::new(),
                     ret: None,
                     body,
                     by_move: matches!(capture, ast::CaptureBy::Value { .. }),
+                    owned: Vec::new(),
+                    of_closure: false,
+                    lent: false,
                     kind,
                     span,
                 });
@@ -995,6 +1004,8 @@ impl LowerCtx<'_, '_> {
             K::Closure(c) => {
                 self.push_rib();
                 let saved_labels = std::mem::take(&mut self.b().labels);
+                let saved_tries = std::mem::take(&mut self.b().try_blocks);
+                let first_param = self.b().locals.len() as u32;
                 let mut params = Vec::new();
                 for p in &c.fn_decl.inputs {
                     let pat = self.lower_pat_top(&p.pat);
@@ -1010,21 +1021,51 @@ impl LowerCtx<'_, '_> {
                     ast::FnRetTy::Default(_) => None,
                     ast::FnRetTy::Ty(t) => Some(self.lower_ty(t)),
                 };
-                let body = self.lower_expr(&c.body);
+                let body_start = self.b().locals.len() as u32;
+                let mut body = self.lower_expr(&c.body);
                 self.b().labels = saved_labels;
+                self.b().try_blocks = saved_tries;
                 self.pop_rib();
-                let kind = match c.coroutine_kind {
-                    Some(ast::CoroutineKind::Async { .. }) => ClosureKind::Async,
-                    Some(_) => ClosureKind::Gen,
-                    None => ClosureKind::Closure,
+                let mut ret = ret;
+                // `async |x| body` is `|x| async { body }`, whose future owns `x`.
+                let coroutine = match c.coroutine_kind {
+                    Some(ast::CoroutineKind::Async { .. }) => Some(ClosureKind::Async),
+                    Some(ast::CoroutineKind::Gen { .. }) => Some(ClosureKind::Gen),
+                    Some(ast::CoroutineKind::AsyncGen { .. }) => {
+                        self.emit(err(
+                            span,
+                            "`async gen` closures aren't supported by urc yet",
+                        ));
+                        return self.alloc_expr(ExprKind::Err, span);
+                    }
+                    None => None,
                 };
+                if let Some(kind) = coroutine {
+                    let owned = (first_param..body_start).map(LocalId).collect();
+                    let id = ClosureId(self.b().closures.len() as u32);
+                    self.b().closures.push(ClosureData {
+                        params: Vec::new(),
+                        ret: ret.take(),
+                        body,
+                        by_move: false,
+                        owned,
+                        of_closure: true,
+                        lent: matches!(c.capture_clause, ast::CaptureBy::Value { .. }),
+                        kind,
+                        span,
+                    });
+                    body = self.alloc_expr(ExprKind::Closure(id), span);
+                }
                 let id = ClosureId(self.b().closures.len() as u32);
                 self.b().closures.push(ClosureData {
                     params,
                     ret,
                     body,
                     by_move: matches!(c.capture_clause, ast::CaptureBy::Value { .. }),
-                    kind,
+                    owned: Vec::new(),
+                    of_closure: false,
+                    lent: false,
+                    kind: ClosureKind::Closure,
                     span,
                 });
                 ExprKind::Closure(id)
@@ -1063,16 +1104,21 @@ impl LowerCtx<'_, '_> {
             },
             K::Ret(e) => ExprKind::Return(e.as_ref().map(|e| self.lower_expr(e))),
             K::Yeet(e) => {
-                // `do yeet e` = `return FromResidual::from_residual(Yeet(e))`.
+                // `do yeet e` = `return FromResidual::from_residual(Yeet(e))` (in a `try`
+                // block: break to it instead).
                 let v = match e {
                     Some(e) => self.lower_expr(e),
                     None => self.alloc_expr(ExprKind::Tuple(Vec::new()), span),
                 };
-                let yeet = self.lang_path("Yeet", span);
-                let wrapped = self.alloc_expr(ExprKind::Call(yeet, vec![v]), span);
-                let from_residual = self.lang_path("from_residual", span);
-                let call = self.alloc_expr(ExprKind::Call(from_residual, vec![wrapped]), span);
-                ExprKind::Return(Some(call))
+                let from_yeet = self.lang_path("from_yeet", span);
+                let call = self.alloc_expr(ExprKind::Call(from_yeet, vec![v]), span);
+                match self.b().try_blocks.last().copied() {
+                    Some(target) => ExprKind::Break {
+                        target: Some(target),
+                        value: Some(call),
+                    },
+                    None => ExprKind::Return(Some(call)),
+                }
             }
             K::Become(e) => ExprKind::Become(self.lower_expr(e)),
             K::Yield(e) => ExprKind::Yield(e.as_ref().map(|e| self.lower_expr(e))),
@@ -1356,7 +1402,8 @@ impl LowerCtx<'_, '_> {
     }
 
     /// `e?` → `match Try::branch(e) { Continue(v) => v, Break(r) => return
-    /// FromResidual::from_residual(r) }` (in a `try` block: break to it instead).
+    /// FromResidual::from_residual(r) }`. In a `try` block: break to it with
+    /// `residual_into_try_type(r)`, so the block's type follows from what's tried in it.
     fn lower_try(&mut self, e: &ast::Expr, span: Span) -> ExprId {
         let inner = self.lower_expr(e);
         let branch = self.lang_path("branch", span);
@@ -1381,7 +1428,18 @@ impl LowerCtx<'_, '_> {
             span,
         );
         let r_expr = self.local_expr(r, span);
-        let from_residual = self.lang_path("from_residual", span);
+        let in_block = !self.b().try_blocks.is_empty();
+        let convert = if in_block
+            && self
+                .r
+                .lang_items
+                .contains_key(&Symbol::intern("into_try_type"))
+        {
+            "into_try_type"
+        } else {
+            "from_residual"
+        };
+        let from_residual = self.lang_path(convert, span);
         let converted = self.alloc_expr(ExprKind::Call(from_residual, vec![r_expr]), span);
         let exit = match self.b().try_blocks.last().copied() {
             Some(target) => self.alloc_expr(

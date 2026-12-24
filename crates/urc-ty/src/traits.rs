@@ -11,7 +11,7 @@ use crate::collect::ClosureKind;
 use crate::fold::TypeFolder;
 use crate::infer::InferCtxt;
 use crate::ty::*;
-use urc_hir::DefId;
+use urc_hir::{self as hir, DefId};
 use urc_span::{FxHashMap, FxHashSet, Span, Symbol, kw};
 
 /// Where-clauses in scope, elaborated with supertraits.
@@ -382,6 +382,32 @@ pub fn closure_upvars_from_args(args: Args) -> Option<Vec<Ty>> {
         _ if last.is_unit() => Some(Vec::new()),
         _ => None,
     }
+}
+
+/// The by-move version of the coroutine `output` that the closure `c` returns, if that
+/// coroutine borrows from the closure's environment.
+pub fn by_move_coroutine(c: ClosureRef, output: Ty, resolve: impl Fn(Ty) -> Ty) -> Option<Ty> {
+    let TyKind::Coroutine(inner, args) = *resolve(output).kind() else {
+        return None;
+    };
+    // A coroutine closure's body is lowered right before the closure itself.
+    if inner.by_move || inner.owner != c.owner || inner.body != c.body || inner.index + 1 != c.index
+    {
+        return None;
+    }
+    let mut args = args.as_slice().to_vec();
+    let n = args.len();
+    let captures = resolve(args.get(n.checked_sub(3)?)?.as_ty()?);
+    if !matches!(captures.kind(), TyKind::Tuple(_)) {
+        return None;
+    }
+    args[n - 3] = GenericArg::Ty(closure_kind_ty(ClosureKind::FnOnce));
+    args[n - 1] = GenericArg::Ty(captures);
+    let inner = ClosureRef {
+        by_move: true,
+        ..inner
+    };
+    Some(Ty::new(TyKind::Coroutine(inner, Args::new(&args))))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -1234,10 +1260,21 @@ impl<'a, 'h> Solver<'a, 'h> {
             if let Some(nested) = self.copy_components(tr, self_ty) {
                 out.push(Candidate::Builtin(nested));
             }
-        } else if let Some(kind) = self.tcx.fn_trait_kind(def) {
+        } else if let Some(kind) = self
+            .tcx
+            .fn_trait_kind(def)
+            .or_else(|| self.tcx.async_fn_trait_kind(def))
+        {
+            // `AsyncFn*` can lend.
+            let lending = self.tcx.async_fn_trait_kind(def).is_some();
             match *self_ty.kind() {
                 TyKind::Closure(c, args) => {
-                    if let Some(k) = self.closures.closure_kind(c, args) {
+                    if !lending
+                        && kind != ClosureKind::FnOnce
+                        && self.by_move_output(c, args).is_some()
+                    {
+                        // What it returns borrows from it.
+                    } else if let Some(k) = self.closures.closure_kind(c, args) {
                         if k <= kind || kind == ClosureKind::FnOnce {
                             out.push(Candidate::Closure(k));
                         }
@@ -1287,10 +1324,26 @@ impl<'a, 'h> Solver<'a, 'h> {
         } else if self.is_lang(def, "bikeshed_guaranteed_no_drop") {
             out.push(Candidate::Builtin(Vec::new()));
         } else if self.is_lang(def, "future_trait") {
-            if matches!(self_ty.kind(), TyKind::Coroutine(..)) {
+            if self.is_coroutine(self_ty, hir::ClosureKind::Async) {
+                out.push(Candidate::Builtin(Vec::new()));
+            }
+        } else if matches!(self_ty.kind(), TyKind::Coroutine(..))
+            && (self.is_lang(def, "iterator") || self.is_lang(def, "fused_iterator"))
+        {
+            if self.is_coroutine(self_ty, hir::ClosureKind::Gen) {
                 out.push(Candidate::Builtin(Vec::new()));
             }
         }
+    }
+
+    fn is_coroutine(&self, ty: Ty, kind: hir::ClosureKind) -> bool {
+        matches!(*ty.kind(), TyKind::Coroutine(c, _) if self.tcx.coroutine_kind(c) == kind)
+    }
+
+    /// What `FnOnce` returns for a closure whose coroutine borrows from its environment.
+    pub fn by_move_output(&self, c: ClosureRef, args: Args) -> Option<Ty> {
+        let output = self.closures.closure_sig(c, args)?.output();
+        by_move_coroutine(c, output, |t| self.infcx.shallow_resolve(t))
     }
 
     pub fn fn_sig_of(&self, ty: Ty) -> Option<FnSig> {
@@ -1565,6 +1618,13 @@ impl<'a, 'h> Solver<'a, 'h> {
                     .collect();
                 let raw_tuple = Ty::tuple(&inputs);
                 let mut nested = Vec::new();
+                // `F: AsyncFn<Args>` is `F: Fn<Args>` with a future for its output.
+                if self.tcx.async_fn_trait_kind(tr.def).is_some() {
+                    nested.push(Predicate::Trait(TraitRef::new(
+                        self.tcx.lang_item("future_trait")?,
+                        Args::from_tys(&[sig.output()]),
+                    )));
+                }
                 let args_tuple = self.normalize_keep(raw_tuple);
                 if let Some(GenericArg::Ty(t)) = tr.args.get(1) {
                     let t = self.normalize_keep(self.infcx.resolve_vars(t));
@@ -2196,8 +2256,37 @@ impl<'a, 'h> Solver<'a, 'h> {
         let name = self.tcx.hir.name(alias.def);
         // Built-in associated types.
         if self.tcx.lang_item("fn_once_output") == Some(alias.def) {
+            if let TyKind::Closure(c, args) = *self_ty.kind()
+                && let Some(coroutine) = self.by_move_output(c, args)
+            {
+                return Projected::Normalized(coroutine, Vec::new());
+            }
             if let Some(sig) = self.fn_sig_of(self_ty) {
                 return Projected::Normalized(sig.output(), Vec::new());
+            }
+        }
+        let is = |name| self.tcx.lang_item(name) == Some(alias.def);
+        if is("call_ref_future") || is("call_once_future") || is("async_fn_once_output") {
+            let by_move = match *self_ty.kind() {
+                TyKind::Closure(c, args) if is("call_once_future") => self.by_move_output(c, args),
+                _ => None,
+            };
+            if let Some(future) = by_move.or_else(|| Some(self.fn_sig_of(self_ty)?.output())) {
+                let mut nested = Vec::new();
+                let ty = if is("async_fn_once_output")
+                    && let Some(output) = self.tcx.lang_item("future_output")
+                {
+                    let output = AliasTy {
+                        def: output,
+                        args: Args::from_tys(&[future]),
+                        index: 0,
+                    };
+                    Ty::new(TyKind::Alias(AliasKind::Projection, output))
+                } else {
+                    future
+                };
+                let ty = self.normalize(ty, &mut nested);
+                return Projected::Normalized(ty, nested);
             }
         }
         if self.tcx.lang_item("future_output") == Some(alias.def)
@@ -2209,6 +2298,16 @@ impl<'a, 'h> Solver<'a, 'h> {
                     return Projected::Normalized(sig.output(), Vec::new());
                 }
             }
+        }
+        // A generator's signature "returns" what it yields.
+        if let TyKind::Coroutine(_, args) = *self_ty.kind()
+            && name.as_str() == "Item"
+            && self.is_coroutine(self_ty, hir::ClosureKind::Gen)
+            && let Some(iterator) = self.tcx.lang_item("iterator")
+            && self.tcx.assoc_container(alias.def) == Some(iterator)
+            && let Some(sig) = closure_sig_from_args(args)
+        {
+            return Projected::Normalized(sig.output(), Vec::new());
         }
         if self.tcx.lang_item("metadata_type") == Some(alias.def) {
             let mut obligations = Vec::new();

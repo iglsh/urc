@@ -204,6 +204,7 @@ fn hash_ty(
         TyKind::Closure(closure, args) | TyKind::Coroutine(closure, args) => {
             hash_def(cx, defs, closure.owner, hash);
             closure.index.hash(hash);
+            closure.by_move.hash(hash);
             hash_args(cx, defs, args, hash)?;
         }
         TyKind::Pat(base, range) => {

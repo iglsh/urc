@@ -197,6 +197,10 @@ pub(crate) struct FnCtxt<'a, 'h> {
     solver_cache: SolverCache,
     /// The return type of the body being checked (closures push theirs).
     ret_tys: RefCell<Vec<Ty>>,
+    /// What the `AsyncFn` bound on the closure about to be checked says it evaluates to.
+    awaited_output: Cell<Option<Ty>>,
+    /// What the enclosing generator yields.
+    yield_ty: Cell<Option<Ty>>,
     loops: RefCell<Vec<Option<LoopCtxt>>>,
     /// The expression currently being checked diverges (has type `!` or a diverging part).
     diverges: Cell<bool>,
@@ -211,7 +215,8 @@ pub(crate) struct FnCtxt<'a, 'h> {
     /// Variables constrained by a never coercion.
     diverging_vars: RefCell<Vec<Ty>>,
     /// Opaque types this function defines: hidden types, as variables until inferred.
-    opaques: RefCell<Vec<((hir::DefId, u32), Ty)>>,
+    /// With the arguments a named alias was used with.
+    opaques: RefCell<Vec<((hir::DefId, u32), Args, Ty)>>,
     /// Blocks with items (`use` in a function body) around the expression being checked,
     /// innermost last: their traits are in scope too.
     block_scopes: RefCell<Vec<urc_hir::DefId>>,
@@ -271,6 +276,8 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
         obligations: RefCell::new(Vec::new()),
         solver_cache: SolverCache::default(),
         ret_tys: RefCell::new(Vec::new()),
+        awaited_output: Cell::new(None),
+        yield_ty: Cell::new(None),
         loops: RefCell::new((0..body.loops.len()).map(|_| None).collect()),
         diverges: Cell::new(false),
         in_unsafe: Cell::new(0),
@@ -360,7 +367,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             fn fold_ty(&mut self, t: Ty) -> Ty {
                 if let TyKind::Alias(AliasKind::Opaque, a) = *t.kind()
                     && (a.def == self.fcx.owner
-                        || (a.args.is_empty()
+                        || (distinct_params(a.args)
                             && self
                                 .fcx
                                 .tcx
@@ -368,17 +375,18 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                                 .get_item(self.fcx.owner)
                                 .is_some_and(|i| i.attrs.define_opaque.contains(&a.def))))
                 {
-                    if let Some(&(_, v)) = self
-                        .fcx
-                        .opaques
-                        .borrow()
-                        .iter()
-                        .find(|(key, _)| *key == (a.def, a.index))
+                    if let Some(&(_, _, v)) =
+                        self.fcx.opaques.borrow().iter().find(|(key, args, _)| {
+                            *key == (a.def, a.index) && (a.def == self.fcx.owner || *args == a.args)
+                        })
                     {
                         return v;
                     }
                     let v = self.fcx.next_ty_var(self.span);
-                    self.fcx.opaques.borrow_mut().push(((a.def, a.index), v));
+                    self.fcx
+                        .opaques
+                        .borrow_mut()
+                        .push(((a.def, a.index), a.args, v));
                     // The bounds mention the opaque type itself, now the variable (it's
                     // recorded above), and maybe nested ones (`impl Iterator<Item = impl Ord>`).
                     for p in self.fcx.tcx.opaque_bounds(a.def, a.index) {
@@ -718,7 +726,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 }
                 self.ret_tys.borrow_mut().push(ret);
                 for (i, &p) in body.params.iter().enumerate() {
-                    let ty = sig.inputs().get(i).copied().unwrap_or(Ty::ERROR);
+                    let mut ty = sig.inputs().get(i).copied().unwrap_or(Ty::ERROR);
+                    // A named opaque type this function defines is transparent in it. Its own
+                    // `impl Trait` parameters are generic parameters.
+                    if item.is_some_and(|item| !item.attrs.define_opaque.is_empty()) {
+                        ty = self.instantiate_opaques(ty, body.pat(p).span);
+                    }
                     self.check_pat_top(p, ty, true);
                     let allow_unsized = self
                         .tcx
@@ -847,9 +860,20 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             .opaques
             .borrow()
             .iter()
-            .map(|&(key, v)| {
-                let hidden = erase_infer(infcx.resolve_vars(v));
+            .map(|&(key, args, v)| {
+                let mut hidden = erase_infer(infcx.resolve_vars(v));
+                // In terms of the alias's own parameters.
+                let mut captures = false;
                 if key.0 != self.owner && hidden.has_params() {
+                    let mut names = crate::fold::ParamsOf {
+                        used: args,
+                        own: self.tcx.identity_args(key.0),
+                        unknown: false,
+                    };
+                    hidden = crate::fold::TypeFolder::fold_ty(&mut names, hidden);
+                    captures = names.unknown;
+                }
+                if captures {
                     self.tcx.emit(
                         Diag::error(
                             "hidden type captures a generic parameter outside its opaque alias",
@@ -911,6 +935,23 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         {
             c.args = erase_args(infcx.resolve_args(c.args));
         }
+        // Operators whose operand types weren't known yet: built in after all.
+        let expr_tys = &r.expr_tys;
+        let adjustments = &r.adjustments;
+        let operand = |e: ExprId| {
+            let adjusted = adjustments.get(&e).and_then(|a| a.last());
+            adjusted.map_or(expr_tys[e.index()], |a| a.target)
+        };
+        r.overloaded.retain(|&e, _| match self.body.expr(e).kind {
+            hir::ExprKind::Binary(op, l, rhs) | hir::ExprKind::AssignOp(op, l, rhs) => {
+                let (l, rhs) = (operand(l), operand(rhs));
+                let shift = matches!(op, hir::BinOpKind::Shl | hir::BinOpKind::Shr);
+                !((l == rhs || shift)
+                    && !matches!(l.kind(), TyKind::RawPtr(..))
+                    && op::builtin_binop(op, l, rhs))
+            }
+            _ => true,
+        });
         for (_, from, to) in r.casts.iter_mut() {
             *from = erase_infer(infcx.resolve_vars(*from));
             *to = erase_infer(infcx.resolve_vars(*to));
@@ -1044,7 +1085,7 @@ impl ClosureInfo for FnCtxt<'_, '_> {
     }
 
     fn closure_upvars(&self, c: ClosureRef, args: Args) -> Option<Vec<Ty>> {
-        if c.owner == self.owner && c.body == self.body_id.0 {
+        if c.owner == self.owner && c.body == self.body_id.0 && !c.by_move {
             if self
                 .r
                 .borrow()
@@ -1080,4 +1121,17 @@ impl ClosureInfo for FnCtxt<'_, '_> {
             _ => None,
         }
     }
+}
+
+/// Whether these are all different generic parameters: what a use of a named opaque type must
+/// have to define it.
+fn distinct_params(args: Args) -> bool {
+    let args = args.as_slice();
+    args.iter().enumerate().all(|(i, arg)| {
+        let param = match arg {
+            GenericArg::Ty(t) => matches!(t.kind(), TyKind::Param(..)),
+            GenericArg::Const(c) => matches!(c.kind(), ConstKind::Param(..)),
+        };
+        param && !args[..i].contains(arg)
+    })
 }

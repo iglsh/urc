@@ -141,6 +141,16 @@ pub enum InvocKind {
     },
 }
 
+impl InvocKind {
+    fn describe(&self) -> &'static str {
+        match self {
+            InvocKind::Bang(_) => "macro",
+            InvocKind::Attr { .. } => "attribute",
+            InvocKind::Derive { .. } => "derive macro",
+        }
+    }
+}
+
 pub struct Invocation {
     pub kind: InvocKind,
     /// The scope paths resolve in.
@@ -179,6 +189,8 @@ pub struct Resolver<'s> {
     attribute_macro_names: FxHashSet<Symbol>,
     derive_helpers: FxHashMap<DefId, FxHashSet<Symbol>>,
     pub crate_no_main: FxHashSet<CrateNum>,
+    /// Crates whose bodies had to be expanded before every item was resolved.
+    pub(crate) expanded_bodies: FxHashSet<CrateNum>,
     pub interface_crates: FxHashSet<CrateNum>,
     pub checked_crates: FxHashSet<CrateNum>,
     source_contexts: FxHashMap<CrateNum, urc_span::session::SourceContext>,

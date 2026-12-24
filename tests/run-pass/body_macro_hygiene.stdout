@@ -1,0 +1,8 @@
+394
+["m 1", "m 0"]
+Err(7)
+Ok(5)
+Err("zero") Ok(1) Ok(2)
+None Some(1)
+Ok(7)
+Err("invalid digit found in string")

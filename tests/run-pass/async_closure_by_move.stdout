@@ -1,0 +1,12 @@
+drop lend_once
+captured 6
+drop never polled
+after
+("moved", 3)
+11
+5
+6
+drop env
+12
+9
+7

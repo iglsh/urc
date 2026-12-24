@@ -13,6 +13,64 @@ pub struct CoroutineBody {
 }
 pub struct Suspensions {
     pub pending: Vec<(BasicBlock, BasicBlock)>,
+    /// A generator's `Option` of what it yields: its result slot always holds the next
+    /// item, `None` once it's done. `None` here for a future.
+    pub generator: Option<Generator>,
+}
+
+#[derive(Clone, Copy)]
+pub struct Generator {
+    option: hir::DefId,
+    args: Args,
+    some: u32,
+    none: u32,
+}
+
+impl Generator {
+    fn new(tcx: &TyCtxt<'_>, option: Ty) -> Generator {
+        let TyKind::Adt(def, args) = *option.kind() else {
+            panic!("Iterator::next must return Option")
+        };
+        let variant = |name| variant_named(tcx, def, name);
+        Generator {
+            option: def,
+            args,
+            some: variant("Some"),
+            none: variant("None"),
+        }
+    }
+    fn done(self) -> Rvalue {
+        Rvalue::Aggregate(
+            AggregateKind::Adt(self.option, self.none, self.args, None),
+            Vec::new(),
+        )
+    }
+    fn item(self, value: Operand) -> Rvalue {
+        Rvalue::Aggregate(
+            AggregateKind::Adt(self.option, self.some, self.args, None),
+            vec![value],
+        )
+    }
+}
+
+fn variant_named(tcx: &TyCtxt<'_>, def: hir::DefId, name: &str) -> u32 {
+    tcx.adt_def(def)
+        .variants
+        .iter()
+        .position(|variant| tcx.hir.name(variant.def).as_str() == name)
+        .expect("a variant of Poll or Option") as u32
+}
+
+/// What runs the body of `c` until it next suspends: `Future::poll` or `Iterator::next`.
+pub fn resume_method(tcx: &TyCtxt<'_>, c: ClosureRef) -> Option<hir::DefId> {
+    if tcx.coroutine_kind(c) == hir::ClosureKind::Gen {
+        return tcx.assoc_item(
+            tcx.lang_item("iterator")?,
+            urc_span::Symbol::intern("next"),
+            true,
+        );
+    }
+    poll_method(tcx)
 }
 
 pub fn poll_method(tcx: &TyCtxt<'_>) -> Option<hir::DefId> {
@@ -26,10 +84,19 @@ pub(super) fn future_ty(tcx: &TyCtxt<'_>, c: ClosureRef) -> Ty {
     if c.index == u32::MAX {
         tcx.fn_sig(c.owner).output()
     } else {
-        tcx.typeck(BodyId(c.body)).closures[c.index as usize]
+        let ty = tcx.typeck(BodyId(c.body)).closures[c.index as usize]
             .as_ref()
             .unwrap()
-            .ty
+            .ty;
+        if !c.by_move {
+            return ty;
+        }
+        let closure = ClosureRef {
+            index: c.index + 1,
+            by_move: false,
+            ..c
+        };
+        urc_ty::traits::by_move_coroutine(closure, ty, |t| t).expect("a lending coroutine")
     }
 }
 fn captures(ty: Ty) -> Vec<Ty> {
@@ -41,7 +108,13 @@ fn captures(ty: Ty) -> Vec<Ty> {
 fn scalar(ty: Ty, value: u128) -> Operand {
     Operand::constant(ty, ConstValue::Scalar(value))
 }
-fn env(ty: Ty) -> Place {
+pub(super) fn env(tcx: &TyCtxt<'_>, ty: Ty) -> Place {
+    if let TyKind::Coroutine(c, _) = *ty.kind()
+        && tcx.coroutine_kind(c) == hir::ClosureKind::Gen
+    {
+        // Iterator::next receives &mut Self.
+        return Place::local(Local(1)).deref();
+    }
     // Future::poll receives Pin<&mut Self>, a transparent wrapper around its pointer.
     Place::local(Local(1))
         .field(0, Ty::reference(ty, Mutability::Mut))
@@ -122,10 +195,13 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     }
     let ty = future_ty(tcx, c);
     let cap = captures(ty);
-    let poll = poll_method(tcx).expect("Future::poll lang item");
+    let is_gen = tcx.coroutine_kind(c) == hir::ClosureKind::Gen;
+    let poll = resume_method(tcx, c).expect("Future::poll or Iterator::next lang item");
     let sig = tcx.fn_sig(poll).subst(Args::from_tys(&[ty]));
     let poll_ty = crate::normalize_in(tcx, c.owner, sig.output());
-    let output = if c.index == u32::MAX {
+    let output = if is_gen {
+        poll_ty
+    } else if c.index == u32::MAX {
         let TyKind::Coroutine(_, args) = *ty.kind() else {
             unreachable!()
         };
@@ -138,9 +214,13 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     let mut b = Builder::new(tcx, hb, BodyId(c.body), tr.clone(), overflow_checks);
     b.new_local(b.norm(output), None, hb.span, true);
     b.new_local(b.norm(sig.inputs()[0]), None, hb.span, false);
-    b.new_local(b.norm(sig.inputs()[1]), None, hb.span, false);
+    // The poll's Context. Generators have no argument here, only an unused local.
+    let context = sig.inputs().get(1).copied().unwrap_or(Ty::UNIT);
+    b.new_local(b.norm(context), None, hb.span, false);
+    let generator = is_gen.then(|| Generator::new(tcx, poll_ty));
     b.coroutine = Some(Suspensions {
         pending: Vec::new(),
+        generator,
     });
     // bb0 is the state dispatch, bb1 the initial execution path.
     b.new_block();
@@ -154,7 +234,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
             b.assign(
                 block,
                 Place::local(*arg),
-                Rvalue::Use(Operand::Move(env(ty).field(i as u32, inputs[i]))),
+                Rvalue::Use(Operand::Move(env(tcx, ty).field(i as u32, inputs[i]))),
                 hb.span,
             );
         }
@@ -165,10 +245,11 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         b.closure = Some((ClosureId(c.index), c));
         let result = tr.closures[c.index as usize].as_ref().unwrap();
         for (i, up) in result.upvars.iter().enumerate() {
-            let p = env(ty).field(i as u32, cap[i]);
+            let p = env(tcx, ty).field(i as u32, cap[i]);
             b.var_map.insert(
                 up.local,
                 match up.kind {
+                    _ if c.by_move => p,
                     CaptureKind::ByValue => p,
                     CaptureKind::ByRef(_) => p.deref(),
                 },
@@ -182,10 +263,17 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         }
         value = data.body;
     }
-    let end = b.expr_into(Place::ret(), block, value);
+    let end = match generator {
+        Some(_) => {
+            let unit = b.temp(Ty::UNIT, hb.span);
+            let end = b.expr_into(Place::local(unit), block, value);
+            b.finish_generator(end, hb.span)
+        }
+        None => b.expr_into(Place::ret(), block, value),
+    };
     b.terminate(end, TerminatorKind::Return, hb.span);
     let pending = b.coroutine.take().unwrap().pending;
-    let mut body = b.finish(MirSource::Closure(c), 2, false);
+    let mut body = b.finish(MirSource::Closure(c), if is_gen { 1 } else { 2 }, false);
     let raw_tys: Vec<_> = body.locals.iter().map(|local| local.ty).collect();
     let saved_locals = super::coroutine_liveness::saved_locals(tcx, &body, &pending);
     let saved = saved_locals.len();
@@ -196,17 +284,18 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         saved_map[local.index()] = Some(fields.len());
         fields.push(raw_tys[local.index()]);
     }
-    let base = env(ty);
+    let base = env(tcx, ty);
+    let env_len = base.projection.len();
     let saved_field = |local: Local| saved_map[local.index()];
     let state = base.field(cap.len() as u32, Ty::U32);
     let root_path = |place: &Place| -> Option<(usize, Vec<PlaceElem>)> {
         if place.local.0 == 0 || place.local.0 >= 3 {
             saved_field(place.local).map(|field| (field - 1, place.projection.clone()))
-        } else if place.local.0 == 1 && place.projection.len() >= 3 {
-            if let PlaceElem::Field(i, _) = place.projection[2]
+        } else if place.local.0 == 1 && place.projection.len() > env_len {
+            if let PlaceElem::Field(i, _) = place.projection[env_len]
                 && (i as usize) < cap.len()
             {
-                return Some((i as usize, place.projection[3..].to_vec()));
+                return Some((i as usize, place.projection[env_len + 1..].to_vec()));
             }
             None
         } else {
@@ -337,17 +426,13 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     let TyKind::Adt(poll_def, poll_args) = *poll_ty.kind() else {
         panic!("poll must return Poll")
     };
-    let adt = tcx.adt_def(poll_def);
-    let ready = adt
-        .variants
-        .iter()
-        .position(|v| tcx.hir.name(v.def).as_str() == "Ready")
-        .unwrap() as u32;
-    let waiting = adt
-        .variants
-        .iter()
-        .position(|v| tcx.hir.name(v.def).as_str() == "Pending")
-        .unwrap() as u32;
+    let result = |frame: &Place| {
+        Operand::Move(
+            frame
+                .clone()
+                .field(saved_field(Local(0)).unwrap() as u32, raw_tys[0]),
+        )
+    };
     let pending_blocks: urc_span::FxHashSet<_> = pending.iter().map(|p| p.0).collect();
     let completed_return = BasicBlock(body.blocks.len() as u32);
     for (i, bb) in body.blocks.iter_mut().enumerate() {
@@ -357,16 +442,17 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
                 Some(TerminatorKind::Return)
             )
         {
+            let value = if is_gen {
+                Rvalue::Use(result(&base))
+            } else {
+                let ready = variant_named(tcx, poll_def, "Ready");
+                Rvalue::Aggregate(
+                    AggregateKind::Adt(poll_def, ready, poll_args, None),
+                    vec![result(&base)],
+                )
+            };
             bb.stmts.push(Statement {
-                kind: StatementKind::Assign(
-                    Place::ret(),
-                    Rvalue::Aggregate(
-                        AggregateKind::Adt(poll_def, ready, poll_args, None),
-                        vec![Operand::Move(
-                            base.field(saved_field(Local(0)).unwrap() as u32, raw_tys[0]),
-                        )],
-                    ),
-                ),
+                kind: StatementKind::Assign(Place::ret(), value),
                 span: hb.span,
             });
             paths.clear(cap.len(), &mut bb.stmts, hb.span);
@@ -405,19 +491,39 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
             kind: StatementKind::Assign(state.clone(), Rvalue::Use(scalar(Ty::U32, state_id))),
             span: hb.span,
         });
+        let value = if is_gen {
+            Rvalue::Use(result(&base))
+        } else {
+            let waiting = variant_named(tcx, poll_def, "Pending");
+            Rvalue::Aggregate(
+                AggregateKind::Adt(poll_def, waiting, poll_args, None),
+                Vec::new(),
+            )
+        };
         block.stmts.push(Statement {
-            kind: StatementKind::Assign(
-                Place::ret(),
-                Rvalue::Aggregate(
-                    AggregateKind::Adt(poll_def, waiting, poll_args, None),
-                    vec![],
-                ),
-            ),
+            kind: StatementKind::Assign(Place::ret(), value),
             span: hb.span,
         });
+        if is_gen {
+            paths.clear(cap.len(), &mut block.stmts, hb.span);
+        }
         block.terminator = Some(Terminator {
             kind: TerminatorKind::Return,
             span: hb.span,
+        });
+    }
+    if let Some(generator) = generator {
+        // Generators are fused.
+        targets.push((u128::from(u32::MAX), BasicBlock(body.blocks.len() as u32)));
+        body.blocks.push(BasicBlockData {
+            stmts: vec![Statement {
+                kind: StatementKind::Assign(Place::ret(), generator.done()),
+                span: hb.span,
+            }],
+            terminator: Some(Terminator {
+                kind: TerminatorKind::Return,
+                span: hb.span,
+            }),
         });
     }
     let invalid = BasicBlock(body.blocks.len() as u32);
@@ -442,6 +548,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
             nodes: &paths.nodes,
             frame: base,
             flag_base: cap.len() + 1 + saved,
+            env_len,
         },
         &saved_map,
         tcx,
@@ -617,6 +724,49 @@ fn visit_terminator(t: &mut Terminator, f: &mut impl FnMut(&mut Place, bool)) {
 }
 
 impl Builder<'_, '_> {
+    /// The generator is done: the next item is `None`.
+    pub(crate) fn finish_generator(&mut self, block: BasicBlock, span: Span) -> BasicBlock {
+        let generator = self.coroutine.as_ref().and_then(|c| c.generator);
+        let generator = generator.expect("a generator body");
+        self.assign(block, Place::ret(), generator.done(), span);
+        block
+    }
+
+    pub(crate) fn in_generator(&self) -> bool {
+        self.coroutine
+            .as_ref()
+            .is_some_and(|c| c.generator.is_some())
+    }
+
+    pub(crate) fn yield_into(
+        &mut self,
+        dest: Place,
+        block: BasicBlock,
+        value: Option<ExprId>,
+        span: Span,
+    ) -> BasicBlock {
+        let Some(generator) = self.coroutine.as_ref().and_then(|c| c.generator) else {
+            // Reported by type checking.
+            return block;
+        };
+        let (block, value) = match value {
+            Some(value) => self.as_operand(block, value),
+            None => (block, Operand::unit()),
+        };
+        let suspend = self.new_block();
+        self.goto(block, suspend, span);
+        self.assign(suspend, Place::ret(), generator.item(value), span);
+        self.terminate(suspend, TerminatorKind::Unreachable, span);
+        let resume = self.new_block();
+        self.coroutine
+            .as_mut()
+            .unwrap()
+            .pending
+            .push((suspend, resume));
+        self.assign(resume, dest, Rvalue::Use(Operand::unit()), span);
+        resume
+    }
+
     pub(crate) fn await_into(
         &mut self,
         dest: Place,
@@ -624,7 +774,7 @@ impl Builder<'_, '_> {
         expr: ExprId,
         span: Span,
     ) -> BasicBlock {
-        if self.coroutine.is_none() {
+        if self.coroutine.is_none() || self.in_generator() {
             self.tcx
                 .emit(urc_span::Diag::error("`.await` outside an async body").span(span, ""));
             return block;

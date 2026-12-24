@@ -36,6 +36,13 @@ struct BodyExpander<'r, 's> {
 
 impl Resolver<'_> {
     pub(crate) fn expand_bodies(&mut self) {
+        self.expand_crate_bodies(None);
+        // Imports in blocks may have been left for the end.
+        while self.resolve_imports_round() {}
+    }
+
+    /// Expands the bodies of one crate, or of every crate not expanded yet.
+    pub(crate) fn expand_crate_bodies(&mut self, only: Option<crate::CrateNum>) {
         let mut i = 0;
         let mut directory_owner = None;
         let mut directory = None;
@@ -43,6 +50,10 @@ impl Resolver<'_> {
         while i < self.defs.len() {
             let def = DefId(i as u32);
             i += 1;
+            let krate = self.defs[def.0 as usize].krate;
+            if only.is_some_and(|only| only != krate) || self.expanded_bodies.contains(&krate) {
+                continue;
+            }
             let node = std::mem::replace(&mut self.nodes[def.0 as usize], ItemNode::None);
             let node = match node {
                 ItemNode::None => continue,
@@ -95,8 +106,7 @@ impl Resolver<'_> {
             self.current_krate = prev_krate;
         }
         drop(directory);
-        // Imports in blocks may have been left for the end.
-        while self.resolve_imports_round() {}
+        self.expanded_bodies.extend(only);
     }
 }
 
@@ -843,16 +853,19 @@ impl BodyExpander<'_, '_> {
                 self.module = scope_def;
                 let expn = item.span.ctxt.outer_expn();
                 let before = self.r.invocations.len();
-                let is_macro_rules = matches!(&item.kind, ItemKind::MacroDef(md) if md.macro_rules);
+                let macro_rules = match &item.kind {
+                    ItemKind::MacroDef(md) => Some(md.macro_rules),
+                    _ => None,
+                };
+                let first_def = self.r.defs.len() as u32;
                 let (item_span, item_ident) = (item.span, item.ident);
                 self.scope = self
                     .r
                     .collect_items(scope_def, vec![item], self.scope, expn);
-                // A `macro_rules!` in a body leaves a marker where it was: the macro can name
+                // A macro defined in a body leaves a marker where it was: the macro can name
                 // the body's locals declared before it (rustc's macro definition rib).
-                if is_macro_rules
-                    && let TextualScope::Def { mac, .. } = self.r.scopes[self.scope.0 as usize]
-                {
+                if let Some(macro_rules) = macro_rules {
+                    let mac = DefId(first_def);
                     let marker = Item {
                         attrs: Vec::new(),
                         expanded_tokens: None,
@@ -867,7 +880,7 @@ impl BodyExpander<'_, '_> {
                                 delim: urc_syntax::token::Delim::Brace,
                                 tokens: TokenStream::new(Vec::new()),
                             },
-                            macro_rules: true,
+                            macro_rules,
                         }),
                     };
                     block.stmts.insert(
@@ -929,40 +942,6 @@ impl BodyExpander<'_, '_> {
             match self.r.resolve_macro_path(&path, module, scope, bang) {
                 MacroLookup::Found(def) => self.r.expand_invocation(i, def),
                 _ if self.r.expand_harness_fallback(i) => {}
-                _ if matches!(self.r.invocations[i].kind, crate::InvocKind::Derive { .. }) => {
-                    let derive_item = match &self.r.invocations[i].kind {
-                        crate::InvocKind::Derive { item, .. } => Some(*item),
-                        _ => None,
-                    };
-                    let stub_src =
-                        if let Some(last) = path.segments.last().map(|s| s.ident.name.as_str()) {
-                            self.r
-                                .synthesize_derive_src(last, derive_item.unwrap_or(DefId(0)))
-                        } else {
-                            None
-                        };
-                    if let (Some(src), Some(item)) = (stub_src, derive_item) {
-                        let call_site = path.span;
-                        let parent_expn = self.r.invocations[i].parent_expn;
-                        let tokens = crate::expand::tokens_of(&src, call_site);
-                        let out_scope = self.r.collect_fragment(
-                            tokens,
-                            crate::FragmentKind::Items,
-                            module,
-                            scope,
-                            parent_expn,
-                            self.r.edition,
-                            call_site,
-                            Some(item),
-                        );
-                        self.r.invocations[i].output_scope = Some(out_scope);
-                        self.r.invocations[i].done = true;
-                        i += 1;
-                        continue;
-                    }
-                    self.r.invocations[i].done = true;
-                    self.r.invocations[i].output_scope = Some(scope);
-                }
                 _ => {
                     let name = path
                         .segments
@@ -970,8 +949,9 @@ impl BodyExpander<'_, '_> {
                         .map(|s| s.ident.as_str())
                         .collect::<Vec<_>>()
                         .join("::");
+                    let what = self.r.invocations[i].kind.describe();
                     self.r.sess.dcx.emit(
-                        Diag::error(format!("cannot find macro `{name}` in this scope"))
+                        Diag::error(format!("cannot find {what} `{name}` in this scope"))
                             .span(path.span, ""),
                     );
                     self.r.invocations[i].failed = true;

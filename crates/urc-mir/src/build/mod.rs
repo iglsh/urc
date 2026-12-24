@@ -143,12 +143,9 @@ pub fn build_const_expr(tcx: &TyCtxt<'_>, body_id: BodyId, expr: hir::ExprId) ->
 
 /// Builds the MIR of a closure in a body. Parameters: the environment (`self`), then the
 /// closure's own parameters.
-pub fn build_closure(
-    tcx: &TyCtxt<'_>,
-    body_id: BodyId,
-    id: ClosureId,
-    overflow_checks: bool,
-) -> Body {
+pub fn build_closure(tcx: &TyCtxt<'_>, cref: ClosureRef, overflow_checks: bool) -> Body {
+    let body_id = BodyId(cref.body);
+    let id = ClosureId(cref.index);
     let hb = tcx.hir.body(body_id);
     let tr = tcx.typeck(body_id);
     if tcx.dcx.has_errors() {
@@ -159,21 +156,27 @@ pub fn build_closure(
     let result = tr.closures[id.index()]
         .clone()
         .expect("closure was type checked");
-    let cref = ClosureRef {
-        owner: hb.owner,
-        body: body_id.0,
-        index: id.0,
-    };
     b.closure = Some((id, cref));
-    b.new_local(result.sig.output(), None, data.span, true);
+    let output = if cref.by_move {
+        urc_ty::traits::by_move_coroutine(cref, result.sig.output(), |t| t)
+            .expect("a closure whose coroutine borrows from it")
+    } else {
+        result.sig.output()
+    };
+    b.new_local(output, None, data.span, true);
     // The environment: by value for `FnOnce`, else by reference.
-    let env_ty = match result.kind {
+    let kind = if cref.by_move {
+        urc_ty::collect::ClosureKind::FnOnce
+    } else {
+        result.kind
+    };
+    let env_ty = match kind {
         urc_ty::collect::ClosureKind::FnOnce => result.ty,
         urc_ty::collect::ClosureKind::FnMut => Ty::reference(result.ty, Mutability::Mut),
         urc_ty::collect::ClosureKind::Fn => Ty::reference(result.ty, Mutability::Not),
     };
     let env = b.new_local(env_ty, None, data.span, false);
-    let env_place = if result.kind == urc_ty::collect::ClosureKind::FnOnce {
+    let env_place = if kind == urc_ty::collect::ClosureKind::FnOnce {
         Place::local(env)
     } else {
         Place::local(env).deref()

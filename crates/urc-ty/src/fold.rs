@@ -168,6 +168,49 @@ impl TypeFolder for Subst<'_> {
     }
 }
 
+/// Rewrites the parameters a named opaque type was `used` with into its `own`.
+pub(crate) struct ParamsOf {
+    pub used: Args,
+    pub own: Args,
+    /// A parameter that isn't among them was found.
+    pub unknown: bool,
+}
+
+impl ParamsOf {
+    fn own(&mut self, arg: GenericArg) -> Option<GenericArg> {
+        let at = self.used.as_slice().iter().position(|a| *a == arg);
+        let own = at.and_then(|i| self.own.get(i));
+        self.unknown |= own.is_none();
+        own
+    }
+}
+
+impl TypeFolder for ParamsOf {
+    fn fold_ty(&mut self, t: Ty) -> Ty {
+        if let TyKind::Param(..) = t.kind() {
+            return match self.own(GenericArg::Ty(t)) {
+                Some(GenericArg::Ty(own)) => own,
+                _ => t,
+            };
+        }
+        if t.has_params() {
+            super_fold_ty(t, self)
+        } else {
+            t
+        }
+    }
+
+    fn fold_const(&mut self, c: Const) -> Const {
+        if let ConstKind::Param(..) = c.kind() {
+            return match self.own(GenericArg::Const(c)) {
+                Some(GenericArg::Const(own)) => own,
+                _ => c,
+            };
+        }
+        super_fold_const(c, self)
+    }
+}
+
 impl Ty {
     /// Substitutes generic parameters (`Param(i)` becomes `args[i]`).
     pub fn subst(self, args: Args) -> Ty {

@@ -39,6 +39,10 @@ impl Resolver<'_> {
                 forced = false;
                 continue;
             }
+            if self.expand_bodies_naming_pending_macros() {
+                forced = false;
+                continue;
+            }
             if forced {
                 break;
             }
@@ -47,6 +51,46 @@ impl Resolver<'_> {
             forced = true;
         }
         self.report_unresolved_imports();
+    }
+
+    /// `#[macro_export] macro_rules!` inside a body still exports from the crate root. The
+    /// bodies of other crates are expanded last, so when nothing else resolves a path into
+    /// one of them, expand that crate's now.
+    fn expand_bodies_naming_pending_macros(&mut self) -> bool {
+        let mut crates = Vec::new();
+        let mut named = |r: &Self, segments: &[Ident], module: DefId| {
+            let Some((first, [_, ..])) = segments.split_first() else {
+                return;
+            };
+            if let Some(root) = r.extern_crate_for(first.name, module) {
+                let krate = r.def(root).krate;
+                if !r.expanded_bodies.contains(&krate) && !crates.contains(&krate) {
+                    crates.push(krate);
+                }
+            }
+        };
+        for &i in &self.pending_invocations {
+            let inv = &self.invocations[i];
+            if inv.done || inv.failed {
+                continue;
+            }
+            let path = match &inv.kind {
+                InvocKind::Bang(mac) => &mac.path,
+                InvocKind::Derive { path, .. } | InvocKind::Attr { path, .. } => path,
+            };
+            let segments: Vec<Ident> = path.segments.iter().map(|s| s.ident).collect();
+            named(self, &segments, inv.module);
+        }
+        for &i in &self.pending_imports {
+            let import = &self.imports[i];
+            if !import.resolved && !import.failed {
+                named(self, &import.path, import.module);
+            }
+        }
+        for &krate in &crates {
+            self.expand_crate_bodies(Some(krate));
+        }
+        !crates.is_empty()
     }
 
     /// The textual (`macro_rules!`) scope lookup. Unexpanded calls on the way don't stop
@@ -167,46 +211,8 @@ impl Resolver<'_> {
                     let name = path_to_string(&path);
                     if self.expand_harness_fallback(i) {
                         progress = true;
-                    } else if matches!(self.invocations[i].kind, InvocKind::Derive { .. }) {
-                        let derive_item = match &self.invocations[i].kind {
-                            InvocKind::Derive { item, .. } => Some(*item),
-                            _ => None,
-                        };
-                        let stub_src = if let Some(last) =
-                            path.segments.last().map(|s| s.ident.name.as_str())
-                        {
-                            self.synthesize_derive_src(last, derive_item.unwrap_or(DefId(0)))
-                        } else {
-                            None
-                        };
-                        if let (Some(src), Some(item)) = (stub_src, derive_item) {
-                            let call_site = path.span;
-                            let parent_expn = self.invocations[i].parent_expn;
-                            let tokens = tokens_of(&src, call_site);
-                            let out_scope = self.collect_fragment(
-                                tokens,
-                                FragmentKind::Items,
-                                module,
-                                scope,
-                                parent_expn,
-                                self.edition,
-                                call_site,
-                                Some(item),
-                            );
-                            self.invocations[i].output_scope = Some(out_scope);
-                            self.invocations[i].done = true;
-                            progress = true;
-                            pending.extend(self.invocations_seen..self.invocations.len());
-                            self.invocations_seen = self.invocations.len();
-                            continue;
-                        }
-                        // External procedural derive macro (e.g. `thiserror::Error`).
-                        // Skip gracefully so the struct/enum definition and methods remain intact.
-                        self.invocations[i].done = true;
-                        self.invocations[i].output_scope = Some(scope);
-                        progress = true;
                     } else {
-                        let what = "macro";
+                        let what = self.invocations[i].kind.describe();
                         self.sess.dcx.emit(
                             Diag::error(format!("cannot find {what} `{name}` in this scope"))
                                 .span(path.span, ""),
@@ -577,101 +583,6 @@ impl Resolver<'_> {
         }
     }
 
-    pub(crate) fn synthesize_derive_src(&self, macro_name: &str, item: DefId) -> Option<String> {
-        let snippet_for_from = |f: &ast::FieldDef| -> Option<String> {
-            urc_span::source_map()
-                .snippet(f.ty.span)
-                .map(|s| s.to_string())
-        };
-        match macro_name {
-            "Serialize" => {
-                let mut src = format!(
-                    "#[automatically_derived] impl serde::Serialize for {} {{ fn serialize<__S: serde::Serializer>(&self, __s: __S) -> Result<__S::Ok, __S::Error> {{ loop {{}} }} }}\n",
-                    crate::derive::PLACEHOLDER
-                );
-                if self
-                    .extern_prelude
-                    .contains_key(&Symbol::intern("serde_core"))
-                {
-                    use std::fmt::Write;
-                    let _ = write!(
-                        src,
-                        "#[automatically_derived] impl serde_core::Serialize for {} {{ fn serialize<__S: serde_core::Serializer>(&self, __s: __S) -> Result<__S::Ok, __S::Error> {{ loop {{}} }} }}\n",
-                        crate::derive::PLACEHOLDER
-                    );
-                }
-                Some(src)
-            }
-            "Deserialize" => {
-                let mut src = format!(
-                    "#[automatically_derived] impl<'de> serde::Deserialize<'de> for {} {{ fn deserialize<__D: serde::Deserializer<'de>>(__d: __D) -> Result<Self, __D::Error> {{ loop {{}} }} }}\n",
-                    crate::derive::PLACEHOLDER
-                );
-                if self
-                    .extern_prelude
-                    .contains_key(&Symbol::intern("serde_core"))
-                {
-                    use std::fmt::Write;
-                    let _ = write!(
-                        src,
-                        "#[automatically_derived] impl<'de> serde_core::de::Deserialize<'de> for {} {{ fn deserialize<__D: serde_core::Deserializer<'de>>(__d: __D) -> Result<Self, __D::Error> {{ loop {{}} }} }}\n",
-                        crate::derive::PLACEHOLDER
-                    );
-                }
-                Some(src)
-            }
-            "Error" => {
-                let mut src = format!(
-                    "#[automatically_derived] impl std::fmt::Display for {} {{ fn fmt(&self, __f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {{ loop {{}} }} }}\n\
-                     #[automatically_derived] impl std::error::Error for {} {{}}\n",
-                    crate::derive::PLACEHOLDER,
-                    crate::derive::PLACEHOLDER,
-                );
-                if (item.0 as usize) < self.nodes.len() {
-                    if let ItemNode::Item(it) = &self.nodes[item.0 as usize] {
-                        if let ast::ItemKind::Enum(def, _) = &it.kind {
-                            for v in &def.variants {
-                                for f in v.data.fields() {
-                                    if f.attrs
-                                        .iter()
-                                        .any(|a| a.name().is_some_and(|n| n.as_str() == "from"))
-                                    {
-                                        if let Some(snip) = snippet_for_from(f) {
-                                            use std::fmt::Write;
-                                            let _ = write!(
-                                                src,
-                                                "#[automatically_derived] impl From<{snip}> for {} {{ fn from(__e: {snip}) -> Self {{ loop {{}} }} }}\n",
-                                                crate::derive::PLACEHOLDER,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        } else if let ast::ItemKind::Struct(def, _) = &it.kind {
-                            for f in def.fields() {
-                                if f.attrs
-                                    .iter()
-                                    .any(|a| a.name().is_some_and(|n| n.as_str() == "from"))
-                                {
-                                    if let Some(snip) = snippet_for_from(f) {
-                                        use std::fmt::Write;
-                                        let _ = write!(
-                                            src,
-                                            "#[automatically_derived] impl From<{snip}> for {} {{ fn from(__e: {snip}) -> Self {{ loop {{}} }} }}\n",
-                                            crate::derive::PLACEHOLDER,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Some(src)
-            }
-            _ => None,
-        }
-    }
-
     fn expand_derive(
         &mut self,
         def: DefId,
@@ -727,11 +638,11 @@ impl Resolver<'_> {
                 _ => unreachable!(),
             };
         }
-        let name = self.def(def).name;
-        if let Some(src) = self.synthesize_derive_src(name.as_str(), item) {
-            return Ok(tokens_of(&src, span));
-        }
-        Ok(Vec::new())
+        Err(Diag::error(format!(
+            "expected derive macro, found macro `{}`",
+            self.def(def).name
+        ))
+        .span(span, ""))
     }
 
     /// Built-in function-like macros.
@@ -764,6 +675,12 @@ impl Resolver<'_> {
             BuiltinMacro::ModulePath => {
                 let m = self.parent_module(module);
                 Ok(vec![str_lit(&self.def_path_str(m), span)])
+            }
+            // A closure whose body is a generator.
+            BuiltinMacro::Iter => {
+                let mut out = vec![Token::ident(kw::GenClosure, span)];
+                out.extend_from_slice(args);
+                Ok(out)
             }
             BuiltinMacro::Cfg => {
                 let pred = cfg::parse_cfg_pred(args, span)?;

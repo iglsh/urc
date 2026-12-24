@@ -33,6 +33,8 @@ pub(crate) struct Pick {
     pub autoref: Option<Mutability>,
     /// The receiver is an array used as a slice.
     pub unsize: bool,
+    /// A `*mut T` receiver of a method on `*const T`.
+    pub const_ptr: bool,
 }
 
 impl<'a, 'h> FnCtxt<'a, 'h> {
@@ -220,6 +222,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     target: self_ty,
                 });
             }
+        } else if pick.const_ptr
+            && let TyKind::RawPtr(pointee, _) = *self.structurally_resolve(self_ty).kind()
+        {
+            adj.push(Adjustment {
+                kind: Adjust::MutToConstPointer,
+                target: Ty::ptr(pointee, Mutability::Not),
+            });
         } else if let Some(m) = pick.autoref {
             adj.push(Adjustment {
                 kind: Adjust::Borrow(m),
@@ -386,7 +395,16 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                                 self.evaluate(Predicate::Trait(tr)) == Eval::Holds
                             })
                 });
-            for autoref in [None, Some(Mutability::Not), Some(Mutability::Mut)] {
+            // As in rustc, the methods of `*const T` come last for a `*mut T`.
+            let const_ptr = match *step_ty.kind() {
+                TyKind::RawPtr(pointee, Mutability::Mut) => Some(Ty::ptr(pointee, Mutability::Not)),
+                _ => None,
+            };
+            let receivers = [None, Some(Mutability::Not), Some(Mutability::Mut)]
+                .map(|autoref| (step_ty, autoref, false))
+                .into_iter()
+                .chain(const_ptr.map(|ty| (ty, None, true)));
+            for (step_ty, autoref, const_ptr) in receivers {
                 let adjusted = match autoref {
                     None => step_ty,
                     Some(m) => Ty::reference(step_ty, m),
@@ -429,6 +447,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         step: if unsize { last_real } else { i },
                         autoref,
                         unsize,
+                        const_ptr,
                     });
                 }
             }
@@ -542,12 +561,26 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     MethodMatch::Other
                 });
             }
-            // Inherent impl: its where-clauses must be satisfiable.
-            self.tcx
-                .predicates_of(container)
-                .iter()
-                .all(|p| self.evaluate(p.subst(container_args)) != Eval::Fails)
-                .then_some(MethodMatch::Other)
+            // Inherent impl: its where-clauses must be satisfiable, and so must whatever the
+            // return type projects from (rustc normalizes it while probing).
+            let mut projections = Projections(Vec::new());
+            if sig.output().has_aliases() {
+                crate::fold::TypeFolder::fold_ty(&mut projections, sig.output());
+            }
+            let projects = projections.0.iter().all(|alias| {
+                self.tcx.assoc_container(alias.def).is_none_or(|trait_| {
+                    let n = self.tcx.generics_of(trait_).count() as usize;
+                    let tr = TraitRef::new(trait_, alias.args.truncate(n));
+                    !self.tcx.is_trait(trait_) || self.evaluate(Predicate::Trait(tr)) != Eval::Fails
+                })
+            });
+            (projects
+                && self
+                    .tcx
+                    .predicates_of(container)
+                    .iter()
+                    .all(|p| self.evaluate(p.subst(container_args)) != Eval::Fails))
+            .then_some(MethodMatch::Other)
         })
     }
 
@@ -786,6 +819,21 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             return Some(m);
         }
         None
+    }
+}
+
+/// The projections in a type.
+struct Projections(Vec<AliasTy>);
+
+impl crate::fold::TypeFolder for Projections {
+    fn fold_ty(&mut self, t: Ty) -> Ty {
+        if let TyKind::Alias(AliasKind::Projection, alias) = *t.kind() {
+            self.0.push(alias);
+        }
+        if t.has_aliases() {
+            crate::fold::super_fold_ty(t, self);
+        }
+        t
     }
 }
 

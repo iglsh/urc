@@ -235,6 +235,8 @@ pub(super) struct Cleanup<'a> {
     pub nodes: &'a [DropNode],
     pub frame: Place,
     pub flag_base: usize,
+    /// How long the path to the frame is in `nodes`' places.
+    pub env_len: usize,
 }
 
 impl Cleanup<'_> {
@@ -261,7 +263,7 @@ impl Cleanup<'_> {
         let mut place = self.frame.clone();
         place
             .projection
-            .extend_from_slice(&value.place.projection[2..]);
+            .extend_from_slice(&value.place.projection[self.env_len..]);
         body.blocks.push(BasicBlockData {
             stmts: vec![Statement {
                 kind: StatementKind::Assign(
@@ -342,6 +344,7 @@ pub fn body(
         nodes: &data.drops,
         frame: Place::local(Local(1)).deref(),
         flag_base,
+        env_len: super::coroutine::env(tcx, ty).projection.len(),
     };
     let mut next = BasicBlock(1);
     for root in 0..data.captures + data.saved {

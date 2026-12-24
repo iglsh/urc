@@ -92,7 +92,7 @@ pub fn symbol_name(tcx: &TyCtxt<'_>, inst: Instance) -> String {
         InstanceKind::Closure(c) => {
             let mut parts = path_parts(tcx, c.owner);
             parts.push(format!("{{closure#{}}}", c.index));
-            let key = (c.owner, c.body, c.index, inst.args);
+            let key = (c, inst.args);
             mangle_path(&parts, hash_of(key))
         }
         other => {

@@ -728,6 +728,13 @@ pub struct ClosureData {
     pub ret: Option<Ty>,
     pub body: ExprId,
     pub by_move: bool,
+    /// Locals captured by value however they are used: an `async` or generator closure's
+    /// parameters, owned by the body it returns.
+    pub owned: Vec<LocalId>,
+    /// The body of an `async` or generator closure.
+    pub of_closure: bool,
+    /// The same, of a `move` closure: it borrows from the closure's environment.
+    pub lent: bool,
     pub kind: ClosureKind,
     pub span: Span,
 }

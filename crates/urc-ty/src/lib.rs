@@ -212,6 +212,14 @@ impl<'h> TyCtxt<'h> {
         }
     }
 
+    /// Whether `c` is an `async` body or a generator.
+    pub fn coroutine_kind(&self, c: ClosureRef) -> hir::ClosureKind {
+        if c.index == u32::MAX || c.body == u32::MAX {
+            return hir::ClosureKind::Async;
+        }
+        self.hir.body(BodyId(c.body)).closures[c.index as usize].kind
+    }
+
     pub fn lang_items(&self) -> &FxHashMap<Symbol, DefId> {
         &self.hir.lang_items
     }

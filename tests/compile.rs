@@ -106,6 +106,75 @@ fn transmute_layout_proofs_reject_padding_provenance_and_invalid_tags() {
 }
 
 #[test]
+fn unknown_derives_are_errors() {
+    for (fixture, name) in [
+        ("unknown_derive", "Serialize"),
+        ("unknown_derive", "Error"),
+        ("unknown_local_derive", "missing::Derive"),
+    ] {
+        let output = compile(&format!("tests/compile-fail/{fixture}.rs"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        let expected = format!("cannot find derive macro `{name}` in this scope");
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
+}
+
+#[test]
+fn macros_exported_from_bodies_resolve_in_dependents() {
+    let stderr = compile_dependent(
+        r#"
+        const _: () = {
+            fn hidden() {
+                #[macro_export]
+                macro_rules! from_function { ($t:item) => { $t } }
+            }
+            #[macro_export]
+            macro_rules! from_const { ($t:item) => { $t } }
+        };
+        "#,
+        r#"
+        use producer::from_function;
+        producer::from_const! { pub fn first() -> u8 { 1 } }
+        from_function! { pub fn second() -> u8 { first() } }
+        "#,
+    );
+    assert_eq!(stderr, "");
+}
+
+/// Compiles `consumer` against `producer`, and returns the consumer's diagnostics.
+fn compile_dependent(producer: &str, consumer: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "urc-dependent-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("producer.rs"), producer).unwrap();
+    std::fs::write(dir.join("consumer.rs"), consumer).unwrap();
+    let build = |args: &[&str]| {
+        support::output(
+            Command::new(env!("CARGO_BIN_EXE_urc"))
+                .current_dir(&dir)
+                .args(["--edition=2021", "--crate-type=lib", "--emit=metadata"])
+                .args(args),
+            Duration::from_secs(120),
+        )
+        .unwrap()
+    };
+    let output = build(&["producer.rs"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let output = build(&["consumer.rs", "--extern", "producer=libproducer.rmeta"]);
+    std::fs::remove_dir_all(dir).unwrap();
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
 fn boxed_closures_receive_the_nested_trait_object_signature() {
     let output = compile("tests/compile-pass/nested_boxed_once.rs");
     assert!(

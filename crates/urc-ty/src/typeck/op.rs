@@ -47,7 +47,7 @@ fn assign_op_lang(op: BinOpKind) -> (&'static str, &'static str) {
 }
 
 /// Can the built-in operator apply to these (shallowly resolved) types?
-fn builtin_binop(op: BinOpKind, l: Ty, r: Ty) -> bool {
+pub(super) fn builtin_binop(op: BinOpKind, l: Ty, r: Ty) -> bool {
     let int = |t: Ty| t.is_integral();
     let num = |t: Ty| t.is_numeric();
     let same_kind = |a: Ty, b: Ty| (int(a) && int(b)) || (a.is_float() && b.is_float()) || (a == b);
@@ -171,14 +171,6 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 self.demand_eq(span, left, result);
             }
             return result;
-        }
-        // Integer variables against a concrete type through a trait (`1 + x` where `x: u8`).
-        if (lt_s.is_ty_var() || rt_s.is_ty_var()) && !op.is_comparison() {
-            // Wait for more information: assume built-in if one side is numeric.
-            if lt_s.is_numeric() || rt_s.is_numeric() {
-                let _ = self.infcx.unify(lt_s, rt_s);
-                return lt_s;
-            }
         }
         self.check_overloaded_binop(e, op, l, r, lt, rt, span)
     }

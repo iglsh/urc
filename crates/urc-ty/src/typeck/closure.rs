@@ -15,7 +15,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             owner: self.owner,
             body: self.body_id.0,
             index: id.0,
+            by_move: false,
         }
+    }
+
+    /// Calling this closure directly consumes it. A generator closure that lends its
+    /// environment only implements `FnOnce`; async ones have `AsyncFn` for lending.
+    pub(crate) fn call_by_move(&self, c: ClosureRef, args: Args) -> Option<Ty> {
+        let coroutine = self.solver().by_move_output(c, args)?;
+        matches!(*coroutine.kind(), TyKind::Coroutine(inner, _)
+            if self.tcx.coroutine_kind(inner) == hir::ClosureKind::Gen)
+        .then_some(coroutine)
     }
 
     pub(crate) fn closure_sig_now(&self, c: ClosureRef, args: Args) -> Option<FnSig> {
@@ -33,6 +43,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let data = &self.body.closures[id.index()];
         let span = self.span(e);
         let pending_before = self.obligations.borrow().len();
+        let awaited = self.awaited_output.take();
         let (exp_inputs, exp_output) = self.deduce_closure_sig(expected, data.params.len());
         // A projected input such as Map<I, F>::Item can introduce a new
         // variable constrained by F's output. Resolve that constraint before
@@ -62,6 +73,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     _ => None,
                 })
                 .or(exp_output)
+                .or(awaited.filter(|_| data.of_closure))
         } else {
             exp_output
         };
@@ -86,6 +98,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             .collect();
         let output = match &data.ret {
             Some(t) => self.lower_ty(t),
+            // `FnOnce::Output` of a coroutine closure can differ from what its body returns.
+            None if self.is_coroutine_closure(id) => self.next_ty_var(span),
             None => exp_output.unwrap_or_else(|| self.next_ty_var(span)),
         };
         if data.ret.is_some()
@@ -95,7 +109,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             // Constrain that shared type before checking the closure body.
             self.demand_eq(span, expected_output, output);
         }
-        let body_ty = output;
+        // A generator's body returns nothing: `output` is what it yields.
+        let is_gen = data.kind == hir::ClosureKind::Gen;
+        let body_ty = if is_gen { Ty::UNIT } else { output };
         // `async` blocks and closures produce a future; their body's value is its output.
         let is_coroutine = data.kind != hir::ClosureKind::Closure;
         let sig = FnSig::new(&inputs, output, false, false, Abi::Rust);
@@ -116,12 +132,24 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             self.check_pat_top(*pat, inputs[i], true);
         }
         self.ret_tys.borrow_mut().push(body_ty);
+        let yields = self.yield_ty.replace(is_gen.then_some(output));
         let saved = self.diverges.replace(false);
+        if !self.is_coroutine_closure(id) {
+            self.awaited_output.set(None);
+        }
         self.check_expr_coercible_to(data.body, body_ty);
         self.diverges.set(saved);
         self.ret_tys.borrow_mut().pop();
+        self.yield_ty.set(yields);
         self.analyze_closure(id.index());
         ty
+    }
+
+    fn is_coroutine_closure(&self, id: ClosureId) -> bool {
+        id.0.checked_sub(1).is_some_and(|inner| {
+            matches!(self.body.expr(self.body.closures[id.index()].body).kind,
+                ExprKind::Closure(body) if body.0 == inner && self.body.closures[body.index()].of_closure)
+        })
     }
 
     /// What the context says about a closure's signature: an expected `fn` pointer type, or
@@ -173,9 +201,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let mut inputs = None;
         let mut output = None;
         let fn_once_output = self.tcx.lang_item("fn_once_output");
+        let async_output = self.tcx.lang_item("async_fn_once_output");
         for (p, _) in self.obligations.borrow().iter() {
             match p {
-                Predicate::Trait(tr) if self.tcx.fn_trait_kind(tr.def).is_some() => {
+                Predicate::Trait(tr)
+                    if self.tcx.fn_trait_kind(tr.def).is_some()
+                        || self.tcx.async_fn_trait_kind(tr.def).is_some() =>
+                {
                     let self_ty = self.shallow(tr.self_ty());
                     let matches_t = self_ty == t
                         || match *self_ty.kind() {
@@ -190,7 +222,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         }
                     }
                 }
-                Predicate::Projection(alias, ty) if Some(alias.def) == fn_once_output => {
+                Predicate::Projection(alias, ty)
+                    if Some(alias.def) == fn_once_output
+                        || async_output.is_some() && Some(alias.def) == async_output =>
+                {
                     let self_ty = alias
                         .args
                         .get(0)
@@ -204,8 +239,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                             Some(inner) => inner == t,
                             None => false,
                         };
-                    if matches_t {
+                    if matches_t && Some(alias.def) == fn_once_output {
                         output = Some(self.shallow(*ty));
+                    } else if matches_t {
+                        // What the coroutine evaluates to, for the closure's body.
+                        self.awaited_output.set(Some(self.shallow(*ty)));
                     }
                 }
                 _ => {}
@@ -238,12 +276,20 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             if let Some(sig) = direct {
                 self.record_autoderef(f, &steps[..=i]);
                 self.check_args(span, sig.inputs(), args, sig.c_variadic);
+                if let TyKind::Closure(c, a) = *st.kind()
+                    && let Some(output) = self.call_by_move(c, a)
+                {
+                    return Some(output);
+                }
                 return Some(sig.output());
             }
             for (lang, method) in [
                 ("fn", "call"),
                 ("fn_mut", "call_mut"),
                 ("fn_once", "call_once"),
+                ("async_fn", "async_call"),
+                ("async_fn_mut", "async_call_mut"),
+                ("async_fn_once", "async_call_once"),
             ] {
                 let Some(trait_) = self.tcx.lang_item(lang) else {
                     continue;
@@ -269,8 +315,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 });
                 self.register(Predicate::Trait(tr), span);
                 let mut adj = self.autoderef_adjustments(&steps[..=i]);
-                if lang != "fn_once" {
-                    let m = if lang == "fn_mut" {
+                if !matches!(lang, "fn_once" | "async_fn_once") {
+                    let m = if matches!(lang, "fn_mut" | "async_fn_mut") {
                         Mutability::Mut
                     } else {
                         Mutability::Not
@@ -300,7 +346,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 } else {
                     self.check_args(span, &inputs, args, false);
                 }
-                let output = self.tcx.lang_item("fn_once_output")?;
+                let output = self.tcx.lang_item(match lang {
+                    "async_fn" | "async_fn_mut" => "call_ref_future",
+                    "async_fn_once" => "call_once_future",
+                    _ => "fn_once_output",
+                })?;
                 let out = Ty::new(TyKind::Alias(
                     AliasKind::Projection,
                     AliasTy {
@@ -343,7 +393,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         for (p, _) in &c.params {
             self.collect_bindings(*p, &mut inside);
         }
-        let mut uses: FxHashMap<LocalId, Use> = FxHashMap::default();
+        let mut uses: FxHashMap<LocalId, Use> =
+            c.owned.iter().map(|local| (*local, Use::Ref)).collect();
         self.walk_uses(c.body, &mut inside, &mut uses, Use::Value);
         let mut upvars = Vec::new();
         let mut kind = ClosureKind::Fn;
@@ -352,6 +403,14 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             .filter(|(l, _)| !inside.contains(l))
             .collect();
         locals.sort_by_key(|(l, _)| l.0);
+        // The coroutine of a `move` closure borrows from the closure's environment, unless
+        // it moves something out of it: then the closure can only run once.
+        let own_all = c.lent
+            && locals.iter().any(|&(l, u)| {
+                u == Use::Value
+                    && !c.owned.contains(&l)
+                    && !self.is_copy(self.resolve(self.r.borrow().local_tys[l.index()]))
+            });
         for (l, u) in locals {
             let lty = self.resolve(self.r.borrow().local_tys[l.index()]);
             let is_copy = self.is_copy(lty);
@@ -359,7 +418,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             // moves it. Actual reborrows are recorded as Ref/Mut uses by the
             // coercion adjustments rather than treating every reference as Copy.
             let moved = u == Use::Value && !is_copy;
-            let capture = if c.by_move || moved {
+            // Copying a shared reference is as good as borrowing it, and doesn't lend.
+            let copied_ref = c.lent
+                && u != Use::Mut
+                && matches!(self.shallow(lty).kind(), TyKind::Ref(_, Mutability::Not));
+            let capture = if c.by_move || moved || own_all || copied_ref || c.owned.contains(&l) {
                 CaptureKind::ByValue
             } else if u == Use::Mut {
                 CaptureKind::ByRef(Mutability::Mut)
@@ -387,9 +450,18 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         if let TyKind::Closure(_, args) | TyKind::Coroutine(_, args) = *ty.kind() {
             let s = args.as_slice();
             let n = s.len();
-            let _ = self
-                .infcx
-                .unify(s[n - 3].expect_ty(), closure_kind_ty(kind));
+            // A lending coroutine's kind isn't needed; its place holds the captures of the
+            // by-move version (see `ClosureRef::by_move`).
+            let lends = c.lent
+                && upvars
+                    .iter()
+                    .any(|u| matches!(u.kind, CaptureKind::ByRef(_)));
+            let kind_ty = if lends {
+                Ty::tuple(&upvars.iter().map(|u| u.ty).collect::<Vec<_>>())
+            } else {
+                closure_kind_ty(kind)
+            };
+            let _ = self.infcx.unify(s[n - 3].expect_ty(), kind_ty);
             let _ = self
                 .infcx
                 .unify(s[n - 1].expect_ty(), Ty::tuple(&upvar_tys));
@@ -623,6 +695,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         .unwrap_or(results.expr_tys[callee.index()])
                 };
                 let use_ = match *self.shallow(callee_ty).kind() {
+                    TyKind::Closure(c, a) if self.call_by_move(c, a).is_some() => Use::Value,
                     TyKind::Closure(c, a) => match self.closure_kind(c, a) {
                         Some(ClosureKind::Fn) => Use::Ref,
                         Some(ClosureKind::FnMut) => Use::Mut,
@@ -745,16 +818,18 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 self.walk_block_uses(b, inside, uses)
             }
             ExprKind::Closure(id) => {
-                let c = &self.body.closures[id.index()];
-                for (p, _) in &c.params {
-                    self.collect_bindings(*p, inside);
+                // It uses the environment the way it captures it.
+                self.analyze_closure(id.index());
+                let results = self.r.borrow();
+                let captured = results.closures[id.index()].iter().flat_map(|c| &c.upvars);
+                for up in captured {
+                    let use_ = match up.kind {
+                        CaptureKind::ByValue => Use::Value,
+                        CaptureKind::ByRef(Mutability::Mut) => Use::Mut,
+                        CaptureKind::ByRef(Mutability::Not) => Use::Ref,
+                    };
+                    note(up.local, use_, uses);
                 }
-                walk(
-                    c.body,
-                    if c.by_move { Use::Value } else { Use::Ref },
-                    inside,
-                    uses,
-                );
             }
             ExprKind::FormatArgs(f) => {
                 for &a in &f.args {

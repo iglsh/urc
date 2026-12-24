@@ -306,9 +306,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 preds_of(def);
                 Ty::fn_def(def, args)
             }
-            DefKind::Ctor(_, CtorKind::Fn) => Ty::fn_def(def, args),
+            DefKind::Ctor(_, CtorKind::Fn) => {
+                preds_of(self.adt_of_ctor(def));
+                Ty::fn_def(def, args)
+            }
             DefKind::Ctor(_, CtorKind::Const) => {
                 let adt = self.adt_of_ctor(def);
+                preds_of(adt);
                 Ty::adt(adt, args)
             }
             DefKind::Const | DefKind::AssocConst => {

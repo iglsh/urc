@@ -172,7 +172,10 @@ pub fn print_info(what: &[String], opts: &Options) -> i32 {
                         }
                     }
                 }
-                if let Ok(path) = Path::new(env!("CARGO_MANIFEST_DIR")).join("library").canonicalize() {
+                if let Ok(path) = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("library")
+                    .canonicalize()
+                {
                     println!("{}", path.display());
                 }
             }

@@ -1018,6 +1018,14 @@ impl<'a, 'h> Builder<'a, 'h> {
             }
             ExprKind::Return(v) => {
                 let b = match v {
+                    _ if self.in_generator() => {
+                        let mut end = block;
+                        if let Some(v) = v {
+                            let unit = self.temp(Ty::UNIT, span);
+                            end = self.expr_into(Place::local(unit), block, *v);
+                        }
+                        self.finish_generator(end, span)
+                    }
                     Some(v) => self.expr_into(Place::ret(), block, *v),
                     None => {
                         self.assign(block, Place::ret(), Rvalue::Use(Operand::unit()), span);
@@ -1037,10 +1045,19 @@ impl<'a, 'h> Builder<'a, 'h> {
                     self.terminate(block, TerminatorKind::Unreachable, span);
                     return self.new_block();
                 };
+                // The by-move version of a coroutine closure: its coroutine owns its captures.
+                let by_move =
+                    self.closure
+                        .filter(|(_, outer)| outer.by_move)
+                        .and_then(|(_, outer)| {
+                            urc_ty::traits::by_move_coroutine(outer, result.ty, |t| t)
+                        });
+                let ty = self.norm(by_move.unwrap_or(result.ty));
                 let mut ops = Vec::with_capacity(result.upvars.len());
                 for up in &result.upvars {
                     let p = self.var_place(up.local);
                     ops.push(match up.kind {
+                        _ if by_move.is_some() => self.operand_from_place(p, self.norm(up.ty)),
                         urc_ty::typeck::CaptureKind::ByValue => {
                             self.operand_from_place(p, self.norm(up.ty))
                         }
@@ -1051,13 +1068,14 @@ impl<'a, 'h> Builder<'a, 'h> {
                         }
                     });
                 }
-                let (cref, args) = match *self.norm(result.ty).kind() {
+                let (cref, args) = match *ty.kind() {
                     TyKind::Closure(c, a) | TyKind::Coroutine(c, a) => (c, a),
                     _ => (
                         urc_ty::ClosureRef {
                             owner: self.hir.owner,
                             body: self.body_id.0,
                             index: id.0,
+                            by_move: false,
                         },
                         Args::EMPTY,
                     ),
@@ -1066,7 +1084,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     block,
                     dest,
                     Rvalue::Aggregate(
-                        if matches!(self.norm(result.ty).kind(), TyKind::Coroutine(..)) {
+                        if matches!(ty.kind(), TyKind::Coroutine(..)) {
                             AggregateKind::Coroutine(cref, args)
                         } else {
                             AggregateKind::Closure(cref, args)
@@ -1078,15 +1096,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 block
             }
             ExprKind::Await(value) => self.await_into(dest, block, *value, span),
-            ExprKind::Yield(_) => {
-                self.tcx.emit(
-                    urc_span::Diag::error(
-                        "generator `yield` expressions aren't supported by urc yet",
-                    )
-                    .span(span, ""),
-                );
-                block
-            }
+            ExprKind::Yield(value) => self.yield_into(dest, block, *value, span),
             ExprKind::FormatArgs(f) => self.format_args_into(dest, block, f, span),
             ExprKind::InlineAsm(asm) => {
                 if let Some(instruction) = asm.arm_instruction {
@@ -1388,7 +1398,18 @@ impl<'a, 'h> Builder<'a, 'h> {
         let (mut b, fo) = self.as_operand(block, f);
         let mut ops = Vec::with_capacity(args.len() + 1);
         // A closure called directly: its environment goes first.
-        if let TyKind::Closure(c, _) = *callee_ty.kind() {
+        let mut func = fo.clone();
+        if let TyKind::Closure(c, cargs) = *callee_ty.kind()
+            && self.call_consumes(c, cargs)
+        {
+            func = Operand::constant(
+                crate::shim::by_move_closure(c, cargs),
+                ConstValue::ZeroSized,
+            );
+            ops.push(fo);
+        } else if let TyKind::Closure(c, _) = *callee_ty.kind() {
+            // Only the environment argument uses the closure's value.
+            func = Operand::constant(callee_ty, ConstValue::ZeroSized);
             let kind = self.tcx.typeck(urc_hir::BodyId(c.body)).closures[c.index as usize]
                 .as_ref()
                 .map(|r| r.kind);
@@ -1424,7 +1445,18 @@ impl<'a, 'h> Builder<'a, 'h> {
             b = nb;
             ops.push(o);
         }
-        self.emit_call(b, dest, fo, ops, span)
+        self.emit_call(b, dest, func, ops, span)
+    }
+
+    /// Whether calling a closure goes through its by-move version: a generator closure
+    /// that lends its environment is only `FnOnce`.
+    fn call_consumes(&self, c: urc_ty::ClosureRef, args: Args) -> bool {
+        urc_ty::traits::closure_sig_from_args(args)
+            .and_then(|sig| urc_ty::traits::by_move_coroutine(c, sig.output(), |t| t))
+            .is_some_and(|coroutine| {
+                matches!(*coroutine.kind(), TyKind::Coroutine(inner, _)
+                    if self.tcx.coroutine_kind(inner) == hir::ClosureKind::Gen)
+            })
     }
 
     #[allow(clippy::too_many_arguments)]

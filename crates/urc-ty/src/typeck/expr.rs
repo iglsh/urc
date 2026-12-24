@@ -384,8 +384,20 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             ExprKind::Closure(id) => self.check_closure(e, *id, expected),
             ExprKind::ConstBlock(x) => self.check_expr_with(*x, expected),
             ExprKind::Yield(v) => {
-                if let Some(v) = v {
-                    self.check_expr(*v);
+                match (self.yield_ty.get(), v) {
+                    (Some(ty), Some(v)) => {
+                        self.check_expr_coercible_to(*v, ty);
+                    }
+                    (Some(ty), None) => {
+                        self.demand_eq(span, ty, Ty::UNIT);
+                    }
+                    (None, _) => {
+                        self.emit(
+                            Diag::error("yield expression outside of coroutine literal")
+                                .code("E0627")
+                                .span(span, ""),
+                        );
+                    }
                 }
                 Ty::UNIT
             }
@@ -870,6 +882,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 }
             }
         };
+        let by_move = match *callee.kind() {
+            TyKind::Closure(c, cargs) => self.call_by_move(c, cargs),
+            _ => None,
+        };
         let Some(sig) = sig else {
             for &a in args {
                 self.check_expr(a);
@@ -920,7 +936,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             let expected_inputs = self.expected_inputs_for(sig.inputs(), sig.output(), expected);
             self.check_args_with(span, sig.inputs(), &expected_inputs, args, sig.c_variadic);
         }
-        sig.output()
+        by_move.unwrap_or(sig.output())
     }
 
     /// What the arguments are expected to be, given what the call's result is expected to be

@@ -9,7 +9,8 @@ use urc_span::{Span, Symbol};
 use urc_ty::collect::ClosureKind;
 use urc_ty::infer::InferCtxt;
 use urc_ty::traits::{
-    Eval, NoClosures, ParamEnv, Solver, closure_kind_from_args, closure_sig_from_args,
+    Eval, NoClosures, ParamEnv, Solver, by_move_coroutine, closure_kind_from_args,
+    closure_sig_from_args,
 };
 use urc_ty::{Args, Predicate, TraitRef, Ty, TyCtxt, TyKind};
 
@@ -326,7 +327,9 @@ fn closure_upvars_empty(args: Args) -> bool {
 
 /// Which of `call`, `call_mut`, `call_once` a method is.
 fn method_kind(tcx: &TyCtxt<'_>, method: DefId) -> Option<ClosureKind> {
-    tcx.fn_trait_kind(tcx.assoc_container(method)?)
+    let trait_ = tcx.assoc_container(method)?;
+    tcx.fn_trait_kind(trait_)
+        .or_else(|| tcx.async_fn_trait_kind(trait_))
 }
 
 /// `self` of `Fn::call` (`&F`), `FnMut::call_mut` (`&mut F`), `FnOnce::call_once` (`F`).
@@ -349,17 +352,30 @@ fn untuple(tuple_local: Local, tuple_ty: Ty) -> Vec<Operand> {
         .collect()
 }
 
+/// What to call to consume a closure whose coroutine borrows from it.
+pub(crate) fn by_move_closure(c: urc_ty::ClosureRef, args: Args) -> Ty {
+    let c = urc_ty::ClosureRef { by_move: true, ..c };
+    Ty::new(TyKind::Closure(c, args))
+}
+
 /// `<closure as Fn*>::call*(self, (args…))`: the closure's body with its environment in the
 /// form it takes it (`&C`, `&mut C` or `C`) and the arguments untupled.
 fn closure_call_shim(tcx: &TyCtxt<'_>, method: DefId, args: Args) -> Option<Body> {
     let closure_ty = args.ty(0);
     let tuple_ty = args.ty(1);
-    let TyKind::Closure(_, cargs) = *closure_ty.kind() else {
+    let TyKind::Closure(c, cargs) = *closure_ty.kind() else {
         return None;
     };
     let called_as = method_kind(tcx, method)?;
-    let closure_kind = closure_kind_from_args(cargs)?;
-    let ret = crate::normalize_erasing(tcx, closure_sig_from_args(cargs)?.output());
+    let output = closure_sig_from_args(cargs)?.output();
+    let by_move = (called_as == ClosureKind::FnOnce)
+        .then(|| by_move_coroutine(c, output, |t| t))
+        .flatten();
+    let (closure_kind, callee_ty) = match by_move {
+        Some(_) => (ClosureKind::FnOnce, by_move_closure(c, cargs)),
+        None => (closure_kind_from_args(cargs)?, closure_ty),
+    };
+    let ret = crate::normalize_erasing(tcx, by_move.unwrap_or(output));
     let mut b = ShimBuilder::new(ret, &[self_ty(called_as, closure_ty), tuple_ty]);
     let this = Local(1);
     let bb = BasicBlock::START;
@@ -383,7 +399,7 @@ fn closure_call_shim(tcx: &TyCtxt<'_>, method: DefId, args: Args) -> Option<Body
     };
     let mut call_args = vec![env];
     call_args.extend(untuple(Local(2), tuple_ty));
-    let func = Operand::constant(closure_ty, ConstValue::ZeroSized);
+    let func = Operand::constant(callee_ty, ConstValue::ZeroSized);
     let mut next = b.call(bb, func, call_args, Place::ret());
     // `call_once` on a closure that borrowed its environment: the environment ends here.
     if called_as == ClosureKind::FnOnce && closure_kind != ClosureKind::FnOnce {

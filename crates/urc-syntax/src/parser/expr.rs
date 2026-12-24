@@ -322,6 +322,7 @@ impl Parser<'_> {
                             | kw::Try
                             | kw::Box
                             | kw::Gen
+                            | kw::GenClosure
                             | kw::Use
                     )
             }
@@ -639,6 +640,15 @@ impl Parser<'_> {
                     || self.look(1).is_keyword(kw::Move) =>
             {
                 self.parse_expr_async_or_gen()
+            }
+            kw::GenClosure => {
+                self.bump();
+                let gen_span = self.prev_token.span;
+                let mut closure = self.parse_expr_closure()?;
+                if let ExprKind::Closure(c) = &mut closure.kind {
+                    c.coroutine_kind = Some(CoroutineKind::Gen { span: gen_span });
+                }
+                Ok(closure)
             }
             kw::Gen if self.edition >= super::Edition::E2024 && self.is_gen_block_start() => {
                 self.parse_expr_async_or_gen()
@@ -1132,7 +1142,7 @@ impl Parser<'_> {
                     Some(CoroutineKind::Gen { .. }) => CoroutineKind::AsyncGen { span },
                     _ => CoroutineKind::Async { span },
                 });
-            } else if self.check_keyword(kw::Gen) && self.edition >= super::Edition::E2024 {
+            } else if self.edition >= super::Edition::E2024 && self.check_keyword(kw::Gen) {
                 self.bump();
                 coroutine_kind = Some(match coroutine_kind {
                     Some(CoroutineKind::Async { .. }) => CoroutineKind::AsyncGen { span },

@@ -821,6 +821,7 @@ impl<'h> TyCtxt<'h> {
                     owner: def,
                     body: f.body.map_or(u32::MAX, |body| body.0),
                     index: u32::MAX,
+                    by_move: false,
                 },
                 crate::ty::Args::new(&args),
             ))
@@ -1200,6 +1201,19 @@ impl<'h> TyCtxt<'h> {
         } else if Some(def) == self.lang_item("fn_mut") {
             Some(ClosureKind::FnMut)
         } else if Some(def) == self.lang_item("fn_once") {
+            Some(ClosureKind::FnOnce)
+        } else {
+            None
+        }
+    }
+
+    /// The same for `AsyncFn`/`AsyncFnMut`/`AsyncFnOnce`.
+    pub fn async_fn_trait_kind(&self, def: DefId) -> Option<ClosureKind> {
+        if Some(def) == self.lang_item("async_fn") {
+            Some(ClosureKind::Fn)
+        } else if Some(def) == self.lang_item("async_fn_mut") {
+            Some(ClosureKind::FnMut)
+        } else if Some(def) == self.lang_item("async_fn_once") {
             Some(ClosureKind::FnOnce)
         } else {
             None

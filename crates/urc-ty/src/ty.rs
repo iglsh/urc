@@ -32,6 +32,10 @@ pub struct ClosureRef {
     pub owner: DefId,
     pub body: u32,
     pub index: u32,
+    /// A `move` coroutine closure lends its environment to the coroutines it returns.
+    /// This is the other version of the pair, for `FnOnce`: the closure body that takes
+    /// its environment by value, and the coroutine that owns what it uses of it.
+    pub by_move: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

@@ -676,18 +676,77 @@ impl TyCtxt<'_> {
         None
     }
 
-    fn const_array_len(
+    /// A constant of a fieldless enum: its discriminant. What selects impls and names types
+    /// must have one form, so `{ Side::A }` and a constant that is `Side::A` are equal.
+    fn enum_const(
         &self,
-        context: &mut EvalContext<'_>,
         body: &hir::Body,
-        def: DefId,
+        expr: hir::ExprId,
+        ty: Ty,
+        args: Args,
         depth: u32,
-    ) -> Option<u128> {
+    ) -> Option<Const> {
+        let TyKind::Adt(def, _) = *ty.kind() else {
+            return None;
+        };
+        if depth > 32 || !self.adt_def(def).is_enum() {
+            return None;
+        }
+        let path = match &body.expr(expr).kind {
+            hir::ExprKind::Block(block, None) if block.stmts.is_empty() => {
+                return self.enum_const(body, block.tail?, ty, args, depth + 1);
+            }
+            hir::ExprKind::ConstBlock(expr) => {
+                return self.enum_const(body, *expr, ty, args, depth + 1);
+            }
+            hir::ExprKind::Path(path) => path,
+            _ => return None,
+        };
+        let item = match path {
+            hir::QPath::Resolved(_, path) => match path.res {
+                Res::Def(DefKind::Ctor(CtorOf::Variant, hir::CtorKind::Const), variant) => variant,
+                Res::Def(DefKind::Const, item) => item,
+                _ => return None,
+            },
+            // `Self::A`, or an alias of the enum: a variant comes before associated items.
+            hir::QPath::TypeRelative(base, segment) => {
+                let base = TyLowerer::with_infer(self, body.owner, &|_| Ty::ERROR, &Const::error)
+                    .lower(base)
+                    .subst(args);
+                if base != ty {
+                    return None;
+                }
+                self.adt_def(def)
+                    .variants
+                    .iter()
+                    .find(|variant| self.hir.name(variant.def) == segment.ident.name)?
+                    .def
+            }
+            _ => return None,
+        };
+        if self.hir.parent(item) == Some(def) {
+            let bits = self.eval_unit_variant_discriminant(item, depth + 1)?;
+            return Some(Const::new(ty, ConstKind::Value(bits)));
+        }
+        let hir::ItemKind::Const {
+            body: Some(value), ..
+        } = &self.hir.get_item(item)?.kind
+        else {
+            return None;
+        };
+        if self.type_of(item) != ty {
+            return None;
+        }
+        let value = self.hir.body(*value);
+        self.enum_const(value, value.value, ty, Args::EMPTY, depth + 1)
+    }
+
+    fn const_array_len(&self, body: &hir::Body, def: DefId) -> Option<u128> {
         if !self.identity_args(def).is_empty() {
             return None;
         }
         let array = self.type_of(def);
-        let TyKind::Array(element, len) = *array.kind() else {
+        let TyKind::Array(_, len) = *array.kind() else {
             return None;
         };
         // Array-to-slice adjustment comes after trait methods on the array.
@@ -728,17 +787,8 @@ impl TyCtxt<'_> {
         {
             return None;
         }
-        let hir::ItemKind::Const {
-            body: Some(initializer),
-            ..
-        } = &self.hir.get_item(def)?.kind
-        else {
-            return None;
-        };
-        let initializer = self.hir.body(*initializer);
-        let declared_len = len.try_to_bits()?;
-        self.const_array_literal_len(context, initializer, initializer.value, element, depth)
-            .filter(|&len| len == declared_len)
+        // The type says it. A value that doesn't match is reported where it's defined.
+        len.try_to_bits()
     }
 
     fn const_slice_len(
@@ -1248,6 +1298,7 @@ impl TyCtxt<'_> {
                 value
             }
             Some(Val::Param(c)) => c,
+            _ if let Some(value) = self.enum_const(b, b.value, ty, args, 0) => value,
             _ => Const::new(
                 ty,
                 ConstKind::Unevaluated {
@@ -1705,9 +1756,7 @@ impl TyCtxt<'_> {
                     {
                         let ty = self.type_of(def);
                         match *ty.kind() {
-                            TyKind::Array(..) => {
-                                self.const_array_len(context, b, def, depth + 1)?
-                            }
+                            TyKind::Array(..) => self.const_array_len(b, def)?,
                             TyKind::Ref(slice, hir::Mutability::Not)
                                 if matches!(slice.kind(), TyKind::Slice(..)) =>
                             {

@@ -307,6 +307,8 @@ predefined! {
         PathRoot: "{{root}}",
         DollarCrate: "$crate",
         Underscore: "_",
+        // Written by `iter!` before its closure: `gen` in every edition.
+        GenClosure: "{{gen}}",
         // Keywords in every edition.
         As: "as",
         Break: "break",

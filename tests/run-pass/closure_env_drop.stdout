@@ -1,0 +1,15 @@
+1
+2
+2
+4
+in once
+drop once
+end
+1
+drop temp
+after temp
+1
+done
+drop ref
+drop mut
+drop fn
