@@ -96,6 +96,33 @@ fn set(local: Local, value: bool, span: urc_span::Span) -> Statement {
         span,
     }
 }
+
+/// Assignments that drop the old value first. If that panics, the new one is stored all the
+/// same: the place belongs to someone who counts on a value being there.
+struct Replacements {
+    /// Says which one is underway, counting from 1.
+    current: Local,
+    sites: Vec<Replacement>,
+}
+
+struct Replacement {
+    assign: Statement,
+    /// The flags of what the old value has left, and of the new value.
+    old: Vec<usize>,
+    /// What storing it does to the flags.
+    after: Vec<Statement>,
+}
+
+impl Replacements {
+    fn set(&self, site: usize, span: urc_span::Span) -> Statement {
+        let value = Operand::constant(Ty::U32, ConstValue::Scalar(site as u128));
+        Statement {
+            kind: StatementKind::Assign(Place::local(self.current), Rvalue::Use(value)),
+            span,
+        }
+    }
+}
+
 fn append(
     body: &mut Body,
     stmts: Vec<Statement>,
@@ -115,20 +142,27 @@ fn cleanup(
     flags: impl IntoIterator<Item = usize>,
     all: &[Flag],
     span: urc_span::Span,
+    replacing: Option<(&Replacements, usize)>,
 ) -> BasicBlock {
     for index in flags {
         let flag = &all[index];
         let next = append(body, vec![], TerminatorKind::Unreachable, span);
+        let mut before = Vec::new();
+        if flag.guards.is_empty() {
+            before.push(set(flag.local, false, span));
+        }
+        let mut target = next;
+        if let Some((replacements, site)) = replacing {
+            before.push(replacements.set(site, span));
+            let done = vec![replacements.set(0, span)];
+            target = append(body, done, TerminatorKind::Goto(next), span);
+        }
         let drop = append(
             body,
-            if flag.guards.is_empty() {
-                vec![set(flag.local, false, span)]
-            } else {
-                vec![]
-            },
+            before,
             TerminatorKind::Drop {
                 place: flag.place.clone(),
-                target: next,
+                target,
                 shallow: flag.shallow,
             },
             span,
@@ -536,6 +570,45 @@ pub fn elaborate(
             }
         }
     };
+    // A value written once has nothing to replace.
+    let mut written = vec![0u32; count];
+    written[1..=body.arg_count].fill(1);
+    for block in &body.blocks {
+        for statement in &block.stmts {
+            if let StatementKind::Assign(place, _) = &statement.kind {
+                written[place.local.index()] += 1;
+            }
+        }
+        if let Some(TerminatorKind::Call { destination, .. }) =
+            block.terminator.as_ref().map(|terminator| &terminator.kind)
+        {
+            written[destination.local.index()] += 1;
+        }
+    }
+    let mut replacements = Replacements {
+        current: Local(body.locals.len() as u32),
+        sites: Vec::new(),
+    };
+    body.locals.push(LocalDecl {
+        ty: Ty::U32,
+        mutable: true,
+        name: None,
+        span: body.span,
+    });
+    // Those that came with their drop, from an `async` body.
+    let explicit: Vec<Option<Statement>> = body
+        .blocks
+        .iter()
+        .map(|block| {
+            let TerminatorKind::Drop { place, target, .. } = &block.terminator.as_ref()?.kind
+            else {
+                return None;
+            };
+            let next = body.blocks[target.index()].stmts.first()?;
+            matches!(&next.kind, StatementKind::Assign(to, _) if to == place && !to.is_local())
+                .then(|| next.clone())
+        })
+        .collect();
     for block in 0..original {
         let mut at = BasicBlock(block as u32);
         let statements = std::mem::take(&mut body.blocks[block].stmts);
@@ -557,6 +630,27 @@ pub fn elaborate(
                             .filter_map(|(i, flag)| covers(place, &flag.place).then_some(i))
                             .collect()
                     };
+                    // A copied `Box` or the like is there to be looked through, not to own.
+                    let copied = matches!(
+                        value,
+                        Rvalue::Use(Operand::Copy(_)) | Rvalue::CopyForDeref(_)
+                    );
+                    let after: Vec<_> = writes
+                        .iter()
+                        .map(|&i| set(flags[i].local, !(copied && flags[i].operand), span))
+                        .collect();
+                    let old: Vec<usize> = writes
+                        .iter()
+                        .copied()
+                        .filter(|&i| !flags[i].operand)
+                        .collect();
+                    replacements.sites.push(Replacement {
+                        assign: statement.clone(),
+                        old: old.clone(),
+                        after: after.clone(),
+                    });
+                    let site = replacements.sites.len();
+                    let mut replaces = !old.is_empty() && written[place.local.index()] > 1;
                     if writes.is_empty()
                         && coroutine.is_none()
                         && !place.is_local()
@@ -577,10 +671,19 @@ pub fn elaborate(
                         // A borrowed destination is initialized by its caller;
                         // no local ownership flag can suppress its destruction.
                         if parent.is_some() || !owned {
+                            replaces = true;
                             let next = append(body, vec![], TerminatorKind::Unreachable, span);
+                            let (before, done) = if unwinding {
+                                (
+                                    vec![replacements.set(site, span)],
+                                    vec![replacements.set(0, span)],
+                                )
+                            } else {
+                                Default::default()
+                            };
                             let drop = append(
                                 body,
-                                vec![],
+                                before,
                                 TerminatorKind::Drop {
                                     place: place.clone(),
                                     target: next,
@@ -598,26 +701,28 @@ pub fn elaborate(
                             };
                             body.blocks[at.index()].terminator = Some(Terminator { kind, span });
                             body.blocks[next.index()].terminator = None;
+                            body.blocks[next.index()].stmts = done;
                             at = next;
                         }
                     }
-                    let old = writes.iter().copied().filter(|&i| !flags[i].operand);
-                    at = cleanup(body, at, old, &flags, span);
-                    body.blocks[at.index()].stmts.push(statement.clone());
-                    // A copied `Box` or the like is there to be looked through, not to own.
-                    let copied = matches!(
-                        value,
-                        Rvalue::Use(Operand::Copy(_)) | Rvalue::CopyForDeref(_)
-                    );
-                    for i in writes {
-                        let owns = !(copied && flags[i].operand);
-                        body.blocks[at.index()]
-                            .stmts
-                            .push(set(flags[i].local, owns, span));
+                    if !replaces || !unwinding {
+                        replacements.sites.pop();
                     }
+                    let replacing = (replaces && unwinding).then_some((&replacements, site));
+                    at = cleanup(body, at, old, &flags, span, replacing);
+                    let statements = &mut body.blocks[at.index()].stmts;
+                    statements.push(statement);
+                    statements.extend(after);
                 }
                 StatementKind::StorageDead(local) => {
-                    at = cleanup(body, at, affected(&Place::local(*local)), &flags, span);
+                    at = cleanup(
+                        body,
+                        at,
+                        affected(&Place::local(*local)),
+                        &flags,
+                        span,
+                        None,
+                    );
                 }
                 StatementKind::StorageLive(local) => {
                     for i in affected(&Place::local(*local)) {
@@ -634,7 +739,7 @@ pub fn elaborate(
             TerminatorKind::Return => {
                 let left = (0..flags.len())
                     .filter(|&i| !flags[i].operand && !scoped[flags[i].place.local.index()]);
-                at = cleanup(body, at, left, &flags, span);
+                at = cleanup(body, at, left, &flags, span, None);
             }
             TerminatorKind::Call {
                 func,
@@ -657,11 +762,32 @@ pub fn elaborate(
                     *next = append(body, statements, TerminatorKind::Goto(*next), span);
                 }
             }
-            TerminatorKind::Drop { place, .. } => {
+            TerminatorKind::Drop { place, target, .. } => {
                 for i in affected(place) {
                     body.blocks[at.index()]
                         .stmts
                         .push(set(flags[i].local, false, span));
+                }
+                if unwinding && let Some(assign) = &explicit[block] {
+                    // Only here does the assignment take its operand.
+                    let mut after = Vec::new();
+                    if let StatementKind::Assign(_, Rvalue::Use(Operand::Move(from))) = &assign.kind
+                    {
+                        after.extend(
+                            affected(from)
+                                .into_iter()
+                                .map(|i| set(flags[i].local, false, span)),
+                        );
+                    }
+                    replacements.sites.push(Replacement {
+                        assign: assign.clone(),
+                        old: Vec::new(),
+                        after,
+                    });
+                    let statement = replacements.set(replacements.sites.len(), span);
+                    body.blocks[at.index()].stmts.push(statement);
+                    let done = vec![replacements.set(0, span)];
+                    *target = append(body, done, TerminatorKind::Goto(*target), span);
                 }
             }
             _ => {}
@@ -679,11 +805,41 @@ pub fn elaborate(
         })
         .collect();
     body.blocks[0].stmts.splice(0..0, initial);
+    let replaces = !replacements.sites.is_empty();
+    if replaces {
+        let start = replacements.set(0, body.span);
+        body.blocks[0].stmts.insert(0, start);
+    }
     // Dropping one value can panic with others left.
-    if unwinding && !flags.is_empty() && (calls || flags.len() > 1) {
+    if unwinding && (replaces || !flags.is_empty() && (calls || flags.len() > 1)) {
         let span = body.span;
         let entry = append(body, vec![], TerminatorKind::Unreachable, span);
-        let end = cleanup(body, entry, 0..flags.len(), &flags, span);
+        let mut rest = entry;
+        if replaces {
+            rest = append(body, vec![], TerminatorKind::Unreachable, span);
+            let mut targets = Vec::new();
+            for (i, site) in replacements.sites.iter().enumerate() {
+                let first = append(body, vec![], TerminatorKind::Unreachable, span);
+                let end = cleanup(body, first, site.old.iter().copied(), &flags, span, None);
+                let block = &mut body.blocks[end.index()];
+                block.stmts.push(site.assign.clone());
+                block.stmts.extend(site.after.iter().cloned());
+                block.terminator = Some(Terminator {
+                    kind: TerminatorKind::Goto(rest),
+                    span,
+                });
+                targets.push((i as u128 + 1, first));
+            }
+            body.blocks[entry.index()].terminator = Some(Terminator {
+                kind: TerminatorKind::SwitchInt {
+                    discr: Operand::Copy(Place::local(replacements.current)),
+                    targets,
+                    otherwise: rest,
+                },
+                span,
+            });
+        }
+        let end = cleanup(body, rest, 0..flags.len(), &flags, span, None);
         body.blocks[end.index()].terminator = Some(Terminator {
             kind: coroutine.map_or(TerminatorKind::Resume, TerminatorKind::Goto),
             span,
