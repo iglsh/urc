@@ -1,10 +1,11 @@
 //! Test entry points are generated after item macros, separately for each
 //! producer. Dependencies do not inherit the consumer's `cfg(test)`.
-use crate::cfg::{attr_item, attr_str_value};
+use crate::cfg::attr_item;
 use crate::{CrateNum, DefId, DefKind, FragmentKind, ItemNode, Ns, Res, Resolver, ScopeId, Vis};
 use urc_span::hygiene::ExpnId;
 use urc_span::{Diag, Ident, Span, Symbol, kw};
 use urc_syntax::ast::{self, ItemKind};
+use urc_syntax::token::{LitKind, TokenKind};
 
 pub(crate) fn named(attr: &ast::Attribute, name: &str) -> bool {
     attr_item(attr).is_some_and(|a| {
@@ -24,19 +25,28 @@ fn quoted(text: &str) -> String {
     format!("\"{}\"", crate::macros::builtin::escape_str(text))
 }
 
-// Each wrapper runs in the isolated child. Upstream std reports its panic
-// through the same pipe as the bundled panic handler.
-const UPSTREAM_HOOK: &str = r#"
-use crate::__urc_test_std as std;
-pub(crate) fn install_hook() {
-    std::panic::set_hook(std::boxed::Box::new(|info| {
-        match info.payload_as_str() {
-            Some(message) => { record_panic(Some(core::format_args!("{message}"))); }
-            None => { record_panic(None); }
-        }
-    }));
+/// `text` of `#[attr = "text"]` or `#[attr(expected = "text")]`.
+fn string_argument(attr: &ast::Attribute) -> Option<String> {
+    let (text, raw) = match &attr_item(attr)?.args {
+        ast::AttrArgs::Delimited(args) => args.tokens.tokens().iter().find_map(|token| match token
+            .kind
+        {
+            TokenKind::Literal(LitKind::Str) => Some((token.sym, false)),
+            TokenKind::Literal(LitKind::StrRaw(_)) => Some((token.sym, true)),
+            _ => None,
+        }),
+        ast::AttrArgs::Eq(_, value) => match &value.kind {
+            ast::ExprKind::Lit(literal) => match literal.kind {
+                LitKind::Str => Some((literal.symbol, false)),
+                LitKind::StrRaw(_) => Some((literal.symbol, true)),
+                _ => None,
+            },
+            _ => None,
+        },
+        ast::AttrArgs::Empty => None,
+    }?;
+    crate::macros::builtin::unescape_str(text.as_str(), raw)
 }
-"#;
 
 impl Resolver<'_> {
     pub(crate) fn inject_test_harnesses(&mut self) -> bool {
@@ -73,13 +83,16 @@ impl Resolver<'_> {
                     let ItemNode::Item(item) = &self.nodes[index] else {
                         return None;
                     };
-                    if item.attrs.iter().any(|a| named(a, "bench")) {
-                        self.sess.dcx.emit(
-                            Diag::error("native #[bench] execution is not implemented")
-                                .span(item.span, ""),
-                        );
+                    // Those in bodies can't be named from out here: rustc only warns.
+                    let parent = def.parent?;
+                    if self.defs[parent.0 as usize].kind != DefKind::Mod {
+                        return None;
                     }
-                    if !item.attrs.iter().any(|a| named(a, "test")) {
+                    if !item
+                        .attrs
+                        .iter()
+                        .any(|a| named(a, "test") || named(a, "bench"))
+                    {
                         return None;
                     }
                     Some((DefId(index as u32), item.clone()))
@@ -96,34 +109,27 @@ impl Resolver<'_> {
                         urc_span::SyntaxContext::ROOT,
                     ))
                 });
-            let (driver, setup) =
-                if !bundled && let Some(source) = self.sess.opts.upstream_test_driver {
-                    self.generated(
-                        root,
-                        &format!("mod __urc_test_driver {{ {source}\n{UPSTREAM_HOOK} }}"),
-                        Span::DUMMY,
-                    );
-                    (
-                        "crate::__urc_test_driver",
-                        "crate::__urc_test_driver::install_hook();",
-                    )
-                } else {
-                    ("crate::__urc_test_std::__urc_test", "")
-                };
+            if !bundled {
+                self.libtest_harness(root, tests);
+                continue;
+            }
+            let driver = "crate::__urc_test_std::__urc_test";
             let mut descriptions = String::new();
             for (index, (def, item)) in tests.into_iter().enumerate() {
+                if item.attrs.iter().any(|a| named(a, "bench")) {
+                    self.sess.dcx.emit(
+                        Diag::error("the bundled standard library can't run #[bench] functions")
+                            .span(item.span, ""),
+                    );
+                    continue;
+                }
                 let ItemKind::Fn(function) = &item.kind else {
                     self.sess
                         .dcx
                         .emit(Diag::error("#[test] requires a free function").span(item.span, ""));
                     continue;
                 };
-                if !function.sig.decl.inputs.is_empty()
-                    || !function.generics.params.is_empty()
-                    || function.sig.header.coroutine_kind.is_some()
-                    || matches!(function.sig.header.safety, ast::Safety::Unsafe(_))
-                {
-                    self.sess.dcx.emit(Diag::error("test functions must be safe, synchronous and have no arguments or generic parameters").span(item.span,""));
+                if !self.testable(&item, function, 0) {
                     continue;
                 }
                 let module = self.parent_module(def);
@@ -131,48 +137,20 @@ impl Resolver<'_> {
                 self.generated(
                     module,
                     &format!(
-                        "pub(crate) fn {wrapper}() -> i32 {{ {setup} {driver}::outcome(r#{}()) }}",
+                        "pub(crate) fn {wrapper}() -> i32 {{ {driver}::outcome(r#{}()) }}",
                         item.ident.as_str()
                     ),
                     item.span,
                 );
-                let symbol = Symbol::intern(&wrapper);
-                let Some(binding) = self.modules[&module]
-                    .resolutions
-                    .get(&(symbol, Ns::Value, urc_span::SyntaxContext::ROOT))
-                    .cloned()
-                else {
-                    continue;
-                };
                 let alias = format!("__urc_test_alias_{index}");
-                self.define_def(
-                    root,
-                    Ident::new(Symbol::intern(&alias), item.span),
-                    Ns::Value,
-                    binding.res,
-                    Vis::Restricted(root),
-                );
+                if !self.root_alias(root, module, &wrapper, &alias, item.span) {
+                    continue;
+                }
                 let path = self.def_path_str(def);
                 let name = path.split_once("::").map_or(path.as_str(), |(_, p)| p);
                 let ignored = item.attrs.iter().any(|a| named(a, "ignore"));
                 let panic_attr = item.attrs.iter().find(|a| named(a, "should_panic"));
-                let expected = panic_attr.and_then(|attr| match &attr_item(attr)?.args {
-                    ast::AttrArgs::Delimited(args) => args
-                        .tokens
-                        .tokens()
-                        .iter()
-                        .find(|t| {
-                            matches!(
-                                t.kind,
-                                urc_syntax::token::TokenKind::Literal(
-                                    urc_syntax::token::LitKind::Str
-                                        | urc_syntax::token::LitKind::StrRaw(_)
-                                )
-                            )
-                        })
-                        .map(|t| t.sym.as_str().to_string()),
-                    _ => attr_str_value(attr).map(|s| s.as_str().to_string()),
-                });
+                let expected = panic_attr.and_then(string_argument);
                 let expected = expected.map_or_else(
                     || "crate::__urc_test_std::option::Option::None".to_owned(),
                     |s| {
@@ -189,17 +167,175 @@ impl Resolver<'_> {
                 &format!("fn __urc_test_main() {{ {driver}::run(&[{descriptions}]); }}"),
                 Span::DUMMY,
             );
-            if let Some(binding) = self.modules[&root].resolutions.get(&(
-                Symbol::intern("__urc_test_main"),
-                Ns::Value,
-                urc_span::SyntaxContext::ROOT,
-            )) && let Res::Def(DefKind::Fn, entry) = binding.res
-            {
-                self.test_harnesses.insert(root, entry);
-            }
+            self.set_test_entry(root);
         }
         self.current_krate = previous;
         true
+    }
+    /// What rustc generates: a description of each test, next to it, and an entry point that
+    /// hands them to the toolchain's libtest.
+    fn libtest_harness(&mut self, root: DefId, tests: Vec<(DefId, Box<ast::Item>)>) {
+        self.generated(root, "extern crate test as __urc_test;", Span::DUMMY);
+        // libtest searches them by name.
+        let mut tests: Vec<_> = tests
+            .into_iter()
+            .map(|(def, item)| {
+                let path = self.def_path_str(def);
+                let modern = self.edition_of(def) >= urc_span::Edition::E2018;
+                let name: Vec<_> = path
+                    .split("::")
+                    .skip(1)
+                    .map(|name| {
+                        let raw = Symbol::intern(name).is_reserved(modern);
+                        format!("{}{name}", if raw { "r#" } else { "" })
+                    })
+                    .collect();
+                (name.join("::"), def, item)
+            })
+            .collect();
+        tests.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut descriptions = String::new();
+        for (index, (name, def, item)) in tests.into_iter().enumerate() {
+            let ItemKind::Fn(function) = &item.kind else {
+                self.sess.dcx.emit(
+                    Diag::error("the `#[test]` attribute may only be used on a free function")
+                        .span(item.span, ""),
+                );
+                continue;
+            };
+            let bench = item.attrs.iter().any(|a| named(a, "bench"));
+            if !self.testable(&item, function, usize::from(bench)) {
+                continue;
+            }
+            let function = format!("r#{}", item.ident.as_str());
+            let call = if bench {
+                format!("StaticBenchFn(|b| crate::__urc_test::assert_test_result({function}(b)))")
+            } else {
+                format!("StaticTestFn(|| crate::__urc_test::assert_test_result({function}()))")
+            };
+            let ignore = item.attrs.iter().find(|a| named(a, "ignore"));
+            let message = ignore.and_then(string_argument).map_or_else(
+                || "None".to_owned(),
+                |message| format!("Some({})", quoted(&message)),
+            );
+            let should_panic = match item.attrs.iter().find(|a| named(a, "should_panic")) {
+                None => "No".to_owned(),
+                Some(attr) => string_argument(attr).map_or_else(
+                    || "Yes".to_owned(),
+                    |expected| format!("YesWithMessage({})", quoted(&expected)),
+                ),
+            };
+            let map = urc_span::source_map();
+            let (mut file, mut lines) = (String::new(), [(0, 0); 2]);
+            if let Some(source) = map.file_of(item.ident.span.lo) {
+                file.clone_from(&source.name);
+                lines = [item.ident.span.lo, item.ident.span.hi].map(|at| source.line_col(at));
+            }
+            let [(start_line, start_col), (end_line, end_col)] = lines;
+            let test_type = match file.split('/').next() {
+                Some("src") => "UnitTest",
+                Some("tests") => "IntegrationTest",
+                _ => "Unknown",
+            };
+            let module = self.parent_module(def);
+            let constant = format!("__URC_TEST_{index}");
+            self.generated(
+                module,
+                &format!(
+                    "pub(crate) const {constant}: crate::__urc_test::TestDescAndFn = \
+                     crate::__urc_test::TestDescAndFn {{ \
+                     desc: crate::__urc_test::TestDesc {{ \
+                     name: crate::__urc_test::StaticTestName({}), \
+                     ignore: {}, \
+                     ignore_message: crate::__urc_test_std::option::Option::{message}, \
+                     source_file: {}, \
+                     start_line: {start_line}, start_col: {start_col}, \
+                     end_line: {end_line}, end_col: {end_col}, \
+                     should_panic: crate::__urc_test::ShouldPanic::{should_panic}, \
+                     compile_fail: false, no_run: false, \
+                     test_type: crate::__urc_test::TestType::{test_type} }}, \
+                     testfn: crate::__urc_test::{call} }};",
+                    quoted(&name),
+                    ignore.is_some(),
+                    quoted(&file),
+                ),
+                item.span,
+            );
+            let alias = format!("__URC_TEST_ALIAS_{index}");
+            if self.root_alias(root, module, &constant, &alias, item.span) {
+                descriptions.push_str(&format!("&{alias},"));
+            }
+        }
+        self.generated(
+            root,
+            &format!(
+                "fn __urc_test_main() {{ crate::__urc_test::test_main_static(&[{descriptions}]) }}"
+            ),
+            Span::DUMMY,
+        );
+        self.set_test_entry(root);
+    }
+    fn testable(&self, item: &ast::Item, function: &ast::Fn, parameters: usize) -> bool {
+        let header = &function.sig.header;
+        let message = if header.coroutine_kind.is_some() {
+            "async functions cannot be used for tests"
+        } else if matches!(header.safety, ast::Safety::Unsafe(_)) {
+            "unsafe functions cannot be used for tests"
+        } else if parameters == 0 && !function.sig.decl.inputs.is_empty() {
+            "functions used as tests can not have any arguments"
+        } else if function.sig.decl.inputs.len() != parameters {
+            "functions used as benches must have signature `fn(&mut Bencher) -> impl Termination`"
+        } else if function
+            .generics
+            .params
+            .iter()
+            .any(|param| !matches!(param.kind, ast::GenericParamKind::Lifetime))
+        {
+            "functions used as tests can not have any non-lifetime generic parameters"
+        } else {
+            return true;
+        };
+        self.sess.dcx.emit(Diag::error(message).span(item.span, ""));
+        false
+    }
+    /// Makes the generated value `name` of `module` known to the crate root as `alias`.
+    fn root_alias(
+        &mut self,
+        root: DefId,
+        module: DefId,
+        name: &str,
+        alias: &str,
+        span: Span,
+    ) -> bool {
+        let Some(binding) = self.modules[&module]
+            .resolutions
+            .get(&(
+                Symbol::intern(name),
+                Ns::Value,
+                urc_span::SyntaxContext::ROOT,
+            ))
+            .cloned()
+        else {
+            return false;
+        };
+        self.define_def(
+            root,
+            Ident::new(Symbol::intern(alias), span),
+            Ns::Value,
+            binding.res,
+            Vis::Restricted(root),
+        );
+        true
+    }
+    fn set_test_entry(&mut self, root: DefId) {
+        if let Some(binding) = self.modules[&root].resolutions.get(&(
+            Symbol::intern("__urc_test_main"),
+            Ns::Value,
+            urc_span::SyntaxContext::ROOT,
+        )) && let Res::Def(DefKind::Fn, entry) = binding.res
+        {
+            self.test_harnesses.insert(root, entry);
+        }
     }
     fn generated(&mut self, module: DefId, source: &str, span: Span) {
         self.collect_fragment(

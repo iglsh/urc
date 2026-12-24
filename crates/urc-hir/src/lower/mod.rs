@@ -100,6 +100,16 @@ pub fn lower_crate(r: &Resolver<'_>) -> Crate {
             .iter()
             .map(|&root| r.edition_of(root))
             .collect(),
+        crate_overflow_checks: r
+            .crate_roots
+            .iter()
+            .map(|root| {
+                let krate = r.defs[root.0 as usize].krate;
+                let cfgs = r.crate_cfgs.get(&krate)?;
+                (krate != urc_resolve::CrateNum::LOCAL && r.interface_crates.contains(&krate))
+                    .then(|| cfgs.contains(&(Symbol::intern("overflow_checks"), None)))
+            })
+            .collect(),
         items,
         bodies: bodies
             .into_iter()

@@ -128,8 +128,6 @@ pub struct Options {
     /// `-l [kind=]name`
     pub link_libs: Vec<(String, String)>,
     pub test: bool,
-    /// Native test runner source supplied by the compiler driver.
-    pub upstream_test_driver: Option<&'static str>,
     pub verbose: bool,
     /// `-Z` / `-C` options urc doesn't use, kept for reporting.
     pub ignored: Vec<String>,
@@ -177,7 +175,6 @@ impl Default for Options {
             metadata: Vec::new(),
             link_libs: Vec::new(),
             test: false,
-            upstream_test_driver: None,
             verbose: false,
             ignored: Vec::new(),
             threads: 0,
@@ -306,9 +303,9 @@ fn default_cfg(opts: &Options) -> FxHashSet<(Symbol, Option<Symbol>)> {
         add("target_has_atomic", None);
         add("target_has_atomic_load_store", None);
     }
-    // Native TLS relocations are not implemented by the object backends yet.
-    // Leave this capability unset so upstream std selects its OS-key TLS.
-    // Advertising it would turn #[thread_local] storage into shared globals.
+    if matches!(t.os.as_str(), "macos" | "linux") {
+        add("target_thread_local", None);
+    }
     add(
         "target_object_format",
         Some(if t.os == "macos" || t.os == "ios" {

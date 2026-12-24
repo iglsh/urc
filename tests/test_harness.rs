@@ -43,7 +43,7 @@ fn native_tests_filter_list_ignore_panic_and_crash_in_both_modes() {
             mod private { #[test] fn nested(){assert!(true);} }
             #[test] fn bad_assert(){assert_eq!(1,2);}
             #[test] #[should_panic(expected="needle")] fn wrong_message(){panic!("different");}
-            #[test] #[should_panic] fn crash_is_not_panic(){std::process::abort();}
+            #[test] #[ignore] fn crash(){std::process::abort();}
             #[test] fn error_result()->Result<(), &'static str>{Err("failure result")}
             #[test] #[should_panic] fn did_not_panic(){}
         }
@@ -61,7 +61,7 @@ fn native_tests_filter_list_ignore_panic_and_crash_in_both_modes() {
             "{list}"
         );
         assert!(list.contains("tests::private::nested: test"));
-        assert!(list.contains("tests::type: test"));
+        assert!(list.contains("tests::r#type: test"));
         let output = run(&exe, &["tests::pass", "--exact", "--test-threads", "1"]);
         assert!(
             output.status.success(),
@@ -74,20 +74,20 @@ fn native_tests_filter_list_ignore_panic_and_crash_in_both_modes() {
         let output = run(&exe, &["tests::pass", "--exact", "--nocapture"]);
         assert!(output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains("CAPTURE_TOKEN"));
-        let output = run(&exe, &["--ignored"]);
+        let output = run(&exe, &["--ignored", "type"]);
         assert!(output.status.success());
         assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed; 0 ignored"));
         let output = run(&exe, &[]);
         assert_eq!(output.status.code(), Some(101));
         let text = String::from_utf8_lossy(&output.stdout);
-        assert!(text.contains("4 passed; 5 failed; 1 ignored"), "{text}");
+        assert!(text.contains("4 passed; 4 failed; 2 ignored"), "{text}");
         assert!(
-            text.contains("test tests::crash_is_not_panic ... FAILED"),
+            text.contains("test tests::expected - should panic ... ok"),
             "{text}"
         );
-        assert!(text.contains("test tests::expected ... ok"), "{text}");
+        assert!(!run(&exe, &["--ignored", "crash"]).status.success());
         let output = run(&exe, &["--test-threads=0"]);
-        assert_eq!(output.status.code(), Some(2));
+        assert_eq!(output.status.code(), Some(101));
     }
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -148,7 +148,7 @@ fn should_panic_matches_only_the_string_payload() {
         &source,
         r#"
 #[test]
-#[should_panic(expected = "P")]
+#[should_panic(expected = "\x50\u{41}")]
 fn marker_is_not_a_payload() { panic!("ordinary message"); }
 #[test]
 #[should_panic(expected = "marker.rs")]
@@ -177,7 +177,7 @@ fn opaque_still_panics() { std::panic::panic_any(1u32); }
             "opaque_is_not_a_string",
         ] {
             assert!(
-                stdout.contains(&format!("test {name} ... FAILED")),
+                stdout.contains(&format!("test {name} - should panic ... FAILED")),
                 "{stdout}"
             );
         }
@@ -229,7 +229,8 @@ fn resumed_panic() {
     )
     .unwrap();
     compile(&source, &exe, "2", &[]);
-    let output = run(&exe, &["--nocapture"]);
+    // Hooks are for the whole process.
+    let output = run(&exe, &["--nocapture", "--test-threads=1"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{output:?}");
     assert!(!stderr.contains("UNEXPECTED_HOOK"), "{stderr}");

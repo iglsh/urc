@@ -1770,12 +1770,14 @@ impl<'s> Resolver<'s> {
         // Raw-source and `#![no_std] extern crate std` still need this fallback
         // before their items are collected.
         if name == Symbol::intern("std")
+            && extern_artifact.is_none()
             && !self.extern_prelude.contains_key(&Symbol::intern("alloc"))
             && let Some(alloc) = find_sysroot_crate(self.sess, "alloc")
         {
             self.load_extern_crate(Symbol::intern("alloc"), &alloc, None)?;
         }
         if name == Symbol::intern("alloc")
+            && extern_artifact.is_none()
             && !self.extern_prelude.contains_key(&sym::core)
             && let Some(core) = find_sysroot_crate(self.sess, "core")
         {
@@ -2243,6 +2245,11 @@ impl<'s> Resolver<'s> {
         self.crate_extern_preludes
             .insert(crate::CrateNum::LOCAL, direct_names);
 
+        // A std given explicitly brings its own core and alloc: the sysroot's are others.
+        if loaded_std {
+            loaded_core |= self.extern_prelude.contains_key(&sym::core);
+            loaded_alloc = true;
+        }
         if !self.no_core && self.crate_name != sym::core && !loaded_core {
             if let Some(core_path) = find_sysroot_crate(self.sess, "core") {
                 self.load_extern_crate(sym::core, &core_path, None);

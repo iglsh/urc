@@ -122,13 +122,38 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
         if let Some(body) = self.coroutines.lock().unwrap().get(&c) {
             return body.clone();
         }
-        let body = Arc::new(build::coroutine::build(self.tcx, c, self.overflow_checks));
+        let body = Arc::new(build::coroutine::build(
+            self.tcx,
+            c,
+            self.checks_overflow(c.owner),
+        ));
         self.coroutines
             .lock()
             .unwrap()
             .entry(c)
             .or_insert(body)
             .clone()
+    }
+
+    /// Whether arithmetic in `def` is checked: as its crate was compiled, except for what
+    /// std leaves to its callers, like `Add::add`.
+    fn checks_overflow(&self, def: DefId) -> bool {
+        let hir = self.tcx.hir;
+        let krate = hir.def_krates[def.0 as usize] as usize;
+        match hir.crate_overflow_checks[krate] {
+            Some(checks) if checks != self.overflow_checks => {
+                let inherits = hir.get_item(def).is_some_and(|item| {
+                    let mut attrs = item.attrs.rustc.iter();
+                    attrs.any(|attr| attr.as_str() == "rustc_inherit_overflow_checks")
+                });
+                if inherits {
+                    self.overflow_checks
+                } else {
+                    checks
+                }
+            }
+            _ => self.overflow_checks,
+        }
     }
 
     pub fn mir(&self, key: MirKey) -> Arc<Body> {
@@ -139,9 +164,12 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
             return b.clone();
         }
         let body = Arc::new(match key {
-            MirKey::Body(b) => build::build(self.tcx, b, self.overflow_checks),
+            MirKey::Body(b) => {
+                let owner = self.tcx.hir.body(b).owner;
+                build::build(self.tcx, b, self.checks_overflow(owner))
+            }
             MirKey::Coroutine(_) => unreachable!(),
-            MirKey::Closure(c) => build::build_closure(self.tcx, c, self.overflow_checks),
+            MirKey::Closure(c) => build::build_closure(self.tcx, c, self.checks_overflow(c.owner)),
         });
         self.mir.lock().unwrap().entry(key).or_insert(body).clone()
     }

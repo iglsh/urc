@@ -1,0 +1,276 @@
+//! The standard library, from the toolchain's `rust-src` component. A sysroot for urc holds
+//! source interfaces: what each of std's crates is compiled with. Writing them takes no
+//! checking and no network (the component brings std's dependencies along), so it happens the
+//! first time a toolchain is used, into a cache directory.
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use urc_span::session::{ExternEntry, Options, Session};
+
+/// Bump when the recipe below changes.
+const VERSION: u32 = 3;
+
+struct Crate {
+    name: &'static str,
+    /// In `library`, or else a vendored package's name.
+    vendored: bool,
+    features: &'static [&'static str],
+    /// What it calls a crate, and that crate's name.
+    dependencies: &'static [(&'static str, &'static str)],
+}
+
+const CRATES: &[Crate] = &[
+    Crate {
+        name: "core",
+        vendored: false,
+        features: &[],
+        dependencies: &[],
+    },
+    Crate {
+        name: "alloc",
+        vendored: false,
+        features: &[],
+        dependencies: &[("core", "core")],
+    },
+    Crate {
+        name: "cfg-if",
+        vendored: true,
+        features: &["rustc-dep-of-std"],
+        dependencies: &[("core", "core")],
+    },
+    Crate {
+        name: "hashbrown",
+        vendored: true,
+        features: &[
+            "rustc-dep-of-std",
+            "rustc-internal-api",
+            "nightly",
+            "core",
+            "alloc",
+        ],
+        dependencies: &[("core", "core"), ("alloc", "alloc")],
+    },
+    Crate {
+        name: "libc",
+        vendored: true,
+        features: &["rustc-dep-of-std"],
+        dependencies: &[("rustc_std_workspace_core", "core")],
+    },
+    Crate {
+        name: "rustc-demangle",
+        vendored: true,
+        features: &["rustc-dep-of-std"],
+        dependencies: &[("core", "core")],
+    },
+    Crate {
+        name: "std_detect",
+        vendored: false,
+        features: &[],
+        dependencies: &[("core", "core"), ("alloc", "alloc"), ("libc", "libc")],
+    },
+    Crate {
+        name: "unwind",
+        vendored: false,
+        features: &[],
+        dependencies: &[("core", "core"), ("libc", "libc")],
+    },
+    Crate {
+        name: "panic_abort",
+        vendored: false,
+        features: &[],
+        dependencies: &[("core", "core")],
+    },
+    Crate {
+        name: "panic_unwind",
+        vendored: false,
+        features: &[],
+        dependencies: &[
+            ("core", "core"),
+            ("alloc", "alloc"),
+            ("libc", "libc"),
+            ("unwind", "unwind"),
+        ],
+    },
+    Crate {
+        name: "std",
+        vendored: false,
+        features: &[],
+        dependencies: &[
+            ("core", "core"),
+            ("alloc", "alloc"),
+            ("cfg_if", "cfg_if"),
+            ("hashbrown", "hashbrown"),
+            ("libc", "libc"),
+            ("rustc_demangle", "rustc_demangle"),
+            ("std_detect", "std_detect"),
+            ("unwind", "unwind"),
+            ("panic_abort", "panic_abort"),
+            ("panic_unwind", "panic_unwind"),
+        ],
+    },
+    Crate {
+        name: "getopts",
+        vendored: true,
+        features: &["rustc-dep-of-std"],
+        dependencies: &[("core", "core"), ("std", "std")],
+    },
+    Crate {
+        name: "test",
+        vendored: false,
+        features: &[],
+        dependencies: &[
+            ("core", "core"),
+            ("std", "std"),
+            ("getopts", "getopts"),
+            ("libc", "libc"),
+        ],
+    },
+];
+
+fn interfaces(sysroot: &Path, opts: &Options) -> PathBuf {
+    sysroot
+        .join("lib/rustlib")
+        .join(&opts.target.triple)
+        .join("lib")
+}
+
+/// The sysroot to compile with, given a toolchain's: that one if it holds urc's interfaces,
+/// else the one made from it. `None` if its sources aren't complete.
+pub(crate) fn prepare(toolchain: &Path, opts: &Options) -> Option<PathBuf> {
+    let is_interface =
+        |path: &Path| std::fs::read(path).is_ok_and(|content| content.starts_with(b"URC_META"));
+    if is_interface(&interfaces(toolchain, opts).join("libstd.rmeta")) {
+        return None;
+    }
+    let library = toolchain.join("lib/rustlib/src/rust/library");
+    let modified = std::fs::metadata(library.join("std/src/lib.rs"))
+        .and_then(|file| file.modified())
+        .ok()?;
+    let cache = cache_directory()?;
+    let mut hasher = std::hash::DefaultHasher::new();
+    (VERSION, &library, modified, &opts.target.triple).hash(&mut hasher);
+    let ready = cache.join(format!("std-{:016x}", hasher.finish()));
+    if ready.is_dir() {
+        return Some(ready);
+    }
+    // Other processes may be at it too: the first to finish wins.
+    let mut directories = Vec::new();
+    for krate in CRATES {
+        directories.push(if krate.vendored {
+            vendored(&library.join("vendor"), krate.name)?
+        } else {
+            library.join(krate.name)
+        });
+    }
+    std::fs::create_dir_all(&cache).ok()?;
+    let temporary = cache.join(format!("std.tmp.{}", std::process::id()));
+    let written = write(&temporary, &ready, &directories, opts);
+    if written.is_err() || std::fs::rename(&temporary, &ready).is_err() {
+        let _ = std::fs::remove_dir_all(&temporary);
+    }
+    ready.is_dir().then_some(ready)
+}
+
+fn cache_directory() -> Option<PathBuf> {
+    let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(directory) = set("URC_CACHE_DIR") {
+        return Some(PathBuf::from(directory));
+    }
+    let base = set("XDG_CACHE_HOME").map(PathBuf::from);
+    let base = base.or_else(|| Some(PathBuf::from(set("HOME")?).join(".cache")))?;
+    Some(base.join("urc"))
+}
+
+/// The directory of a package, with or without its version in the name.
+fn vendored(vendor: &Path, name: &str) -> Option<PathBuf> {
+    let mut found: Vec<_> = std::fs::read_dir(vendor)
+        .ok()?
+        .flatten()
+        .filter(|entry| {
+            let file = entry.file_name();
+            let rest = file.to_str().and_then(|file| file.strip_prefix(name));
+            rest.is_some_and(|rest| {
+                let mut chars = rest.chars();
+                match chars.next() {
+                    None => true,
+                    first => first == Some('-') && chars.next().is_some_and(|c| c.is_ascii_digit()),
+                }
+            })
+        })
+        .map(|entry| entry.path())
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+/// Writes the interfaces into `at`, which will move to `ready`.
+fn write(
+    at: &Path,
+    ready: &Path,
+    directories: &[PathBuf],
+    consumer: &Options,
+) -> std::io::Result<()> {
+    let out = interfaces(at, consumer);
+    let finally = interfaces(ready, consumer);
+    std::fs::create_dir_all(&out)?;
+    for (krate, directory) in CRATES.iter().zip(directories) {
+        let name = krate.name.replace('-', "_");
+        let manifest = std::fs::read_to_string(directory.join("Cargo.toml"))?;
+        let value = |key: &str| {
+            manifest.lines().find_map(|line| {
+                let value = line.strip_prefix(key)?.trim_start().strip_prefix('=')?;
+                Some(value.trim().trim_matches('"').to_owned())
+            })
+        };
+        let mut cfgs: Vec<_> = krate
+            .features
+            .iter()
+            .map(|feature| ("feature".to_owned(), Some((*feature).to_owned())))
+            .collect();
+        if krate.name == "std" {
+            cfgs.push(("backtrace_in_libstd".to_owned(), None));
+        }
+        let session = Session::new(Options {
+            edition: value("edition")
+                .and_then(|edition| urc_span::Edition::parse(&edition))
+                .unwrap_or(urc_span::Edition::E2015),
+            cfgs,
+            externs: krate
+                .dependencies
+                .iter()
+                .map(|(alias, name)| ExternEntry {
+                    name: (*alias).to_owned(),
+                    path: Some(finally.join(format!("lib{name}.rmeta"))),
+                })
+                .collect(),
+            target: consumer.target.clone(),
+            // Like the libraries that come with a toolchain.
+            debug_assertions: false,
+            overflow_checks: false,
+            ..Options::default()
+        });
+        let environment = [
+            ("CARGO_MANIFEST_DIR", directory.display().to_string()),
+            ("CARGO_PKG_NAME", krate.name.to_owned()),
+            (
+                "CARGO_PKG_VERSION",
+                value("version").unwrap_or_else(|| "0.0.0".to_owned()),
+            ),
+            ("STD_ENV_ARCH", consumer.target.arch_name.clone()),
+        ];
+        let content = crate::source_metadata::interface(
+            &session,
+            &name,
+            &directory.join("src/lib.rs"),
+            directory,
+            &environment.map(|(key, value)| (key.to_owned(), value)),
+        )?;
+        std::fs::write(out.join(format!("lib{name}.rmeta")), content)?;
+    }
+    // The other libraries of the toolchain are found next to its sources.
+    let sources = directories[0].ancestors().nth(2);
+    #[cfg(unix)]
+    if let Some(sources) = sources {
+        std::os::unix::fs::symlink(sources, at.join("lib/rustlib/src"))?;
+    }
+    Ok(())
+}

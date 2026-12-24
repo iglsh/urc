@@ -65,11 +65,6 @@ pub(crate) fn write(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut content = format!(
-        "URC_META\ncrate-name={name}\nsource={}\nedition={}\n",
-        absolute(input).display(),
-        session.opts.edition.as_str()
-    );
     // These producer inputs must not be inherited from a downstream crate
     // when its compiler re-reads our source to instantiate generic code.
     let directory = std::env::current_dir()?;
@@ -89,6 +84,29 @@ pub(crate) fn write(
         })
         .collect();
     environment.sort();
+    let content = interface(session, name, input, &directory, &environment)?;
+    let temporary = path.with_extension(format!("rmeta.tmp.{}", std::process::id()));
+    std::fs::write(&temporary, content)?;
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(temporary);
+        return Err(error);
+    }
+    Ok(path)
+}
+
+/// What a compiler has to know to read the crate's source as its producer does.
+pub(crate) fn interface(
+    session: &Session,
+    name: &str,
+    input: &Path,
+    directory: &Path,
+    environment: &[(String, String)],
+) -> std::io::Result<String> {
+    let mut content = format!(
+        "URC_META\ncrate-name={name}\nsource={}\nedition={}\n",
+        absolute(input).display(),
+        session.opts.edition.as_str()
+    );
     for (key, value) in [
         ("directory", serde_json::to_string(&directory)),
         ("input", serde_json::to_string(input)),
@@ -134,13 +152,7 @@ pub(crate) fn write(
             ));
         }
     }
-    let temporary = path.with_extension(format!("rmeta.tmp.{}", std::process::id()));
-    std::fs::write(&temporary, content)?;
-    if let Err(error) = std::fs::rename(&temporary, &path) {
-        let _ = std::fs::remove_file(temporary);
-        return Err(error);
-    }
-    Ok(path)
+    Ok(content)
 }
 
 pub(crate) struct Published {

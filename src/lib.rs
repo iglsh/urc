@@ -5,6 +5,7 @@ mod batch;
 mod native_link;
 mod runtime;
 mod source_metadata;
+mod sysroot;
 mod target_features;
 
 use args::{Command, DevFlags};
@@ -253,7 +254,13 @@ pub(crate) fn compile_jobs(
     if opts.sysroot.is_none() && !dev.interface_only {
         opts.sysroot = active_sysroot();
     }
-    opts.upstream_test_driver = Some(include_str!("../library/std/src/__urc_test.rs"));
+    if let Some(toolchain) = &opts.sysroot
+        && !dev.interface_only
+        && std::env::var_os("URC_BUNDLED_STD").is_none()
+        && let Some(sysroot) = sysroot::prepare(toolchain, &opts)
+    {
+        opts.sysroot = Some(sysroot);
+    }
     let sess = Session::new(opts);
     if sess
         .opts
