@@ -494,7 +494,7 @@ impl CodegenCx<'_, '_> {
             // that operand as new MIR would recursively rebuild itself.
             self.image_expr(body, expr, ty, args, &Locals::default(), depth + 1)?
         } else {
-            self.interpret_const_expr(body, expr, args, depth + 1)?
+            self.interpret_const_expr(body, expr, true, args, depth + 1)?
         };
         if value.bytes.len() != self.empty_image(ty)?.bytes.len() {
             return Err("constant expression size mismatch".into());
@@ -531,7 +531,7 @@ impl CodegenCx<'_, '_> {
         }
         let value = self
             .image_expr(body, expr, ty, args, &Locals::default(), depth + 1)
-            .or_else(|_| self.interpret_const_expr(body, expr, args, depth + 1))?;
+            .or_else(|_| self.interpret_const_expr(body, expr, true, args, depth + 1))?;
         if value.bytes.len() != self.empty_image(ty)?.bytes.len() {
             return Err("constant expression size mismatch".into());
         }
@@ -753,7 +753,15 @@ impl CodegenCx<'_, '_> {
         if let TyKind::Ref(pointee, hir::Mutability::Not) = *ty.kind()
             && expr_ty(expr) == pointee
         {
-            let value = self.image_expr(body, expr, pointee, args, locals, depth + 1)?;
+            let value = self
+                .image_expr(body, expr, pointee, args, locals, depth + 1)
+                .or_else(|error| {
+                    if locals.is_empty() {
+                        self.interpret_const_expr(body, expr, false, args, depth + 1)
+                    } else {
+                        Err(error)
+                    }
+                })?;
             out.relocs.push(Reloc {
                 offset: 0,
                 symbol: self.intern_const_image(value),
@@ -1055,7 +1063,7 @@ impl CodegenCx<'_, '_> {
                     .or_else(|error| {
                         // The interpreter can't see values bound by this walk.
                         if locals.is_empty() {
-                            self.interpret_const_expr(body, *inner, args, depth + 1)
+                            self.interpret_const_expr(body, *inner, true, args, depth + 1)
                         } else {
                             Err(error)
                         }

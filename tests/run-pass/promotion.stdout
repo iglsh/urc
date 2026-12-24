@@ -1,0 +1,8 @@
+Holder { names: ["unix", "bsd"], shape: Named { x: -3, next: Some(Tuple(1, "in")) }, boxed: None } [7, -5, -1, 6] [1, "two", Some(3.5), [4, 5], Unit]
+None true 4 q
+(None, [], ["one"], ["many", "more"]) A B
+Iter([Tuple(3, "x"), Named { x: -1, next: None }])
+1
+drop 1
+2
+2

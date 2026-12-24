@@ -24,10 +24,11 @@ impl CodegenCx<'_, '_> {
         &self,
         body: BodyId,
         expr: ExprId,
+        adjusted: bool,
         args: Args,
         depth: u32,
     ) -> Result<Image, String> {
-        let mir = urc_mir::build::build_const_expr(self.tcx, body, expr);
+        let mir = urc_mir::build::build_const_expr(self.tcx, body, expr, adjusted);
         if let Ok(filter) = std::env::var("URC_DEBUG_CONST")
             && self
                 .tcx
