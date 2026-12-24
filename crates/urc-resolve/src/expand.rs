@@ -133,6 +133,24 @@ impl Resolver<'_> {
 
     /// Resolves a macro path: the textual scope first (for single names), then path-based
     /// scopes and the preludes.
+    /// Whether a macro's name was written by an expansion of a
+    /// `#[macro_export(local_inner_macros)]` macro, so that it means `$crate::name`.
+    fn names_local_inner_macro(&self, name: Ident) -> bool {
+        let expn = name.span.ctxt.outer_expn();
+        if expn == ExpnId::ROOT {
+            return false;
+        }
+        let Some(ItemNode::Item(item)) = self.nodes.get(expn.data().macro_def as usize) else {
+            return false;
+        };
+        cfg::find_attr(&item.attrs, "macro_export")
+            .and_then(cfg::attr_item)
+            .is_some_and(|attr| {
+                matches!(&attr.args, ast::AttrArgs::Delimited(args)
+                    if args.tokens.tokens().iter().any(|token| token.sym.as_str() == "local_inner_macros"))
+            })
+    }
+
     pub(crate) fn resolve_macro_path(
         &self,
         path: &ast::Path,
@@ -140,7 +158,10 @@ impl Resolver<'_> {
         scope: ScopeId,
         bang: bool,
     ) -> MacroLookup {
-        let segs: Vec<Ident> = path.segments.iter().map(|s| s.ident).collect();
+        let mut segs: Vec<Ident> = path.segments.iter().map(|s| s.ident).collect();
+        if bang && segs.len() == 1 && self.names_local_inner_macro(segs[0]) {
+            segs.insert(0, Ident::new(kw::DollarCrate, segs[0].span));
+        }
         let res = if segs.len() == 1 {
             let ident = segs[0];
             let mut weak = false;
@@ -354,36 +375,7 @@ impl Resolver<'_> {
         match kind {
             MacroImpl::Rules(rules) => {
                 let t = self.macro_transparency(def, macro_2_0);
-                let tokens = rules.expand(mac.args.tokens.tokens(), span, expn, t)?;
-                let local_inner = matches!(&self.nodes[def.0 as usize], ItemNode::Item(item)
-                    if cfg::find_attr(&item.attrs, "macro_export")
-                        .and_then(cfg::attr_item)
-                        .is_some_and(|attr| matches!(&attr.args, ast::AttrArgs::Delimited(args)
-                            if args.tokens.tokens().iter().any(|token| token.sym.as_str() == "local_inner_macros"))));
-                if !local_inner {
-                    return Ok(tokens);
-                }
-                let mut output = Vec::with_capacity(tokens.len());
-                for (index, &token) in tokens.iter().enumerate() {
-                    // Only literal invocation names written by this macro:
-                    // captured caller tokens keep their own resolution, and
-                    // already qualified calls retain their explicit paths.
-                    if token.is_ident()
-                        && token.sym != kw::MacroRules
-                        && token.span.ctxt.outer_expn() == expn
-                        && tokens
-                            .get(index + 1)
-                            .is_some_and(|next| next.kind == TokenKind::Not)
-                        && index
-                            .checked_sub(1)
-                            .is_none_or(|previous| tokens[previous].kind != TokenKind::PathSep)
-                    {
-                        output.push(Token::ident(kw::DollarCrate, token.span));
-                        output.push(Token::new(TokenKind::PathSep, token.span));
-                    }
-                    output.push(token);
-                }
-                Ok(output)
+                rules.expand(mac.args.tokens.tokens(), span, expn, t)
             }
             MacroImpl::Builtin(b) => {
                 self.expand_builtin(b, mac, span, expn, module, scope, fragment)
@@ -603,6 +595,7 @@ impl Resolver<'_> {
             };
             let tokens = crate::proc_macro::item_input(
                 input,
+                Some(&input.kind),
                 |index, attr| {
                     index <= attr_index && crate::collect::derive_attribute(attr).is_some()
                 },

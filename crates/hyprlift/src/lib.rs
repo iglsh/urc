@@ -284,15 +284,16 @@ fn edges_mut(term: &mut TerminatorKind, mut f: impl FnMut(&mut BasicBlock)) {
             }
             f(otherwise);
         }
-        TerminatorKind::Call { target, .. }
-        | TerminatorKind::InlineAsm {
-            destination: target,
-            ..
-        } => {
+        TerminatorKind::Call { target, .. } => {
             if let Some(target) = target {
                 f(target);
             }
         }
+        TerminatorKind::InlineAsm {
+            destination,
+            labels,
+            ..
+        } => destination.iter_mut().chain(labels).for_each(f),
         TerminatorKind::Return | TerminatorKind::Unreachable => {}
     }
 }

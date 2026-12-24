@@ -243,6 +243,12 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                         self.cx
                             .inline_expr_image_at(*body, *expr, ty, self.args, self.depth + 1)
                     }
+                    ConstValue::FieldDefault(body, args) => {
+                        let expr = self.cx.tcx.hir.body(*body).value;
+                        let args = args.subst(self.args);
+                        self.cx
+                            .inline_expr_image_at(*body, expr, ty, args, self.depth + 1)
+                    }
                     ConstValue::Bytes(bytes) => {
                         let mut out = self.cx.empty_image(ty)?;
                         out.relocs.push(Reloc {

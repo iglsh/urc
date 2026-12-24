@@ -435,158 +435,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     }
                 }
             }
-            ExprKind::InlineAsm(asm) => {
-                self.require_unsafe(span, "use of inline assembly");
-                if let Some(crc) = asm.arm_crc {
-                    self.check_expr_has_type(crc.accumulator, Ty::U32);
-                    let data = match crc.bytes {
-                        1 => Ty::U8,
-                        2 => Ty::U16,
-                        4 => Ty::U32,
-                        _ => Ty::U64,
-                    };
-                    self.check_expr_has_type(crc.data, data);
-                    let mutable = matches!(
-                        &self.body.expr(crc.accumulator).kind,
-                        ExprKind::Path(hir::QPath::Resolved(_, path))
-                            if matches!(path.res, hir::Res::Local(id) if self.body.locals[id as usize].mutable)
-                    );
-                    if !mutable {
-                        self.err(span, "the CRC accumulator must be a mutable local");
-                    }
-                }
-                match asm.arm_instruction {
-                    Some(hir::ArmInlineAsm::ReadDit(output)) => {
-                        self.check_expr_has_type(output, Ty::U64);
-                        if !matches!(
-                            &self.body.expr(output).kind,
-                            ExprKind::Path(hir::QPath::Resolved(_, path))
-                                if matches!(path.res, hir::Res::Local(id) if self.body.locals[id as usize].mutable)
-                        ) {
-                            self.err(span, "the DIT output must be a mutable local");
-                        }
-                    }
-                    Some(hir::ArmInlineAsm::Neon {
-                        output,
-                        left,
-                        right,
-                        ..
-                    }) => {
-                        self.check_expr(output);
-                        self.check_expr(left);
-                        if let Some(right) = right {
-                            self.check_expr(right);
-                        }
-                        if !matches!(
-                            &self.body.expr(output).kind,
-                            ExprKind::Path(hir::QPath::Resolved(_, path))
-                                if matches!(path.res, hir::Res::Local(id) if self.body.locals[id as usize].mutable)
-                        ) {
-                            self.err(span, "the NEON output must be a mutable local");
-                        }
-                    }
-                    Some(hir::ArmInlineAsm::WriteDit(input)) => {
-                        self.check_expr_has_type(input, Ty::U64);
-                    }
-                    _ => {}
-                }
-                for barrier in &asm.register_barriers {
-                    let input = barrier.operand;
-                    let ty = self.check_expr(input);
-                    let ty = self.structurally_resolve(ty);
-                    if !ty.has_errors() {
-                        let mutable = matches!(&self.body.expr(input).kind,ExprKind::Path(hir::QPath::Resolved(_,path)) if matches!(path.res,hir::Res::Local(id) if self.body.locals[id as usize].mutable));
-                        if !barrier.input_only && !mutable {
-                            self.err(
-                                span,
-                                "this register barrier requires a mutable local operand",
-                            );
-                        }
-                        let supported = if barrier.vector {
-                            if let TyKind::Adt(def, args) = *ty.kind()
-                                && self
-                                    .tcx
-                                    .hir
-                                    .get_item(def)
-                                    .is_some_and(|item| item.attrs.repr.simd)
-                            {
-                                let adt = self.tcx.adt_def(def);
-                                match adt.variants.first().map(|v| v.fields.as_slice()) {
-                                    Some([field]) => match field.ty.subst(args).kind() {
-                                        TyKind::Array(element, count) => {
-                                            let bits = match element.kind() {
-                                                TyKind::Int(_) | TyKind::Uint(_) => {
-                                                    Some(crate::consteval::int_bits(
-                                                        *element,
-                                                        self.tcx.pointer_width,
-                                                    ))
-                                                }
-                                                TyKind::Float(hir::FloatTy::F32) => Some(32),
-                                                TyKind::Float(hir::FloatTy::F64) => Some(64),
-                                                _ => None,
-                                            };
-                                            bits.zip(count.try_to_usize()).is_some_and(
-                                                |(bits, count)| {
-                                                    matches!(
-                                                        (bits as u64).checked_mul(count),
-                                                        Some(64 | 128)
-                                                    )
-                                                },
-                                            )
-                                        }
-                                        _ => false,
-                                    },
-                                    _ => false,
-                                }
-                            } else {
-                                false
-                            }
-                        } else {
-                            match ty.kind() {
-                                TyKind::RawPtr(inner, _) => {
-                                    self.tcx.lang_item("sized").is_some_and(|sized| {
-                                        self.evaluate(Predicate::Trait(TraitRef::new(
-                                            sized,
-                                            Args::from_tys(&[*inner]),
-                                        ))) == crate::traits::Eval::Holds
-                                    })
-                                }
-                                TyKind::Int(_) | TyKind::Uint(_) => {
-                                    crate::consteval::int_bits(ty, self.tcx.pointer_width)
-                                        <= self.tcx.pointer_width
-                                }
-                                TyKind::FnPtr(_) => true,
-                                TyKind::Float(hir::FloatTy::F32 | hir::FloatTy::F64) => true,
-                                _ => false,
-                            }
-                        };
-                        if !supported {
-                            self.err(span,if barrier.vector {"this register barrier requires a SIMD vector supported by the `vreg` class"} else {"this register barrier requires a scalar supported by the `reg` class"});
-                        }
-                        if barrier.vector
-                            && self.tcx.lang_item("copy").is_none_or(|copy| {
-                                self.evaluate(Predicate::Trait(TraitRef::new(
-                                    copy,
-                                    Args::from_tys(&[ty]),
-                                ))) != crate::traits::Eval::Holds
-                            })
-                        {
-                            self.err(span, "register barrier operands must implement Copy");
-                        }
-                    }
-                }
-                if asm
-                    .syntax
-                    .tokens
-                    .tokens()
-                    .iter()
-                    .any(|t| t.sym.as_str() == "noreturn")
-                {
-                    Ty::NEVER
-                } else {
-                    Ty::UNIT
-                }
-            }
+            ExprKind::InlineAsm(asm) => self.check_asm(asm, span),
             ExprKind::OffsetOf(t, fields) => {
                 let container = self.lower_ty(t);
                 self.check_offset_of(e, container, fields);
@@ -1467,14 +1316,27 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             hir::StructTail::Base(b) => {
                 self.check_expr_coercible_to(*b, adt_ty);
             }
-            hir::StructTail::Defaults => {}
-            hir::StructTail::None => {
+            hir::StructTail::Defaults | hir::StructTail::None => {
+                let defaults = matches!(tail, hir::StructTail::Defaults);
+                if defaults
+                    && !self
+                        .tcx
+                        .hir
+                        .has_feature_for(self.owner, "default_field_values")
+                {
+                    self.emit(
+                        Diag::error("base expression required after `..`")
+                            .code("E0797")
+                            .span(span, "add a base expression here"),
+                    );
+                    return adt_ty;
+                }
                 if !adt.is_union() {
                     let missing: Vec<String> = variant
                         .fields
                         .iter()
                         .enumerate()
-                        .filter(|(i, _)| !seen[*i])
+                        .filter(|(i, f)| !seen[*i] && !(defaults && f.default.is_some()))
                         .map(|(_, f)| format!("`{}`", f.name))
                         .collect();
                     if !missing.is_empty() {

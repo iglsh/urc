@@ -364,6 +364,8 @@ pub enum ConstValue {
     Item(DefId, Args),
     /// An inline const expression in a body, evaluated after substitution.
     Expr(urc_hir::BodyId, urc_hir::ExprId),
+    /// The default value of a field, with the arguments of its type.
+    FieldDefault(urc_hir::BodyId, Args),
 }
 
 #[derive(Clone, Debug)]
@@ -417,13 +419,66 @@ pub enum TerminatorKind {
         msg: AssertKind,
         target: BasicBlock,
     },
-    /// `asm!` with these operands; the template is kept with the body.
     InlineAsm {
-        template: Symbol,
-        operands: Vec<Operand>,
-        output: Option<Place>,
+        asm: std::sync::Arc<InlineAsm>,
+        operands: Vec<AsmOperand>,
+        /// Where control goes afterwards, unless it doesn't return.
         destination: Option<BasicBlock>,
+        /// The `label` blocks, in the order of their operands.
+        labels: Vec<BasicBlock>,
     },
+}
+
+/// What an `asm!` says apart from its operands' values.
+#[derive(Debug)]
+pub struct InlineAsm {
+    pub kind: urc_hir::AsmMacro,
+    pub template: Vec<urc_hir::AsmPiece>,
+    pub options: urc_hir::AsmOptions,
+    pub clobber_abis: Vec<Symbol>,
+}
+
+#[derive(Clone, Debug)]
+pub enum AsmOperand {
+    In {
+        reg: urc_hir::AsmReg,
+        value: Operand,
+    },
+    Out {
+        reg: urc_hir::AsmReg,
+        late: bool,
+        place: Option<Place>,
+    },
+    InOut {
+        reg: urc_hir::AsmReg,
+        late: bool,
+        value: Operand,
+        place: Option<Place>,
+    },
+    /// An integer, printed into the template.
+    Const(Operand),
+    /// A function item or a reference to a static: its symbol goes into the template.
+    Sym(Operand),
+    /// Index into the terminator's `labels`.
+    Label(usize),
+}
+
+impl AsmOperand {
+    /// The value it reads.
+    pub fn value(&self) -> Option<&Operand> {
+        match self {
+            AsmOperand::In { value, .. } | AsmOperand::InOut { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The place it writes.
+    pub fn place(&self) -> Option<&Place> {
+        match self {
+            AsmOperand::Out { place, .. } | AsmOperand::InOut { place, .. } => place.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 impl TerminatorKind {
@@ -442,7 +497,11 @@ impl TerminatorKind {
             TerminatorKind::Drop { target, .. } | TerminatorKind::Assert { target, .. } => {
                 vec![*target]
             }
-            TerminatorKind::InlineAsm { destination, .. } => destination.iter().copied().collect(),
+            TerminatorKind::InlineAsm {
+                destination,
+                labels,
+                ..
+            } => destination.iter().chain(labels).copied().collect(),
         }
     }
 }

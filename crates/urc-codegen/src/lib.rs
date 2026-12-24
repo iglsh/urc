@@ -6,6 +6,7 @@ mod constant;
 mod dynamic;
 pub mod elf;
 pub mod func;
+mod inline_asm;
 mod intrinsics;
 pub mod link;
 mod machine;
@@ -61,6 +62,7 @@ pub struct CodegenCx<'a, 'h> {
     vtables: Mutex<FxHashMap<(Ty, urc_ty::PredList), VTable>>,
     drop_glues: Mutex<FxHashMap<(Ty, bool), String>>,
     type_ids: type_id::TypeIds,
+    pub(crate) assembly: Mutex<inline_asm::Assembly>,
 }
 
 struct VTable {
@@ -90,6 +92,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             vtables: Mutex::new(FxHashMap::default()),
             drop_glues: Mutex::new(FxHashMap::default()),
             type_ids: type_id::TypeIds::default(),
+            assembly: Mutex::default(),
         }
     }
 
@@ -918,12 +921,18 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
 /// The result of code generation: an object file's bytes.
 pub struct CodegenOutput {
     pub object: Vec<u8>,
+    /// Inline assembly, for the system assembler to make a second object of.
+    pub assembly: Option<String>,
     pub errors: Vec<String>,
 }
 
-fn codegen_failure(cx: &CodegenCx<'_, '_>, error: Option<(Instance, String)>) -> CodegenOutput {
-    let errors = error
+fn codegen_failure(
+    cx: &CodegenCx<'_, '_>,
+    errors: Vec<Option<(Instance, String)>>,
+) -> CodegenOutput {
+    let mut errors: Vec<_> = errors
         .into_iter()
+        .flatten()
         .map(|(inst, message)| {
             let name = match inst.kind {
                 InstanceKind::Item(d) => cx.tcx.def_path(d),
@@ -933,8 +942,11 @@ fn codegen_failure(cx: &CodegenCx<'_, '_>, error: Option<(Instance, String)>) ->
             format!("{name}: {message}")
         })
         .collect();
+    errors.sort();
+    errors.dedup();
     CodegenOutput {
         object: Vec::new(),
+        assembly: None,
         errors,
     }
 }
@@ -978,39 +990,59 @@ pub fn codegen(
             || signature.abi != Abi::Rust
             || !cx.tcx.all_params(def).is_empty()
         {
-            return CodegenOutput { object: Vec::new(), errors: vec![
+            return CodegenOutput { object: Vec::new(), assembly: None, errors: vec![
                 "invalid `main` signature: expected a safe, non-generic Rust function without arguments".into()
             ] };
         }
     }
     let compile_all =
-        |list: &[Instance]| -> Result<Vec<func::CompiledFn>, Option<(Instance, String)>> {
-            let pairs: Vec<_> = list
+        |list: &[Instance]| -> Result<Vec<func::CompiledFn>, Vec<Option<(Instance, String)>>> {
+            // Enough errors to see what is wrong; compiling on is of no use then.
+            let failed = std::sync::atomic::AtomicUsize::new(0);
+            let results: Vec<_> = list
                 .par_iter()
                 .filter(|i| cx.mcx.has_body(**i))
                 .map(|&inst| {
-                    if cx.tcx.dcx.has_errors() {
+                    if cx.tcx.dcx.has_errors()
+                        || failed.load(std::sync::atomic::Ordering::Relaxed) >= 20
+                    {
                         return Err(None);
                     }
-                    let body = cx
-                        .mcx
-                        .instance_mir(inst)
-                        .ok_or_else(|| Some((inst, "no body".to_string())))?;
-                    if cx.tcx.dcx.has_errors() {
-                        return Err(None);
-                    }
-                    func::FnGen::new(cx, inst, body)
-                        .compile()
-                        .map_err(|e| Some((inst, e)))
+                    let compiled = match cx.mcx.instance_mir(inst) {
+                        _ if cx.tcx.dcx.has_errors() => return Err(None),
+                        None => Err("no body".to_string()),
+                        Some(body) => {
+                            let function = func::FnGen::new(cx, inst, body);
+                            match function.naked_asm() {
+                                Some((asm, operands)) => function
+                                    .emit_naked(
+                                        &asm,
+                                        &operands,
+                                        cx.symbol_for(inst),
+                                        cx.is_exported(inst),
+                                    )
+                                    .map(|()| None),
+                                None => function.compile().map(Some),
+                            }
+                        }
+                    };
+                    compiled.map_err(|e| {
+                        failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Some((inst, e))
+                    })
                 })
-                .collect::<Result<_, _>>()?;
-            Ok(pairs
+                .collect();
+            if results.iter().any(Result::is_err) {
+                return Err(results.into_iter().filter_map(Result::err).collect());
+            }
+            Ok(results
                 .into_iter()
+                .filter_map(Result::ok)
+                .flatten()
                 .flat_map(|(body, wrapper)| std::iter::once(body).chain(wrapper))
                 .collect())
         };
-    // Result's parallel collector cancels unstarted work after the first
-    // backend error. Do not compile thousands of unusable functions, drain
+    // After a backend error, don't compile thousands of unusable functions, drain
     // their late requests, or assemble an object that cannot be linked.
     let mut done = FxHashSet::default();
     let roots: Vec<_> = instances
@@ -1022,6 +1054,9 @@ pub fn codegen(
         Ok(functions) => functions,
         Err(error) => return codegen_failure(cx, error),
     };
+    if let Err(error) = inline_asm::global_asm(cx) {
+        return codegen_failure(cx, vec![Some((instances[0], error))]);
+    }
     let mut all_statics: FxHashSet<DefId> = statics.iter().copied().collect();
     // Reserve every root before emission so recursion and repeated requests
     // cannot schedule it twice. The same set lives through every frontier.
@@ -1043,6 +1078,7 @@ pub fn codegen(
             if item.is_some_and(|item| item.attrs.thread_local) {
                 return CodegenOutput {
                     object: Vec::new(),
+                    assembly: None,
                     errors: vec![format!(
                         "native #[thread_local] storage is not implemented for `{}`; use std::thread_local!",
                         cx.tcx.def_path(def)
@@ -1069,6 +1105,7 @@ pub fn codegen(
                 Err(error) => {
                     return CodegenOutput {
                         object: Vec::new(),
+                        assembly: None,
                         errors: vec![format!("static `{}`: {error}", cx.tcx.def_path(def))],
                     };
                 }
@@ -1108,6 +1145,7 @@ pub fn codegen(
                 Err(error) => {
                     return CodegenOutput {
                         object: Vec::new(),
+                        assembly: None,
                         errors: vec![error],
                     };
                 }
@@ -1134,6 +1172,7 @@ pub fn codegen(
             {
                 return CodegenOutput {
                     object: Vec::new(),
+                    assembly: None,
                     errors: vec![format!("{}: {error}", function.symbol)],
                 };
             }
@@ -1223,6 +1262,7 @@ pub fn codegen(
             if let Err(error) = aarch64::extend_call_range(&mut code, &mut relocs) {
                 return CodegenOutput {
                     object: Vec::new(),
+                    assembly: None,
                     errors: vec![error],
                 };
             }
@@ -1354,6 +1394,10 @@ pub fn codegen(
             kind: SymKind::Object,
         });
     }
+    let assembly = cx.assembly.lock().unwrap();
+    for symbol in &mut obj.symbols {
+        symbol.global |= assembly.referenced.contains(&symbol.name);
+    }
     // Everything referenced but not defined here: undefined (the linker finds it).
     let mut undefined: Vec<String> = text_relocs
         .iter()
@@ -1382,6 +1426,7 @@ pub fn codegen(
         } else {
             obj.write()
         },
+        assembly: assembly.finish(cx.target),
         errors,
     }
 }

@@ -601,6 +601,7 @@ fn finish_compile(
     // Metadata and dependency discovery need parsing and type checking, but no MIR or machine
     // code. Besides avoiding unsupported codegen in unreachable generic bodies, this makes
     // `igl check --compiler urc` and dependency scans substantially cheaper.
+    let mut assembly = None;
     let object = if needs_native {
         let mcx = urc_mir::mono::MonoCtxt::new(&tcx, sess.opts.overflow_checks).with_crate(owner);
         let roots = urc_mir::mono::roots_for_crate(&tcx, &mcx, owner);
@@ -654,6 +655,16 @@ fn finish_compile(
         if sess.dcx.has_errors() {
             return abort(&sess);
         }
+        if let Some(source) = &out.assembly {
+            match runtime::assemble(sess.target(), source) {
+                Ok(path) => assembly = Some(path),
+                Err(error) => {
+                    sess.dcx.emit(urc_span::Diag::error(error));
+                    return abort(&sess);
+                }
+            }
+            timer.stage("assemble");
+        }
         Some(out.object)
     } else {
         None
@@ -694,6 +705,14 @@ fn finish_compile(
         eprintln!("error: couldn't write `{}`: {e}", obj_path.display());
         return 1;
     }
+    // An object for someone else to link has to hold the assembled code too.
+    if wants_obj
+        && let Some(assembly) = assembly.take()
+        && let Err(error) = runtime::combine(sess.target(), &obj_path, &assembly)
+    {
+        eprintln!("error: {error}");
+        return 1;
+    }
 
     // An early source interface has the exact same bytes as the final one.
     let rmeta_path = source_metadata::path(&sess, &crate_name);
@@ -729,6 +748,7 @@ fn finish_compile(
             }
         }
         let mut objects = vec![obj_path.clone()];
+        objects.extend(assembly.clone());
         match runtime::object(sess.target()) {
             Ok(Some(object)) => objects.push(object),
             Ok(None) => {}
@@ -781,7 +801,17 @@ fn finish_compile(
         } else {
             exe.clone()
         };
+        let assembly = match assembly.as_deref().map(std::fs::read).transpose() {
+            Ok(assembly) => assembly,
+            Err(error) => {
+                eprintln!("error: couldn't read the assembled code: {error}");
+                return 1;
+            }
+        };
         let mut members = vec![("code.o", object.as_deref().unwrap())];
+        if let Some(assembly) = &assembly {
+            members.push(("asm.o", assembly));
+        }
         if let Some(runtime) = &runtime {
             members.push(("platform.o", runtime));
         }
@@ -914,8 +944,7 @@ fn dump_types(tcx: &urc_ty::TyCtxt<'_>) {
 fn abort(sess: &Session) -> i32 {
     let n = sess.dcx.error_count();
     eprintln!(
-        "error: aborting crate {:?} due to {}",
-        sess.opts.crate_name.as_deref().unwrap_or("<unknown>"),
+        "error: aborting due to {}",
         if n == 1 {
             "1 previous error".to_string()
         } else {

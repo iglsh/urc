@@ -561,15 +561,9 @@ impl Parser<'_> {
             self.bump();
             let _name = self.parse_ident_any()?;
             self.expect(TokenKind::Open(Delim::Paren))?;
-            let tokens = self.collect_until_close_paren();
+            let asm = self.parse_asm_args(AsmMacro::GlobalAsm, lo)?;
             self.expect(TokenKind::Close(Delim::Paren))?;
             self.eat(TokenKind::Semi);
-            let asm = InlineAsm {
-                kind: AsmMacro::GlobalAsm,
-                input_barrier: None,
-                tokens,
-                span: lo.to(self.prev_token.span),
-            };
             return Ok(Some((none, ItemKind::GlobalAsm(Box::new(asm)))));
         }
 

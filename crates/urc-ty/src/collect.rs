@@ -54,6 +54,8 @@ pub struct FieldDef {
     pub ty: Ty,
     pub vis: hir::Vis,
     pub span: Span,
+    /// The body of the field's default value.
+    pub default: Option<hir::BodyId>,
 }
 
 #[derive(Clone, Debug)]
@@ -743,6 +745,7 @@ impl<'h> TyCtxt<'h> {
         let lowerer = TyLowerer::new(self, def);
         match &item.kind {
             hir::ItemKind::Const { ty, .. } | hir::ItemKind::Static { ty, .. } => lowerer.lower(ty),
+            hir::ItemKind::GlobalAsm(_) => Ty::UNIT,
             hir::ItemKind::TyAlias { ty: Some(ty), .. } => lowerer.lower(ty),
             hir::ItemKind::TyAlias { ty: None, .. } => {
                 // An associated type without a value (in a trait): the projection itself.
@@ -866,6 +869,7 @@ impl<'h> TyCtxt<'h> {
                     ty: lowerer.lower(&f.ty),
                     vis: f.vis,
                     span: f.span,
+                    default: f.default,
                 })
                 .collect()
         };

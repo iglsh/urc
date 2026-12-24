@@ -626,17 +626,20 @@ impl<'s> Resolver<'s> {
         scope
     }
 
-    pub(crate) fn collect_configured_item(
-        &mut self,
+    /// The first attribute that may name an attribute macro: its index, span, path, arguments
+    /// and whether it is one of the test harness's.
+    fn attribute_macro(
+        &self,
+        attrs: &[ast::Attribute],
         module: DefId,
-        item: P<ast::Item>,
         scope: ScopeId,
-        expn: ExpnId,
         first_attr: usize,
-    ) -> ScopeId {
+    ) -> Option<(usize, Span, ast::Path, ast::AttrArgs, bool)> {
+        if self.attribute_macro_names.is_empty() {
+            return None;
+        }
         let helpers = std::cell::OnceCell::new();
-        let attribute = item
-            .attrs
+        attrs
             .iter()
             .enumerate()
             .skip(first_attr)
@@ -656,7 +659,7 @@ impl<'s> Resolver<'s> {
                     && helpers
                         .get_or_init(|| {
                             let mut names = FxHashSet::default();
-                            for (path, _, _) in derive_paths(&item.attrs) {
+                            for (path, _, _) in derive_paths(attrs) {
                                 if let crate::expand::MacroLookup::Found(def) =
                                     self.resolve_macro_path(&path, module, scope, false)
                                     && let Some(helpers) = self.derive_helpers.get(&def)
@@ -679,14 +682,64 @@ impl<'s> Resolver<'s> {
                     data.args.clone(),
                     is_harness_attr,
                 ))
-            });
+            })
+    }
+
+    /// Queues the attribute macro on an associated or foreign item, if there is one.
+    /// `Ok` is the textual scope after its expansion.
+    fn expand_nested_item_attribute<K>(
+        &mut self,
+        item: &ast::Item<K>,
+        module: DefId,
+        scope: ScopeId,
+        fragment: FragmentKind,
+        expn: ExpnId,
+    ) -> Option<ScopeId> {
+        let (index, span, path, args, harness) =
+            self.attribute_macro(&item.attrs, module, scope, 0)?;
+        if harness {
+            return None;
+        }
+        match crate::proc_macro::item_input(item, None, |i, _| i == index, &self.sess.dcx) {
+            Ok(body) => Some(self.push_invocation(
+                InvocKind::Attr {
+                    path,
+                    body,
+                    args: attribute_arguments(args),
+                    harness_fallback: None,
+                },
+                module,
+                scope,
+                fragment,
+                span,
+                expn,
+                Vec::new(),
+            )),
+            Err(diag) => {
+                self.sess.dcx.emit(diag);
+                Some(scope)
+            }
+        }
+    }
+
+    pub(crate) fn collect_configured_item(
+        &mut self,
+        module: DefId,
+        item: P<ast::Item>,
+        scope: ScopeId,
+        expn: ExpnId,
+        first_attr: usize,
+    ) -> ScopeId {
+        let attribute = self.attribute_macro(&item.attrs, module, scope, first_attr);
         if let Some((index, attr_span, path, args, is_harness_attr)) = attribute {
-            match crate::proc_macro::item_input(&item, |i, _| i == index, &self.sess.dcx) {
+            match crate::proc_macro::item_input(
+                &item,
+                Some(&item.kind),
+                |i, _| i == index,
+                &self.sess.dcx,
+            ) {
                 Ok(body) => {
-                    let args = match args {
-                        ast::AttrArgs::Delimited(args) => args.tokens.tokens().to_vec(),
-                        _ => Vec::new(),
-                    };
+                    let args = attribute_arguments(args);
                     return self.push_invocation(
                         InvocKind::Attr {
                             path,
@@ -1140,6 +1193,16 @@ impl<'s> Resolver<'s> {
             if !self.keep(&mut item.attrs, module, scope) || !self.keep_harness_item(&item.attrs) {
                 continue;
             }
+            if let Some(after) = self.expand_nested_item_attribute(
+                &item,
+                module,
+                scope,
+                FragmentKind::AssocItems(owner),
+                expn,
+            ) {
+                scope = after;
+                continue;
+            }
             let span = item.span;
             let (kind, ns) = match &item.kind {
                 AssocItemKind::MacCall(_) => {
@@ -1193,6 +1256,16 @@ impl<'s> Resolver<'s> {
     ) {
         for mut item in items {
             if !self.keep(&mut item.attrs, module, scope) || !self.keep_harness_item(&item.attrs) {
+                continue;
+            }
+            if let Some(after) = self.expand_nested_item_attribute(
+                &item,
+                module,
+                scope,
+                FragmentKind::ForeignItems(owner),
+                expn,
+            ) {
+                scope = after;
                 continue;
             }
             let span = item.span;
@@ -1321,6 +1394,14 @@ impl<'s> Resolver<'s> {
                 }
             }
         }
+    }
+}
+
+/// The tokens between an attribute's delimiters.
+fn attribute_arguments(args: ast::AttrArgs) -> Vec<urc_syntax::token::Token> {
+    match args {
+        ast::AttrArgs::Delimited(args) => args.tokens.tokens().to_vec(),
+        _ => Vec::new(),
     }
 }
 

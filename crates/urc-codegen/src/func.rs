@@ -47,6 +47,10 @@ pub(crate) struct PlaceRef {
 }
 
 impl PlaceRef {
+    pub(crate) fn layout_size(&self) -> u64 {
+        self.layout.size
+    }
+
     pub(crate) fn mem(&self, extra: i32) -> Mem {
         let base = match self.base {
             Base::Rbp => Reg::Rbp,
@@ -181,7 +185,11 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         self.cx.target.arch == urc_span::target::Arch::Aarch64
     }
 
-    fn arg_regs(&self) -> &'static [Reg] {
+    pub(crate) fn block_label(&self, block: BasicBlock) -> Label {
+        self.labels[block.index()]
+    }
+
+    pub(crate) fn arg_regs(&self) -> &'static [Reg] {
         if self.arm() {
             &[
                 Reg::Rax,
@@ -300,11 +308,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         // Inline consts are evaluated even when their result occupies no stack
         // space. Otherwise `const { assert!(false) }` could disappear as a ZST.
         let validate = |op: &Operand| -> Result<(), String> {
-            if let Operand::Constant(c) = op
-                && let ConstValue::Expr(body, expr) = c.kind
-            {
-                self.cx
-                    .const_expr_image(body, expr, self.mono(c.ty), self.inst.args)?;
+            if let Operand::Constant(c) = op {
+                self.inline_const_image(&c.kind, self.mono(c.ty))?;
             }
             Ok(())
         };
@@ -1113,8 +1118,10 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let v = self.cx.eval_const(k)?;
                 self.store_imm(dst, v, size);
             }
-            ConstValue::Expr(body, expr) => {
-                let image = self.cx.const_expr_image(*body, *expr, ty, self.inst.args)?;
+            ConstValue::Expr(..) | ConstValue::FieldDefault(..) => {
+                let image = self
+                    .inline_const_image(&c.kind, ty)?
+                    .ok_or("inline constant without a value")?;
                 if image.bytes.len() as u64 != size {
                     return Err("inline constant size mismatch".into());
                 }
@@ -2675,76 +2682,11 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.panic_for(msg, t.span)?;
             }
             TerminatorKind::InlineAsm {
-                template,
+                asm,
                 operands,
-                output,
                 destination,
-            } => {
-                let neon = match template.as_str() {
-                    "cmeq .16b" => Some((16, 2, 0x6e3f8fde)),
-                    "and .16b" => Some((16, 2, 0x4e3f1fde)),
-                    "shrn .8h, #4" => Some((8, 1, 0x0f0c87de)),
-                    _ => None,
-                };
-                if let (Some((size, count, instruction)), Some(output)) = (neon, output) {
-                    let output_ty =
-                        self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, output));
-                    let is_vector = |ty: Ty, size| {
-                        matches!(*ty.kind(), TyKind::Adt(def, _)
-                            if self.cx.tcx.hir.get_item(def).is_some_and(|item| item.attrs.repr.simd))
-                            && self.layout(ty).is_ok_and(|layout| layout.size == size)
-                    };
-                    if operands.len() != count
-                        || !is_vector(output_ty, size)
-                        || operands
-                            .iter()
-                            .any(|operand| !is_vector(self.operand_ty(operand), 16))
-                    {
-                        return Err("invalid ARM NEON assembly operand types".into());
-                    }
-                    let mut inputs = Vec::with_capacity(count);
-                    for operand in operands {
-                        let slot = mem(Reg::Rbp, self.alloc(16, 16));
-                        self.store_operand(slot, operand, 16)?;
-                        inputs.push(slot);
-                    }
-                    let result = mem(Reg::Rbp, self.alloc(size, 16));
-                    let Asm::Arm(a) = &mut self.a else {
-                        return Err("ARM NEON instruction on a non-ARM target".into());
-                    };
-                    a.neon_operation(result, &inputs, 16, size, instruction);
-                    let output = self.place(output, DEST)?;
-                    self.copy_mem(output.mem(0), result, size);
-                    if let Some(target) = destination {
-                        self.a.jmp(self.labels[target.index()]);
-                    }
-                    return Ok(());
-                }
-                let words: &[u32] = match (template.as_str(), operands.as_slice(), output) {
-                    ("mrs dit", [], Some(_)) => &[0xd53b42a0], // MRS x0, DIT
-                    ("msr dit", [value], None) => {
-                        self.load_scalar(value, Reg::Rax)?;
-                        &[0xd51b42a0] // MSR DIT, x0
-                    }
-                    ("msr dit, #1", [], None) => &[0xd503415f],
-                    ("sb", [], None) => &[0xd50330ff],
-                    ("dsb nsh; isb sy", [], None) => &[0xd503379f, 0xd5033fdf],
-                    _ => return Err("inline assembly isn't supported yet".into()),
-                };
-                let Asm::Arm(a) = &mut self.a else {
-                    return Err("ARM system instruction on a non-ARM target".into());
-                };
-                for &word in words {
-                    a.emit(word);
-                }
-                if let Some(output) = output {
-                    let output = self.place(output, DEST)?;
-                    self.a.store(Size::B64, output.mem(0), Reg::Rax);
-                }
-                if let Some(target) = destination {
-                    self.a.jmp(self.labels[target.index()]);
-                }
-            }
+                labels,
+            } => self.inline_asm(asm, operands, *destination, labels)?,
         }
         Ok(())
     }
@@ -2909,8 +2851,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         }
                     }
                     return Err(format!(
-                        "can't resolve the call to `{}`",
-                        self.cx.tcx.def_path(def)
+                        "can't resolve the call to `{}` with {:?}",
+                        self.cx.tcx.def_path(def),
+                        fargs.as_slice()
                     ));
                 };
                 if let InstanceKind::Intrinsic(d) = inst.kind {
@@ -3483,8 +3426,25 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         Err(format!("unsupported SIMD layout `{ty}`"))
     }
 
+    /// The value of an inline const expression or a field's default value.
+    fn inline_const_image(
+        &self,
+        kind: &ConstValue,
+        ty: Ty,
+    ) -> Result<Option<crate::constant::Image>, String> {
+        let (body, expr, args) = match *kind {
+            ConstValue::Expr(body, expr) => (body, expr, self.inst.args),
+            ConstValue::FieldDefault(body, args) => {
+                let args = args.subst(self.inst.args);
+                (body, self.cx.tcx.hir.body(body).value, args)
+            }
+            _ => return Ok(None),
+        };
+        self.cx.const_expr_image(body, expr, ty, args).map(Some)
+    }
+
     /// Constant-required intrinsics accept literals, const items and inline consts.
-    fn constant_bits(&self, operand: &Operand) -> Result<u128, String> {
+    pub(crate) fn constant_bits(&self, operand: &Operand) -> Result<u128, String> {
         let Operand::Constant(c) = operand else {
             return Err("intrinsic argument must be constant".into());
         };

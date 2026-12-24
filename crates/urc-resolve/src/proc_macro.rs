@@ -556,8 +556,10 @@ pub(crate) fn derive_helpers(
 
 /// Serialize the configured attributes rather than passing the original
 /// `cfg_attr` spelling to a procedural macro, which cannot evaluate cfg itself.
-pub(crate) fn item_input(
-    item: &urc_syntax::ast::Item,
+pub(crate) fn item_input<K>(
+    item: &urc_syntax::ast::Item<K>,
+    // A free item's kind: its generics and fields without the ones `#[cfg]` removed.
+    kind: Option<&urc_syntax::ast::ItemKind>,
     skip: impl Fn(usize, &urc_syntax::ast::Attribute) -> bool,
     dcx: &DiagCtxt,
 ) -> Result<Vec<Token>, Diag> {
@@ -592,7 +594,9 @@ pub(crate) fn item_input(
     let mut parser = urc_syntax::Parser::new(tokens, urc_span::Edition::E2024, &parse_dcx);
     parser.parse_outer_attributes().map_err(|err| *err.0)?;
     let body_start = parser.consumed().unwrap_or(0);
-    if let Ok(Some(original)) = parser.parse_item() {
+    if let Some(kind) = kind
+        && let Ok(Some(original)) = parser.parse_item()
+    {
         use urc_syntax::ast::ItemKind;
         fn adt_generics(kind: &ItemKind) -> Option<&urc_syntax::ast::Generics> {
             match kind {
@@ -603,7 +607,7 @@ pub(crate) fn item_input(
             }
         }
         if let (Some(original), Some(configured)) =
-            (adt_generics(&original.kind), adt_generics(&item.kind))
+            (adt_generics(&original.kind), adt_generics(kind))
         {
             for param in &original.params {
                 if !configured.params.iter().any(|kept| kept.span == param.span) {
@@ -616,7 +620,7 @@ pub(crate) fn item_input(
                 }
             }
         }
-        match (&original.kind, &item.kind) {
+        match (&original.kind, kind) {
             (
                 ItemKind::Struct(a, _) | ItemKind::Union(a, _),
                 ItemKind::Struct(b, _) | ItemKind::Union(b, _),

@@ -61,6 +61,12 @@ fn host_macros_generate_items_and_report_panics() {
             assert!(!input.to_string().contains("Disabled"));
             input
         }
+        #[proc_macro_attribute]
+        pub fn with_body(value: TokenStream, input: TokenStream) -> TokenStream {
+            let source = input.to_string();
+            let signature = source.trim_end().strip_suffix(';').expect("no body yet");
+            format!("{signature} {{ {value} }}").parse().unwrap()
+        }
         #[proc_macro]
         pub fn echo(input: TokenStream) -> TokenStream { input }
         #[proc_macro]
@@ -235,6 +241,29 @@ fn host_macros_generate_items_and_report_panics() {
         impl GroupedItem for Original {
             host_macros::grouped_item!(fn answer(&self) -> u32 { 42 });
         }
+        // Attribute macros on associated and foreign items, also in macro output.
+        pub trait AttributedItems {
+            #[host_macros::with_body(40)]
+            fn provided(&self) -> u32;
+            const REQUIRED: u32;
+        }
+        impl AttributedItems for Original {
+            const REQUIRED: u32 = 1;
+        }
+        macro_rules! attributed_impl {
+            ($name:ident) => {
+                impl Original {
+                    #[host_macros::with_body(self.provided() + Self::REQUIRED)]
+                    #[allow(dead_code)]
+                    pub fn $name(&self) -> u32;
+                }
+            };
+        }
+        attributed_impl!(attributed);
+        unsafe extern "C" {
+            #[host_macros::configured]
+            pub fn abs(value: i32) -> i32;
+        }
         macro_rules! body_derived {
             ($field:ty) => {{
                 #[derive(host_macros::GeneratedTrait)]
@@ -250,6 +279,8 @@ fn host_macros_generate_items_and_report_panics() {
             generated_by_test();
             let _ = FromDeclarativeMacro::derived();
             let _ = body_derived!(u32);
+            let _: u32 = Original.attributed();
+            let _ = unsafe { abs(-1) };
             (Original, Generated, generated(), Derived::derived())
         }
     "##,

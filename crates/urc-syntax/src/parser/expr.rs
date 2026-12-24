@@ -3,7 +3,7 @@
 use super::item::ItemCtx;
 use super::{PResult, Parser, PathStyle, Restrictions};
 use crate::ast::*;
-use crate::token::{Delim, LitKind, Token, TokenKind};
+use crate::token::{Delim, LitKind, TokenKind};
 use urc_span::{Ident, Span, Symbol, kw};
 
 /// Binding strength, weakest first.
@@ -1305,18 +1305,7 @@ impl Parser<'_> {
                 } else {
                     AsmMacro::NakedAsm
                 };
-                let tokens = self.collect_until_close_paren();
-                let input_barrier = if kind == AsmMacro::Asm {
-                    self.comment_input_barrier(tokens.tokens())
-                } else {
-                    None
-                };
-                ExprKind::InlineAsm(Box::new(InlineAsm {
-                    kind,
-                    input_barrier,
-                    tokens,
-                    span: lo.to(self.token.span),
-                }))
+                ExprKind::InlineAsm(Box::new(self.parse_asm_args(kind, lo)?))
             }
             _ => {
                 // `field_of`, `wrap_binder`, `unwrap_binder`, …: keep the tokens as a macro
@@ -1337,109 +1326,6 @@ impl Parser<'_> {
         };
         self.expect(TokenKind::Close(Delim::Paren))?;
         Ok(mk(kind, lo.to(self.prev_token.span)))
-    }
-
-    fn comment_input_barrier(&self, tokens: &[Token]) -> Option<P<Expr>> {
-        use TokenKind as T;
-        let tokens = if tokens.last()?.kind == T::Comma {
-            &tokens[..tokens.len() - 1]
-        } else {
-            tokens
-        };
-        let [template, comma, operands @ ..] = tokens else {
-            return None;
-        };
-        if !matches!(template.kind, T::Literal(LitKind::Str | LitKind::StrRaw(_)))
-            || template.suffix != urc_span::kw::Empty
-            || comma.kind != T::Comma
-        {
-            return None;
-        }
-        let (operands, name) = match operands {
-            [name, eq, rest @ ..] if name.kind == T::Ident && eq.kind == T::Eq => {
-                (rest, Some(name.sym))
-            }
-            _ => (operands, None),
-        };
-        let template = template.sym.as_str();
-        let placeholder = template.strip_prefix("# ").or_else(|| {
-            template
-                .strip_prefix("/*")?
-                .strip_suffix("*/")
-                .map(str::trim)
-        })?;
-        let placeholder = placeholder.strip_prefix('{')?.strip_suffix('}')?;
-        match name {
-            Some(name) if placeholder == name.as_str() => {}
-            None if matches!(placeholder, "" | "0") => {}
-            _ => return None,
-        }
-        let [input, open, reg, close, rest @ ..] = operands else {
-            return None;
-        };
-        if input.kind != T::Ident
-            || input.sym.as_str() != "in"
-            || open.kind != T::Open(Delim::Paren)
-            || reg.kind != T::Ident
-            || reg.sym.as_str() != "reg"
-            || close.kind != T::Close(Delim::Paren)
-        {
-            return None;
-        }
-        let options = rest
-            .iter()
-            .rposition(|t| t.kind == T::Ident && t.sym.as_str() == "options")?;
-        let end = options.checked_sub(1)?;
-        let [comma, _, open, flags @ .., close] = &rest[end..] else {
-            return None;
-        };
-        if end == 0
-            || comma.kind != T::Comma
-            || open.kind != T::Open(Delim::Paren)
-            || close.kind != T::Close(Delim::Paren)
-        {
-            return None;
-        }
-        let mut options = Vec::new();
-        for (i, flag) in flags.iter().enumerate() {
-            if i % 2 == 0 && flag.kind == T::Ident {
-                options.push(flag.sym.as_str());
-            } else if i % 2 == 0 || flag.kind != T::Comma {
-                return None;
-            }
-        }
-        options.sort_unstable();
-        if !matches!(
-            options.as_slice(),
-            ["nomem", "nostack"]
-                | ["nomem", "nostack", "preserves_flags"]
-                | ["nostack", "preserves_flags", "readonly"]
-        ) {
-            return None;
-        }
-        let mut expression = rest[..end].to_vec();
-        expression.push(Token::new(T::Eof, close.span));
-        let mut parser = Parser::new(&expression, self.edition, self.dcx);
-        let value = parser.parse_expr().ok()?;
-        (parser.token.kind == T::Eof).then_some(value)
-    }
-
-    /// The tokens up to the `)` closing the current group (not eaten).
-    pub(crate) fn collect_until_close_paren(&mut self) -> TokenStream {
-        let mut tokens = Vec::new();
-        let mut depth = 0usize;
-        while !(depth == 0 && self.check(TokenKind::Close(Delim::Paren)))
-            && !self.check(TokenKind::Eof)
-        {
-            match self.token.kind {
-                TokenKind::Open(_) => depth += 1,
-                TokenKind::Close(_) => depth -= 1,
-                _ => {}
-            }
-            tokens.push(self.token);
-            self.bump();
-        }
-        TokenStream::new(tokens)
     }
 
     /// Statements until `Eof`: the output of a macro called in statement position.

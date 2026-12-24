@@ -350,7 +350,7 @@ fn dependency_macros_require_imports_and_qualified_paths_do_not_fall_back() {
         pub fn verify(value:u32) {assert!(value==42,"value: {}",value);}
         #[macro_export] macro_rules! panic {($($t:tt)*)=>{compile_error!("dependency panic leaked")};}
         #[macro_export] macro_rules! answer {()=>{42u32};}
-        #[macro_export(local_inner_macros)] macro_rules! forward {($caller:ident)=>{answer!()+$caller!()};}
+        #[macro_export(local_inner_macros)] macro_rules! forward {($caller:ident)=>{{let no=false; if !no {answer!()+$caller!()} else {0}}};}
     "#).unwrap();
     let build = |name: &str, dependency: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
@@ -551,7 +551,7 @@ fn formatting_checks_trait_bounds_and_dynamic_counts() {
 }
 
 #[test]
-fn register_barriers_check_safety_and_operands() {
+fn inline_assembly_checks_safety_and_operands() {
     let dir = std::env::temp_dir().join(format!("urc-register-barrier-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     for (name, source, expected) in [
@@ -583,7 +583,7 @@ fn register_barriers_check_safety_and_operands() {
         (
             "immutable",
             "fn main(){let p=0 as *const u8;unsafe{core::arch::asm!(\"/*{0}*/\",inout(reg) p);}}",
-            "mutable local",
+            "immutable variable",
         ),
         (
             "wide",
@@ -591,9 +591,24 @@ fn register_barriers_check_safety_and_operands() {
             "reg",
         ),
         (
-            "scalar_vreg",
-            "fn main(){let mut v=1u64;unsafe{core::arch::asm!(\"/*{:v}*/\",inout(vreg) v);}}",
-            "SIMD vector",
+            "aggregate",
+            "fn main(){unsafe{core::arch::asm!(\"/*{0}*/\",in(reg) (1,2));}}",
+            "cannot use value of type",
+        ),
+        (
+            "unused",
+            "fn main(){unsafe{core::arch::asm!(\"nop\",in(reg) 1);}}",
+            "argument never used",
+        ),
+        (
+            "unnamed",
+            "fn main(){unsafe{core::arch::asm!(\"/*{x}*/\",in(reg) 1);}}",
+            "there is no argument named `x`",
+        ),
+        (
+            "exclusive",
+            "fn main(){unsafe{core::arch::asm!(\"nop\",options(nomem,readonly));}}",
+            "mutually exclusive",
         ),
         (
             "short_vreg",
@@ -1492,7 +1507,7 @@ fn unsupported_requested_panic_bodies_stop_before_codegen() {
         r#"
         #[rustc_builtin_macro] macro asm($($tokens:tt)*) {}
         #[lang="panic_const_add_overflow"] fn overflow()->! {
-            unsafe {asm!("nop");} loop {}
+            unsafe {asm!("nop", in("k0") 1u64);} loop {}
         }
         #[no_mangle] pub extern "C" fn sum(a:u64,b:u64)->u64 {a+b}
     "#,
@@ -1513,7 +1528,7 @@ fn unsupported_requested_panic_bodies_stop_before_codegen() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert!(
-        output.status.code() == Some(1) && stderr.contains("inline assembly"),
+        output.status.code() == Some(1) && stderr.contains("only be used as a clobber"),
         "{stderr}"
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -1545,9 +1560,10 @@ fn backend_errors_cancel_remaining_codegen_and_emit_no_object() {
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
+    // Enough to be useful, but not every one of the 64.
     assert_eq!(
         stderr.matches("intrinsic `unsupported_backend`").count(),
-        1,
+        20,
         "{stderr}"
     );
     assert!(

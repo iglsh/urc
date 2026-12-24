@@ -167,14 +167,16 @@ pub fn saved_locals(
                             e.operand(index);
                         }
                     }
-                    TerminatorKind::InlineAsm {
-                        operands, output, ..
-                    } => {
-                        for arg in operands {
-                            e.operand(arg);
+                    TerminatorKind::InlineAsm { operands, .. } => {
+                        for operand in operands {
+                            if let Some(value) = operand.value() {
+                                e.operand(value);
+                            }
                         }
-                        if let Some(output) = output {
-                            e.write(output);
+                        for operand in operands {
+                            if let Some(place) = operand.place() {
+                                e.write(place);
+                            }
                         }
                     }
                     _ => {}

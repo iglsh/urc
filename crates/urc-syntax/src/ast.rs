@@ -883,13 +883,104 @@ pub enum AsmMacro {
     GlobalAsm,
 }
 
+/// `asm!`, `naked_asm!` or `global_asm!`.
 #[derive(Clone, Debug)]
 pub struct InlineAsm {
     pub kind: AsmMacro,
-    pub tokens: TokenStream,
+    /// The template's lines: string literals, or macro calls expanding to them.
+    pub template: Vec<AsmTemplate>,
+    pub operands: Vec<AsmOperand>,
+    pub options: AsmOptions,
+    pub clobber_abis: Vec<P<Expr>>,
     pub span: Span,
-    /// A recognized comment-only `in(reg)` memory barrier expression.
-    pub input_barrier: Option<P<Expr>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AsmTemplate {
+    pub attrs: Vec<Attribute>,
+    pub expr: P<Expr>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AsmOperand {
+    pub attrs: Vec<Attribute>,
+    /// `name = in(reg) x`
+    pub name: Option<Ident>,
+    pub kind: AsmOperandKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum AsmReg {
+    /// `reg`, `xmm_reg`, …
+    Class(Ident),
+    /// `"x0"`: a string literal.
+    Explicit(P<Expr>),
+}
+
+#[derive(Clone, Debug)]
+pub enum AsmOperandKind {
+    In {
+        reg: AsmReg,
+        value: P<Expr>,
+    },
+    /// `place` is `None` for `_`.
+    Out {
+        reg: AsmReg,
+        late: bool,
+        place: Option<P<Expr>>,
+    },
+    InOut {
+        reg: AsmReg,
+        late: bool,
+        place: P<Expr>,
+    },
+    /// `inout(reg) a => b`
+    SplitInOut {
+        reg: AsmReg,
+        late: bool,
+        value: P<Expr>,
+        place: Option<P<Expr>>,
+    },
+    /// `const expr`, as an `ExprKind::ConstBlock`.
+    Const(P<Expr>),
+    Sym(P<Expr>),
+    /// `label { … }`: where the assembly may jump to.
+    Label(P<Expr>),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AsmOptions(pub u16);
+
+impl AsmOptions {
+    pub const PURE: AsmOptions = AsmOptions(1);
+    pub const NOMEM: AsmOptions = AsmOptions(1 << 1);
+    pub const READONLY: AsmOptions = AsmOptions(1 << 2);
+    pub const PRESERVES_FLAGS: AsmOptions = AsmOptions(1 << 3);
+    pub const NORETURN: AsmOptions = AsmOptions(1 << 4);
+    pub const NOSTACK: AsmOptions = AsmOptions(1 << 5);
+    pub const ATT_SYNTAX: AsmOptions = AsmOptions(1 << 6);
+    pub const RAW: AsmOptions = AsmOptions(1 << 7);
+    pub const MAY_UNWIND: AsmOptions = AsmOptions(1 << 8);
+
+    pub fn named(name: &str) -> Option<AsmOptions> {
+        Some(match name {
+            "pure" => AsmOptions::PURE,
+            "nomem" => AsmOptions::NOMEM,
+            "readonly" => AsmOptions::READONLY,
+            "preserves_flags" => AsmOptions::PRESERVES_FLAGS,
+            "noreturn" => AsmOptions::NORETURN,
+            "nostack" => AsmOptions::NOSTACK,
+            "att_syntax" => AsmOptions::ATT_SYNTAX,
+            "raw" => AsmOptions::RAW,
+            "may_unwind" => AsmOptions::MAY_UNWIND,
+            _ => return None,
+        })
+    }
+
+    pub fn contains(self, other: AsmOptions) -> bool {
+        self.0 & other.0 == other.0
+    }
 }
 
 #[derive(Clone, Debug)]

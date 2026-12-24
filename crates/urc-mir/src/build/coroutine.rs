@@ -700,14 +700,23 @@ pub(super) fn visit_terminator(t: &mut Terminator, f: &mut impl FnMut(&mut Place
                 operand(index, f);
             }
         }
-        TerminatorKind::InlineAsm {
-            operands, output, ..
-        } => {
-            for op in operands {
-                operand(op, f)
-            }
-            if let Some(output) = output {
-                f(output, false);
+        TerminatorKind::InlineAsm { operands, .. } => {
+            for asm in operands {
+                match asm {
+                    AsmOperand::In { value, .. } => operand(value, f),
+                    AsmOperand::Out { place, .. } => {
+                        if let Some(place) = place {
+                            f(place, false);
+                        }
+                    }
+                    AsmOperand::InOut { value, place, .. } => {
+                        operand(value, f);
+                        if let Some(place) = place {
+                            f(place, false);
+                        }
+                    }
+                    AsmOperand::Const(_) | AsmOperand::Sym(_) | AsmOperand::Label(_) => {}
+                }
             }
         }
         _ => {}

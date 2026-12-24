@@ -1,5 +1,6 @@
 //! Building MIR from typed HIR.
 
+mod asm;
 pub mod coroutine;
 pub mod coroutine_drop;
 mod coroutine_liveness;
@@ -90,13 +91,18 @@ pub fn build(tcx: &TyCtxt<'_>, body_id: BodyId, overflow_checks: bool) -> Body {
     }
     let mut b = Builder::new(tcx, hb, body_id, tr, overflow_checks);
     let source = match hb.kind {
-        hir::BodyKind::AnonConst => MirSource::AnonConst(hb.owner, body_id.0),
+        hir::BodyKind::AnonConst | hir::BodyKind::FieldDefault { .. } => {
+            MirSource::AnonConst(hb.owner, body_id.0)
+        }
         _ => MirSource::Item(hb.owner),
     };
     let ret_ty = match hb.kind {
         hir::BodyKind::Fn => b.tcx.fn_sig(hb.owner).output(),
         hir::BodyKind::Const | hir::BodyKind::Static => b.tcx.type_of(hb.owner),
         hir::BodyKind::AnonConst => b.tr.expr_ty(hb.value),
+        hir::BodyKind::FieldDefault { variant, field } => {
+            b.tcx.adt_def(hb.owner).variants[variant as usize].fields[field as usize].ty
+        }
     };
     let ret_ty = crate::normalize_in(tcx, hb.owner, ret_ty);
     b.new_local(ret_ty, None, hb.span, true);

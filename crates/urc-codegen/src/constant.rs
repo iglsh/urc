@@ -851,6 +851,9 @@ impl CodegenCx<'_, '_> {
         }
 
         match &b.expr(expr).kind {
+            ExprKind::Cast(inner, _) if expr_ty(*inner) == ty => {
+                return self.image_expr(body, *inner, ty, args, locals, depth + 1);
+            }
             ExprKind::Cast(inner, _) if ty.is_float() || expr_ty(*inner).is_float() => {
                 let source = expr_ty(*inner);
                 let value = self.image_expr(body, *inner, source, args, locals, depth + 1)?;
@@ -1047,7 +1050,16 @@ impl CodegenCx<'_, '_> {
                     return Ok(out);
                 }
                 let actual_ty = expr_ty(*inner);
-                let value = self.image_expr(body, *inner, actual_ty, args, locals, depth + 1)?;
+                let value = self
+                    .image_expr(body, *inner, actual_ty, args, locals, depth + 1)
+                    .or_else(|error| {
+                        // The interpreter can't see values bound by this walk.
+                        if locals.is_empty() {
+                            self.interpret_const_expr(body, *inner, args, depth + 1)
+                        } else {
+                            Err(error)
+                        }
+                    })?;
                 let symbol = self.intern_const_image(value);
                 out.relocs.push(Reloc {
                     offset: 0,
@@ -1133,8 +1145,7 @@ impl CodegenCx<'_, '_> {
                     hir::StructTail::Base(base) => {
                         out = self.image_expr(body, *base, ty, args, locals, depth + 1)?
                     }
-                    hir::StructTail::None => {}
-                    _ => return Err("constant default field values are not supported yet".into()),
+                    hir::StructTail::Defaults | hir::StructTail::None => {}
                 }
                 let written = tr
                     .struct_fields
@@ -1154,6 +1165,24 @@ impl CodegenCx<'_, '_> {
                     let value =
                         self.image_expr(body, field.expr, field_ty, args, locals, depth + 1)?;
                     out.write(layout.field_offset(index), &value)?;
+                }
+                if matches!(tail, hir::StructTail::Defaults) {
+                    for (index, field) in all_fields.iter().enumerate() {
+                        if let Some(default) = field.default
+                            && !written.contains(&index)
+                        {
+                            let field_ty = self.mono_const_ty(field.ty, adt_args);
+                            let value = self.tcx.hir.body(default).value;
+                            let value = self.inline_expr_image_at(
+                                default,
+                                value,
+                                field_ty,
+                                adt_args,
+                                depth + 1,
+                            )?;
+                            out.write(layout.field_offset(index), &value)?;
+                        }
+                    }
                 }
                 return Ok(out);
             }

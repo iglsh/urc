@@ -250,10 +250,15 @@ fn assembly_destination_is_relocated_without_touching_operands() {
         block(
             vec![],
             TerminatorKind::InlineAsm {
-                template: urc_span::Symbol::intern("nop"),
-                operands: vec![read(1)],
-                output: None,
+                asm: std::sync::Arc::new(urc_mir::mir::InlineAsm {
+                    kind: urc_hir::AsmMacro::Asm,
+                    template: Vec::new(),
+                    options: urc_hir::AsmOptions::default(),
+                    clobber_abis: Vec::new(),
+                }),
+                operands: vec![urc_mir::mir::AsmOperand::Const(read(1))],
                 destination: Some(BasicBlock(2)),
+                labels: Vec::new(),
             },
         ),
         block(vec![], TerminatorKind::Unreachable),

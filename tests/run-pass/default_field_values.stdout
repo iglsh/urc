@@ -1,0 +1,8 @@
+Options { name: "none", parent: None, items: [1, 2, 3], level: 14, explicit: [] }
+Options { name: "x", parent: None, items: [1, 2, 3], level: 14, explicit: [9] }
+Options { name: "none", parent: None, items: [1, 2, 3], level: 1, explicit: [] } Sized { size: 10, list: [] }
+Sized { size: 24, list: [] } 72
+Square { side: -4, unit: Some('m') } Square { side: 2, unit: Some('m') }
+default given
+drop default
+drop given

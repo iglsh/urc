@@ -287,6 +287,17 @@ impl Asm {
     pub fn swap_bytes(&mut self, dst: Reg, src: Reg) {
         self.emit(0xdac00c00 | (reg(src) << 5) | reg(dst)); // REV dst, src
     }
+    /// Loads or stores a register by number, zero-extending what is loaded.
+    pub fn transfer(&mut self, register: u32, vector: bool, at: Mem, size: u64, load: bool) {
+        let (width, opcode) = match (vector, size) {
+            (true, 9..) => (16, if load { 0x3dc00000 } else { 0x3d800000 }),
+            (true, _) => (8, if load { 0xfd400000 } else { 0xfd000000 }),
+            _ => (8, if load { 0xf9400000 } else { 0xf9000000 }),
+        };
+        let encoded = self.memory(opcode, width, at);
+        self.emit(encoded | register);
+    }
+
     pub fn neon_operation(
         &mut self,
         dst: Mem,

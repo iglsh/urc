@@ -1102,144 +1102,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             ExprKind::Await(value) => self.await_into(dest, block, *value, span),
             ExprKind::Yield(value) => self.yield_into(dest, block, *value, span),
             ExprKind::FormatArgs(f) => self.format_args_into(dest, block, f, span),
-            ExprKind::InlineAsm(asm) => {
-                if let Some(instruction) = asm.arm_instruction {
-                    use hir::ArmInlineAsm::*;
-                    let (block, template, operands, output) = match instruction {
-                        ReadDit(expr) => {
-                            let (block, output) = self.as_place(block, expr, true);
-                            (block, "mrs dit", vec![], Some(output))
-                        }
-                        WriteDit(expr) => {
-                            let (block, operand) = self.as_operand(block, expr);
-                            (block, "msr dit", vec![operand], None)
-                        }
-                        EnableDit => (block, "msr dit, #1", vec![], None),
-                        SpeculationBarrier => (block, "sb", vec![], None),
-                        SynchronizationBarrier => (block, "dsb nsh; isb sy", vec![], None),
-                        Neon {
-                            instruction,
-                            output,
-                            left,
-                            right,
-                        } => {
-                            let (block, output) = self.as_place(block, output, true);
-                            let (block, left) = self.as_operand(block, left);
-                            let mut args = vec![left];
-                            let block = if let Some(right) = right {
-                                let (block, right) = self.as_operand(block, right);
-                                args.push(right);
-                                block
-                            } else {
-                                block
-                            };
-                            let mnemonic = match instruction {
-                                hir::ArmNeonAsm::CompareBytes => "cmeq .16b",
-                                hir::ArmNeonAsm::AndBytes => "and .16b",
-                                hir::ArmNeonAsm::NarrowHalfwords => "shrn .8h, #4",
-                            };
-                            (block, mnemonic, args, Some(output))
-                        }
-                    };
-                    let next = self.new_block();
-                    self.terminate(
-                        block,
-                        TerminatorKind::InlineAsm {
-                            template: urc_span::Symbol::intern(template),
-                            operands,
-                            output,
-                            destination: Some(next),
-                        },
-                        span,
-                    );
-                    self.assign(next, dest, Rvalue::Use(Operand::unit()), span);
-                    return next;
-                }
-                if let Some(crc) = asm.arm_crc {
-                    let intrinsic = self
-                        .tcx
-                        .hir
-                        .items
-                        .iter()
-                        .flatten()
-                        .find(|item| item.attrs.link_name == Some(crc.symbol))
-                        .map(|item| item.def);
-                    let Some(intrinsic) = intrinsic else {
-                        self.tcx.emit(
-                            urc_span::Diag::error(
-                                "CRC instruction requires the corresponding core ARM intrinsic",
-                            )
-                            .span(span, ""),
-                        );
-                        return block;
-                    };
-                    let (b, accumulator) = self.as_place(block, crc.accumulator, true);
-                    let (b, mut data) = self.as_operand(b, crc.data);
-                    if crc.bytes < 4 {
-                        let widened = Place::local(self.temp(Ty::U32, span));
-                        self.assign(
-                            b,
-                            widened.clone(),
-                            Rvalue::Cast(CastKind::IntToInt, data, Ty::U32),
-                            span,
-                        );
-                        data = Operand::Move(widened);
-                    }
-                    self.assign(b, dest, Rvalue::Use(Operand::unit()), span);
-                    return self.emit_call(
-                        b,
-                        accumulator.clone(),
-                        Operand::constant(
-                            Ty::fn_def(intrinsic, Args::EMPTY),
-                            ConstValue::ZeroSized,
-                        ),
-                        vec![Operand::Copy(accumulator), data],
-                        span,
-                    );
-                }
-                if !asm.register_barriers.is_empty()
-                    && let Some(intrinsic) = self
-                        .tcx
-                        .hir
-                        .items
-                        .iter()
-                        .flatten()
-                        .find(|item| {
-                            item.name.as_str() == "black_box" && item.attrs.rustc_intrinsic
-                        })
-                        .map(|item| item.def)
-                {
-                    let mut block = block;
-                    for barrier in &asm.register_barriers {
-                        let ty = self.expr_ty_adjusted(barrier.operand);
-                        let (next, output, value) = if barrier.input_only {
-                            let (next, value) = self.as_operand(block, barrier.operand);
-                            (next, Place::local(self.temp(ty, span)), value)
-                        } else {
-                            let (next, place) = self.as_place(block, barrier.operand, true);
-                            (next, place.clone(), Operand::Copy(place))
-                        };
-                        // Keep the loads and writebacks opaque to MIR memory optimization.
-                        block = self.emit_call(
-                            next,
-                            output,
-                            Operand::constant(
-                                Ty::fn_def(intrinsic, Args::from_tys(&[ty])),
-                                ConstValue::ZeroSized,
-                            ),
-                            vec![value],
-                            span,
-                        );
-                    }
-                    self.assign(block, dest, Rvalue::Use(Operand::unit()), span);
-                    return block;
-                }
-                self.tcx.emit(
-                    urc_span::Diag::error("inline assembly isn't supported by urc yet")
-                        .span(span, ""),
-                );
-                block
-            }
+            ExprKind::InlineAsm(asm) => self.asm_into(dest, block, asm, span),
             ExprKind::OffsetOf(..) => {
                 let Some((container, steps)) = self.tr.offset_of.get(&e).cloned() else {
                     self.terminate(block, TerminatorKind::Unreachable, span);
@@ -1731,7 +1594,15 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
         let ops: Vec<Operand> = ops
             .into_iter()
-            .map(|o| o.unwrap_or_else(Operand::unit))
+            .zip(&variant.fields)
+            .map(|(value, field)| match (value, field.default) {
+                (Some(value), _) => value,
+                (None, Some(default)) => {
+                    let ty = crate::normalize_erasing(self.tcx, field.ty.subst(args));
+                    Operand::constant(self.norm(ty), ConstValue::FieldDefault(default, args))
+                }
+                (None, None) => unreachable!("missing field in a checked initializer"),
+            })
             .collect();
         self.assign(
             b,

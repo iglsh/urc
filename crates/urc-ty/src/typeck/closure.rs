@@ -490,27 +490,7 @@ pub(crate) fn expr_children(kind: &ExprKind) -> Vec<ExprId> {
         | ExprKind::Closure(_)
         | ExprKind::OffsetOf(..)
         | ExprKind::Err => Vec::new(),
-        ExprKind::InlineAsm(asm) => asm
-            .register_barriers
-            .iter()
-            .map(|b| b.operand)
-            .chain(
-                match asm.arm_instruction {
-                    Some(
-                        hir::ArmInlineAsm::ReadDit(operand) | hir::ArmInlineAsm::WriteDit(operand),
-                    ) => [Some(operand), None, None],
-                    Some(hir::ArmInlineAsm::Neon {
-                        output,
-                        left,
-                        right,
-                        ..
-                    }) => [Some(output), Some(left), right],
-                    _ => [None; 3],
-                }
-                .into_iter()
-                .flatten(),
-            )
-            .collect(),
+        ExprKind::InlineAsm(asm) => asm.operands.iter().flat_map(|o| o.kind.exprs()).collect(),
         ExprKind::Call(f, args) => std::iter::once(*f).chain(args.iter().copied()).collect(),
         ExprKind::MethodCall { receiver, args, .. } => std::iter::once(*receiver)
             .chain(args.iter().copied())

@@ -97,12 +97,21 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
         self
     }
 
+    /// Is the definition in the crate being compiled or in one it depends on?
+    pub fn in_crate(&self, def: DefId) -> bool {
+        self.owner.is_none_or(|owner| {
+            self.tcx.hir.crate_dependencies[owner as usize]
+                [self.tcx.hir.def_krates[def.0 as usize] as usize]
+        })
+    }
+
     /// The HIR body of a function definition.
     pub fn body_of(&self, def: DefId) -> Option<BodyId> {
         let item = self.tcx.hir.get_item(def)?;
         match &item.kind {
             hir::ItemKind::Fn(f) => f.body,
             hir::ItemKind::Const { body, .. } | hir::ItemKind::Static { body, .. } => *body,
+            hir::ItemKind::GlobalAsm(body) => Some(*body),
             _ => None,
         }
     }

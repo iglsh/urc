@@ -7,7 +7,9 @@
 use std::fmt;
 pub use urc_resolve::{CtorKind, CtorOf, DefId, DefKind, FloatTy, IntTy, PrimTy, Res, UintTy, Vis};
 use urc_span::{FxHashMap, Ident, Span, Symbol};
-pub use urc_syntax::ast::{BinOpKind, BorrowKind, Mutability, RangeEnd, UnOp};
+pub use urc_syntax::ast::{
+    AsmMacro, AsmOptions, BinOpKind, BorrowKind, Mutability, RangeEnd, UnOp,
+};
 use urc_syntax::token::LitKind;
 
 macro_rules! id {
@@ -368,6 +370,8 @@ pub enum ItemKind {
         bounds: Vec<GenericBound>,
     },
     Impl(ImplItem),
+    /// `global_asm!`: its body is the assembly.
+    GlobalAsm(BodyId),
     /// Modules, `use`, macros, extern blocks: nothing for later stages but their children.
     Other,
 }
@@ -461,6 +465,8 @@ pub struct FieldDef {
     pub span: Span,
     pub vis: Vis,
     pub ty: Ty,
+    /// `field: T = default`, which `S { .. }` fills in.
+    pub default: Option<BodyId>,
 }
 
 // -------------------------------------------------------------------------------------------
@@ -471,6 +477,8 @@ pub struct Generics {
     /// The parameters this item declares (not its parent's), lifetimes excluded: urc
     /// erases lifetimes.
     pub params: Vec<GenericParam>,
+    /// How many lifetimes this item declares: `type_name` writes `'_` for each.
+    pub lifetimes: u32,
     pub predicates: Vec<WherePredicate>,
     /// The generic item this one is nested in (an associated item's trait or impl).
     pub parent: Option<DefId>,
@@ -674,6 +682,11 @@ pub enum BodyKind {
     Static,
     /// An array length, const generic argument, enum discriminant, or default.
     AnonConst,
+    /// The default value of a field of the owner.
+    FieldDefault {
+        variant: u32,
+        field: u32,
+    },
 }
 
 pub struct Body {
@@ -936,50 +949,85 @@ pub struct FormatArgs {
     pub span: Span,
 }
 
+/// `asm!`, `naked_asm!` or `global_asm!`.
 #[derive(Clone, Debug)]
 pub struct InlineAsm {
-    pub syntax: Box<urc_syntax::ast::InlineAsm>,
-    pub arm_crc: Option<ArmCrc>,
-    pub arm_instruction: Option<ArmInlineAsm>,
-    /// Operands of a recognized comment-only register optimization barrier.
-    pub register_barriers: Vec<RegisterBarrier>,
+    pub kind: AsmMacro,
+    pub template: Vec<AsmPiece>,
+    pub operands: Vec<AsmOperand>,
+    pub options: AsmOptions,
+    pub clobber_abis: Vec<Symbol>,
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum ArmInlineAsm {
-    ReadDit(ExprId),
-    WriteDit(ExprId),
-    EnableDit,
-    SpeculationBarrier,
-    SynchronizationBarrier,
-    Neon {
-        instruction: ArmNeonAsm,
-        output: ExprId,
-        left: ExprId,
-        right: Option<ExprId>,
+impl InlineAsm {
+    /// Control never comes back from it, `label` blocks aside.
+    pub fn diverges(&self) -> bool {
+        self.kind == AsmMacro::NakedAsm || self.options.contains(AsmOptions::NORETURN)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AsmPiece {
+    Text(String),
+    /// `{0}`, `{name:w}`: an operand, and how to write its register.
+    Operand {
+        index: usize,
+        modifier: Option<char>,
     },
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum ArmNeonAsm {
-    CompareBytes,
-    AndBytes,
-    NarrowHalfwords,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmReg {
+    Class(Symbol),
+    Explicit(Symbol),
+}
+
+#[derive(Clone, Debug)]
+pub struct AsmOperand {
+    pub kind: AsmOperandKind,
+    pub span: Span,
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct ArmCrc {
-    pub accumulator: ExprId,
-    pub data: ExprId,
-    pub bytes: u8,
-    pub symbol: Symbol,
+pub enum AsmOperandKind {
+    In {
+        reg: AsmReg,
+        value: ExprId,
+    },
+    Out {
+        reg: AsmReg,
+        late: bool,
+        place: Option<ExprId>,
+    },
+    InOut {
+        reg: AsmReg,
+        late: bool,
+        place: ExprId,
+    },
+    SplitInOut {
+        reg: AsmReg,
+        late: bool,
+        value: ExprId,
+        place: Option<ExprId>,
+    },
+    Const(ExprId),
+    Sym(ExprId),
+    Label(ExprId),
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct RegisterBarrier {
-    pub operand: ExprId,
-    pub vector: bool,
-    pub input_only: bool,
+impl AsmOperandKind {
+    pub fn exprs(self) -> impl Iterator<Item = ExprId> {
+        let (a, b) = match self {
+            AsmOperandKind::In { value: e, .. }
+            | AsmOperandKind::InOut { place: e, .. }
+            | AsmOperandKind::Const(e)
+            | AsmOperandKind::Sym(e)
+            | AsmOperandKind::Label(e) => (Some(e), None),
+            AsmOperandKind::Out { place, .. } => (place, None),
+            AsmOperandKind::SplitInOut { value, place, .. } => (Some(value), place),
+        };
+        a.into_iter().chain(b)
+    }
 }
 
 #[derive(Clone, Debug)]

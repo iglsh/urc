@@ -4,6 +4,7 @@
 //! It reads a token slice, so the same parser handles files and macro arguments. Glued
 //! punctuation is split on demand (`break_and_eat`), and backtracking is restoring an index.
 
+mod asm;
 mod expr;
 mod item;
 mod pat;

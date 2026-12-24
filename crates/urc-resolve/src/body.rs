@@ -300,8 +300,8 @@ impl BodyExpander<'_, '_> {
             | ItemKind::Mod(..)
             | ItemKind::ForeignMod(_)
             | ItemKind::MacCall(_)
-            | ItemKind::MacroDef(_)
-            | ItemKind::GlobalAsm(_) => {}
+            | ItemKind::MacroDef(_) => {}
+            ItemKind::GlobalAsm(asm) => self.asm(asm),
         }
     }
 
@@ -750,16 +750,61 @@ impl BodyExpander<'_, '_> {
                     self.expr(&mut a.expr);
                 }
             }
-            ExprKind::InlineAsm(asm) => {
-                if let Some(operand) = &mut asm.input_barrier {
-                    self.expr(operand);
-                }
-            }
+            ExprKind::InlineAsm(asm) => self.asm(asm),
             ExprKind::Lit(_)
             | ExprKind::Underscore
             | ExprKind::Continue(_)
             | ExprKind::Err
             | ExprKind::MacCall(_) => {}
+        }
+    }
+
+    fn asm(&mut self, asm: &mut InlineAsm) {
+        asm.template
+            .retain_mut(|t| self.process_attrs(&mut t.attrs));
+        asm.operands
+            .retain_mut(|operand| self.process_attrs(&mut operand.attrs));
+        for template in &mut asm.template {
+            self.expr(&mut template.expr);
+        }
+        for operand in &mut asm.operands {
+            let reg = match &mut operand.kind {
+                AsmOperandKind::In { reg, value } => {
+                    self.expr(value);
+                    reg
+                }
+                AsmOperandKind::Out { reg, place, .. } => {
+                    if let Some(place) = place {
+                        self.expr(place);
+                    }
+                    reg
+                }
+                AsmOperandKind::InOut { reg, place, .. } => {
+                    self.expr(place);
+                    reg
+                }
+                AsmOperandKind::SplitInOut {
+                    reg, value, place, ..
+                } => {
+                    self.expr(value);
+                    if let Some(place) = place {
+                        self.expr(place);
+                    }
+                    reg
+                }
+                AsmOperandKind::Const(value)
+                | AsmOperandKind::Sym(value)
+                | AsmOperandKind::Label(value) => {
+                    self.expr(value);
+                    continue;
+                }
+            };
+            if let AsmReg::Explicit(name) = reg {
+                self.expr(name);
+            }
+        }
+        for abi in &mut asm.clobber_abis {
+            self.expr(abi);
         }
     }
 

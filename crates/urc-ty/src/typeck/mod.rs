@@ -6,6 +6,7 @@
 //! as types become known. At the end, integer and float variables default, the queue must
 //! be empty, and every type is resolved ("writeback").
 
+mod asm;
 mod captures;
 mod closure;
 mod coerce;
@@ -845,6 +846,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
             hir::BodyKind::Const | hir::BodyKind::Static => {
                 let ty = self.normalize(self.tcx.type_of(self.owner));
+                self.ret_tys.borrow_mut().push(ty);
+                self.check_expr_coercible_to(body.value, ty);
+            }
+            hir::BodyKind::FieldDefault { variant, field } => {
+                let adt = self.tcx.adt_def(self.owner);
+                let ty = self.normalize(adt.variants[variant as usize].fields[field as usize].ty);
                 self.ret_tys.borrow_mut().push(ty);
                 self.check_expr_coercible_to(body.value, ty);
             }

@@ -83,7 +83,7 @@ fn release_does_not_instantiate_functions_in_removed_branches() {
         "dead-edge",
         r#"
         #[rustc_builtin_macro] macro asm($($tokens:tt)*) {}
-        fn unavailable()->i32 {unsafe {asm!("nop");} 7}
+        fn unavailable()->i32 {unsafe {asm!("nop", in("ffr") 1u64);} 7}
         #[no_mangle] pub extern "C" fn main()->i32 {
             let selected = false;
             if selected {unavailable()} else {0}
@@ -96,7 +96,7 @@ fn release_does_not_instantiate_functions_in_removed_branches() {
     success(Command::new(f.0.join("app")).output().unwrap());
     let debug = f.compile("0", &["--emit=obj"], "debug.o");
     assert!(!debug.status.success());
-    assert!(String::from_utf8_lossy(&debug.stderr).contains("inline assembly"));
+    assert!(String::from_utf8_lossy(&debug.stderr).contains("only be used as a clobber"));
     assert!(!f.0.join("debug.o").exists());
 }
 
@@ -184,13 +184,45 @@ fn metadata_only_does_not_emit_an_unrequested_library_archive() {
 }
 
 #[test]
-fn unsupported_native_library_kinds_do_not_succeed_with_metadata_archives() {
+fn native_proc_macros_do_not_succeed_with_metadata_archives() {
     let f = Fixture::new("unsupported-library", "fn main() {}", false);
-    for kind in ["dylib", "proc-macro"] {
-        let flag = format!("--crate-type={kind}");
-        let output = f.compile("2", &[&flag], "library");
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
-        assert!(!f.0.join("library").exists());
-    }
+    let output = f.compile("2", &["--crate-type=proc-macro"], "library");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
+    assert!(!f.0.join("library").exists());
+}
+
+#[test]
+fn rust_dylibs_export_symbols_and_serve_rust_consumers() {
+    let f = Fixture::new(
+        "rust-dylib",
+        "pub fn twice<T: Clone>(t: T) -> (T, T) { (t.clone(), t) }\n\
+         #[unsafe(no_mangle)] pub extern \"C\" fn dylib_answer() -> u32 { 42 }",
+        false,
+    );
+    let library = f.0.join(if cfg!(target_os = "macos") {
+        "liban_example.dylib"
+    } else {
+        "liban_example.so"
+    });
+    let args = ["--crate-type=dylib", "--crate-name=an_example"];
+    success(f.compile("0", &args, library.to_str().unwrap()));
+    let user = f.0.join("user.rs");
+    std::fs::write(
+        &user,
+        "fn main() { assert_eq!(an_example::twice(7), (7, 7)); \
+         assert_eq!(an_example::dylib_answer(), 42); }",
+    )
+    .unwrap();
+    let program = f.0.join("user");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_urc"))
+        .arg("--extern")
+        .arg(format!("an_example={}", library.display()))
+        .arg(&user)
+        .arg("-o")
+        .arg(&program)
+        .output()
+        .unwrap();
+    success(output);
+    success(std::process::Command::new(&program).output().unwrap());
 }

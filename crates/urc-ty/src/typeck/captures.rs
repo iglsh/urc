@@ -676,30 +676,23 @@ impl<'f, 'a, 'h> Visitor<'f, 'a, 'h> {
     }
 
     fn walk_asm(&mut self, asm: &hir::InlineAsm) {
-        match asm.arm_instruction {
-            Some(hir::ArmInlineAsm::ReadDit(output)) => self.borrow_expr(output, Mutability::Mut),
-            Some(hir::ArmInlineAsm::WriteDit(input)) => self.consume(input),
-            Some(hir::ArmInlineAsm::Neon {
-                output,
-                left,
-                right,
-                ..
-            }) => {
-                self.borrow_expr(output, Mutability::Mut);
-                self.consume(left);
-                self.consume_all(right);
-            }
-            _ => {}
-        }
-        if let Some(crc) = &asm.arm_crc {
-            self.borrow_expr(crc.accumulator, Mutability::Mut);
-            self.consume(crc.data);
-        }
-        for barrier in &asm.register_barriers {
-            if barrier.input_only {
-                self.consume(barrier.operand);
-            } else {
-                self.borrow_expr(barrier.operand, Mutability::Mut);
+        use hir::AsmOperandKind as K;
+        for operand in &asm.operands {
+            match operand.kind {
+                K::In { value, .. } | K::Label(value) => self.consume(value),
+                K::Out { place, .. } => {
+                    if let Some(place) = place {
+                        self.borrow_expr(place, Mutability::Mut);
+                    }
+                }
+                K::InOut { place, .. } => self.borrow_expr(place, Mutability::Mut),
+                K::SplitInOut { value, place, .. } => {
+                    self.consume(value);
+                    if let Some(place) = place {
+                        self.borrow_expr(place, Mutability::Mut);
+                    }
+                }
+                K::Const(_) | K::Sym(_) => {}
             }
         }
     }

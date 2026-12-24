@@ -14,6 +14,7 @@ fn operand(o: &Operand) -> String {
             ConstValue::StaticRef(d) => format!("const &static {d:?}"),
             ConstValue::Unevaluated(k) => format!("const {k:?}"),
             ConstValue::Item(d, _) => format!("const item {d:?}"),
+            ConstValue::FieldDefault(body, _) => format!("field default {body:?}"),
             ConstValue::Expr(body, expr) => format!("const expr {body:?} {expr:?}"),
         },
     }

@@ -1,5 +1,6 @@
 //! AST → HIR: items and their signatures, generics, types and paths.
 
+mod asm;
 mod body;
 mod format;
 
@@ -506,7 +507,10 @@ impl<'a, 's> LowerCtx<'a, 's> {
         let mut index = parent_count + has_self as u32;
         for p in &g.params {
             let kind = match &p.kind {
-                ast::GenericParamKind::Lifetime => continue,
+                ast::GenericParamKind::Lifetime => {
+                    out.lifetimes += 1;
+                    continue;
+                }
                 ast::GenericParamKind::Type { default } => GenericParamKind::Type {
                     default: default.as_ref().map(|t| self.lower_ty(t)),
                 },
@@ -608,7 +612,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 let scope = self.generic_scope_of(def, item);
                 self.generics.push(scope);
                 let generics = self.lower_generics(g, false, None, 0);
-                let data = self.lower_variant_data(data);
+                let data = self.lower_variant_data(data, 0);
                 if matches!(item.kind, K::Struct(..)) {
                     ItemKind::Struct { data, generics }
                 } else {
@@ -630,11 +634,12 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     .variants
                     .iter()
                     .zip(variant_defs)
-                    .map(|(v, vdef)| Variant {
+                    .enumerate()
+                    .map(|(i, (v, vdef))| Variant {
                         def: vdef,
                         name: v.ident.name,
                         span: v.span,
-                        data: self.lower_variant_data(&v.data),
+                        data: self.lower_variant_data(&v.data, i as u32),
                         discr: v
                             .disr_expr
                             .as_ref()
@@ -703,8 +708,16 @@ impl<'a, 's> LowerCtx<'a, 's> {
             | K::ExternCrate(_)
             | K::ForeignMod(_)
             | K::MacCall(_)
-            | K::MacroDef(_)
-            | K::GlobalAsm(_) => ItemKind::Other,
+            | K::MacroDef(_) => ItemKind::Other,
+            K::GlobalAsm(asm) => {
+                let expr = ast::Expr {
+                    id: ast::NodeId::DUMMY,
+                    kind: ast::ExprKind::InlineAsm(asm.clone()),
+                    span: asm.span,
+                    attrs: Vec::new(),
+                };
+                ItemKind::GlobalAsm(self.lower_body_expr(&expr, BodyKind::Const))
+            }
         }
     }
 
@@ -939,7 +952,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
         self.lower_ty(t)
     }
 
-    fn lower_variant_data(&mut self, data: &ast::VariantData) -> VariantData {
+    fn lower_variant_data(&mut self, data: &ast::VariantData, variant: u32) -> VariantData {
         let (kind, fields) = match data {
             ast::VariantData::Struct { fields } => (CtorShape::Struct, &fields[..]),
             ast::VariantData::Tuple(fields, _) => (CtorShape::Tuple, &fields[..]),
@@ -956,6 +969,10 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 span: f.span,
                 vis: self.r.resolve_vis(&f.vis, module),
                 ty: self.lower_ty(&f.ty),
+                default: f.default.as_ref().map(|default| {
+                    let field = i as u32;
+                    self.lower_body_expr(&default.value, BodyKind::FieldDefault { variant, field })
+                }),
             })
             .collect();
         VariantData { kind, fields }
