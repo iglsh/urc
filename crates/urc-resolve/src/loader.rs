@@ -142,7 +142,7 @@ impl Loader {
                 let edition = metadata
                     .lines()
                     .find_map(|line| urc_span::Edition::parse(line.strip_prefix("edition=")?))?;
-                let (cfg, _) = crate::collect::load_crate_cfgs(
+                let (cfg, ..) = crate::collect::load_crate_config(
                     session,
                     urc_span::kw::Empty,
                     Some(&context.interface),

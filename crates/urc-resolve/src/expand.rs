@@ -832,69 +832,9 @@ impl Resolver<'_> {
                             return None;
                         }
                     }
-                    if name == "OUT_DIR" && self.current_krate != CrateNum::LOCAL {
-                        let krate_root =
-                            self.crate_roots.get(self.current_krate.0 as usize).copied();
-                        let krate_name = krate_root.map(|r| self.def(r).name.as_str().to_string());
-                        let file_opt = urc_span::source_map().file_of(span.lo);
-                        let file_path_str =
-                            file_opt.as_ref().map(|f| f.name.as_str()).unwrap_or("");
-                        let pkg_name = file_path_str
-                            .split('/')
-                            .rev()
-                            .find_map(|seg| {
-                                if let Some(idx) = seg.rfind('-') {
-                                    let (name, ver) = seg.split_at(idx);
-                                    if ver[1..]
-                                        .chars()
-                                        .next()
-                                        .map_or(false, |c| c.is_ascii_digit())
-                                    {
-                                        return Some(name.to_string());
-                                    }
-                                }
-                                None
-                            })
-                            .or(krate_name);
-                        let mut dirs_to_check = Vec::new();
-                        for (_, sp) in &self.sess.opts.search_paths {
-                            if let Some(parent) = sp.parent() {
-                                dirs_to_check.push(parent.join("build"));
-                            }
-                        }
-                        dirs_to_check.push(std::path::PathBuf::from(".igel/target/debug/build"));
-                        dirs_to_check.push(std::path::PathBuf::from(".igel/target/release/build"));
-                        dirs_to_check.push(std::path::PathBuf::from("target/debug/build"));
-                        dirs_to_check.push(std::path::PathBuf::from("target/release/build"));
-                        for build_dir in dirs_to_check {
-                            if let Ok(entries) = std::fs::read_dir(&build_dir) {
-                                for entry in entries.flatten() {
-                                    let d_name = entry.file_name();
-                                    let s = d_name.to_string_lossy();
-                                    let matches_pkg = match &pkg_name {
-                                        Some(pkg) => {
-                                            let s_snake = pkg.replace('-', "_");
-                                            let s_dash = pkg.replace('_', "-");
-                                            s.starts_with(&format!("{s_snake}-"))
-                                                || s.starts_with(&format!("{s_dash}-"))
-                                        }
-                                        None => true,
-                                    };
-                                    if matches_pkg {
-                                        let out = entry.path().join("out");
-                                        if out.is_dir() {
-                                            return Some(out.display().to_string());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    std::env::var(&name).ok().or_else(|| match name.as_str() {
-                        "STD_ENV_ARCH" => Some("x86_64".to_string()),
-                        "TARGET" => Some("x86_64-unknown-linux-gnu".to_string()),
-                        "HOST" => Some("x86_64-unknown-linux-gnu".to_string()),
-                        _ => None,
+                    // Upstream std's build script provides this one.
+                    std::env::var(&name).ok().or_else(|| {
+                        (name == "STD_ENV_ARCH").then(|| self.sess.target().arch_name.clone())
                     })
                 })();
                 if b == BuiltinMacro::OptionEnv {

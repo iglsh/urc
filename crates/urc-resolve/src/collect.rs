@@ -1391,35 +1391,6 @@ fn empty_ty_alias() -> ast::TyAlias {
     }
 }
 
-fn extract_features_from_json(content: &str) -> Option<Vec<String>> {
-    let key = "\"features\":";
-    let idx = content.find(key)?;
-    let rest = &content[idx + key.len()..];
-    let start_bracket = rest.find('[')?;
-    let end_bracket = rest[start_bracket..].find(']')?;
-    let array_str = &rest[start_bracket + 1..start_bracket + end_bracket];
-    let mut feats = Vec::new();
-    let mut chars = array_str.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            let mut s = String::new();
-            for c2 in chars.by_ref() {
-                if c2 == '\\' {
-                    continue;
-                }
-                if c2 == '"' {
-                    break;
-                }
-                s.push(c2);
-            }
-            if !s.is_empty() {
-                feats.push(s);
-            }
-        }
-    }
-    Some(feats)
-}
-
 /// Rust artifact names place the disambiguator after a hyphen. A prefix
 /// without that boundary would also select e.g. `core_foundation` for `core`.
 fn matches_rmeta_name(file_name: &str, crate_name: &str) -> bool {
@@ -1434,197 +1405,99 @@ fn matches_rmeta_name(file_name: &str, crate_name: &str) -> bool {
         })
 }
 
-pub(crate) fn load_crate_cfgs(
+/// The source interfaces that may describe an external crate: exactly the named artifact and
+/// its companion, or, for a crate found by name, matching ones in the `-L` directories.
+fn interface_candidates(
     sess: &Session,
     name: Symbol,
     extern_artifact: Option<&Path>,
-) -> (FxHashSet<(Symbol, Option<Symbol>)>, bool) {
-    let mut cfgs = FxHashSet::default();
-    for (k, v) in &sess.cfg {
-        if !matches!(k.as_str(), "feature" | "test") {
-            cfgs.insert((*k, *v));
-        }
-    }
-
-    let has_explicit_features = false;
-
-    let name_str = name.as_str();
-    let name_dashed = name_str.replace('_', "-");
-    let name_snake = name_str.replace('-', "_");
-
+) -> Vec<PathBuf> {
     // The exact companion is authoritative even before the archive exists:
     // urc's source interface can be published while its producer is checking.
-    let mut rmeta_candidates = Vec::new();
-    if let Some(p) = extern_artifact {
-        rmeta_candidates.push(p.to_path_buf());
-        rmeta_candidates.push(p.with_extension("rmeta"));
-        if !p.is_file() && !p.with_extension("rmeta").is_file() {
-            if let Some(file_name) = p.file_name() {
-                for (_, sp) in &sess.opts.search_paths {
-                    let candidate = sp.join(file_name);
-                    rmeta_candidates.push(candidate.with_extension("rmeta"));
-                    rmeta_candidates.push(candidate);
-                }
-            }
-        }
-    } else {
-        let mut deps_dirs: Vec<_> = sess
+    let Some(p) = extern_artifact else {
+        let name_dashed = name.as_str().replace('_', "-");
+        let name_snake = name.as_str().replace('-', "_");
+        return sess
             .opts
             .search_paths
             .iter()
-            .map(|(_, path)| path.clone())
+            .flat_map(|(_, path)| sess.directory_entries(path).to_vec())
+            .filter(|path| {
+                path.file_name().is_some_and(|file| {
+                    let file = file.to_string_lossy();
+                    matches_rmeta_name(&file, &name_snake)
+                        || matches_rmeta_name(&file, &name_dashed)
+                })
+            })
             .collect();
-        deps_dirs.push(PathBuf::from("target/debug/deps"));
-        deps_dirs.push(PathBuf::from("target/release/deps"));
-        for deps_dir in deps_dirs {
-            if let Ok(entries) = std::fs::read_dir(&deps_dir) {
-                for entry in entries.flatten() {
-                    let fname = entry.file_name();
-                    let s = fname.to_string_lossy();
-                    if matches_rmeta_name(&s, &name_snake) || matches_rmeta_name(&s, &name_dashed) {
-                        rmeta_candidates.push(entry.path());
-                    }
-                }
-            }
+    };
+    let mut candidates = vec![p.to_path_buf(), p.with_extension("rmeta")];
+    if !p.is_file()
+        && !p.with_extension("rmeta").is_file()
+        && let Some(file_name) = p.file_name()
+    {
+        for (_, sp) in &sess.opts.search_paths {
+            let candidate = sp.join(file_name);
+            candidates.push(candidate.with_extension("rmeta"));
+            candidates.push(candidate);
         }
     }
-
-    for cand in rmeta_candidates {
-        if cand.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&cand) {
-                if content.starts_with("URC_META") {
-                    // Older/manual interfaces can contain only features. Full
-                    // producer configurations also carry target_arch; those
-                    // must not inherit unrelated consumer cfgs.
-                    if content
-                        .lines()
-                        .any(|line| line.starts_with("cfg=target_arch="))
-                    {
-                        cfgs.clear();
-                    }
-                    for line in content.lines() {
-                        if let Some(cfg_str) = line.strip_prefix("cfg=") {
-                            if let Some((k, v_str)) = cfg_str.split_once('=') {
-                                let v = v_str.trim_matches('"');
-                                let k_sym = Symbol::intern(k);
-                                let v_sym = Symbol::intern(v);
-                                // feature is set
-                                cfgs.insert((k_sym, Some(v_sym)));
-                            } else {
-                                cfgs.insert((Symbol::intern(cfg_str), None));
-                            }
-                        }
-                    }
-                    return (cfgs, true);
-                }
-            }
-        }
-    }
-
-    // 2. Try reading features from .fingerprint
-    let mut fp_dirs = Vec::new();
-    if let Some(p) = extern_artifact {
-        if let Some(deps_dir) = p.parent() {
-            if let Some(target_dir) = deps_dir.parent() {
-                fp_dirs.push(target_dir.join(".fingerprint"));
-            }
-        }
-    }
-    for (_, sp) in &sess.opts.search_paths {
-        if let Some(target_dir) = sp.parent() {
-            fp_dirs.push(target_dir.join(".fingerprint"));
-        }
-    }
-    fp_dirs.push(PathBuf::from("target/debug/.fingerprint"));
-    fp_dirs.push(PathBuf::from("target/release/.fingerprint"));
-
-    let prefix_dashed = format!("{name_dashed}-");
-    let prefix_snake = format!("{name_snake}-");
-
-    // Gather candidate fingerprint folders, sorted by modification time (newest first)
-    let mut cand_dirs = Vec::new();
-    for fp_dir in fp_dirs {
-        if let Ok(entries) = std::fs::read_dir(fp_dir) {
-            for entry in entries.flatten() {
-                let fname = entry.file_name();
-                let s = fname.to_string_lossy();
-                if s.starts_with(&prefix_dashed) || s.starts_with(&prefix_snake) {
-                    let mtime = entry
-                        .metadata()
-                        .and_then(|m| m.modified())
-                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    cand_dirs.push((mtime, entry.path()));
-                }
-            }
-        }
-    }
-    cand_dirs.sort_by(|a, b| b.0.cmp(&a.0));
-
-    for (_, d) in cand_dirs {
-        for json_name in [
-            format!("lib-{name_snake}.json"),
-            format!("lib-{name_dashed}.json"),
-        ] {
-            let json_path = d.join(json_name);
-            if json_path.is_file() {
-                if let Ok(content) = std::fs::read_to_string(&json_path) {
-                    if let Some(feats) = extract_features_from_json(&content) {
-                        for feat in feats {
-                            cfgs.insert((Symbol::intern("feature"), Some(Symbol::intern(&feat))));
-                        }
-                        return (cfgs, true);
-                    }
-                }
-            }
-        }
-    }
-
-    (cfgs, has_explicit_features)
+    candidates
 }
 
-fn read_crate_edition(
+/// An external crate's cfgs and edition, as recorded by its producer. A crate without an
+/// interface (sysroot sources, `--extern name=lib.rs`) has the session's target cfgs, and
+/// no features.
+pub(crate) fn load_crate_config(
     sess: &Session,
     name: Symbol,
     extern_artifact: Option<&Path>,
-) -> Option<urc_span::Edition> {
-    let mut rmeta_candidates = Vec::new();
-    if let Some(p) = extern_artifact {
-        rmeta_candidates.push(p.to_path_buf());
-        rmeta_candidates.push(p.with_extension("rmeta"));
-    } else {
-        let name_str = name.as_str();
-        let name_dashed = name_str.replace('_', "-");
-        let name_snake = name_str.replace('-', "_");
-
-        for (_, sp) in &sess.opts.search_paths {
-            if let Ok(entries) = std::fs::read_dir(sp) {
-                for entry in entries.flatten() {
-                    let fname = entry.file_name();
-                    let s = fname.to_string_lossy();
-                    if matches_rmeta_name(&s, &name_snake) || matches_rmeta_name(&s, &name_dashed) {
-                        rmeta_candidates.push(entry.path());
-                    }
-                }
+) -> (
+    FxHashSet<(Symbol, Option<Symbol>)>,
+    bool,
+    Option<urc_span::Edition>,
+) {
+    let mut cfgs: FxHashSet<_> = sess
+        .cfg
+        .iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "feature" | "test"))
+        .copied()
+        .collect();
+    for candidate in interface_candidates(sess, name, extern_artifact) {
+        let Ok(content) = std::fs::read_to_string(&candidate) else {
+            continue;
+        };
+        if !content.starts_with("URC_META") {
+            continue;
+        }
+        // Older/manual interfaces can contain only features. Full producer
+        // configurations also carry target_arch; those must not inherit
+        // unrelated consumer cfgs.
+        if content
+            .lines()
+            .any(|line| line.starts_with("cfg=target_arch="))
+        {
+            cfgs.clear();
+        }
+        let mut edition = None;
+        for line in content.lines() {
+            if let Some(cfg) = line.strip_prefix("cfg=") {
+                cfgs.insert(match cfg.split_once('=') {
+                    Some((key, value)) => (
+                        Symbol::intern(key),
+                        Some(Symbol::intern(value.trim_matches('"'))),
+                    ),
+                    None => (Symbol::intern(cfg), None),
+                });
+            } else if edition.is_none()
+                && let Some(value) = line.strip_prefix("edition=")
+            {
+                edition = urc_span::Edition::parse(value);
             }
         }
+        return (cfgs, true, edition);
     }
-
-    for cand in rmeta_candidates {
-        if cand.is_file() {
-            if let Ok(content) = std::fs::read_to_string(&cand) {
-                if content.starts_with("URC_META") {
-                    for line in content.lines() {
-                        if let Some(ed_str) = line.strip_prefix("edition=") {
-                            if let Some(ed) = urc_span::Edition::parse(ed_str) {
-                                return Some(ed);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
+    (cfgs, false, None)
 }
 
 impl<'s> Resolver<'s> {
@@ -1826,14 +1699,13 @@ impl<'s> Resolver<'s> {
         {
             self.load_extern_crate(sym::core, &core, None)?;
         }
-        let (cfgs, has_feats) = load_crate_cfgs(self.sess, name, extern_artifact);
+        let (cfgs, has_feats, edition) = load_crate_config(self.sess, name, extern_artifact);
         self.crate_cfgs.insert(krate, cfgs);
         if has_feats {
             self.crate_has_explicit_features.insert(krate);
         }
 
-        let crate_edition = read_crate_edition(self.sess, name, extern_artifact)
-            .unwrap_or(urc_span::Edition::E2021);
+        let crate_edition = edition.unwrap_or(urc_span::Edition::E2021);
         self.crate_editions.insert(krate, crate_edition);
 
         let prev_krate = self.current_krate;
@@ -2492,42 +2364,9 @@ fn resolve_extern_source_inner(name: &str, p: &Path, sess: &Session) -> Option<P
         }
     }
 
-    if p.is_file() {
-        // 3. Check companion .d dep-info file in the same directory (e.g. target/debug/deps/foo.d)
-        if let Some(parent) = p.parent() {
-            if let Some(file_name) = p.file_name().and_then(|f| f.to_str()) {
-                let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                let stem_no_lib = stem.strip_prefix("lib").unwrap_or(stem);
-                for d_name in [
-                    format!("{stem}.d"),
-                    format!("{stem_no_lib}.d"),
-                    format!("{file_name}.d"),
-                ] {
-                    let d_path = parent.join(d_name);
-                    if d_path.is_file() {
-                        if let Ok(d_content) = std::fs::read_to_string(&d_path) {
-                            for line in d_content.lines() {
-                                if let Some((_, deps)) = line.split_once(':') {
-                                    for part in deps.split_whitespace() {
-                                        if part.ends_with(".rs") {
-                                            let cand = PathBuf::from(part);
-                                            if cand.is_file() {
-                                                return Some(cand);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     // A dependency reached through another crate's source is not repeated in this rustc
     // invocation's `--extern` flags. Find urc's source-bearing metadata in `-L dependency`
-    // before falling back to a registry scan, preserving the exact selected version.
+    // before the sysroot, preserving the exact selected version.
     let name_snake = name.replace('-', "_");
     for (_, search) in &sess.opts.search_paths {
         {
@@ -2550,134 +2389,12 @@ fn resolve_extern_source_inner(name: &str, p: &Path, sess: &Session) -> Option<P
                             return Some(PathBuf::from(source));
                         }
                     }
-                    let stem = entry
-                        .as_path()
-                        .file_stem()
-                        .unwrap()
-                        .to_string_lossy()
-                        .to_string();
-                    let stem_no_lib = stem.strip_prefix("lib").unwrap_or(&stem);
-                    for d_name in [format!("{stem}.d"), format!("{stem_no_lib}.d")] {
-                        let d_path = search.join(d_name);
-                        if d_path.is_file() {
-                            if let Ok(d_content) = std::fs::read_to_string(&d_path) {
-                                for line in d_content.lines() {
-                                    if let Some((_, deps)) = line.split_once(':') {
-                                        for part in deps.split_whitespace() {
-                                            if part.ends_with(".rs") {
-                                                let cand = PathBuf::from(part);
-                                                if cand.is_file() {
-                                                    return Some(cand);
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // If no .d or URC_META found for this verified dependency, check registry by exact name
-                    let is_exact = |dir_str: &str, prefix: &str| -> bool {
-                        if let Some(after) = dir_str.strip_prefix(prefix) {
-                            if let Some(ver) = after.strip_prefix('-') {
-                                ver.chars().next().is_some_and(|c| c.is_ascii_digit())
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    };
-                    let mut registry_bases = Vec::new();
-                    if let Some(cargo_home) = std::env::var_os("CARGO_HOME").map(PathBuf::from) {
-                        registry_bases.push(cargo_home.join("registry/src"));
-                    }
-                    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-                        registry_bases.push(home.join(".cargo/registry/src"));
-                    }
-                    let name_dashed = name.replace('_', "-");
-                    for reg_base in registry_bases {
-                        if let Ok(index_dirs) = std::fs::read_dir(reg_base) {
-                            for index_dir in index_dirs.flatten() {
-                                if let Ok(crate_dirs) = std::fs::read_dir(index_dir.path()) {
-                                    for crate_dir in crate_dirs.flatten() {
-                                        let dir_name = crate_dir.file_name();
-                                        let dir_str = dir_name.to_string_lossy();
-                                        if is_exact(&dir_str, name)
-                                            || is_exact(&dir_str, &name_dashed)
-                                        {
-                                            let cand = crate_dir.path().join("src/lib.rs");
-                                            if cand.is_file() {
-                                                return Some(cand);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
     }
 
-    // 4. Sysroot fallback
-    if let Some(sys_crate) = find_sysroot_crate(sess, name) {
-        return Some(sys_crate);
-    }
-
-    // 5. Registry fallback: only when no search paths (-L dependency) were given (e.g. standalone single-file run)
-    if sess.opts.search_paths.is_empty() {
-        let is_exact = |dir_str: &str, prefix: &str| -> bool {
-            if let Some(after) = dir_str.strip_prefix(prefix) {
-                if let Some(ver) = after.strip_prefix('-') {
-                    ver.chars().next().is_some_and(|c| c.is_ascii_digit())
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        let mut registry_bases = Vec::new();
-        if let Some(igel_home) = std::env::var_os("IGEL_HOME").map(PathBuf::from) {
-            registry_bases.push(igel_home.join("registry/src"));
-        }
-        if let Some(cargo_home) = std::env::var_os("CARGO_HOME").map(PathBuf::from) {
-            registry_bases.push(cargo_home.join("registry/src"));
-        }
-        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
-            registry_bases.push(home.join(".igel/registry/src"));
-            registry_bases.push(home.join(".cargo/registry/src"));
-        }
-        let name_dashed = name.replace('_', "-");
-        for reg_base in registry_bases {
-            if let Ok(index_dirs) = std::fs::read_dir(reg_base) {
-                for index_dir in index_dirs.flatten() {
-                    if let Ok(crate_dirs) = std::fs::read_dir(index_dir.path()) {
-                        for crate_dir in crate_dirs.flatten() {
-                            let dir_name = crate_dir.file_name();
-                            let dir_str = dir_name.to_string_lossy();
-                            if is_exact(&dir_str, name) || is_exact(&dir_str, &name_dashed) {
-                                let cand = crate_dir.path().join("src/lib.rs");
-                                if cand.is_file() {
-                                    return Some(cand);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // 6. Workspace crates fallback
-    let ws_cand = PathBuf::from(format!("crates/{name}/src/lib.rs"));
-    if ws_cand.is_file() {
-        return Some(ws_cand);
-    }
-
-    None
+    find_sysroot_crate(sess, name)
 }
 
 fn find_sysroot_crate(sess: &Session, crate_name: &str) -> Option<PathBuf> {
@@ -2711,17 +2428,13 @@ fn find_sysroot_crate(sess: &Session, crate_name: &str) -> Option<PathBuf> {
             return Some(interface);
         }
     }
-    // 1. Check urc's own bundled libraries (e.g. urc/library/std/src/lib.rs)
-    for base in [
-        PathBuf::from("urc/library"),
-        PathBuf::from("library"),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library"),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../library"),
-    ] {
-        let cand = base.join(crate_name).join("src/lib.rs");
-        if cand.is_file() {
-            return Some(cand);
-        }
+    // urc's own bundled libraries (e.g. urc/library/std/src/lib.rs).
+    let bundled = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../library")
+        .join(crate_name)
+        .join("src/lib.rs");
+    if bundled.is_file() {
+        return Some(bundled);
     }
 
     if let Some(sysroot) = &sess.opts.sysroot {
