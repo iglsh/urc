@@ -601,11 +601,16 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             "panic_in_cleanup"
         };
         self.cx.terminate(&mut self.a, reason);
-        let site = |start, end, pad| crate::unwind::Site {
+        use crate::unwind::{Action, Site};
+        let site = |start, end, pad| Site {
             start,
             end,
             pad,
-            catch: false,
+            action: if pad == terminate {
+                Action::Terminate
+            } else {
+                Action::Cleanup
+            },
         };
         let start = self.labels[0];
         let Some(entry) = entry else {
@@ -1083,7 +1088,11 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             ConstValue::StaticRef(d) => {
                 self.cx.requested_statics.lock().unwrap().push(*d);
                 let sym = self.cx.static_symbol(*d);
-                self.a.lea_rip(Reg::Rax, &sym, 0);
+                if self.cx.is_thread_local(*d) {
+                    self.a.thread_local(&sym, self.cx.target.os == "macos");
+                } else {
+                    self.a.lea_rip(Reg::Rax, &sym, 0);
+                }
                 self.a.store(Size::B64, dst, Reg::Rax);
             }
             ConstValue::Item(d, args) => {
@@ -1452,7 +1461,6 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.copy_mem(d.mem(0), src.mem(0), dl.size);
                 Ok(())
             }
-            Rvalue::ThreadLocalRef(_) => Err("thread-local statics aren't supported yet".into()),
         }
     }
 

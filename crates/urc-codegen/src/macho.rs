@@ -24,12 +24,14 @@ fn index(section: Section) -> usize {
         Section::Rodata => 1,
         Section::LanguageData => 2,
         Section::Data => 3,
-        Section::Frames => 4,
-        Section::Bss => 5,
+        Section::ThreadVars => 4,
+        Section::ThreadData => 5,
+        Section::Frames => 6,
+        Section::Bss => 7,
         Section::Undef => SECTIONS,
     }
 }
-const SECTIONS: usize = 6;
+const SECTIONS: usize = 8;
 /// Those with bytes in the file: all but the last.
 const STORED: usize = SECTIONS - 1;
 
@@ -46,6 +48,8 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
         object.rodata.clone(),
         object.language_data.clone(),
         object.data.clone(),
+        object.thread_vars.clone(),
+        object.thread_data.clone(),
         vec![0; object.frames.len() * 32],
         Vec::new(),
     ];
@@ -61,6 +65,8 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
         object.rodata_align.max(1) as usize,
         4,
         object.data_align.max(1) as usize,
+        8,
+        object.thread_align.max(1) as usize,
         8,
         16,
     ];
@@ -113,6 +119,10 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
             RelocKind::Plt32 => (2, 1, 2, reloc.addend + 4),
             RelocKind::Pc32 => (1, 1, 2, reloc.addend + 4),
             RelocKind::ArmBranch26 => (2, 1, 2, 0),
+            RelocKind::ThreadVariable => (9, 1, 2, reloc.addend + 4),
+            RelocKind::ArmThreadPage21 => (8, 1, 2, 0),
+            RelocKind::ArmThreadPageOff12 => (9, 0, 2, 0),
+            RelocKind::ThreadOffset => unreachable!("an ELF relocation"),
             RelocKind::ArmGotPage21 => (if local { 3 } else { 5 }, 1, 2, 0),
             RelocKind::ArmGotPageOff12 => {
                 if local {
@@ -216,6 +226,8 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
         ("__const", "__TEXT", 0),
         ("__gcc_except_tab", "__TEXT", 0),
         ("__data", "__DATA", 0),
+        ("__thread_vars", "__DATA", 0x13),
+        ("__thread_data", "__DATA", 0x11),
         ("__compact_unwind", "__LD", 0x0200_0000),
         ("__bss", "__DATA", 1),
     ]

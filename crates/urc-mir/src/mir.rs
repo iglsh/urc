@@ -316,8 +316,6 @@ pub enum Rvalue {
     AlignOf(Ty),
     /// `offset_of!`: a container type and the path's (variant, field, field type) steps.
     OffsetOf(Ty, Vec<(u32, u32, Ty)>),
-    /// The address of a thread-local static.
-    ThreadLocalRef(DefId),
     CopyForDeref(Place),
 }
 

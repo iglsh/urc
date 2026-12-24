@@ -59,7 +59,6 @@ fn rvalue(r: &Rvalue) -> String {
             steps.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>()
         ),
         Rvalue::AlignOf(t) => format!("AlignOf({t})"),
-        Rvalue::ThreadLocalRef(d) => format!("&thread_local {d:?}"),
         Rvalue::CopyForDeref(p) => format!("deref_copy {p:?}"),
     }
 }

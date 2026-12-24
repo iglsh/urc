@@ -11,6 +11,10 @@ pub enum Section {
     LanguageData,
     Data,
     Bss,
+    /// Descriptors of thread-locals (Mach-O).
+    ThreadVars,
+    /// What thread-locals start as.
+    ThreadData,
     /// What the unwinder knows about each function.
     Frames,
     Undef,
@@ -20,6 +24,7 @@ pub enum Section {
 pub enum SymKind {
     Func,
     Object,
+    ThreadLocal,
     NoType,
 }
 
@@ -57,6 +62,9 @@ pub struct Object {
     pub language_data: Vec<u8>,
     /// The symbol of the function that reads those.
     pub personality: Option<String>,
+    pub thread_vars: Vec<u8>,
+    pub thread_data: Vec<u8>,
+    pub thread_align: u64,
     pub text_align: u64,
     pub data_align: u64,
     pub rodata_align: u64,
@@ -70,6 +78,7 @@ const SHT_NOBITS: u32 = 8;
 const SHF_WRITE: u64 = 1;
 const SHF_ALLOC: u64 = 2;
 const SHF_EXECINSTR: u64 = 4;
+const SHF_TLS: u64 = 0x400;
 const SHF_INFO_LINK: u64 = 0x40;
 
 struct Strtab {
@@ -210,6 +219,8 @@ impl Object {
                 Section::Bss => 4,
                 Section::LanguageData => 5,
                 Section::Frames => 6,
+                Section::ThreadData => 7,
+                Section::ThreadVars => unreachable!("for Mach-O"),
                 Section::Undef => 0,
             }
         };
@@ -243,6 +254,7 @@ impl Object {
                 SymKind::Func => 2u8,
                 SymKind::Object => 1u8,
                 SymKind::NoType => 0u8,
+                SymKind::ThreadLocal => 6u8,
             };
             push_u32(&mut symtab, name);
             symtab.push((bind << 4) | ty);
@@ -260,6 +272,7 @@ impl Object {
                 RelocKind::Abs64 => 1,
                 RelocKind::Pc32 => 2,
                 RelocKind::Plt32 => 4,
+                RelocKind::ThreadOffset => 22,
                 _ => unreachable!("ARM relocations must not be written to x86 ELF"),
             };
             let out = rela.entry(*sec).or_default();
@@ -402,13 +415,26 @@ impl Object {
                 0,
             );
         }
+        add_section(
+            &mut out,
+            &mut shdrs,
+            ".tdata",
+            SHT_PROGBITS,
+            SHF_ALLOC | SHF_WRITE | SHF_TLS,
+            &self.thread_data,
+            self.thread_align,
+            0,
+            0,
+            0,
+        );
         let relocated = [
             (Section::Text, ".rela.text"),
             (Section::Rodata, ".rela.rodata"),
             (Section::Data, ".rela.data"),
             (Section::Frames, ".rela.eh_frame"),
+            (Section::ThreadData, ".rela.tdata"),
         ];
-        let symtab_index = 7 + relocated
+        let symtab_index = 8 + relocated
             .iter()
             .filter(|(s, _)| rela.contains_key(s))
             .count() as u32;

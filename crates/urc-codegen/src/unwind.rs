@@ -15,16 +15,19 @@ pub type Unwind = Vec<CallSite>;
 pub struct CallSite {
     pub start: u32,
     pub end: u32,
-    pub pad: Pad,
+    /// `None` lets it pass.
+    pub pad: Option<(u32, Action)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Pad {
-    None,
+pub enum Action {
     /// Cleans up, then continues the panic.
-    Cleanup(u32),
+    Cleanup,
     /// Stops the panic.
-    Catch(u32),
+    Catch,
+    /// Ends the program. The unwinder has to know: it looks for something that stops the
+    /// panic first, and reports that there's nothing instead of unwinding.
+    Terminate,
 }
 
 /// A call site whose offsets aren't final yet.
@@ -32,7 +35,7 @@ pub(crate) struct Site {
     pub start: Label,
     pub end: Label,
     pub pad: Label,
-    pub catch: bool,
+    pub action: Action,
 }
 
 /// The call sites of a function that ends at `end`. Every offset is part of one: a panic in
@@ -40,17 +43,10 @@ pub(crate) struct Site {
 pub(crate) fn call_sites(a: &Asm, sites: &[Site], end: usize) -> Unwind {
     let mut ranges: Vec<_> = sites
         .iter()
-        .map(|site| {
-            let pad = a.offset(site.pad);
-            CallSite {
-                start: a.offset(site.start),
-                end: a.offset(site.end),
-                pad: if site.catch {
-                    Pad::Catch(pad)
-                } else {
-                    Pad::Cleanup(pad)
-                },
-            }
+        .map(|site| CallSite {
+            start: a.offset(site.start),
+            end: a.offset(site.end),
+            pad: Some((a.offset(site.pad), site.action)),
         })
         .filter(|site| site.start < site.end)
         .collect();
@@ -60,7 +56,7 @@ pub(crate) fn call_sites(a: &Asm, sites: &[Site], end: usize) -> Unwind {
     let gap = |start, end| CallSite {
         start,
         end,
-        pad: Pad::None,
+        pad: None,
     };
     for site in ranges {
         if at < site.start {
@@ -88,14 +84,17 @@ pub fn language_data(sites: &[CallSite], out: &mut Vec<u8>) {
     const OMITTED: u8 = 0xff;
     const ULEB: u8 = 0x01;
     let mut table = Vec::new();
-    let mut catches = false;
+    // Two actions without a next one: catch anything, and a filter that nothing passes.
+    const ACTIONS: [u8; 4] = [1, 0, 0x7f, 0];
+    let mut acts = false;
     for site in sites {
         let (pad, action) = match site.pad {
-            Pad::None => (0, 0),
-            Pad::Cleanup(pad) => (pad, 0),
-            Pad::Catch(pad) => (pad, 1),
+            None => (0, 0),
+            Some((pad, Action::Cleanup)) => (pad, 0),
+            Some((pad, Action::Catch)) => (pad, 1),
+            Some((pad, Action::Terminate)) => (pad, 3),
         };
-        catches |= action != 0;
+        acts |= action != 0;
         for value in [site.start, site.end - site.start, pad, action] {
             uleb(&mut table, value);
         }
@@ -104,9 +103,8 @@ pub fn language_data(sites: &[CallSite], out: &mut Vec<u8>) {
     out.extend([OMITTED, OMITTED, ULEB]);
     uleb(out, table.len() as u32);
     out.extend(table);
-    if catches {
-        // The one action: catch whatever it is, without a next action.
-        out.extend([1, 0]);
+    if acts {
+        out.extend(ACTIONS);
     }
 }
 
@@ -176,7 +174,7 @@ impl CodegenCx<'_, '_> {
             start,
             end,
             pad,
-            catch: true,
+            action: Action::Catch,
         };
         let unwind = call_sites(&a, &[site], a.len());
         let (code, relocs) = a.parts();

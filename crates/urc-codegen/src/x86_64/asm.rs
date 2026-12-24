@@ -141,6 +141,12 @@ pub enum RelocKind {
     ArmBranch26,
     ArmGotPage21,
     ArmGotPageOff12,
+    /// The GOT entry with a thread-local's distance to the thread pointer (ELF).
+    ThreadOffset,
+    /// A thread-local's descriptor (Mach-O).
+    ThreadVariable,
+    ArmThreadPage21,
+    ArmThreadPageOff12,
 }
 
 #[derive(Clone, Debug)]
@@ -467,6 +473,31 @@ impl Asm {
             kind: RelocKind::Pc32,
             addend: addend - 4,
         });
+    }
+
+    /// `rax` = the address of a thread-local. Keeps all other registers.
+    pub fn thread_local(&mut self, symbol: &str, apple: bool) {
+        let kind = if apple {
+            // push rdi, twice for the alignment; mov rdi, [rip + descriptor]
+            self.code.extend([0x57, 0x57, 0x48, 0x8b, 0x3d]);
+            RelocKind::ThreadVariable
+        } else {
+            // mov rax, fs:0; add rax, [rip + offset]
+            self.code.extend([0x64, 0x48, 0x8b, 0x04, 0x25, 0, 0, 0, 0]);
+            self.code.extend([0x48, 0x03, 0x05]);
+            RelocKind::ThreadOffset
+        };
+        self.relocs.push(Reloc {
+            offset: self.pos() as u64,
+            symbol: symbol.to_string(),
+            kind,
+            addend: -4,
+        });
+        self.i32(0);
+        if apple {
+            // call [rdi]; pop rdi, twice
+            self.code.extend([0xff, 0x17, 0x5f, 0x5f]);
+        }
     }
 
     // ---------------------------------------------------------------------------------------

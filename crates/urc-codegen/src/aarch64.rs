@@ -741,6 +741,24 @@ impl Asm {
             self.emit(0x8b000000 | (17 << 16) | (reg(dst) << 5) | reg(dst));
         }
     }
+    /// `x0` = the address of a thread-local. Keeps all other registers but the linker's.
+    pub fn thread_local(&mut self, symbol: &str) {
+        for (offset, kind) in [
+            (0, RelocKind::ArmThreadPage21),
+            (4, RelocKind::ArmThreadPageOff12),
+        ] {
+            self.relocs.push(Reloc {
+                offset: self.code.len() as u64 + offset,
+                symbol: symbol.into(),
+                kind,
+                addend: 0,
+            });
+        }
+        self.emit(0x90000000); // adrp x0, descriptor
+        self.emit(0xf9400000); // ldr x0, [x0, descriptor]
+        self.emit(0xf9400010); // ldr x16, [x0]
+        self.emit(0xd63f0200); // blr x16
+    }
     fn alu(&mut self, op: Alu, wide: bool, dst: u32, src: u32) {
         let sf = if wide { 1 << 31 } else { 0 };
         let code = match op {

@@ -101,7 +101,7 @@ impl Steps {
             start,
             end,
             pad,
-            catch: false,
+            action: unwind::Action::Cleanup,
         });
     }
 }
@@ -238,6 +238,11 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
 
     pub fn static_symbol(&self, def: DefId) -> String {
         mangle::static_symbol(self.tcx, def)
+    }
+
+    pub(crate) fn is_thread_local(&self, def: DefId) -> bool {
+        let item = self.tcx.hir.get_item(def);
+        item.is_some_and(|item| item.attrs.thread_local)
     }
 
     pub fn type_id(&self, ty: Ty) -> Result<u128, String> {
@@ -1200,16 +1205,6 @@ pub fn codegen(
         for def in pending_statics {
             statics_done.insert(def);
             let item = cx.tcx.hir.get_item(def);
-            if item.is_some_and(|item| item.attrs.thread_local) {
-                return CodegenOutput {
-                    object: Vec::new(),
-                    assembly: None,
-                    errors: vec![format!(
-                        "native #[thread_local] storage is not implemented for `{}`; use std::thread_local!",
-                        cx.tcx.def_path(def)
-                    )],
-                };
-            }
             if let Some(hir::Item {
                 kind: hir::ItemKind::Static { foreign: true, .. },
                 ..
@@ -1460,7 +1455,12 @@ pub fn codegen(
     drop(allocation_index);
     for (def, value) in static_images {
         let name = cx.static_symbol(def);
-        if !defined.contains_key(&name) {
+        if defined.contains_key(&name) {
+            continue;
+        }
+        if cx.is_thread_local(def) {
+            value.emit_thread_local(name, &mut obj, &mut defined, cx.target.os == "macos");
+        } else {
             value.emit(name, &mut obj, &mut defined);
         }
     }

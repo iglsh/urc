@@ -66,29 +66,65 @@ fn main() {
 }
 
 #[test]
-fn native_thread_local_statics_are_rejected_instead_of_becoming_shared_globals() {
+fn native_thread_local_statics_belong_to_their_thread() {
     let root = std::env::temp_dir().join(format!("urc-native-tls-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     let source = root.join("input.rs");
-    std::fs::write(&source, "#![feature(thread_local)]\n#[thread_local] static mut VALUE: u32 = 17;\nfn main() { unsafe { core::ptr::write_volatile(&raw mut VALUE, 42); } }\n").unwrap();
-    let object = root.join("input.o");
-    let output = support::output(
-        Command::new(env!("CARGO_BIN_EXE_urc"))
-            .args(["--edition=2024", "--emit=obj"])
-            .arg(&source)
-            .arg("-o")
-            .arg(&object),
-        Duration::from_secs(60),
+    std::fs::write(
+        &source,
+        r#"
+#![feature(thread_local)]
+use std::cell::Cell;
+#[repr(align(16))]
+struct Aligned(Cell<u8>);
+#[thread_local] static mut VALUE: u32 = 17;
+#[thread_local] static ZERO: Cell<[u64; 9]> = Cell::new([0; 9]);
+#[thread_local] static ALIGNED: Aligned = Aligned(Cell::new(5));
+#[thread_local] static NAME: Cell<&str> = Cell::new("initial");
+fn read() -> (u32, u64, u8, &'static str) {
+    assert_eq!(std::hint::black_box(&raw const ALIGNED as usize) % 16, 0);
+    (unsafe { VALUE }, ZERO.get()[8], ALIGNED.0.get(), NAME.get())
+}
+fn main() {
+    unsafe { VALUE = 42 };
+    ZERO.set([3; 9]);
+    ALIGNED.0.set(6);
+    NAME.set("main");
+    let there = &raw const VALUE as usize;
+    std::thread::spawn(move || {
+        assert_ne!(&raw const VALUE as usize, there);
+        assert_eq!(read(), (17, 0, 5, "initial"));
+        unsafe { VALUE = 1 };
+        ZERO.set([1; 9]);
+    }).join().unwrap();
+    assert_eq!(read(), (42, 3, 6, "main"));
+}
+"#,
     )
     .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains("native #[thread_local] storage is not implemented"),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!object.exists());
+    for opt in ["0", "2"] {
+        let program = root.join(format!("native-tls-{opt}"));
+        let result = support::output(
+            Command::new(env!("CARGO_BIN_EXE_urc"))
+                .args(["--edition=2021", &format!("-Copt-level={opt}")])
+                .arg(&source)
+                .arg("-o")
+                .arg(&program),
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result = support::output(&mut Command::new(&program), Duration::from_secs(10)).unwrap();
+        assert!(
+            result.status.success(),
+            "O{opt}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     std::fs::remove_dir_all(root).unwrap();
 }
 

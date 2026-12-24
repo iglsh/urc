@@ -34,6 +34,60 @@ pub(crate) struct Image {
 }
 
 impl Image {
+    /// Emits the initial value of a thread-local.
+    pub(crate) fn emit_thread_local(
+        self,
+        name: String,
+        obj: &mut Object,
+        defined: &mut FxHashMap<String, ()>,
+        apple: bool,
+    ) {
+        obj.thread_align = obj.thread_align.max(self.align);
+        let offset = (obj.thread_data.len() as u64).next_multiple_of(self.align.max(1));
+        obj.thread_data.resize(offset as usize, 0);
+        let size = self.bytes.len() as u64;
+        obj.thread_data.extend(self.bytes);
+        if size == 0 {
+            obj.thread_data.push(0);
+        }
+        for mut reloc in self.relocs {
+            reloc.offset += offset;
+            obj.relocs.push((Section::ThreadData, reloc));
+        }
+        let mut symbol = |name: String, section, offset, size| {
+            defined.insert(name.clone(), ());
+            obj.symbols.push(Symbol {
+                name,
+                section,
+                offset,
+                size,
+                global: false,
+                kind: SymKind::ThreadLocal,
+            });
+        };
+        if !apple {
+            return symbol(name, Section::ThreadData, offset, size);
+        }
+        // Code reaches it through a descriptor: a function that finds this thread's copy,
+        // that function's key, and what the copy starts as.
+        let initial = format!("{name}$tlv$init");
+        symbol(initial.clone(), Section::ThreadData, offset, size);
+        let descriptor = obj.thread_vars.len() as u64;
+        symbol(name, Section::ThreadVars, descriptor, 24);
+        obj.thread_vars.extend([0; 24]);
+        for (offset, symbol) in [(0, "_tlv_bootstrap".to_owned()), (16, initial)] {
+            obj.relocs.push((
+                Section::ThreadVars,
+                Reloc {
+                    offset: descriptor + offset,
+                    symbol,
+                    kind: RelocKind::Abs64,
+                    addend: 0,
+                },
+            ));
+        }
+    }
+
     pub(crate) fn emit(self, name: String, obj: &mut Object, defined: &mut FxHashMap<String, ()>) {
         obj.data_align = obj.data_align.max(self.align);
         let offset = (obj.data.len() as u64).next_multiple_of(self.align.max(1));

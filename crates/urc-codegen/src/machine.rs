@@ -75,6 +75,13 @@ impl Asm {
             Self::X86(a) => a.code.len(),
         }
     }
+    /// `Rax` = the address of a thread-local.
+    pub fn thread_local(&mut self, symbol: &str, apple: bool) {
+        match self {
+            Self::Arm(a) => a.thread_local(symbol),
+            Self::X86(a) => a.thread_local(symbol, apple),
+        }
+    }
     pub fn breakpoint(&mut self) {
         match self {
             Self::Arm(a) => a.emit(0xd420_0020),
