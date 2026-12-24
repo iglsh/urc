@@ -13,6 +13,7 @@ pub mod intern;
 pub mod lower_ty;
 pub mod print;
 pub mod traits;
+mod transmute;
 pub mod ty;
 pub mod typeck;
 

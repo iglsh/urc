@@ -11,7 +11,7 @@ use crate::collect::ClosureKind;
 use crate::fold::TypeFolder;
 use crate::infer::InferCtxt;
 use crate::ty::*;
-use urc_hir::{self as hir, DefId};
+use urc_hir::DefId;
 use urc_span::{FxHashMap, FxHashSet, Span, Symbol, kw};
 
 /// Where-clauses in scope, elaborated with supertraits.
@@ -315,13 +315,6 @@ enum Candidate {
     Object(TraitRef),
     Closure(ClosureKind),
     FnPointer,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TransmuteBits {
-    Any,
-    Restricted,
-    Zero,
 }
 
 #[derive(Clone, Debug)]
@@ -1211,12 +1204,16 @@ impl<'a, 'h> Solver<'a, 'h> {
             return;
         }
         if self.is_lang(def, "transmute_trait") {
+            let safety = tr
+                .args
+                .get(2)
+                .and_then(|assume| assume.as_const())
+                .and_then(|assume| {
+                    self.tcx
+                        .const_bool_field(assume, urc_span::Symbol::intern("safety"))
+                });
             if let Some(source) = tr.args.get(1).and_then(|arg| arg.as_ty())
-                && self.proves_plain_transmute(
-                    source,
-                    self_ty,
-                    tr.args.get(2).and_then(|a| a.as_const()),
-                )
+                && self.proves_transmute(source, self_ty, safety == Some(true))
             {
                 out.push(Candidate::Builtin(Vec::new()));
             }
@@ -1303,175 +1300,6 @@ impl<'a, 'h> Solver<'a, 'h> {
             TyKind::Closure(c, args) => self.closures.closure_sig(c, args),
             _ => None,
         }
-    }
-
-    /// Prove a byte conversion from a fully initialized source without references.
-    /// A caller accepting library safety invariants can also target ABI structs.
-    fn proves_plain_transmute(&self, source: Ty, destination: Ty, assume: Option<Const>) -> bool {
-        let Some((source_size, source_bits)) = self.plain_transmute_layout(source, 0, true) else {
-            return false;
-        };
-        if let Some((destination_size, destination_bits)) =
-            self.plain_transmute_layout(destination, 0, false)
-            && source_size == destination_size
-            && (destination_bits == TransmuteBits::Any
-                || (destination_bits == TransmuteBits::Restricted
-                    && source_bits == TransmuteBits::Zero))
-        {
-            return true;
-        }
-
-        self.tcx.native_c_layout
-            && matches!(destination.kind(), TyKind::Adt(..) | TyKind::Array(..))
-            && matches!(source_bits, TransmuteBits::Any | TransmuteBits::Zero)
-            && assume.and_then(|assume| {
-                self.tcx
-                    .const_bool_field(assume, urc_span::Symbol::intern("safety"))
-            }) == Some(true)
-            && self.byte_destination_size(destination, source_bits, 0) == Some(source_size)
-    }
-
-    /// The caller assumes library safety invariants. Fields still have to
-    /// admit the input bits, but destination padding does not impose validity.
-    fn byte_destination_size(&self, ty: Ty, bits: TransmuteBits, depth: u32) -> Option<u128> {
-        if depth >= 64 {
-            return None;
-        }
-        let ty = self.infcx.shallow_resolve(ty);
-        match *ty.kind() {
-            TyKind::Array(element, len) => self
-                .byte_destination_size(element, bits, depth + 1)?
-                .checked_mul(len.try_to_bits()?),
-            TyKind::Adt(def, args) => {
-                if bits == TransmuteBits::Zero
-                    && let Some((size, _)) = self.single_zero_variant(ty)
-                {
-                    return Some(size);
-                }
-                let (size, _) = self.tcx.const_repr_layout(def, args, depth)?;
-                let adt = self.tcx.adt_def(def);
-                if self.tcx.fieldless_enum_repr(def).is_some() {
-                    // This is a proof about all-zero input only. Reject the
-                    // proof unless a declared variant has that discriminant.
-                    return (bits == TransmuteBits::Zero
-                        && args.is_empty()
-                        && adt.variants.iter().any(|variant| {
-                            self.tcx
-                                .eval_unit_variant_discriminant(variant.def, depth + 1)
-                                == Some(0)
-                        }))
-                    .then_some(size);
-                }
-                if !(adt.repr.c || adt.repr.transparent) && bits != TransmuteBits::Zero {
-                    return None;
-                }
-                let fields = &adt.variants.first()?.fields;
-                if adt.is_struct() {
-                    fields.iter().try_for_each(|field| {
-                        self.byte_destination_size(field.ty.subst(args), bits, depth + 1)
-                            .map(|_| ())
-                    })?;
-                } else if !adt.is_union()
-                    || !fields.iter().any(|field| field.ty.subst(args).is_unit())
-                {
-                    return None;
-                }
-                Some(size)
-            }
-            _ => {
-                let (size, valid) = self.plain_transmute_layout(ty, depth, false)?;
-                (valid == TransmuteBits::Any || bits == TransmuteBits::Zero).then_some(size)
-            }
-        }
-    }
-
-    fn plain_transmute_layout(
-        &self,
-        ty: Ty,
-        depth: u32,
-        source: bool,
-    ) -> Option<(u128, TransmuteBits)> {
-        if depth > 64 {
-            return None;
-        }
-        let ty = self.infcx.shallow_resolve(ty);
-        match *ty.kind() {
-            TyKind::Int(_) | TyKind::Uint(_) => {
-                let bytes = crate::consteval::int_bits(ty, self.tcx.pointer_width) / 8;
-                Some((u128::from(bytes), TransmuteBits::Any))
-            }
-            TyKind::Float(hir::FloatTy::F16) => Some((2, TransmuteBits::Any)),
-            TyKind::Float(hir::FloatTy::F32) => Some((4, TransmuteBits::Any)),
-            TyKind::Float(hir::FloatTy::F64) => Some((8, TransmuteBits::Any)),
-            TyKind::Float(hir::FloatTy::F128) => Some((16, TransmuteBits::Any)),
-            TyKind::Bool => Some((1, TransmuteBits::Restricted)),
-            TyKind::Char => Some((4, TransmuteBits::Restricted)),
-            TyKind::Tuple(types) if types.as_slice().is_empty() => Some((0, TransmuteBits::Any)),
-            TyKind::Array(element, len) => {
-                let (size, bits) = self.plain_transmute_layout(element, depth + 1, source)?;
-                let size = size.checked_mul(len.try_to_bits()?)?;
-                Some((size, if size == 0 { TransmuteBits::Any } else { bits }))
-            }
-            TyKind::Adt(def, args) if source && self.tcx.native_c_layout => {
-                let adt = self.tcx.adt_def(def);
-                if adt.is_struct() && (adt.repr.c || adt.repr.transparent) {
-                    let (size, _) = self.tcx.const_repr_layout(def, args, depth)?;
-                    let variant = adt.variants.first()?;
-                    let field_bytes = variant.fields.iter().try_fold(0u128, |bytes, field| {
-                        let (size, _) =
-                            self.plain_transmute_layout(field.ty.subst(args), depth + 1, true)?;
-                        bytes.checked_add(size)
-                    })?;
-                    // Each field is initialized, and its bytes account for the entire struct.
-                    return (size == field_bytes).then_some((size, TransmuteBits::Restricted));
-                }
-                if let Some(zero) = self.single_zero_variant(ty) {
-                    return Some(zero);
-                }
-                if let Some(tag) = self.tcx.fieldless_enum_repr(def) {
-                    let size = crate::consteval::int_bits(tag, self.tcx.pointer_width) / 8;
-                    // This proves initialized source bytes, not that every
-                    // possible bit pattern names an enum variant.
-                    return Some((u128::from(size), TransmuteBits::Restricted));
-                }
-                None
-            }
-            TyKind::Adt(..) => self.single_zero_variant(ty),
-            _ => None,
-        }
-    }
-
-    fn single_zero_variant(&self, ty: Ty) -> Option<(u128, TransmuteBits)> {
-        let TyKind::Adt(def, args) = *ty.kind() else {
-            return None;
-        };
-        if !args.is_empty() {
-            return None;
-        }
-        let adt = self.tcx.adt_def(def);
-        let [variant] = adt.variants.as_slice() else {
-            return None;
-        };
-        let repr = &adt.repr;
-        if !adt.is_enum()
-            || variant.shape != hir::CtorShape::Unit
-            || repr.int != Some(hir::PrimTy::Uint(hir::UintTy::U8))
-            || repr.align.is_some()
-            || repr.packed.is_some()
-            || repr.c
-            || repr.simd
-            || repr.transparent
-        {
-            return None;
-        }
-        let bits = match variant.discr_body {
-            Some(body) => self
-                .tcx
-                .eval_const_body(body, Ty::U8, Args::EMPTY)
-                .try_to_bits()?,
-            None => 0,
-        };
-        (bits == 0).then_some((1, TransmuteBits::Zero))
     }
 
     fn sized_trait(&self) -> Option<DefId> {

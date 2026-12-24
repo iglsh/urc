@@ -1012,7 +1012,7 @@ impl TyCtxt<'_> {
         (size <= max_size).then_some((size, align))
     }
 
-    fn const_repr_field_layout(&self, ty: Ty, depth: u32) -> Option<(u128, u128)> {
+    pub(crate) fn const_repr_field_layout(&self, ty: Ty, depth: u32) -> Option<(u128, u128)> {
         if depth > 64 {
             return None;
         }

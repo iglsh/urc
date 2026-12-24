@@ -99,6 +99,13 @@ fn plain_transmute_proofs_reject_invalid_bits_padding_and_sizes() {
 }
 
 #[test]
+fn transmute_layout_proofs_reject_padding_provenance_and_invalid_tags() {
+    let output = compile("tests/compile-fail/transmute_layout_proofs.rs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(stderr.matches("error[E0277]").count(), 6, "{stderr}");
+}
+
+#[test]
 fn boxed_closures_receive_the_nested_trait_object_signature() {
     let output = compile("tests/compile-pass/nested_boxed_once.rs");
     assert!(
