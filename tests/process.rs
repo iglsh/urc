@@ -27,8 +27,8 @@ fn main(){
  let mut child=Command::new("/bin/sleep").arg("10").spawn().unwrap();assert!(child.try_wait().unwrap().is_none());child.kill().unwrap(); let status=child.wait().unwrap();assert!(!status.success());assert_eq!(status.code(),None);assert_eq!(child.wait().unwrap(),status);
  let here=std::env::current_dir().unwrap();let output=Command::new("/bin/pwd").current_dir("/tmp").output().unwrap();assert!(output.status.success());assert_eq!(std::env::current_dir().unwrap(),here);
  use std::os::unix::process::CommandExt;
- let mut unsupported=Command::new("/bin/true");unsupported.uid(12345);
- assert_eq!(unsupported.status().err().unwrap().kind(),std::io::ErrorKind::Unsupported);
+ let mut refused=Command::new("/bin/true");refused.uid(12345);
+ assert_eq!(refused.status().err().unwrap().kind(),std::io::ErrorKind::PermissionDenied);
  println!("process ok");
 }
 "###).unwrap();

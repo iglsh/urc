@@ -1,0 +1,125 @@
+== plain
+hook: p at 69
+drop b
+drop a
+caught Some("p")
+== operands
+hook: die 2 at 19
+drop 1
+caught Some("die 2")
+== aggregate
+hook: die w at 19
+drop v
+drop c
+drop b
+drop a
+caught Some("die w")
+== vec elements
+hook: die e3 at 19
+drop e2
+drop e1
+caught Some("die e3")
+== partial move
+drop a
+hook: die pm at 19
+drop c
+drop b
+drop v1
+drop v2
+caught Some("die pm")
+== moved box
+drop b0
+hook: die mb at 19
+drop b1
+caught Some("die mb")
+== loop
+drop l0
+drop l1
+hook: die loop at 19
+drop l2
+caught Some("die loop")
+== early
+hook: die early at 19
+drop z
+drop y
+drop x
+caught Some("die early")
+== early ok
+drop x
+drop y
+ok
+== dyn
+hook: die t at 19
+drop l
+drop t
+caught Some("die t")
+== match
+hook: die some at 19
+drop some
+caught Some("die some")
+== drop panics, fields go on
+drop f0
+boom f1
+hook: in drop f1 at 12
+drop f2
+drop f3
+caught Some("in drop f1")
+== vec with panicking drop
+drop vc
+boom vb
+hook: in drop vb at 12
+drop v0
+drop v1
+caught Some("in drop vb")
+== struct drop+fields
+W
+hook: w at 141
+drop w0
+drop w1
+caught Some("w")
+== box panicking drop
+boom bb
+hook: in drop bb at 12
+caught Some("in drop bb")
+== nested
+hook: die n at 19
+drop inner
+inner true
+hook: die n2 at 19
+drop outer
+caught Some("die n2")
+== closure env
+hook: die cl at 19
+drop env
+caught Some("die cl")
+== assign
+have old
+hook: die asg at 19
+drop old
+caught Some("die asg")
+== overflow
+0
+drop ov
+ok
+== bounds
+hook: index out of bounds: the len is 1 but the index is 3 at 180
+drop bd
+caught Some("index out of bounds: the len is 1 but the index is 3")
+== unwrap
+hook: called `Option::unwrap()` on a `None` value at 184
+drop uw
+caught Some("called `Option::unwrap()` on a `None` value")
+== iter
+hook: die it at 19
+drop i0
+drop i1
+drop i2
+caught Some("die it")
+== resume
+caught Some("payload")
+hook: in thread at 202
+drop thread
+thread true
+hook: poison at 212
+poisoned true
+panicking false

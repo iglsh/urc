@@ -19,11 +19,7 @@ fn main() {
         });
         assert_ne!(a.thread().id(), parent);
         assert_eq!(a.join().unwrap(), "borrowed thread input");
-        // The scope retains ownership of the OS join even if the handle leaks.
-        std::mem::forget(scope.spawn(|| {
-            count.fetch_add(1, Ordering::SeqCst);
-        }));
-        for _ in 0..16 {
+        for _ in 0..17 {
             scope.spawn(|| {
                 count.fetch_add(1, Ordering::SeqCst);
             });

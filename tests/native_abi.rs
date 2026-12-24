@@ -520,8 +520,7 @@ fn zero_validity_aborts_for_invalid_fields_and_discriminants() {
 }
 
 #[test]
-fn wide_integer_checks_abort_before_invalid_operations() {
-    use std::os::unix::process::ExitStatusExt;
+fn wide_integer_checks_panic_before_invalid_operations() {
     let dir = std::env::temp_dir().join(format!("urc-wide-checks-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("checked.rs");
@@ -572,8 +571,8 @@ fn wide_integer_checks_abort_before_invalid_operations() {
             .output()
             .unwrap();
         assert_eq!(
-            output.status.signal(),
-            Some(6),
+            output.status.code(),
+            Some(101),
             "{mode}: {:?}",
             output.status
         );

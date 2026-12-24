@@ -1,0 +1,35 @@
+0 pending
+drop local
+drop arg
+drop v
+drop outer
+1 ready 8
+2 panicked Some("`async fn` resumed after completion")
+3 panicked Some("`async fn` resumed after completion")
+4 panicked Some("`async fn` resumed after completion")
+--
+0 pending
+drop local
+drop arg
+drop v
+drop outer
+1 panicked Some("async arg")
+2 panicked Some("`async fn` resumed after panicking")
+3 panicked Some("`async fn` resumed after panicking")
+4 panicked Some("`async fn` resumed after panicking")
+--
+drop t1
+drop t0
+drop a
+0 panicked Some("x")
+1 panicked Some("`async fn` resumed after panicking")
+2 panicked Some("`async fn` resumed after panicking")
+3 panicked Some("`async fn` resumed after panicking")
+4 panicked Some("`async fn` resumed after panicking")
+Some(1)
+true
+Some(3)
+drop scoped
+true
+true
+[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
