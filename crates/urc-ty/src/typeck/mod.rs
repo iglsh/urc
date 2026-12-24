@@ -309,6 +309,8 @@ pub(crate) struct FnCtxt<'a, 'h> {
     block_scopes: RefCell<Vec<urc_hir::DefId>>,
     /// Traits usable for method calls here.
     pub traits_in_scope: Vec<DefId>,
+    /// While looking for what a failed lookup would have found.
+    ignore_privacy: std::cell::Cell<bool>,
     method_candidates:
         RefCell<FxHashMap<(Option<DefId>, Symbol), std::sync::Arc<[method::TraitMethodCandidate]>>>,
 }
@@ -371,6 +373,7 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
         opaques: RefCell::new(Vec::new()),
         block_scopes: RefCell::new(Vec::new()),
         traits_in_scope,
+        ignore_privacy: std::cell::Cell::new(false),
         method_candidates: RefCell::new(FxHashMap::default()),
     };
     fcx.check();

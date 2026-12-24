@@ -452,6 +452,10 @@ pub struct Solver<'a, 'h> {
     auto_proven_stable: std::cell::RefCell<FxHashSet<TraitRef>>,
     auto_ambiguous: std::cell::RefCell<FxHashSet<AmbiguousAutoGoal>>,
     projection_cache: std::cell::RefCell<FxHashMap<AliasTy, Projected>>,
+    /// Definite answers about traits that aren't auto traits, for goals without inference
+    /// variables. A candidate is evaluated when it's picked and again when it's confirmed:
+    /// without this, a type made of `n` adapters takes 2^n steps.
+    closed_answers: std::cell::RefCell<FxHashMap<TraitRef, Eval>>,
     shared_cache: Option<&'a SolverCache>,
 }
 
@@ -487,6 +491,7 @@ impl<'a, 'h> Solver<'a, 'h> {
             auto_proven_stable: std::cell::RefCell::new(FxHashSet::default()),
             auto_ambiguous: std::cell::RefCell::new(FxHashSet::default()),
             projection_cache: std::cell::RefCell::new(FxHashMap::default()),
+            closed_answers: std::cell::RefCell::new(FxHashMap::default()),
             shared_cache: None,
         }
     }
@@ -740,6 +745,28 @@ impl<'a> TypeFolder for ExtractProjections<'a> {
         } else {
             crate::fold::super_fold_ty(t, self)
         }
+    }
+}
+
+struct WaitingProjections<'s, 'a, 'h> {
+    solver: &'s Solver<'a, 'h>,
+    obligations: Vec<Predicate>,
+}
+
+impl TypeFolder for WaitingProjections<'_, '_, '_> {
+    fn fold_ty(&mut self, t: Ty) -> Ty {
+        if !t.has_aliases() {
+            return t;
+        }
+        let t = self.solver.infcx.shallow_resolve(t);
+        if self.solver.has_unresolved_projection(t)
+            && let TyKind::Alias(AliasKind::Projection, alias) = *t.kind()
+        {
+            let var = self.solver.infcx.new_ty_var(Span::DUMMY);
+            self.obligations.push(Predicate::Projection(alias, var));
+            return var;
+        }
+        crate::fold::super_fold_ty(t, self)
     }
 }
 
@@ -1003,10 +1030,7 @@ impl<'a, 'h> Solver<'a, 'h> {
                     && b.def == tr.def
                 {
                     let b = self.normalize_trait_ref(b);
-                    if self
-                        .infcx
-                        .probe(|| self.infcx.unify_args(b.args, tr.args).is_ok())
-                    {
+                    if self.infcx.probe(|| self.unify_bound(b, tr).is_some()) {
                         out.push(Candidate::Param(b));
                     }
                 }
@@ -1566,15 +1590,37 @@ impl<'a, 'h> Solver<'a, 'h> {
         out
     }
 
+    /// Unifies a bound with a goal. A projection in it that waits for an inference variable
+    /// (`take() -> impl Parser<I, <I as Stream>::Slice>`) fits what the goal has in its place,
+    /// and leaves that equality to prove.
+    fn unify_bound(&self, bound: TraitRef, tr: TraitRef) -> Option<Vec<Predicate>> {
+        if self
+            .infcx
+            .probe(|| self.infcx.unify_args(bound.args, tr.args).is_ok())
+        {
+            self.infcx.unify_args(bound.args, tr.args).ok()?;
+            return Some(Vec::new());
+        }
+        if !bound.args.has_infer() || !bound.has_aliases() {
+            return None;
+        }
+        // Self is the alias the bound is about.
+        let (this, rest) = bound.args.as_slice().split_first()?;
+        let mut waiting = WaitingProjections {
+            solver: self,
+            obligations: Vec::new(),
+        };
+        let mut args = vec![*this];
+        args.extend_from_slice(crate::fold::fold_args(Args::new(rest), &mut waiting).as_slice());
+        self.infcx.unify_args(Args::new(&args), tr.args).ok()?;
+        Some(waiting.obligations)
+    }
+
     /// Commits to a candidate: unifies for real; returns its nested obligations (and for
     /// an impl, the impl's arguments).
     fn confirm(&self, tr: TraitRef, c: &Candidate) -> Option<(Vec<Predicate>, Option<Args>)> {
         match c {
-            Candidate::Param(p) => self
-                .infcx
-                .unify_args(p.args, tr.args)
-                .ok()
-                .map(|_| (Vec::new(), None)),
+            Candidate::Param(p) => self.unify_bound(*p, tr).map(|nested| (nested, None)),
             Candidate::Object(o) => self
                 .infcx
                 .unify_args(o.args, tr.args)
@@ -1585,9 +1631,13 @@ impl<'a, 'h> Solver<'a, 'h> {
                 let args = self.fresh_args(*imp);
                 let impl_tr = self.tcx.impl_trait_ref(*imp)?.subst(args);
                 let mut nested: Vec<Predicate> = Vec::new();
-                if self
-                    .infcx
-                    .probe(|| self.infcx.unify_args(impl_tr.args, tr.args).is_ok())
+                // An open goal must not take a projection of the header for its answer:
+                // `impl<A: IntoIterator> From<(A,)> for Zip<(A::IntoIter,)>`.
+                let binds = impl_tr.has_aliases() && tr.args.has_infer();
+                if !binds
+                    && self
+                        .infcx
+                        .probe(|| self.infcx.unify_args(impl_tr.args, tr.args).is_ok())
                 {
                     let _ = self.infcx.unify_args(impl_tr.args, tr.args);
                 } else if impl_tr.has_aliases() {
@@ -1846,6 +1896,28 @@ impl<'a, 'h> Solver<'a, 'h> {
     }
 
     fn evaluate_depth(&self, p: Predicate, depth: u32) -> Eval {
+        let Predicate::Trait(tr) = p else {
+            return self.evaluate_uncached(p, depth);
+        };
+        if self.tcx.is_auto_trait(tr.def) {
+            return self.evaluate_uncached(p, depth);
+        }
+        let tr = self.infcx.resolve_trait_ref(tr);
+        if tr.args.has_infer() {
+            return self.evaluate_uncached(p, depth);
+        }
+        if let Some(&answer) = self.closed_answers.borrow().get(&tr) {
+            return answer;
+        }
+        let answer = self.evaluate_uncached(p, depth);
+        // Inside the proof of an auto trait, an answer can assume what is being proven.
+        if answer != Eval::Ambiguous && self.auto_stack.borrow().is_empty() {
+            self.closed_answers.borrow_mut().insert(tr, answer);
+        }
+        answer
+    }
+
+    fn evaluate_uncached(&self, p: Predicate, depth: u32) -> Eval {
         // An ambiguous proof has no inference effects, but is only reusable
         // in the exact same inference state, recursion budget and coinductive
         // context. In particular, fresh impl variables from rolled-back probes

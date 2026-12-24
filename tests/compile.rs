@@ -12,6 +12,15 @@ fn custom_receiver_conflicts_are_ambiguous() {
 }
 
 #[test]
+fn private_methods_are_rejected() {
+    let output = compile("tests/compile-fail/private_associated_items.rs");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert_eq!(stderr.matches("error[E0624]").count(), 3, "{stderr}");
+    assert!(stderr.contains("due to 3 previous errors"), "{stderr}");
+}
+
+#[test]
 fn custom_receiver_calls_do_not_require_the_feature_in_the_consumer() {
     let dir = std::env::temp_dir().join(format!("urc-custom-receiver-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

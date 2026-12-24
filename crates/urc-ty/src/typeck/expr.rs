@@ -996,6 +996,30 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     // ---------------------------------------------------------------------------------------
     // Places: fields and indexing
 
+    /// Can this body use an inherent associated item?
+    pub(crate) fn can_use(&self, item: DefId) -> bool {
+        self.ignore_privacy.get() || self.is_visible(self.tcx.hir.item(item).vis)
+    }
+
+    pub(crate) fn report_private(&self, item: DefId, span: Span) {
+        let kind = match self.tcx.hir.def_kind(item) {
+            hir::DefKind::AssocFn => match &self.tcx.hir.item(item).kind {
+                hir::ItemKind::Fn(f) if f.sig.has_self => "method",
+                _ => "associated function",
+            },
+            _ => "associated constant",
+        };
+        self.emit(
+            Diag::error(format!("{kind} `{}` is private", self.tcx.hir.name(item)))
+                .code("E0624")
+                .span(span, format!("private {kind}"))
+                .label(
+                    self.tcx.hir.item(item).span,
+                    format!("private {kind} defined here"),
+                ),
+        );
+    }
+
     fn is_visible(&self, vis: hir::Vis) -> bool {
         match vis {
             hir::Vis::Public => true,

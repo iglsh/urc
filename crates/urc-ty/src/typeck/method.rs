@@ -17,7 +17,10 @@ pub(super) struct TraitMethodCandidate {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MethodMatch {
-    Bound,
+    /// By a bound in scope; `parameter`: about a type parameter, whose bounds need no import.
+    Bound {
+        parameter: bool,
+    },
     Other,
 }
 
@@ -165,7 +168,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
             let rt = self.resolve(rcvr_ty);
             if !rt.has_errors() {
-                if rt.is_ty_var() {
+                self.ignore_privacy.set(true);
+                let private = self.probe_method(&steps, name, None, span);
+                self.ignore_privacy.set(false);
+                if let Some(private) = private.filter(|pick| !self.can_use(pick.method)) {
+                    self.report_private(private.method, segment.ident.span);
+                } else if rt.is_ty_var() {
                     self.emit(
                         Diag::error("type annotations needed")
                             .code("E0282")
@@ -397,19 +405,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     None
                 };
                 let pick = match inherent {
-                    Some((method, _))
-                        if self.tcx.hir.def_krates[method.0 as usize]
-                            != self.tcx.hir.def_krates[self.owner.0 as usize]
-                            && self
-                                .tcx
-                                .hir
-                                .item(method)
-                                .attrs
-                                .unstable_feature
-                                .is_some_and(|feature| {
-                                    !self.tcx.hir.has_feature_for(self.owner, feature.as_str())
-                                }) =>
-                    {
+                    Some((method, _)) if self.is_unstable(method) => {
                         // An unstable library extension must not shadow an
                         // available trait method in a dependent crate.
                         self.probe_traits(step_ty, adjusted, object_target, name, arg_count, span)
@@ -536,7 +532,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                             .probe(|| self.infcx.unify_args(bound.args, tr.args).is_ok())
                 });
                 return Some(if matches_bound {
-                    MethodMatch::Bound
+                    MethodMatch::Bound {
+                        parameter: matches!(receiver.kind(), TyKind::Param(..)),
+                    }
                 } else {
                     MethodMatch::Other
                 });
@@ -645,6 +643,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             for imp in self.tcx.inherent_impls(st, name) {
                 if let Some(m) = self.tcx.assoc_item(imp, name, true)
                     && self.tcx.hir.def_kind(m) == DefKind::AssocFn
+                    && self.can_use(m)
                     && self
                         .method_match(m, imp, step_ty, adjusted, arg_count, None)
                         .is_some()
@@ -669,6 +668,14 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
         }
         found
+    }
+
+    /// Whether using another crate's item takes a feature this crate didn't enable.
+    fn is_unstable(&self, item: DefId) -> bool {
+        let hir = self.tcx.hir;
+        let feature = hir.item(item).attrs.unstable_feature;
+        hir.def_krates[item.0 as usize] != hir.def_krates[self.owner.0 as usize]
+            && feature.is_some_and(|feature| !hir.has_feature_for(self.owner, feature.as_str()))
     }
 
     fn probe_traits(
@@ -718,9 +725,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         for (m, container, object, requires_bound) in scoped.chain(extra_methods) {
             if let Some(applicability) =
                 self.method_match(m, container, step_ty, adjusted, arg_count, object)
-                && (!requires_bound
-                    || applicability == MethodMatch::Bound
-                        && matches!(step_ty.kind(), TyKind::Param(..)))
+                && (!requires_bound || applicability == MethodMatch::Bound { parameter: true })
                 && !found.iter().any(|(method, _, _)| *method == m)
             {
                 found.push((m, container, applicability));
@@ -728,8 +733,15 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         }
         // A bound must apply to the receiver at this step. Merely seeing its
         // trait in the environment can promote a blanket impl for another type.
-        if found.iter().any(|entry| entry.2 == MethodMatch::Bound) {
-            found.retain(|entry| entry.2 == MethodMatch::Bound);
+        if found
+            .iter()
+            .any(|entry| matches!(entry.2, MethodMatch::Bound { .. }))
+        {
+            found.retain(|entry| matches!(entry.2, MethodMatch::Bound { .. }));
+        }
+        // What a library may still name so gives way to what is meant today.
+        if found.len() > 1 && found.iter().any(|entry| !self.is_unstable(entry.0)) {
+            found.retain(|entry| !self.is_unstable(entry.0));
         }
         let &(method, container, _) = found.first()?;
         if found.len() > 1 {
@@ -743,7 +755,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     names.join(" and ")
                 ))
                 .code("E0034")
-                .span(span, "multiple `{name}` found"),
+                .span(span, format!("multiple `{name}` found")),
             );
         }
         Some((method, container))

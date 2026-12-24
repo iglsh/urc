@@ -374,6 +374,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
         }
         // Inherent items.
+        let mut private = None;
         if let Some(st) = simplify(base) {
             for imp in self.tcx.inherent_impls(st, name) {
                 let Some(item) = self.tcx.assoc_item(imp, name, true) else {
@@ -387,6 +388,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         solver.normalize(self.tcx.type_of(imp).subst(args), &mut pending);
                     self.infcx.unify(receiver, base).map_err(|_| ())?;
                     if pending.iter().any(|&p| self.evaluate(p) == Eval::Fails) {
+                        return Err(());
+                    }
+                    // A trait's item can still be meant.
+                    if !self.can_use(item) {
+                        private = Some(item);
                         return Err(());
                     }
                     Ok((args, pending))
@@ -489,7 +495,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         }
         if found.is_none() {
             let b = self.resolve(base);
-            if !b.has_errors() {
+            if let Some(item) = private {
+                self.report_private(item, seg.ident.span);
+            } else if !b.has_errors() {
                 self.emit(
                     Diag::error(format!("no function or associated item named `{name}` found for `{b}` in the current scope"))
                         .code("E0599")
