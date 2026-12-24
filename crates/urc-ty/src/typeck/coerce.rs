@@ -29,7 +29,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let from = self.shallow(self.normalize(self.shallow(from)));
         let to = self.shallow(self.normalize(self.shallow(to)));
         if from == to {
-            if let TyKind::Ref(inner, Mutability::Mut) = *from.kind() {
+            // Shared references are reborrowed too: a closure then captures what they point
+            // to, not the variable holding them, and can outlive it.
+            if let TyKind::Ref(inner, m) = *from.kind() {
                 self.add_adjustments(
                     e,
                     vec![
@@ -38,7 +40,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                             target: inner,
                         },
                         Adjustment {
-                            kind: Adjust::Borrow(Mutability::Mut),
+                            kind: Adjust::Borrow(m),
                             target: to,
                         },
                     ],
@@ -242,21 +244,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         }
         // `&T` → `&T` (or `&mut T` → `&T`): a reborrow.
         if self.infcx.commit_if_ok(|| self.infcx.unify(a, b)).is_ok() {
-            if m1 == Mutability::Mut || m1 != m2 {
-                self.add_adjustments(
-                    e,
-                    vec![
-                        Adjustment {
-                            kind: Adjust::Deref(None),
-                            target: a,
-                        },
-                        Adjustment {
-                            kind: Adjust::Borrow(m2),
-                            target: to,
-                        },
-                    ],
-                );
-            }
+            self.add_adjustments(
+                e,
+                vec![
+                    Adjustment {
+                        kind: Adjust::Deref(None),
+                        target: a,
+                    },
+                    Adjustment {
+                        kind: Adjust::Borrow(m2),
+                        target: to,
+                    },
+                ],
+            );
             return Ok(());
         }
         // Unsizing: `&[T; N]` → `&[T]`, `&T` → `&dyn Trait`.
