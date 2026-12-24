@@ -3,6 +3,8 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 mod support;
 
@@ -39,46 +41,24 @@ fn run_pass(opt_level: &str) {
         .filter(|p| p.extension().is_some_and(|e| e == "rs"))
         .collect();
     entries.sort();
-    let mut failures = Vec::new();
-    for src in &entries {
-        let name = src.file_stem().unwrap().to_string_lossy().to_string();
-        let expected = match std::fs::read_to_string(src.with_extension("stdout")) {
-            Ok(e) => e,
-            Err(_) => {
-                failures.push(format!("{name}: no .stdout (run tests/bless.sh)"));
-                continue;
-            }
-        };
-        let exe = out_dir.join(&name);
-        let c = support::output(
-            Command::new(urc)
-                .args(["--edition", "2021", "-C", "overflow-checks=off"])
-                .arg(format!("-Copt-level={opt_level}"))
-                .arg(src)
-                .arg("-o")
-                .arg(&exe),
-            Duration::from_secs(120),
-        )
-        .unwrap();
-        if !c.status.success() {
-            failures.push(format!(
-                "{name}: compile failed:\n{}",
-                String::from_utf8_lossy(&c.stderr)
-            ));
-            continue;
+    // Each program compiles and runs on its own; the compiler is itself parallel,
+    // so use half of the cores.
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2));
+    let next = AtomicUsize::new(0);
+    let failures = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(src) = entries.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if let Err(failure) = check(urc, src, &out_dir, opt_level) {
+                        failures.lock().unwrap().push(failure);
+                    }
+                }
+            });
         }
-        let r = support::output(&mut Command::new(&exe), Duration::from_secs(15)).unwrap();
-        let got = String::from_utf8_lossy(&r.stdout);
-        let expected_stderr =
-            std::fs::read_to_string(src.with_extension("stderr")).unwrap_or_default();
-        if !r.status.success() || got != expected || r.stderr != expected_stderr.as_bytes() {
-            failures.push(format!(
-                "{name}: status {}\n--- expected\n{expected}--- got\n{got}\n{}",
-                r.status,
-                String::from_utf8_lossy(&r.stderr)
-            ));
-        }
-    }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort();
     let _ = std::fs::remove_dir_all(&out_dir);
     assert!(
         failures.is_empty(),
@@ -87,4 +67,39 @@ fn run_pass(opt_level: &str) {
         entries.len(),
         failures.join("\n\n")
     );
+}
+
+fn check(urc: &str, src: &Path, out_dir: &Path, opt_level: &str) -> Result<(), String> {
+    let name = src.file_stem().unwrap().to_string_lossy().to_string();
+    let expected = std::fs::read_to_string(src.with_extension("stdout"))
+        .map_err(|_| format!("{name}: no .stdout (run tests/bless.sh)"))?;
+    let exe = out_dir.join(&name);
+    let c = support::output(
+        Command::new(urc)
+            .args(["--edition", "2021", "-C", "overflow-checks=off"])
+            .arg(format!("-Copt-level={opt_level}"))
+            .arg(src)
+            .arg("-o")
+            .arg(&exe),
+        Duration::from_secs(120),
+    )
+    .map_err(|error| format!("{name}: {error}"))?;
+    if !c.status.success() {
+        return Err(format!(
+            "{name}: compile failed:\n{}",
+            String::from_utf8_lossy(&c.stderr)
+        ));
+    }
+    let r = support::output(&mut Command::new(&exe), Duration::from_secs(15))
+        .map_err(|error| format!("{name}: {error}"))?;
+    let got = String::from_utf8_lossy(&r.stdout);
+    let expected_stderr = std::fs::read_to_string(src.with_extension("stderr")).unwrap_or_default();
+    if !r.status.success() || got != expected || r.stderr != expected_stderr.as_bytes() {
+        return Err(format!(
+            "{name}: status {}\n--- expected\n{expected}--- got\n{got}\n{}",
+            r.status,
+            String::from_utf8_lossy(&r.stderr)
+        ));
+    }
+    Ok(())
 }
