@@ -5,6 +5,7 @@ mod batch;
 mod native_link;
 mod runtime;
 mod source_metadata;
+mod target_features;
 
 use args::{Command, DevFlags};
 use std::ffi::OsString;
@@ -123,6 +124,25 @@ pub fn print_info(what: &[String], opts: &Options) -> i32 {
                 for l in lines {
                     println!("{l}");
                 }
+            }
+            "target-features" => {
+                println!("Features supported by rustc for this target:");
+                for (name, description) in target_features::of(&opts.target.arch_name) {
+                    println!("    {name:<31} - {description}");
+                }
+                println!(
+                    "\nUse +feature to enable a feature, or -feature to disable it.\n\
+                     For example, rustc -C target-cpu=mycpu -C target-feature=+feature1,-feature2"
+                );
+            }
+            "host-tuple" => println!("{}", urc_span::target::Target::host().triple),
+            "target-libdir" => {
+                let sysroot = opts.sysroot.clone().or_else(active_sysroot);
+                let directory = sysroot.unwrap_or_default().join("lib/rustlib");
+                println!(
+                    "{}",
+                    directory.join(&opts.target.triple).join("lib").display()
+                );
             }
             "sysroot" => {
                 let sysroot = opts.sysroot.clone().or_else(active_sysroot);
