@@ -79,7 +79,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             let Some(method) = self.tcx.assoc_item(deref, sym::deref, true) else {
                 break;
             };
-            let mut t = self.normalize(Ty::new(TyKind::Alias(
+            let t = self.normalize(Ty::new(TyKind::Alias(
                 AliasKind::Projection,
                 AliasTy {
                     def: target,
@@ -87,18 +87,6 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     index: 0,
                 },
             )));
-            if let TyKind::Alias(AliasKind::Projection, _) = *t.kind() {
-                if let TyKind::Adt(d, args) = *c.kind() {
-                    let name = self.tcx.hir.name(d).as_str();
-                    if name == "Vec" && !args.is_empty() {
-                        t = Ty::slice(args.ty(0));
-                    } else if name == "String" {
-                        t = Ty::STR;
-                    } else if (name == "Arc" || name == "Rc") && !args.is_empty() {
-                        t = args.ty(0);
-                    }
-                }
-            }
             steps.push((
                 t,
                 Some(Some(OverloadedDeref {

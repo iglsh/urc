@@ -478,7 +478,7 @@ fn is_copy(tcx: &TyCtxt<'_>, t: Ty) -> bool {
     let Some(copy) = tcx.lang_item("copy") else {
         return false;
     };
-    let infcx = InferCtxt::new();
+    let infcx = InferCtxt::new(tcx);
     let env = ParamEnv::empty();
     let solver = Solver::new(tcx, &infcx, &env, &NoClosures);
     solver.evaluate(Predicate::Trait(TraitRef::new(copy, Args::from_tys(&[t])))) == Eval::Holds

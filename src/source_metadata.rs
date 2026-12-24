@@ -53,7 +53,14 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
 }
 
-pub(crate) fn write(session: &Session, name: &str, input: &Path) -> std::io::Result<PathBuf> {
+///
+/// `reads` are the environment variables the crate's own source uses.
+pub(crate) fn write(
+    session: &Session,
+    name: &str,
+    input: &Path,
+    reads: &[String],
+) -> std::io::Result<PathBuf> {
     let path = path(session, name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -66,11 +73,15 @@ pub(crate) fn write(session: &Session, name: &str, input: &Path) -> std::io::Res
     // These producer inputs must not be inherited from a downstream crate
     // when its compiler re-reads our source to instantiate generic code.
     let directory = std::env::current_dir()?;
+    // The build script's variables, from a build tool that publishes before expansion.
+    let script = std::env::var("URC_SCRIPT_ENV").unwrap_or_default();
     let mut environment: Vec<_> = std::env::vars_os()
         .filter_map(|(key, value)| {
             let key = key.into_string().ok()?;
             if !key.starts_with("CARGO_")
                 && !matches!(key.as_str(), "OUT_DIR" | "HOST" | "TARGET" | "STD_ENV_ARCH")
+                && !reads.contains(&key)
+                && !script.split(',').any(|name| name == key)
             {
                 return None;
             }
@@ -184,7 +195,12 @@ pub(crate) fn write_dep_info(
 }
 
 impl Published {
-    pub fn publish(session: &Session, name: &str, input: &Path) -> std::io::Result<Self> {
+    pub fn publish(
+        session: &Session,
+        name: &str,
+        input: &Path,
+        reads: &[String],
+    ) -> std::io::Result<Self> {
         let mut published = Self {
             files: Vec::new(),
             validated: false,
@@ -203,7 +219,7 @@ impl Published {
         {
             published.files.push(dependency_file);
         }
-        let interface = write(session, name, input)?;
+        let interface = write(session, name, input, reads)?;
         super::emit_json_artifact(&interface, "metadata");
         published.files.push(interface.clone());
         if session

@@ -768,6 +768,7 @@ impl BodyExpander<'_, '_> {
         let saved_module = self.module;
         // Items get a scope of their own, created at the first one.
         let mut block_scope: Option<DefId> = None;
+        let first_inside = self.r.defs.len();
         let mut i = 0;
         while i < block.stmts.len() {
             let keep = match &mut block.stmts[i].kind {
@@ -847,6 +848,15 @@ impl BodyExpander<'_, '_> {
                     );
                     data.no_implicit_prelude = self.r.modules[&parent_scope].no_implicit_prelude;
                     self.r.modules.insert(def, data);
+                    // Blocks in the statements before this item are inside this one too.
+                    for inner in first_inside..def.0 as usize {
+                        if self.r.defs[inner].kind == DefKind::Block
+                            && let Some(inner) = self.r.modules.get_mut(&DefId(inner as u32))
+                            && inner.parent == Some(parent_scope)
+                        {
+                            inner.parent = Some(def);
+                        }
+                    }
                     def
                 });
                 block.id = NodeId(scope_def.0);

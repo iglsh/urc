@@ -31,11 +31,25 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             | PatKind::Slice { .. }
             | PatKind::Range { .. } => true,
             PatKind::Path(q) => !self.path_is_const(q),
-            PatKind::Lit(e) => {
-                // String literals match `&str` as written; other literals peel.
-                !matches!(&self.body.expr(*e).kind, hir::ExprKind::Lit(l) if matches!(l.kind, urc_syntax::token::LitKind::Str | urc_syntax::token::LitKind::StrRaw(_) | urc_syntax::token::LitKind::ByteStr | urc_syntax::token::LitKind::ByteStrRaw(_)))
-            }
+            PatKind::Lit(_) => !self.is_string_literal(kind),
             _ => false,
+        }
+    }
+
+    /// String literals match `&str` as written; other literals look through references.
+    fn is_string_literal(&self, kind: &PatKind) -> bool {
+        use urc_syntax::token::LitKind;
+        matches!(kind, PatKind::Lit(e)
+            if matches!(&self.body.expr(*e).kind, hir::ExprKind::Lit(l)
+                if matches!(l.kind, LitKind::Str | LitKind::StrRaw(_)
+                    | LitKind::ByteStr | LitKind::ByteStrRaw(_))))
+    }
+
+    /// What a `Box` or another type that implements `Deref` points to.
+    fn smart_pointer_target(&self, t: Ty, span: Span) -> Option<Ty> {
+        match *t.kind() {
+            TyKind::Adt(..) => self.autoderef_steps(t, span).get(1).map(|step| step.0),
+            _ => None,
         }
     }
 
@@ -87,13 +101,36 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     fn check_pat(&self, p: PatId, expected: Ty, def_bm: DefaultBm) {
         let pat = self.body.pat(p);
         let span = pat.span;
-        let (expected, def_bm) = if self.peels_refs(&pat.kind) {
+        let path = match &pat.kind {
+            PatKind::TupleStruct { path, .. } => self.resolve_pat_path(path, span, true),
+            PatKind::Struct { path, .. } => self.resolve_pat_path(path, span, false),
+            PatKind::Path(path) if !self.path_is_const(path) => {
+                self.resolve_pat_path(path, span, false)
+            }
+            _ => None,
+        };
+        let constructs = path.and_then(|(ty, ..)| match *ty.kind() {
+            TyKind::Adt(def, _) => Some(def),
+            _ => None,
+        });
+        let deref_patterns = self.tcx.hir.has_feature_for(self.owner, "deref_patterns");
+        let string = self.is_string_literal(&pat.kind);
+        let (expected, def_bm) = if self.peels_refs(&pat.kind) || string && deref_patterns {
             let mut t = self.structurally_resolve(expected);
             let mut bm = def_bm;
             let mut peeled = Vec::new();
-            let peel_box = self.tcx.hir.has_feature_for(self.owner, "deref_patterns");
             loop {
                 let inner = match *t.kind() {
+                    // A string literal is a reference itself.
+                    TyKind::Ref(inner, _)
+                        if string && {
+                            let inner = self.structurally_resolve(inner);
+                            !matches!(inner.kind(), TyKind::Ref(..))
+                                && self.smart_pointer_target(inner, span).is_none()
+                        } =>
+                    {
+                        break;
+                    }
                     TyKind::Ref(inner, m) => {
                         bm = match (bm, m) {
                             (DefaultBm::Move | DefaultBm::Ref(Mutability::Mut), m) => {
@@ -103,12 +140,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         };
                         inner
                     }
-                    TyKind::Adt(def, args)
-                        if peel_box && self.tcx.lang_item("owned_box") == Some(def) =>
-                    {
-                        // Box has a native dereference projection in MIR.
-                        // Peeling it preserves the current binding mode.
-                        args.ty(0)
+                    // Dereferencing a smart pointer keeps the binding mode.
+                    TyKind::Adt(def, _) if deref_patterns && constructs != Some(def) => {
+                        match self.smart_pointer_target(t, span) {
+                            Some(inner) => {
+                                if let Some(pure) = self.tcx.lang_item("deref_pure") {
+                                    self.register_trait(pure, Args::from_tys(&[t]), span);
+                                }
+                                inner
+                            }
+                            None => break,
+                        }
                     }
                     _ => break,
                 };
@@ -182,8 +224,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 };
                 self.check_seq(pats, *rest, &fields, def_bm, span);
             }
-            PatKind::TupleStruct { path, pats, rest } => {
-                let Some((adt_ty, variant, vidx)) = self.resolve_pat_path(path, span, true) else {
+            PatKind::TupleStruct { pats, rest, .. } => {
+                let Some((adt_ty, variant, vidx)) = path else {
                     for &sp in pats {
                         self.check_pat(sp, Ty::ERROR, def_bm);
                     }
@@ -205,8 +247,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     .collect();
                 self.check_seq(pats, *rest, &fields, def_bm, span);
             }
-            PatKind::Struct { path, fields, rest } => {
-                let Some((adt_ty, variant, vidx)) = self.resolve_pat_path(path, span, false) else {
+            PatKind::Struct { fields, rest, .. } => {
+                let Some((adt_ty, variant, vidx)) = path else {
                     for f in fields {
                         self.check_pat(f.pat, Ty::ERROR, def_bm);
                     }
@@ -280,7 +322,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     }
                     return;
                 }
-                let Some((adt_ty, variant, vidx)) = self.resolve_pat_path(q, span, false) else {
+                let Some((adt_ty, variant, vidx)) = path else {
                     return;
                 };
                 self.demand_eq(span, expected, adt_ty);
@@ -338,6 +380,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     {
                         expected
                     }
+                    (TyKind::Ref(inner, _), TyKind::Str | TyKind::Slice(_)) if string => inner,
                     _ => t,
                 };
                 self.demand_eq(span, expected, t);

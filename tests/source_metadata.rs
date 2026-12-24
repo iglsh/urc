@@ -41,3 +41,44 @@ fn equivalent_cfg_sets_produce_identical_interfaces_and_archives() {
     assert_ne!(first, compile(&["alpha", "beta"], false));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// A crate that depends on another reads that one's source again, without the variables
+/// its build script set.
+#[test]
+fn interfaces_keep_the_environment_their_source_reads() {
+    let root = std::env::temp_dir().join(format!("urc-env-metadata-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("table.in"), "pub const VALUE: u32 = 42;\n").unwrap();
+    std::fs::write(
+        root.join("table.rs"),
+        "include!(env!(\"TABLE_PATH\"));\npub fn unset() -> bool { option_env!(\"TABLE_UNSET\").is_none() }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app.rs"),
+        "fn main() { assert_eq!(table::VALUE, 42); assert!(table::unset()); }\n",
+    )
+    .unwrap();
+    let run = |cmd: &mut Command| {
+        let output = cmd.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    run(Command::new(env!("CARGO_BIN_EXE_urc"))
+        .args(["--crate-type=lib", "--crate-name=table", "--out-dir"])
+        .arg(&root)
+        .arg(root.join("table.rs"))
+        .env("TABLE_PATH", root.join("table.in")));
+    run(Command::new(env!("CARGO_BIN_EXE_urc"))
+        .arg(root.join("app.rs"))
+        .arg("--extern")
+        .arg(format!("table={}", root.join("libtable.rlib").display()))
+        .arg("-o")
+        .arg(root.join("app"))
+        .env_remove("TABLE_PATH"));
+    run(&mut Command::new(root.join("app")));
+    std::fs::remove_dir_all(root).unwrap();
+}

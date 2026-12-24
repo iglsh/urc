@@ -372,7 +372,10 @@ impl<'a, 's> LowerCtx<'a, 's> {
             }
             ItemNode::None => return None,
         };
-        let attrs = self.lower_attrs(attrs_src);
+        let mut attrs = self.lower_attrs(attrs_src);
+        if matches!(kind, ItemKind::Fn(_)) {
+            attrs.define_opaque.extend(self.impl_opaques(data.parent));
+        }
         Some(Item {
             def,
             name: data.name,
@@ -381,6 +384,27 @@ impl<'a, 's> LowerCtx<'a, 's> {
             attrs,
             kind,
         })
+    }
+
+    /// The associated types of the impl `container` that are `impl Trait` somewhere: its
+    /// functions define them.
+    fn impl_opaques(&self, container: Option<DefId>) -> Vec<DefId> {
+        let Some(container) = container else {
+            return Vec::new();
+        };
+        let ItemNode::Item(item) = &self.r.nodes[container.0 as usize] else {
+            return Vec::new();
+        };
+        if !matches!(&item.kind, ast::ItemKind::Impl(_)) {
+            return Vec::new();
+        }
+        let is_opaque = |&def: &DefId| {
+            matches!(&self.r.nodes[def.0 as usize], ItemNode::Assoc(item)
+                if matches!(&item.kind, ast::AssocItemKind::Type(alias)
+                    if alias.ty.as_ref().is_some_and(|ty| ty.contains_impl_trait())))
+        };
+        let children = self.r.children(container).iter();
+        children.copied().filter(is_opaque).collect()
     }
 
     /// The generic scopes of an associated item's container (trait or impl).
@@ -875,7 +899,8 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 .contains(&self.r.defs[def.0 as usize].krate)
             && !sig.is_const
             && !sig.is_async
-            && self.opaque_count == 0;
+            && self.opaque_count == 0
+            && self.impl_opaques(container).is_empty();
         let body = if foreign || omit_dependency_body {
             None
         } else {

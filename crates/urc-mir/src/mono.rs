@@ -326,7 +326,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
         let trait_args = args.truncate(trait_count);
         let own_args = &args.as_slice()[trait_count.min(args.len())..];
         let self_ty = trait_args.ty(0);
-        let infcx = InferCtxt::new();
+        let infcx = InferCtxt::new(tcx);
         let env = ParamEnv::empty();
         let solver = Solver::new(tcx, &infcx, &env, &NoClosures);
         // A dyn type can also have ordinary impls for unrelated traits, e.g.

@@ -458,6 +458,11 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         }
         if place.projection.is_empty() {
             self.values[place.local.index()] = Some(value);
+        } else if place.projection.contains(&PlaceElem::Deref) {
+            // To wherever the pointer points: another local or an outer frame's.
+            let output = Ty::ptr(self.place_ty(place), hir::Mutability::Mut);
+            let pointer = self.address(place, output)?;
+            return self.store(&pointer, &value);
         } else {
             // A const intrinsic or a nested frame may have written through a
             // pointer to this local since its last direct assignment.
@@ -487,6 +492,177 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             pool.entries[index].1 = self.values[place.local.index()].clone().unwrap();
         }
         Ok(())
+    }
+
+    /// Writes through a pointer, which must point into a mutable local.
+    fn store(&self, pointer: &Image, value: &Image) -> Result<(), String> {
+        if value.bytes.is_empty() {
+            return Ok(());
+        }
+        let target = pointer
+            .relocs
+            .iter()
+            .find(|r| r.offset == 0)
+            .ok_or("constant write through a pointer without provenance")?;
+        let offset =
+            u64::try_from(target.addend).map_err(|_| "negative constant pointer offset")?;
+        let mut pool = self.cx.constants.lock().unwrap();
+        if !pool.mutable_locals.contains(&target.symbol) {
+            return Err("constant write to memory that isn't a mutable local".into());
+        }
+        let index = *pool
+            .allocation_indices
+            .get(&target.symbol)
+            .ok_or("constant write outside known storage")?;
+        pool.entries[index].1.write(offset, value)
+    }
+
+    /// `count` elements of `ty` behind a pointer.
+    fn load_many(&self, pointer: &Image, ty: Ty, count: u128) -> Result<Image, String> {
+        let len = Const::new(Ty::USIZE, ConstKind::Value(count));
+        self.cx.deref_image(pointer, Ty::array(ty, len))
+    }
+
+    /// The symbol and byte offset a pointer has.
+    fn pointer_parts(pointer: &Image) -> Option<(&str, i64)> {
+        let reloc = pointer.relocs.iter().find(|r| r.offset == 0)?;
+        Some((&reloc.symbol, reloc.addend))
+    }
+
+    /// Intrinsics that read, write or compare memory, or ask about types.
+    fn memory_intrinsic(
+        &self,
+        name: &str,
+        args: Args,
+        inputs: &[Image],
+        ty: Ty,
+    ) -> Result<Option<Image>, String> {
+        let layout = |ty| {
+            let layout = self.cx.lcx.layout_of(ty);
+            layout.map_err(|e| format!("constant layout: {e:?}"))
+        };
+        let value = match (name, inputs) {
+            // Constants are always evaluated with these checks.
+            ("overflow_checks" | "ub_checks", []) => self.scalar(ty, 1)?,
+            ("black_box", [value]) => value.clone(),
+            ("forget" | "assert_mem_uninitialized_valid" | "cold_path", _) => {
+                self.cx.empty_image(ty)?
+            }
+            ("unreachable", []) => {
+                return Err("constant execution reached unreachable code".into());
+            }
+            ("size_of", []) => self.scalar(ty, layout(args.ty(0))?.size as u128)?,
+            ("align_of" | "min_align_of", []) => {
+                self.scalar(ty, layout(args.ty(0))?.align as u128)?
+            }
+            ("size_of_val" | "align_of_val", [pointer]) => {
+                let pointee = args.ty(0);
+                let (size, align) = match *pointee.kind() {
+                    TyKind::Slice(element) => {
+                        let element = layout(element)?;
+                        let count = pointer.field(8, self.cx.empty_image(Ty::USIZE)?)?.bits();
+                        let count = count.ok_or("constant metadata missing")?;
+                        (count * element.size as u128, element.align)
+                    }
+                    TyKind::Str => {
+                        let count = pointer.field(8, self.cx.empty_image(Ty::USIZE)?)?.bits();
+                        (count.ok_or("constant metadata missing")?, 1)
+                    }
+                    _ if self.cx.lcx.pointee_metadata(pointee).is_some() => return Ok(None),
+                    _ => (layout(pointee)?.size as u128, layout(pointee)?.align),
+                };
+                let wanted = if name == "size_of_val" {
+                    size
+                } else {
+                    align as u128
+                };
+                self.scalar(ty, wanted)?
+            }
+            ("variant_count", []) => {
+                let TyKind::Adt(def, _) = *args.ty(0).kind() else {
+                    return Ok(None);
+                };
+                self.scalar(ty, self.cx.tcx.adt_def(def).variants.len() as u128)?
+            }
+            ("read_via_copy", [pointer]) => self.cx.deref_image(pointer, ty)?,
+            ("write_via_move", [pointer, value]) => {
+                self.store(pointer, value)?;
+                self.cx.empty_image(ty)?
+            }
+            ("copy" | "copy_nonoverlapping", [from, to, count]) => {
+                let count = count.bits().ok_or("non-scalar constant copy count")?;
+                if count != 0 && layout(args.ty(0))?.size != 0 {
+                    let value = self.load_many(from, args.ty(0), count)?;
+                    self.store(to, &value)?;
+                }
+                self.cx.empty_image(ty)?
+            }
+            ("compare_bytes", [left, right, count]) => {
+                let count = count
+                    .bits()
+                    .ok_or("non-scalar constant comparison length")?;
+                let mut order = std::cmp::Ordering::Equal;
+                if count != 0 {
+                    let left = self.load_many(left, Ty::U8, count)?;
+                    let right = self.load_many(right, Ty::U8, count)?;
+                    if !left.relocs.is_empty() || !right.relocs.is_empty() {
+                        return Err("constant comparison of pointer bytes".into());
+                    }
+                    order = left.bytes.cmp(&right.bytes);
+                }
+                self.scalar(ty, order as i32 as u128)?
+            }
+            ("raw_eq", [left, right]) => {
+                let left = self.cx.deref_image(left, args.ty(0))?;
+                let right = self.cx.deref_image(right, args.ty(0))?;
+                if !left.relocs.is_empty() || !right.relocs.is_empty() {
+                    return Err("constant comparison of pointer bytes".into());
+                }
+                self.scalar(ty, (left.bytes == right.bytes) as u128)?
+            }
+            ("ptr_offset_from" | "ptr_offset_from_unsigned", [left, right]) => {
+                let (Some((left, a)), Some((right, b))) =
+                    (Self::pointer_parts(left), Self::pointer_parts(right))
+                else {
+                    return Err("constant distance between addresses".into());
+                };
+                let size = layout(args.ty(0))?.size as i64;
+                if left != right || size == 0 || (a - b) % size != 0 {
+                    return Err("constant distance between unrelated pointers".into());
+                }
+                if name.ends_with("unsigned") && a < b {
+                    return Err("negative constant pointer distance".into());
+                }
+                self.scalar(ty, ((a - b) / size) as i128 as u128)?
+            }
+            // 1: equal, 0: different, 2: unknown until run time.
+            ("ptr_guaranteed_cmp", [left, right]) => {
+                let known = match (Self::pointer_parts(left), Self::pointer_parts(right)) {
+                    (Some(a), Some(b)) if a.0 == b.0 => (a.1 == b.1) as u128,
+                    (None, None) => (left.bits() == right.bits()) as u128,
+                    // Null is no object's address.
+                    (Some(_), None) if right.bits() == Some(0) => 0,
+                    (None, Some(_)) if left.bits() == Some(0) => 0,
+                    _ => 2,
+                };
+                self.scalar(ty, known)?
+            }
+            ("three_way_compare", [left, right]) => {
+                let (Some(a), Some(b)) = (left.bits(), right.bits()) else {
+                    return Err("non-scalar constant comparison".into());
+                };
+                let width = self.cx.tcx.pointer_width;
+                let order = if args.ty(0).is_signed() {
+                    let signed = |bits| urc_ty::consteval::sext(bits, args.ty(0), width);
+                    signed(a).cmp(&signed(b))
+                } else {
+                    a.cmp(&b)
+                };
+                self.scalar(ty, order as i32 as u128)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(value))
     }
 
     fn address(&mut self, place: &Place, output_ty: Ty) -> Result<Image, String> {
@@ -1162,7 +1338,11 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         if item.attrs.rustc_intrinsic
             && !urc_mir::mono::uses_intrinsic_fallback(self.cx.tcx, def, item)
         {
-            match self.cx.tcx.hir.name(def).as_str() {
+            let name = self.cx.tcx.hir.name(def);
+            if let Some(value) = self.memory_intrinsic(name.as_str(), args, &inputs, ty)? {
+                return Ok(value);
+            }
+            match name.as_str() {
                 "assume" if inputs.len() == 1 => {
                     if inputs[0].bits() != Some(1) {
                         return Err("constant evaluation violated an intrinsic assumption".into());
@@ -1577,6 +1757,8 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     value.align = output.align;
                     return Ok(value);
                 }
+                // What its fallback body computes.
+                _ if f.body.is_some() && f.sig.is_const => {}
                 _ => {
                     return Err(format!(
                         "unsupported constant intrinsic `{}`",

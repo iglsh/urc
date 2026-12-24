@@ -758,7 +758,7 @@ impl TyCtxt<'_> {
                     if self.assoc_item(trait_, name, true).is_none() {
                         return false;
                     }
-                    let infcx = crate::infer::InferCtxt::new();
+                    let infcx = crate::infer::InferCtxt::new(self);
                     let env = crate::traits::ParamEnv::empty();
                     let solver =
                         crate::traits::Solver::new(self, &infcx, &env, &crate::traits::NoClosures);
@@ -898,7 +898,7 @@ impl TyCtxt<'_> {
         }
         let ty = if ty.has_aliases() && !ty.has_params() && !ty.has_infer() {
             use crate::traits::{NoClosures, ParamEnv, Solver};
-            let infcx = crate::infer::InferCtxt::new();
+            let infcx = crate::infer::InferCtxt::new(self);
             let env = ParamEnv::empty();
             let solver = Solver::new(self, &infcx, &env, &NoClosures);
             let mut pending = Vec::new();
@@ -1242,6 +1242,52 @@ impl TyCtxt<'_> {
         )
     }
 
+    /// The value of a constant that needs the MIR interpreter.
+    fn interpret_const(&self, body: BodyId, ty: Ty, args: Args) -> Option<Const> {
+        let interpreter = self.interpreter.as_ref()?;
+        let scalar = match *ty.kind() {
+            TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char => true,
+            TyKind::Adt(def, _) => {
+                let adt = self.adt_def(def);
+                adt.is_enum() && adt.variants.iter().all(|v| v.fields.is_empty())
+            }
+            _ => false,
+        };
+        if !scalar || args.has_infer() || ty.has_params() || self.dcx.has_errors() {
+            return None;
+        }
+        let key = (body, ty, args);
+        if self.failed_consts.read().unwrap().contains(&key) {
+            return None;
+        }
+        if crate::QueryScope::active() {
+            crate::CYCLES.set(crate::CYCLES.get() + 1);
+            return None;
+        }
+        // Its own evaluation comes back here through the types it uses.
+        let query = (self as *const Self as usize, body, ty, args, true);
+        let entered = ACTIVE_CONSTS.with(|active| {
+            let mut active = active.borrow_mut();
+            let entered = active.len() < 64 && !active.contains(&query);
+            if entered {
+                active.push(query);
+            }
+            entered
+        });
+        if !entered {
+            crate::CYCLES.set(crate::CYCLES.get() + 1);
+            return None;
+        }
+        let cycles = crate::CYCLES.get();
+        let bits = interpreter(self, body, ty, args);
+        ACTIVE_CONSTS.with(|active| active.borrow_mut().pop());
+        if bits.is_none() && crate::CYCLES.get() == cycles {
+            self.failed_consts.write().unwrap().insert(key);
+        }
+        let value = mask(bits?, ty, self.pointer_width);
+        Some(Const::new(ty, ConstKind::Value(value)))
+    }
+
     fn eval_const_body_in(
         &self,
         context: &EvalContext<'_>,
@@ -1299,6 +1345,12 @@ impl TyCtxt<'_> {
             }
             Some(Val::Param(c)) => c,
             _ if let Some(value) = self.enum_const(b, b.value, ty, args, 0) => value,
+            _ if entered && let Some(value) = self.interpret_const(body, ty, args) => {
+                if cacheable {
+                    self.const_values.write().unwrap().insert(key, value);
+                }
+                value
+            }
             _ => Const::new(
                 ty,
                 ConstKind::Unevaluated {
@@ -2237,7 +2289,7 @@ impl TyCtxt<'_> {
                     use crate::traits::{
                         Eval, NoClosures, ParamEnv, SelectResult, SelectionKind, Solver,
                     };
-                    let infcx = crate::infer::InferCtxt::new();
+                    let infcx = crate::infer::InferCtxt::new(self);
                     let env = ParamEnv::try_for_item(self, b.owner)?;
                     let solver = Solver::new(self, &infcx, &env, &NoClosures);
                     let mut selected = None;
@@ -2332,5 +2384,26 @@ fn lit_ty(l: &hir::Lit, expected: Ty) -> Ty {
             Some(p) => crate::lower_ty::prim_ty(p),
             None => expected,
         },
+    }
+}
+
+impl crate::infer::EvalConst for TyCtxt<'_> {
+    fn try_eval_const(&self, c: Const) -> Const {
+        let ConstKind::Unevaluated { def, body, args } = c.kind() else {
+            return c;
+        };
+        // Most constants in types don't use the parameters in scope.
+        let args = if args.has_infer() {
+            self.identity_args(def)
+        } else {
+            args
+        };
+        let value = self.eval_const_body(BodyId(body), c.ty(), args);
+        match value.kind() {
+            ConstKind::Value(_) => value,
+            ConstKind::Param(..) if args == self.identity_args(def) => c,
+            ConstKind::Param(..) => value,
+            _ => c,
+        }
     }
 }

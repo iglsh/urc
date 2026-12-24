@@ -245,6 +245,8 @@ pub mod flags {
     pub const HAS_TY_VAR: u8 = 16;
     /// Closure/coroutine information can change outside the inference tables.
     pub const NEEDS_CLOSURE_INFO: u8 = 32;
+    /// Constants not evaluated when the type was written.
+    pub const HAS_UNEVALUATED: u8 = 64;
 }
 
 /// An interned type: its kind and flags (equality and hashing look at the kind only).
@@ -596,6 +598,12 @@ impl Ty {
         self.flags() & flags::HAS_ALIAS != 0
     }
 
+    /// Whether normalizing can change this type: it has aliases or unevaluated constants.
+    #[inline]
+    pub fn can_normalize(self) -> bool {
+        self.flags() & (flags::HAS_ALIAS | flags::HAS_UNEVALUATED) != 0
+    }
+
     /// Visits this type and every type in it.
     pub fn walk(self, f: &mut dyn FnMut(Ty)) {
         f(self);
@@ -776,6 +784,11 @@ impl Args {
         interners().args.get(self.0).flags
     }
 
+    /// Whether normalizing can change one of these arguments.
+    pub fn can_normalize(self) -> bool {
+        self.flags() & (flags::HAS_ALIAS | flags::HAS_UNEVALUATED) != 0
+    }
+
     pub fn has_infer(self) -> bool {
         self.flags() & flags::HAS_INFER != 0
     }
@@ -838,7 +851,7 @@ impl Const {
             ConstKind::Param(..) => flags::HAS_PARAMS,
             ConstKind::Infer(_) => flags::HAS_INFER,
             ConstKind::Error => flags::HAS_ERROR,
-            ConstKind::Unevaluated { args, .. } => args.flags(),
+            ConstKind::Unevaluated { args, .. } => flags::HAS_UNEVALUATED | args.flags(),
             ConstKind::Value(_) => 0,
         };
         f | self.ty().flags()

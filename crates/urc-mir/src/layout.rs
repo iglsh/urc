@@ -611,14 +611,7 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
         let _guard = LengthGuard(key);
         let value = match c.kind() {
             ConstKind::Value(v) => Some(v as u64),
-            ConstKind::Unevaluated { .. } => self.tcx_eval(c).or_else(|| {
-                if let Some(mcx) = self.mcx {
-                    crate::layout_const::eval(self, mcx, c)
-                } else {
-                    let mcx = crate::mono::MonoCtxt::new(self.tcx, true);
-                    crate::layout_const::eval(self, &mcx, c)
-                }
-            }),
+            ConstKind::Unevaluated { .. } => self.tcx_eval(c),
             _ => None,
         }?;
         self.const_lengths.write().unwrap().insert(c, value);

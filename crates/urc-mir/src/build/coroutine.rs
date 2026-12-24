@@ -184,7 +184,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     }
     let hb = tcx.hir.body(BodyId(c.body));
     let tr = tcx.typeck(BodyId(c.body));
-    if tcx.dcx.has_errors() {
+    if tr.tainted_by_errors || tcx.dcx.has_errors() {
         return CoroutineBody {
             body: Arc::new(super::failed_body(MirSource::Closure(c), hb.span)),
             fields: vec![Ty::ERROR],

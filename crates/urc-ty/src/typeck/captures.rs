@@ -693,6 +693,22 @@ impl<'f, 'a, 'h> Visitor<'f, 'a, 'h> {
         }
     }
 
+    /// A smart pointer other than `Box`.
+    fn derefs_overloaded(&self, ty: Ty) -> bool {
+        matches!(*ty.kind(), TyKind::Adt(d, _) if !self.fcx.tcx.adt_def(d).is_box)
+    }
+
+    /// Matching what the smart pointer at `place` points to against `pat`.
+    fn borrow_pointer(&mut self, place: Place, pat: PatId) {
+        let mutable = self.fcx.r.borrow().pat_has_ref_mut(self.fcx.body, pat);
+        let m = if mutable {
+            Mutability::Mut
+        } else {
+            Mutability::Not
+        };
+        self.borrow(Some(place), m);
+    }
+
     /// What matching `place` against `pat` reads and binds.
     fn walk_pat(&mut self, place: Option<Place>, pat: PatId) {
         let fcx = self.fcx;
@@ -701,6 +717,10 @@ impl<'f, 'a, 'h> Visitor<'f, 'a, 'h> {
         };
         let peeled = fcx.r.borrow().pat_adjustments.get(&pat).cloned();
         for i in 0..peeled.as_ref().map_or(0, Vec::len) {
+            if self.derefs_overloaded(place.ty()) {
+                self.borrow_pointer(place, pat);
+                return;
+            }
             let next = peeled.as_ref().and_then(|p| p.get(i + 1)).copied();
             let ty = next.unwrap_or(fcx.r.borrow().pat_tys[pat.index()]);
             place = place.step(Step::Deref, fcx.resolve(ty));
@@ -786,13 +806,11 @@ impl<'f, 'a, 'h> Visitor<'f, 'a, 'h> {
                 self.walk_pat(Some(inner), *sub);
             }
             PatKind::Deref(sub) => {
-                let builtin = matches!(ty.kind(), TyKind::Ref(..))
-                    || matches!(*ty.kind(), TyKind::Adt(d, _) if fcx.tcx.adt_def(d).is_box);
-                if builtin {
+                if self.derefs_overloaded(ty) {
+                    self.borrow_pointer(place, *sub);
+                } else {
                     let inner = place.step(Step::Deref, sub_ty(*sub));
                     self.walk_pat(Some(inner), *sub);
-                } else {
-                    read(self, &place);
                 }
             }
             PatKind::Lit(_) | PatKind::Range { .. } => read(self, &place),

@@ -78,13 +78,34 @@ pub enum TypeError {
 }
 
 #[derive(Default)]
-pub struct InferCtxt {
+pub struct InferCtxt<'a> {
     t: RefCell<Tables>,
+    consts: Option<&'a dyn EvalConst>,
 }
 
-impl InferCtxt {
-    pub fn new() -> InferCtxt {
-        InferCtxt::default()
+/// Evaluates constants in types when they are compared. Lowering a signature doesn't: it
+/// would need types that are still being computed.
+pub trait EvalConst {
+    /// The constant's value, or the constant itself if it has none (yet).
+    fn try_eval_const(&self, c: Const) -> Const;
+}
+
+impl<'a> InferCtxt<'a> {
+    pub fn new(consts: &'a dyn EvalConst) -> InferCtxt<'a> {
+        InferCtxt {
+            t: Default::default(),
+            consts: Some(consts),
+        }
+    }
+
+    /// A constant with its value, if it can be known now.
+    pub(crate) fn eval_const(&self, c: Const) -> Const {
+        match (c.kind(), self.consts) {
+            (ConstKind::Unevaluated { .. }, Some(consts)) => {
+                consts.try_eval_const(Resolver { infcx: self }.fold_const(c))
+            }
+            _ => c,
+        }
     }
 
     pub fn new_ty_var(&self, origin: urc_span::Span) -> Ty {
@@ -664,6 +685,12 @@ impl InferCtxt {
             | (ConstKind::Unevaluated { .. }, ConstKind::Param(..)) => {
                 Err(TypeError::ConstMismatch(a, b))
             }
+            (ConstKind::Unevaluated { .. }, _) | (_, ConstKind::Unevaluated { .. })
+                if let (x, y) = (self.eval_const(a), self.eval_const(b))
+                    && (x, y) != (a, b) =>
+            {
+                self.unify_const(x, y)
+            }
             // Defer comparison of const expressions until evaluation can
             // provide a concrete value.
             (ConstKind::Unevaluated { .. }, _) | (_, ConstKind::Unevaluated { .. }) => Ok(()),
@@ -684,7 +711,7 @@ impl InferCtxt {
 }
 
 struct Resolver<'a> {
-    infcx: &'a InferCtxt,
+    infcx: &'a InferCtxt<'a>,
 }
 
 impl TypeFolder for Resolver<'_> {
@@ -718,7 +745,7 @@ mod tests {
 
     #[test]
     fn rollback_restores_state_without_reusing_speculative_identities() {
-        let infcx = InferCtxt::new();
+        let infcx = InferCtxt::default();
         let initial = infcx.state();
         let first = infcx.snapshot();
         let var = infcx.new_ty_var(Span::DUMMY);
@@ -738,7 +765,7 @@ mod tests {
 
     #[test]
     fn a_proof_cannot_cache_away_constraints_on_existing_variables() {
-        let infcx = InferCtxt::new();
+        let infcx = InferCtxt::default();
         let outer = infcx.new_ty_var(Span::DUMMY);
         let snapshot = infcx.snapshot();
         let mark = infcx.inference_mark();
@@ -753,7 +780,7 @@ mod tests {
 
     #[test]
     fn committed_constraints_change_state_and_probes_restore_it() {
-        let infcx = InferCtxt::new();
+        let infcx = InferCtxt::default();
         let int = infcx.new_int_var();
         let float = infcx.new_float_var();
         let count = infcx.new_const_var(Ty::USIZE);

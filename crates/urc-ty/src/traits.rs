@@ -68,7 +68,7 @@ impl ParamEnv {
                     if !env.preds.iter().any(pred_has_aliases) {
                         std::sync::Arc::new(env)
                     } else {
-                        let infcx = InferCtxt::new();
+                        let infcx = InferCtxt::new(tcx);
                         let solver = Solver::new(tcx, &infcx, &env, &NoClosures);
                         // Variables of this temporary context must not leak into the environment:
                         // resolved, or the predicate stays as written.
@@ -439,7 +439,7 @@ pub(crate) struct SolverCache {
 
 pub struct Solver<'a, 'h> {
     pub tcx: &'a TyCtxt<'h>,
-    pub infcx: &'a InferCtxt,
+    pub infcx: &'a InferCtxt<'a>,
     pub env: &'a ParamEnv,
     pub closures: &'a dyn ClosureInfo,
     /// Nesting of selection, evaluation and projection, whichever path led here: past
@@ -471,7 +471,7 @@ impl Drop for Nest<'_> {
 impl<'a, 'h> Solver<'a, 'h> {
     pub fn new(
         tcx: &'a TyCtxt<'h>,
-        infcx: &'a InferCtxt,
+        infcx: &'a InferCtxt<'a>,
         env: &'a ParamEnv,
         closures: &'a dyn ClosureInfo,
     ) -> Self {
@@ -641,7 +641,7 @@ impl<'a, 'h> Solver<'a, 'h> {
 }
 
 struct ExtractProjections<'a> {
-    infcx: &'a InferCtxt,
+    infcx: &'a InferCtxt<'a>,
     obligations: Vec<Predicate>,
 }
 
@@ -2183,12 +2183,24 @@ impl<'a, 'h> Solver<'a, 'h> {
             *self_ty.kind()
         {
             for p in self.alias_bounds(kind, outer) {
-                if let Predicate::Projection(a, t) = p
-                    && a.def == alias.def
-                    && self
-                        .infcx
+                let Predicate::Projection(mut a, t) = p else {
+                    continue;
+                };
+                if a.def != alias.def {
+                    continue;
+                }
+                let matches = |a: AliasTy| {
+                    self.infcx
                         .probe(|| self.infcx.unify_args(a.args, alias.args).is_ok())
-                {
+                };
+                if !matches(a) {
+                    // `impl Fn(I::Ty) -> bool` with a known `I`.
+                    let trait_args = a.args.truncate(trait_count);
+                    let normal = self.normalize_trait_ref(TraitRef::new(tr.def, trait_args));
+                    let own_args = &a.args.as_slice()[trait_count..];
+                    a.args = Args::new(&[normal.args.as_slice(), own_args].concat());
+                }
+                if matches(a) {
                     // A declared associated type can promise a projection for
                     // one trait instantiation while the caller has a bound for
                     // another. Do not infer the argument from the first
@@ -2397,7 +2409,7 @@ impl<'a, 'h> Solver<'a, 'h> {
     /// Normalizes every projection in a type that can be. Projections that can't be
     /// decided yet become inference variables with an obligation in `pending`.
     pub fn normalize(&self, ty: Ty, pending: &mut Vec<Predicate>) -> Ty {
-        if !ty.has_aliases() {
+        if !ty.can_normalize() {
             return ty;
         }
         let mut n = Normalizer {
@@ -2412,7 +2424,7 @@ impl<'a, 'h> Solver<'a, 'h> {
 
     /// Normalizes for code generation: opaque types are their hidden types too.
     pub fn normalize_revealing(&self, ty: Ty, pending: &mut Vec<Predicate>) -> Ty {
-        if !ty.has_aliases() {
+        if !ty.can_normalize() {
             return ty;
         }
         let mut n = Normalizer {
@@ -2462,7 +2474,7 @@ impl<'a, 'h> Solver<'a, 'h> {
 
     /// A type with the projections that have a value now normalized (no new variables).
     pub fn normalize_keep(&self, t: Ty) -> Ty {
-        if !t.has_aliases() {
+        if !t.can_normalize() {
             return t;
         }
         let mut pending = Vec::new();
@@ -2478,12 +2490,7 @@ impl<'a, 'h> Solver<'a, 'h> {
 
     /// [`Self::normalize_trait_ref`], keeping the obligations the values depend on.
     fn normalize_trait_ref_with(&self, tr: TraitRef, pending: &mut Vec<Predicate>) -> TraitRef {
-        if !tr
-            .args
-            .as_slice()
-            .iter()
-            .any(|a| a.as_ty().is_some_and(|t| t.has_aliases()))
-        {
+        if !tr.args.can_normalize() {
             return tr;
         }
         let mut n = Normalizer {
@@ -2495,7 +2502,7 @@ impl<'a, 'h> Solver<'a, 'h> {
         };
         let args = crate::fold::fold_slice(tr.args.as_slice(), |argument| match argument {
             GenericArg::Ty(ty) => GenericArg::Ty(n.fold_ty(ty)),
-            other => other,
+            GenericArg::Const(value) => GenericArg::Const(n.fold_const(value)),
         })
         .map_or(tr.args, |args| Args::new(&args));
         TraitRef::new(tr.def, args)
@@ -2513,9 +2520,19 @@ struct Normalizer<'s, 'a, 'h> {
 }
 
 impl TypeFolder for Normalizer<'_, '_, '_> {
+    fn fold_const(&mut self, c: Const) -> Const {
+        let c = self.s.infcx.shallow_resolve_const(c);
+        if !matches!(c.kind(), ConstKind::Unevaluated { .. }) {
+            return c;
+        }
+        self.s
+            .infcx
+            .eval_const(crate::fold::super_fold_const(c, self))
+    }
+
     fn fold_ty(&mut self, t: Ty) -> Ty {
         let t = self.s.infcx.shallow_resolve(t);
-        if !t.has_aliases() {
+        if !t.can_normalize() {
             return t;
         }
         let t = crate::fold::super_fold_ty(t, self);

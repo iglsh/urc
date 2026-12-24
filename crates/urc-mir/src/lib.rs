@@ -4,7 +4,6 @@
 pub mod build;
 pub mod drop_elab;
 pub mod layout;
-mod layout_const;
 pub mod mir;
 pub mod mono;
 pub mod print;
@@ -19,7 +18,7 @@ use urc_ty::{Args, Ty, TyCtxt};
 
 /// Normalizes projections in a type, with an item's where-clauses in scope.
 pub fn normalize_in(tcx: &TyCtxt<'_>, owner: DefId, t: Ty) -> Ty {
-    if !t.has_aliases() {
+    if !t.can_normalize() {
         return t;
     }
     let env = ParamEnv::for_item(tcx, owner);
@@ -28,14 +27,14 @@ pub fn normalize_in(tcx: &TyCtxt<'_>, owner: DefId, t: Ty) -> Ty {
 
 /// Normalizes projections in a concrete (monomorphic) type.
 pub fn normalize_erasing(tcx: &TyCtxt<'_>, t: Ty) -> Ty {
-    if !t.has_aliases() {
+    if !t.can_normalize() {
         return t;
     }
     normalize_with(tcx, &ParamEnv::empty(), t)
 }
 
 fn normalize_with(tcx: &TyCtxt<'_>, env: &ParamEnv, t: Ty) -> Ty {
-    let infcx = InferCtxt::new();
+    let infcx = InferCtxt::new(tcx);
     let solver = Solver::new(tcx, &infcx, env, &NoClosures);
     let mut pending = Vec::new();
     // After type checking: opaque types are what they hide.

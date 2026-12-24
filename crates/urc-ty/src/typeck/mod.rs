@@ -163,6 +163,35 @@ pub struct TypeckResults {
 }
 
 impl TypeckResults {
+    fn empty(body: &hir::Body) -> TypeckResults {
+        TypeckResults {
+            expr_tys: vec![Ty::ERROR; body.exprs.len()],
+            pat_tys: vec![Ty::ERROR; body.pats.len()],
+            local_tys: vec![Ty::ERROR; body.locals.len()],
+            closures: vec![None; body.closures.len()],
+            ..TypeckResults::default()
+        }
+    }
+
+    /// For a body whose types are asked for while they're being inferred.
+    pub(crate) fn unknown(body: &hir::Body) -> TypeckResults {
+        TypeckResults {
+            tainted_by_errors: true,
+            ..TypeckResults::empty(body)
+        }
+    }
+
+    /// Does a binding in `pat` borrow what it matches mutably?
+    pub fn pat_has_ref_mut(&self, body: &hir::Body, pat: PatId) -> bool {
+        matches!(
+            self.binding_modes.get(&pat),
+            Some(hir::BindingMode::Ref { mutable: true })
+        ) || body
+            .pat_children(pat)
+            .into_iter()
+            .any(|p| self.pat_has_ref_mut(body, p))
+    }
+
     pub fn expr_ty(&self, e: ExprId) -> Ty {
         self.expr_tys[e.index()]
     }
@@ -223,7 +252,7 @@ pub(crate) struct FnCtxt<'a, 'h> {
     pub body: &'h hir::Body,
     pub body_id: BodyId,
     pub owner: DefId,
-    pub infcx: InferCtxt,
+    pub infcx: InferCtxt<'a>,
     pub env: std::sync::Arc<ParamEnv>,
     pub r: RefCell<TypeckResults>,
     obligations: RefCell<Vec<(Predicate, Span)>>,
@@ -299,15 +328,9 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
         body,
         body_id,
         owner,
-        infcx: InferCtxt::new(),
+        infcx: InferCtxt::new(tcx),
         env,
-        r: RefCell::new(TypeckResults {
-            expr_tys: vec![Ty::ERROR; body.exprs.len()],
-            pat_tys: vec![Ty::ERROR; body.pats.len()],
-            local_tys: vec![Ty::ERROR; body.locals.len()],
-            closures: vec![None; body.closures.len()],
-            ..TypeckResults::default()
-        }),
+        r: RefCell::new(TypeckResults::empty(body)),
         obligations: RefCell::new(Vec::new()),
         assumed_kinds: RefCell::new(Vec::new()),
         solver_cache: SolverCache::default(),
@@ -467,7 +490,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     pub(crate) fn normalize(&self, t: Ty) -> Ty {
         // An inference variable can already be bound to a projection.
         let t = self.resolve(t);
-        if !t.has_aliases() {
+        if !t.can_normalize() {
             return t;
         }
         let mut pending = Vec::new();
@@ -479,7 +502,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     }
 
     pub(crate) fn normalize_sig(&self, sig: FnSig) -> FnSig {
-        if sig.inputs_and_output.flags() & flags::HAS_ALIAS == 0 {
+        if sig.inputs_and_output.flags() & (flags::HAS_ALIAS | flags::HAS_UNEVALUATED) == 0 {
             return sig;
         }
         let types =
@@ -679,44 +702,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 if !rest.is_empty() {
                     trait_name = format!("{trait_name}<{}>", rest.join(", "));
                 }
-                if trait_name.contains("Deserialize") {
-                    let loc_tr = urc_span::source_map()
-                        .file_of(self.tcx.hir.span(tr.def).lo)
-                        .map(|f| f.name.clone())
-                        .unwrap_or_default();
-                    eprintln!(
-                        "DEBUG: missing trait tr.def = {:?}, trait_name = {trait_name}, file = {loc_tr}",
-                        tr.def
-                    );
-                    for &imp in &self.tcx.hir.impls {
-                        if let Some(itr) = self.tcx.impl_trait_ref(imp) {
-                            let imp_self = self.tcx.type_of(imp);
-                            if format!("{imp_self}").contains("DependencySpec") {
-                                let loc_itr = urc_span::source_map()
-                                    .file_of(self.tcx.hir.span(itr.def).lo)
-                                    .map(|f| f.name.clone())
-                                    .unwrap_or_default();
-                                eprintln!(
-                                    "DEBUG: found DependencySpec impl: imp={:?}, trait={:?} ({}), file = {loc_itr}",
-                                    imp,
-                                    itr.def,
-                                    self.tcx.def_path(itr.def)
-                                );
-                            }
-                        }
-                    }
-                }
                 let msg = if Some(tr.def) == self.tcx.lang_item("sized") {
                     format!(
                         "the size for values of type `{self_ty}` cannot be known at compilation time"
                     )
                 } else {
                     format!("the trait bound `{self_ty}: {trait_name}` is not satisfied")
-                };
-                let code = if Some(tr.def) == self.tcx.lang_item("sized") {
-                    "E0277"
-                } else {
-                    "E0277"
                 };
                 let err_span = if span.is_dummy() {
                     self.tcx.hir.span(self.owner)
@@ -725,7 +716,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 };
                 self.emit(
                     Diag::error(msg)
-                        .code(code)
+                        .code("E0277")
                         .span(
                             err_span,
                             format!("the trait `{trait_name}` is not implemented for `{self_ty}`"),

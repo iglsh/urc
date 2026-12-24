@@ -113,37 +113,11 @@ impl<'a, 'h> Builder<'a, 'h> {
     }
 
     fn collect_locals(&self, pat: PatId, out: &mut Vec<hir::LocalId>) {
-        match &self.hir.pat(pat).kind {
-            PatKind::Binding { local, sub, .. } => {
-                out.push(*local);
-                if let Some(s) = sub {
-                    self.collect_locals(*s, out);
-                }
-            }
-            PatKind::Struct { fields, .. } => {
-                fields.iter().for_each(|f| self.collect_locals(f.pat, out))
-            }
-            PatKind::TupleStruct { pats, .. } | PatKind::Tuple { pats, .. } | PatKind::Or(pats) => {
-                pats.iter().for_each(|&p| self.collect_locals(p, out))
-            }
-            PatKind::Box(s) | PatKind::Deref(s) | PatKind::Ref(s, _) => {
-                self.collect_locals(*s, out)
-            }
-            PatKind::Slice {
-                before,
-                rest,
-                after,
-                ..
-            } => {
-                before
-                    .iter()
-                    .chain(after)
-                    .for_each(|&p| self.collect_locals(p, out));
-                if let Some(r) = rest {
-                    self.collect_locals(*r, out);
-                }
-            }
-            _ => {}
+        if let PatKind::Binding { local, .. } = &self.hir.pat(pat).kind {
+            out.push(*local);
+        }
+        for p in self.hir.pat_children(pat) {
+            self.collect_locals(p, out);
         }
     }
 
@@ -155,58 +129,78 @@ impl<'a, 'h> Builder<'a, 'h> {
     }
 
     fn expand(&self, pat: PatId, acc: &mut Vec<Choices>) {
-        let children: Vec<PatId> = match &self.hir.pat(pat).kind {
-            PatKind::Or(alts) => {
-                let mut result = Vec::new();
-                for (i, &a) in alts.iter().enumerate() {
-                    let mut branch: Vec<Choices> = acc
-                        .iter()
-                        .map(|c| {
-                            let mut c = c.clone();
-                            c.insert(pat, i);
-                            c
-                        })
-                        .collect();
-                    self.expand(a, &mut branch);
-                    result.extend(branch);
-                    if result.len() > 4096 {
-                        break;
-                    }
+        if let PatKind::Or(alts) = &self.hir.pat(pat).kind {
+            let mut result = Vec::new();
+            for (i, &a) in alts.iter().enumerate() {
+                let mut branch: Vec<Choices> = acc
+                    .iter()
+                    .map(|c| {
+                        let mut c = c.clone();
+                        c.insert(pat, i);
+                        c
+                    })
+                    .collect();
+                self.expand(a, &mut branch);
+                result.extend(branch);
+                if result.len() > 4096 {
+                    break;
                 }
-                *acc = result;
-                return;
             }
-            PatKind::Binding { sub: Some(s), .. } => vec![*s],
-            PatKind::Struct { fields, .. } => fields.iter().map(|f| f.pat).collect(),
-            PatKind::TupleStruct { pats, .. } | PatKind::Tuple { pats, .. } => pats.clone(),
-            PatKind::Box(s) | PatKind::Deref(s) | PatKind::Ref(s, _) => vec![*s],
-            PatKind::Slice {
-                before,
-                rest,
-                after,
-                ..
-            } => before
-                .iter()
-                .chain(rest.iter())
-                .chain(after)
-                .copied()
-                .collect(),
-            _ => Vec::new(),
-        };
-        for c in children {
+            *acc = result;
+            return;
+        }
+        for c in self.hir.pat_children(pat) {
             self.expand(c, acc);
         }
     }
 
-    /// The place a pattern matches after its implicit dereferences (match ergonomics).
-    fn adjusted_place(&self, pat: PatId, place: Place) -> Place {
-        let mut p = place;
-        if let Some(adjs) = self.tr.pat_adjustments.get(&pat) {
-            for _ in adjs {
-                p = p.deref();
-            }
+    /// The place a pattern matches after its implicit dereferences: through references
+    /// (match ergonomics) and with `deref_patterns` through smart pointers.
+    fn adjusted_place(
+        &mut self,
+        mut block: BasicBlock,
+        pat: PatId,
+        mut place: Place,
+    ) -> (BasicBlock, Place) {
+        let peeled = self.tr.pat_adjustments.get(&pat).cloned();
+        let peeled = peeled.unwrap_or_default();
+        for (i, &ty) in peeled.iter().enumerate() {
+            let target = peeled.get(i + 1).copied();
+            let target = target.map_or_else(|| self.pat_ty(pat), |t| self.norm(t));
+            (block, place) = self.deref_matched(block, pat, place, self.norm(ty), target);
         }
-        p
+        (block, place)
+    }
+
+    /// `*place` for a pattern: a smart pointer's `deref`, or `deref_mut` when a binding in
+    /// `pat` needs to write.
+    fn deref_matched(
+        &mut self,
+        block: BasicBlock,
+        pat: PatId,
+        place: Place,
+        ty: Ty,
+        target: Ty,
+    ) -> (BasicBlock, Place) {
+        let method = self
+            .tcx
+            .lang_item("deref")
+            .and_then(|t| self.tcx.assoc_item(t, urc_span::sym::deref, true));
+        match (*ty.kind(), method) {
+            (TyKind::Adt(d, _), Some(method)) if !self.tcx.adt_def(d).is_box => {
+                let mutable = self.tr.pat_has_ref_mut(self.hir, pat);
+                let span = self.hir.pat(pat).span;
+                let args = Args::from_tys(&[ty]);
+                self.overloaded_deref(block, place, method, args, mutable, target, span)
+            }
+            _ => (block, place.deref()),
+        }
+    }
+
+    /// The type of the place `pat` is matched against, before implicit dereferences.
+    fn matched_ty(&self, pat: PatId) -> Ty {
+        let peeled = self.tr.pat_adjustments.get(&pat).and_then(|p| p.first());
+        peeled.map_or_else(|| self.pat_ty(pat), |&t| self.norm(t))
     }
 
     fn pat_ty(&self, pat: PatId) -> Ty {
@@ -263,7 +257,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         fail: BasicBlock,
         choices: &Choices,
     ) -> BasicBlock {
-        let place = self.adjusted_place(pat, place);
+        let (block, place) = self.adjusted_place(block, pat, place);
         let ty = self.pat_ty(pat);
         let span = self.hir.pat(pat).span;
         match &self.hir.pat(pat).kind.clone() {
@@ -349,7 +343,11 @@ impl<'a, 'h> Builder<'a, 'h> {
             PatKind::Box(s) | PatKind::Ref(s, _) => {
                 self.test_pattern(block, *s, place.deref(), fail, choices)
             }
-            PatKind::Deref(s) => self.test_pattern(block, *s, place.deref(), fail, choices),
+            PatKind::Deref(s) => {
+                let target = self.matched_ty(*s);
+                let (block, place) = self.deref_matched(block, *s, place, ty, target);
+                self.test_pattern(block, *s, place, fail, choices)
+            }
             PatKind::Slice {
                 before,
                 rest,
@@ -462,6 +460,16 @@ impl<'a, 'h> Builder<'a, 'h> {
         fail: BasicBlock,
         span: Span,
     ) -> BasicBlock {
+        let (place, ty) = if matches!(ty.kind(), TyKind::Str | TyKind::Slice(_)) {
+            // Reached through a smart pointer (`deref_patterns`); the literal is a reference.
+            let reference = Ty::reference(ty, Mutability::Not);
+            let r = self.temp(reference, span);
+            let borrow = Rvalue::Ref(Mutability::Not, place);
+            self.assign(block, Place::local(r), borrow, span);
+            (Place::local(r), reference)
+        } else {
+            (place, ty)
+        };
         let bytes = matches!(ty.kind(),TyKind::Ref(inner,_) if matches!(inner.kind(),TyKind::Str)
             || matches!(inner.kind(),TyKind::Slice(t)|TyKind::Array(t,_) if *t==Ty::U8));
         if !bytes && !ty.is_scalar() {
@@ -575,7 +583,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         choices: &Choices,
         guard_aliases: &mut GuardAliases,
     ) -> BasicBlock {
-        let place = self.adjusted_place(pat, place);
+        let (block, place) = self.adjusted_place(block, pat, place);
         let ty = self.pat_ty(pat);
         let span = self.hir.pat(pat).span;
         match &self.hir.pat(pat).kind.clone() {
@@ -669,7 +677,12 @@ impl<'a, 'h> Builder<'a, 'h> {
                 }
                 b
             }
-            PatKind::Box(s) | PatKind::Ref(s, _) | PatKind::Deref(s) => {
+            PatKind::Deref(s) => {
+                let target = self.matched_ty(*s);
+                let (block, place) = self.deref_matched(block, *s, place, ty, target);
+                self.bind_pattern_inner(block, *s, place, choices, guard_aliases)
+            }
+            PatKind::Box(s) | PatKind::Ref(s, _) => {
                 self.bind_pattern_inner(block, *s, place.deref(), choices, guard_aliases)
             }
             PatKind::Slice {

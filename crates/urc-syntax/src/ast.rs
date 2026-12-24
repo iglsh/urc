@@ -384,6 +384,32 @@ pub struct Ty {
     pub span: Span,
 }
 
+impl Ty {
+    /// Is there an `impl Trait` in this type (outside of other bounds)?
+    pub fn contains_impl_trait(&self) -> bool {
+        match &self.kind {
+            TyKind::ImplTrait(..) => true,
+            TyKind::Slice(t) | TyKind::Array(t, _) | TyKind::Paren(t) | TyKind::Pat(t, _) => {
+                t.contains_impl_trait()
+            }
+            TyKind::Ptr(m) | TyKind::Ref(_, m) | TyKind::PinnedRef(_, m) => {
+                m.ty.contains_impl_trait()
+            }
+            TyKind::Tup(ts) => ts.iter().any(|t| t.contains_impl_trait()),
+            TyKind::Path(_, path) => path.segments.iter().any(|segment| {
+                let Some(GenericArgs::AngleBracketed { args, .. }) = segment.args.as_deref() else {
+                    return false;
+                };
+                args.iter().any(|arg| {
+                    matches!(arg, AngleBracketedArg::Arg(GenericArg::Type(t))
+                        if t.contains_impl_trait())
+                })
+            }),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum TyKind {
     Slice(P<Ty>),

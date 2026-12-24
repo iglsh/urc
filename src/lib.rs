@@ -276,7 +276,7 @@ pub(crate) fn compile_jobs(
             );
             return 1;
         }
-        return match source_metadata::Published::publish(&sess, &crate_name, &input) {
+        return match source_metadata::Published::publish(&sess, &crate_name, &input, &[]) {
             Ok(mut interface) => {
                 interface.validate();
                 0
@@ -295,6 +295,14 @@ pub(crate) fn compile_jobs(
     if sess.dcx.has_errors() {
         return abort(&sess);
     }
+    let mut own_env: Vec<String> = resolver
+        .source_env
+        .get(&urc_resolve::CrateNum::LOCAL)
+        .into_iter()
+        .flatten()
+        .cloned()
+        .collect();
+    own_env.sort();
     if sess.opts.batch_check {
         for (interface, owner) in resolver.source_crates() {
             let owner = urc_resolve::CrateNum(owner);
@@ -333,21 +341,13 @@ pub(crate) fn compile_jobs(
             .cloned()
             .collect();
         reads.sort();
-        let mut env: Vec<_> = resolver
-            .source_env
-            .get(&urc_resolve::CrateNum::LOCAL)
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
-        env.sort();
-        if let Err(error) = source_metadata::write_dep_info(&sess, &crate_name, &reads, &env) {
+        if let Err(error) = source_metadata::write_dep_info(&sess, &crate_name, &reads, &own_env) {
             eprintln!("error: cannot write dependency information: {error}");
             return 1;
         }
     }
     let mut published = if source_metadata::enabled(&sess) && input.is_file() {
-        match source_metadata::Published::publish(&sess, &crate_name, &input) {
+        match source_metadata::Published::publish(&sess, &crate_name, &input, &own_env) {
             Ok(interface) => Some(interface),
             Err(error) => {
                 eprintln!("error: could not publish source interface: {error}");
@@ -412,6 +412,7 @@ pub(crate) fn compile_jobs(
         let mut tcx = urc_ty::TyCtxt::new(&krate, &sess.dcx, sess.target().pointer_width);
         tcx.native_c_layout = urc_codegen::supports_target(sess.target());
         tcx.overflow_checks = sess.opts.overflow_checks;
+        tcx.interpreter = Some(urc_codegen::const_interpreter(sess.target()));
         if let Some(progress) = sess.opts.progress {
             let mut interfaces = vec![None; krate.checked_crates.len()];
             for (interface, &owner) in &krate.source_crates {
@@ -471,6 +472,7 @@ pub(crate) fn compile_jobs(
                     &job.environment,
                     &mut timer,
                     &mut None,
+                    &[],
                 );
                 let artifacts =
                     ARTIFACT_CAPTURE.with(|capture| capture.borrow_mut().take().unwrap());
@@ -506,6 +508,7 @@ pub(crate) fn compile_jobs(
             &[],
             &mut timer,
             &mut published,
+            &own_env,
         )
     })
 }
@@ -520,6 +523,7 @@ fn finish_compile(
     environment: &[(String, String)],
     timer: &mut Timer,
     published: &mut Option<source_metadata::Published>,
+    own_env: &[String],
 ) -> i32 {
     let krate = tcx.hir;
     let wants_obj = sess
@@ -670,7 +674,7 @@ fn finish_compile(
         && published.is_none()
         && owner.is_none()
     {
-        if let Err(error) = source_metadata::write(&sess, &crate_name, &input) {
+        if let Err(error) = source_metadata::write(&sess, &crate_name, &input, own_env) {
             eprintln!("error: could not write metadata: {error}");
             return 1;
         }

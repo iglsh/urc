@@ -61,6 +61,10 @@ pub struct CommonLangItems {
 }
 
 /// The type-level view of a crate, shared by all threads.
+/// Evaluates the scalar constant a body computes, with the compiler's MIR interpreter.
+pub type ConstInterpreter =
+    Box<dyn Fn(&TyCtxt<'_>, BodyId, Ty, ty::Args) -> Option<u128> + Send + Sync>;
+
 pub struct TyCtxt<'h> {
     paths: Arc<hir::DefinitionPaths>,
     pub hir: &'h hir::Crate,
@@ -73,12 +77,45 @@ pub struct TyCtxt<'h> {
     typeck: Vec<OnceLock<Arc<typeck::TypeckResults>>>,
     named_opaque_bodies: FxHashMap<DefId, Vec<BodyId>>,
     const_values: RwLock<FxHashMap<(BodyId, Ty, Args, bool), Const>>,
+    /// For the constants in types (array lengths, const arguments, discriminants) that are
+    /// more than the evaluator in `consteval` handles. The driver sets it: the interpreter
+    /// needs MIR and layouts, which are built on this crate.
+    pub interpreter: Option<ConstInterpreter>,
+    /// What the interpreter couldn't evaluate either.
+    failed_consts: RwLock<urc_span::FxHashSet<(BodyId, Ty, Args)>>,
     closed_evaluations: RwLock<urc_span::FxHashSet<ty::TraitRef>>,
 }
 
 thread_local! {
     /// Queries being computed on this thread, to catch cycles (`type A = A;`).
     static ACTIVE: RefCell<Vec<(u8, DefId)>> = const { RefCell::new(Vec::new()) };
+    /// Bodies being type checked on this thread. A constant in a type can need another
+    /// body's types, which can need that constant.
+    static ACTIVE_BODIES: RefCell<Vec<(usize, BodyId)>> = const { RefCell::new(Vec::new()) };
+    static QUERIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// Counts the cycles met, for results that would be different without one.
+    pub(crate) static CYCLES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A signature query being computed on this thread. Constants that need the interpreter
+/// wait until there is none: it uses the types of whole bodies, which use these queries.
+pub(crate) struct QueryScope;
+
+impl QueryScope {
+    pub(crate) fn enter() -> QueryScope {
+        QUERIES.set(QUERIES.get() + 1);
+        QueryScope
+    }
+
+    pub(crate) fn active() -> bool {
+        QUERIES.get() > 0
+    }
+}
+
+impl Drop for QueryScope {
+    fn drop(&mut self) {
+        QUERIES.set(QUERIES.get() - 1);
+    }
 }
 
 impl<'h> TyCtxt<'h> {
@@ -166,6 +203,8 @@ impl<'h> TyCtxt<'h> {
             typeck: (0..hir.bodies.len()).map(|_| OnceLock::new()).collect(),
             named_opaque_bodies,
             const_values: RwLock::new(FxHashMap::default()),
+            interpreter: None,
+            failed_consts: Default::default(),
             closed_evaluations: RwLock::new(urc_span::FxHashSet::default()),
         }
     }
@@ -242,6 +281,7 @@ impl<'h> TyCtxt<'h> {
             return on_cycle();
         }
         ACTIVE.with(|a| a.borrow_mut().push((kind, def)));
+        let _query = QueryScope::enter();
         let r = f();
         ACTIVE.with(|a| a.borrow_mut().pop());
         r
@@ -249,8 +289,18 @@ impl<'h> TyCtxt<'h> {
 
     /// The type-check results of a body (computed on first use).
     pub fn typeck(&self, body: BodyId) -> Arc<typeck::TypeckResults> {
-        self.typeck[body.index()]
+        let results = &self.typeck[body.index()];
+        if let Some(results) = results.get() {
+            return results.clone();
+        }
+        let key = (self as *const Self as usize, body);
+        if ACTIVE_BODIES.with(|active| active.borrow().contains(&key)) {
+            CYCLES.set(CYCLES.get() + 1);
+            return Arc::new(typeck::TypeckResults::unknown(self.hir.body(body)));
+        }
+        results
             .get_or_init(|| {
+                ACTIVE_BODIES.with(|active| active.borrow_mut().push(key));
                 // `URC_SLOW_TYPECK=<ms>`: report bodies that take longer (finding blowups).
                 static SLOW: std::sync::OnceLock<Option<u128>> = std::sync::OnceLock::new();
                 let slow = *SLOW.get_or_init(|| {
@@ -267,6 +317,7 @@ impl<'h> TyCtxt<'h> {
                     );
                 }
                 let r = Arc::new(typeck::check_body(self, body));
+                ACTIVE_BODIES.with(|active| active.borrow_mut().pop());
                 if let (Some(ms), Some(start)) = (slow, start) {
                     let took = start.elapsed().as_millis();
                     if took >= ms {
@@ -356,7 +407,7 @@ impl<'h> TyCtxt<'h> {
                         return false;
                     }
                     let env = traits::ParamEnv::for_item(self, def);
-                    let infcx = infer::InferCtxt::new();
+                    let infcx = infer::InferCtxt::new(self);
                     let solver = traits::Solver::new(self, &infcx, &env, &traits::NoClosures);
                     solver.evaluate(Predicate::Trait(TraitRef::new(
                         tr.def,

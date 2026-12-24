@@ -85,7 +85,7 @@ pub fn build(tcx: &TyCtxt<'_>, body_id: BodyId, overflow_checks: bool) -> Body {
         return coroutine::constructor(tcx, body_id);
     }
     let tr = tcx.typeck(body_id);
-    if tcx.dcx.has_errors() {
+    if tr.tainted_by_errors || tcx.dcx.has_errors() {
         return failed_body(MirSource::Item(hb.owner), hb.span);
     }
     let mut b = Builder::new(tcx, hb, body_id, tr, overflow_checks);
@@ -142,6 +142,9 @@ pub fn build(tcx: &TyCtxt<'_>, body_id: BodyId, overflow_checks: bool) -> Body {
 pub fn build_const_expr(tcx: &TyCtxt<'_>, body_id: BodyId, expr: hir::ExprId) -> Body {
     let hb = tcx.hir.body(body_id);
     let tr = tcx.typeck(body_id);
+    if tr.tainted_by_errors {
+        return failed_body(MirSource::AnonConst(hb.owner, expr.0), hb.span);
+    }
     let ret_ty = crate::normalize_in(tcx, hb.owner, tr.expr_ty_adjusted(expr));
     let mut b = Builder::new(tcx, hb, body_id, tr, true);
     b.new_local(ret_ty, None, hb.expr(expr).span, true);
@@ -158,7 +161,7 @@ pub fn build_closure(tcx: &TyCtxt<'_>, cref: ClosureRef, overflow_checks: bool) 
     let id = ClosureId(cref.index);
     let hb = tcx.hir.body(body_id);
     let tr = tcx.typeck(body_id);
-    if tcx.dcx.has_errors() {
+    if tr.tainted_by_errors || tcx.dcx.has_errors() {
         return failed_body(MirSource::Item(hb.owner), hb.span);
     }
     let mut b = Builder::new(tcx, hb, body_id, tr.clone(), overflow_checks);
@@ -504,7 +507,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 let Some(copy) = self.tcx.lang_item("copy") else {
                     return false;
                 };
-                let infcx = urc_ty::infer::InferCtxt::new();
+                let infcx = urc_ty::infer::InferCtxt::new(self.tcx);
                 let env = urc_ty::traits::ParamEnv::for_item(self.tcx, self.hir.owner);
                 let solver = urc_ty::traits::Solver::new(
                     self.tcx,
@@ -527,7 +530,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         let Some(freeze) = self.tcx.lang_item("freeze") else {
             return false;
         };
-        let infcx = urc_ty::infer::InferCtxt::new();
+        let infcx = urc_ty::infer::InferCtxt::new(self.tcx);
         let env = urc_ty::traits::ParamEnv::for_item(self.tcx, self.hir.owner);
         let solver =
             urc_ty::traits::Solver::new(self.tcx, &infcx, &env, &urc_ty::traits::NoClosures);

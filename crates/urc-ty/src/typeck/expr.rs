@@ -761,6 +761,15 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         }
     }
 
+    /// What branches are expected to be: a cast is no hint for their common type, and
+    /// neither is a type that isn't known yet (they are merged on their own first).
+    fn expected_of_branches(&self, expected: Expectation) -> Expectation {
+        match expected {
+            Expectation::HasType(t) if !self.structurally_resolve(t).is_ty_var() => expected,
+            _ => Expectation::None,
+        }
+    }
+
     fn check_if(
         &self,
         cond: ExprId,
@@ -769,11 +778,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         expected: Expectation,
         span: Span,
     ) -> Ty {
-        // A cast hints literal/block operands, not branch coercion types.
-        let expected = match expected {
-            Expectation::Castable(_) => Expectation::None,
-            other => other,
-        };
+        let expected = self.expected_of_branches(expected);
         self.check_expr_has_type(cond, Ty::BOOL);
         let cond_diverges = self.diverges.replace(false);
         let Some(els) = els else {
@@ -798,17 +803,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         expected: Expectation,
         span: Span,
     ) -> Ty {
-        // A cast hints literal/block operands, not branch coercion types.
-        let expected = match expected {
-            Expectation::Castable(_) => Expectation::None,
-            other => other,
-        };
+        let expected = self.expected_of_branches(expected);
         let st = self.check_expr(scrutinee);
         let scrut_diverges = self.diverges.replace(false);
         let mut branch_tys = Vec::new();
         let mut all_diverge = !arms.is_empty();
+        // All patterns first: their bindings get their types from every one of them.
         for arm in arms {
             self.check_pat_top(arm.pat, st, true);
+        }
+        let mut merged = None;
+        for arm in arms {
             if let Some(g) = arm.guard {
                 self.check_expr_has_type(g, Ty::BOOL);
             }
@@ -819,6 +824,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 // pass the adjusted type to the final branch join so a deref
                 // coercion is not appended a second time.
                 self.demand_coerce(arm.body, t, exp_ty);
+            } else {
+                self.merge_branch(&mut merged, t);
             }
             all_diverge &= self.diverges.get();
             branch_tys.push((arm.body, self.r.borrow().expr_ty_adjusted(arm.body)));
@@ -1044,7 +1051,14 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                             self.demand_eq(self.span(a), self.normalize(t), self.normalize(want));
                         }
                         _ => {
-                            self.check_expr_coercible_to(a, t);
+                            let actual = self.check_expr_with(a, Expectation::HasType(t));
+                            // The arguments before may leave only one type for this one
+                            // (`DefId: HasAttrs<?T>` with a single impl).
+                            let t = self.resolve(t);
+                            if t.has_infer() {
+                                self.select_where_possible();
+                            }
+                            self.demand_coerce(a, actual, t);
                         }
                     },
                     None => {

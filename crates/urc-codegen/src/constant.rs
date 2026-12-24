@@ -548,6 +548,14 @@ impl CodegenCx<'_, '_> {
     }
 
     fn deref_image(&self, pointer: &Image, ty: Ty) -> Result<Image, String> {
+        // Nothing is read: the pointer may dangle.
+        let empty = match *ty.kind() {
+            TyKind::Slice(_) | TyKind::Str => pointer.bytes.get(8..16) == Some(&[0; 8]),
+            _ => self.empty_image(ty)?.bytes.is_empty(),
+        };
+        if empty {
+            return self.empty_image(ty);
+        }
         let reloc = pointer
             .relocs
             .iter()

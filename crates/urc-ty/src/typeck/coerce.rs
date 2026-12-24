@@ -462,17 +462,71 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         false
     }
 
+    fn restore_adjustments(&self, e: ExprId, saved: Option<Vec<Adjustment>>) {
+        let adjustments = &mut self.r.borrow_mut().adjustments;
+        match saved {
+            Some(saved) => adjustments.insert(e, saved),
+            None => adjustments.remove(&e),
+        };
+    }
+
     pub(crate) fn can_coerce(&self, from: Ty, to: Ty) -> bool {
         // Coercion can solve queued obligations. Restore those alongside the
         // inference rollback, so their constraints are applied again for real.
-        let saved_adj = self.r.borrow().adjustments.clone();
+        let e = ExprId(0);
+        let saved_adj = self.r.borrow_mut().adjustments.remove(&e);
         let saved_obligations = self.obligations.borrow().clone();
         let saved_diverging = self.diverging_vars.borrow().len();
-        let r = self.infcx.probe(|| self.try_coerce(ExprId(0), from, to));
-        self.r.borrow_mut().adjustments = saved_adj;
+        let r = self.infcx.probe(|| self.try_coerce(e, from, to));
+        self.restore_adjustments(e, saved_adj);
         *self.obligations.borrow_mut() = saved_obligations;
         self.diverging_vars.borrow_mut().truncate(saved_diverging);
         r.is_ok()
+    }
+
+    /// The type both `target`, that of the branches so far, and `ty` coerce to; `target` if
+    /// there is none.
+    fn common_branch_type(&self, target: Ty, ty: Ty) -> Ty {
+        if self.shallow(ty).is_never() || self.can_coerce(ty, target) {
+            return target;
+        }
+        if self.can_coerce(target, ty) {
+            return ty;
+        }
+        if let (TyKind::FnDef(d1, a1), TyKind::FnDef(d2, a2)) = (target.kind(), ty.kind()) {
+            let s1 = self.normalize_sig(self.tcx.fn_sig(*d1).subst(*a1));
+            let s2 = self.normalize_sig(self.tcx.fn_sig(*d2).subst(*a2));
+            let p1 = Ty::fn_ptr(s1);
+            let p2 = Ty::fn_ptr(s2);
+            if self.infcx.probe(|| self.infcx.unify(p1, p2)).is_ok() {
+                return p1;
+            }
+        }
+        target
+    }
+
+    /// Between arms: what this one's type says about those before it, for checking the next.
+    /// The coercions themselves are decided when all are known.
+    pub(crate) fn merge_branch(&self, merged: &mut Option<Ty>, ty: Ty) {
+        if self.shallow(ty).is_never() {
+            return;
+        }
+        *merged = Some(match *merged {
+            None => ty,
+            Some(target) => {
+                let common = self.common_branch_type(target, ty);
+                // Only for what it infers.
+                let e = ExprId(0);
+                let saved = self.r.borrow_mut().adjustments.remove(&e);
+                for from in [ty, target] {
+                    if from != common {
+                        let _ = self.infcx.commit_if_ok(|| self.try_coerce(e, from, common));
+                    }
+                }
+                self.restore_adjustments(e, saved);
+                common
+            }
+        });
     }
 
     /// The common type of branches (`if`/`else`, `match` arms).
@@ -498,24 +552,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             return Ty::NEVER;
         };
         for &(_, ty) in branches {
-            if self.shallow(ty).is_never() {
-                continue;
-            }
-            if !self.can_coerce(ty, target) {
-                if self.can_coerce(target, ty) {
-                    target = ty;
-                } else if let (TyKind::FnDef(d1, a1), TyKind::FnDef(d2, a2)) =
-                    (target.kind(), ty.kind())
-                {
-                    let s1 = self.normalize_sig(self.tcx.fn_sig(*d1).subst(*a1));
-                    let s2 = self.normalize_sig(self.tcx.fn_sig(*d2).subst(*a2));
-                    let p1 = Ty::fn_ptr(s1);
-                    let p2 = Ty::fn_ptr(s2);
-                    if self.infcx.probe(|| self.infcx.unify(p1, p2)).is_ok() {
-                        target = p1;
-                    }
-                }
-            }
+            target = self.common_branch_type(target, ty);
         }
         for &(e, ty) in branches {
             if self.try_coerce(e, ty, target).is_err() {

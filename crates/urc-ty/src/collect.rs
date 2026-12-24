@@ -265,6 +265,7 @@ impl<'h> TyCtxt<'h> {
     pub fn generics_of(&self, def: DefId) -> Arc<Generics> {
         self.q.generics[def.0 as usize]
             .get_or_init(|| {
+                let _query = crate::QueryScope::enter();
                 let kind = self.hir.def_kind(def);
                 // Variants and constructors share their enum's (or struct's) generics.
                 if kind == DefKind::Variant
@@ -329,6 +330,7 @@ impl<'h> TyCtxt<'h> {
     pub fn all_params(&self, def: DefId) -> Arc<Vec<GenericParamDef>> {
         self.q.all_params[def.0 as usize]
             .get_or_init(|| {
+                let _query = crate::QueryScope::enter();
                 let g = self.generics_of(def);
                 let mut out = Vec::with_capacity(g.count() as usize);
                 if let Some(parent) = g.parent {
@@ -918,6 +920,7 @@ impl<'h> TyCtxt<'h> {
     /// The trait an impl implements, with the impl's self type as `Self`.
     pub fn impl_trait_ref(&self, def: DefId) -> Option<TraitRef> {
         *self.q.impl_trait_ref[def.0 as usize].get_or_init(|| {
+            let _query = crate::QueryScope::enter();
             let item = self.hir.get_item(def)?;
             let hir::ItemKind::Impl(imp) = &item.kind else {
                 return None;
@@ -934,6 +937,7 @@ impl<'h> TyCtxt<'h> {
     /// types).
     pub fn assoc_item(&self, container: DefId, name: Symbol, value: bool) -> Option<DefId> {
         let map = self.q.assoc_by_name[container.0 as usize].get_or_init(|| {
+            let _query = crate::QueryScope::enter();
             let mut m = FxHashMap::default();
             if let Some(item) = self.hir.get_item(container) {
                 let items = match &item.kind {
@@ -970,6 +974,7 @@ impl<'h> TyCtxt<'h> {
     /// Impls of a trait, indexed by their self type's simplified shape.
     pub fn trait_impl_table(&self, trait_: DefId) -> Option<&TraitImpls> {
         let map = self.q.trait_impls.get_or_init(|| {
+            let _query = crate::QueryScope::enter();
             let mut m: FxHashMap<DefId, TraitImpls> = FxHashMap::default();
             for &imp in &self.hir.impls {
                 let Some(hir::ItemKind::Impl(header)) =
@@ -1093,7 +1098,7 @@ impl<'h> TyCtxt<'h> {
                 return Some(false);
             }
             let env = crate::traits::ParamEnv::for_item(self, a);
-            let infcx = crate::infer::InferCtxt::new();
+            let infcx = crate::infer::InferCtxt::new(self);
             let solver = crate::traits::Solver::new(self, &infcx, &env, &crate::traits::NoClosures);
             let b_args = solver.fresh_args(b);
             if infcx.unify_args(ta.args, tb.subst(b_args).args).is_err() {
@@ -1143,6 +1148,7 @@ impl<'h> TyCtxt<'h> {
         value: bool,
     ) -> impl Iterator<Item = DefId> + '_ {
         let index = self.q.inherent_impls.get_or_init(|| {
+            let _query = crate::QueryScope::enter();
             let mut index = InherentImpls::default();
             for &implementation in &self.hir.impls {
                 let Some(hir::ItemKind::Impl(header)) =

@@ -24,6 +24,24 @@ use urc_span::{FxHashMap, FxHashSet};
 use urc_ty::{Abi, Args, Const, ConstKind, Ty, TyCtxt, TyKind};
 use x86_64::asm::{Reloc, RelocKind};
 
+/// The evaluator for constants in types; see [`TyCtxt::interpreter`].
+pub fn const_interpreter(target: &Target) -> urc_ty::ConstInterpreter {
+    let target = target.clone();
+    Box::new(move |tcx, body, ty, args| {
+        let mcx = MonoCtxt::new(tcx, true);
+        let cx = CodegenCx::new(tcx, &mcx, &target);
+        let value = cx.const_body_image(body, ty, args);
+        // `URC_DEBUG_CONST=<owner>` also prints the MIR.
+        if let Err(error) = &value
+            && std::env::var_os("URC_DEBUG_CONST").is_some()
+        {
+            let owner = tcx.def_path(tcx.hir.body(body).owner);
+            eprintln!("constant in `{owner}`: {error}");
+        }
+        value.ok()?.bits()
+    })
+}
+
 pub struct CodegenCx<'a, 'h> {
     pub target: &'a Target,
     pub tcx: &'a TyCtxt<'h>,

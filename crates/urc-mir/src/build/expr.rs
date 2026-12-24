@@ -330,7 +330,7 @@ impl<'a, 'h> Builder<'a, 'h> {
 
     /// `*Deref::deref(&place)` (or `deref_mut`).
     #[allow(clippy::too_many_arguments)]
-    fn overloaded_deref(
+    pub(super) fn overloaded_deref(
         &mut self,
         block: BasicBlock,
         place: Place,
