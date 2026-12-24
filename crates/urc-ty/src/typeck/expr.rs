@@ -742,7 +742,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 if let Some(els) = els {
                     let saved = self.diverges.get();
                     let t = self.check_block(els, Expectation::HasType(Ty::NEVER));
-                    if !self.shallow(t).is_never() {
+                    let t = self.shallow(t);
+                    if t.is_ty_var() {
+                        self.demand_eq(els.span, Ty::NEVER, t);
+                    } else if !t.is_never() {
                         self.emit(
                             Diag::error("`else` clause of `let...else` does not diverge")
                                 .code("E0308")

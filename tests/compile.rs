@@ -1791,3 +1791,50 @@ fn async_futures_reject_unpin_and_non_send_captures() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn closure_kinds_learned_late_are_still_checked() {
+    let output = compile("tests/compile-fail/late_closure_kind.rs");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("core::ops::function::Fn<()>"), "{stderr}");
+}
+
+#[test]
+fn transparent_macros_resolve_dollar_crate_in_the_crate_they_expand_in() {
+    let root = std::env::temp_dir().join(format!("urc-transparent-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.join("a.rs"),
+        r#"#![feature(decl_macro, rustc_attrs)]
+        #![allow(internal_features)]
+        mod private { pub(crate) struct Number { pub n: u32 } }
+        #[rustc_macro_transparency = "transparent"]
+        macro early() { if let Some(x) = value { return x + $crate::private::Number { n: 3 }.n; } }
+        pub fn generic<T>(value: Option<u32>, _: T) -> u32 { early!(); 7 }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("b.rs"),
+        "fn main() { assert_eq!(a::generic(Some(4), 'c') + a::generic(None, 0), 14); }",
+    )
+    .unwrap();
+    let urc = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_urc"))
+            .current_dir(&root)
+            .arg("--edition=2024")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    urc(&["--crate-type=rlib", "--crate-name=a", "a.rs"]);
+    urc(&["b.rs", "--extern", "a=liba.rlib"]);
+    let status = std::process::Command::new(root.join("b")).status().unwrap();
+    assert!(status.success());
+    std::fs::remove_dir_all(root).unwrap();
+}

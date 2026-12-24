@@ -1,13 +1,12 @@
 //! Closures: signatures (from annotations and from what's expected), captures, kinds; and
 //! calls through the `Fn*` traits.
 
-use super::{Adjust, Adjustment, Callee, CaptureKind, ClosureResult, Expectation, FnCtxt, Upvar};
-use crate::collect::ClosureKind;
-use crate::traits::{ClosureInfo, Eval, closure_kind_ty};
+use super::{Adjust, Adjustment, Callee, ClosureResult, Expectation, FnCtxt};
+use crate::traits::{Eval, closure_kind_ty};
 use crate::ty::*;
 use urc_hir as hir;
-use urc_hir::{ClosureId, ExprId, ExprKind, LocalId, Mutability, Res};
-use urc_span::{FxHashMap, FxHashSet, Span};
+use urc_hir::{ClosureId, ExprId, ExprKind, LocalId, Mutability};
+use urc_span::FxHashSet;
 
 impl<'a, 'h> FnCtxt<'a, 'h> {
     pub(crate) fn closure_ref(&self, id: ClosureId) -> ClosureRef {
@@ -141,7 +140,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         self.diverges.set(saved);
         self.ret_tys.borrow_mut().pop();
         self.yield_ty.set(yields);
-        self.analyze_closure(id.index());
+        // Whether it lends decides what it returns.
+        self.analyze_closure(id.index(), data.of_closure || self.is_coroutine_closure(id));
         ty
     }
 
@@ -366,98 +366,38 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     }
 
     /// After the body is checked: what each closure captures and how, its kind, and its
-    /// type's final arguments.
-    pub(crate) fn analyze_closures(&self) {
+    /// type's final arguments. See `analyze_closure` for `force`.
+    pub(crate) fn analyze_closures(&self, force: bool) {
         for i in 0..self.body.closures.len() {
-            self.analyze_closure(i);
+            self.analyze_closure(i, force);
         }
     }
 
-    pub(crate) fn analyze_closure(&self, i: usize) {
-        if self
-            .r
-            .borrow()
-            .closures
-            .get(i)
-            .and_then(|x| x.as_ref())
-            .is_some()
-        {
+    /// Unless `force`d, a closure is left alone while a type that decides what it captures
+    /// is unknown.
+    pub(crate) fn analyze_closure(&self, i: usize, force: bool) {
+        if self.r.borrow().closures.get(i).is_some_and(|c| c.is_some()) {
             return;
         }
         let Some((sig, _, ty)) = self.closure_info.borrow().get(i).copied().flatten() else {
             return;
         };
         let c = &self.body.closures[i];
-        // Locals declared inside the closure (parameters and its body's bindings).
-        let mut inside: FxHashSet<LocalId> = FxHashSet::default();
-        for (p, _) in &c.params {
-            self.collect_bindings(*p, &mut inside);
-        }
-        let mut uses: FxHashMap<LocalId, Use> =
-            c.owned.iter().map(|local| (*local, Use::Ref)).collect();
-        self.walk_uses(c.body, &mut inside, &mut uses, Use::Value);
-        let mut upvars = Vec::new();
-        let mut kind = ClosureKind::Fn;
-        let mut locals: Vec<(LocalId, Use)> = uses
-            .into_iter()
-            .filter(|(l, _)| !inside.contains(l))
-            .collect();
-        locals.sort_by_key(|(l, _)| l.0);
-        // The coroutine of a `move` closure borrows from the closure's environment, unless
-        // it moves something out of it: then the closure can only run once.
-        let own_all = c.lent
-            && locals.iter().any(|&(l, u)| {
-                u == Use::Value
-                    && !c.owned.contains(&l)
-                    && !self.is_copy(self.resolve(self.r.borrow().local_tys[l.index()]))
-            });
-        for (l, u) in locals {
-            let lty = self.resolve(self.r.borrow().local_tys[l.index()]);
-            let is_copy = self.is_copy(lty);
-            // Shared references are Copy, but consuming a mutable reference
-            // moves it. Actual reborrows are recorded as Ref/Mut uses by the
-            // coercion adjustments rather than treating every reference as Copy.
-            let moved = u == Use::Value && !is_copy;
-            // Copying a shared reference is as good as borrowing it, and doesn't lend.
-            let copied_ref = c.lent
-                && u != Use::Mut
-                && matches!(self.shallow(lty).kind(), TyKind::Ref(_, Mutability::Not));
-            let capture = if c.by_move || moved || own_all || copied_ref || c.owned.contains(&l) {
-                CaptureKind::ByValue
-            } else if u == Use::Mut {
-                CaptureKind::ByRef(Mutability::Mut)
-            } else {
-                CaptureKind::ByRef(Mutability::Not)
-            };
-            if moved {
-                kind = ClosureKind::FnOnce;
-            } else if u == Use::Mut && kind == ClosureKind::Fn {
-                kind = ClosureKind::FnMut;
-            }
-            upvars.push(Upvar {
-                local: l,
-                kind: capture,
-                ty: lty,
-            });
-        }
-        let upvar_tys: Vec<Ty> = upvars
-            .iter()
-            .map(|u| match u.kind {
-                CaptureKind::ByValue => u.ty,
-                CaptureKind::ByRef(m) => Ty::reference(u.ty, m),
-            })
-            .collect();
+        let Some(captures) = super::captures::Visitor::run(self, c, force) else {
+            return;
+        };
+        let kind = captures.kind;
+        let upvars = captures.upvars;
+        let upvar_tys: Vec<Ty> = upvars.iter().map(|u| u.field_ty(u.kind)).collect();
         if let TyKind::Closure(_, args) | TyKind::Coroutine(_, args) = *ty.kind() {
             let s = args.as_slice();
             let n = s.len();
             // A lending coroutine's kind isn't needed; its place holds the captures of the
             // by-move version (see `ClosureRef::by_move`).
-            let lends = c.lent
-                && upvars
-                    .iter()
-                    .any(|u| matches!(u.kind, CaptureKind::ByRef(_)));
+            let lends = c.lent && upvars.iter().any(|u| u.by_move_kind() != u.kind);
             let kind_ty = if lends {
-                Ty::tuple(&upvars.iter().map(|u| u.ty).collect::<Vec<_>>())
+                let owned = upvars.iter().map(|u| u.field_ty(u.by_move_kind()));
+                Ty::tuple(&owned.collect::<Vec<_>>())
             } else {
                 closure_kind_ty(kind)
             };
@@ -471,18 +411,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             kind,
             sig,
             upvars,
+            mentioned: captures.mentioned,
             ty,
         });
     }
 
-    fn is_copy(&self, t: Ty) -> bool {
+    pub(super) fn is_copy(&self, t: Ty) -> bool {
         let Some(copy) = self.tcx.lang_item("copy") else {
             return t.is_scalar() || matches!(t.kind(), TyKind::Ref(_, Mutability::Not));
         };
         self.evaluate(Predicate::Trait(TraitRef::new(copy, Args::from_tys(&[t])))) == Eval::Holds
     }
 
-    fn collect_bindings(&self, p: hir::PatId, out: &mut FxHashSet<LocalId>) {
+    pub(super) fn collect_bindings(&self, p: hir::PatId, out: &mut FxHashSet<LocalId>) {
         match &self.body.pat(p).kind {
             hir::PatKind::Binding { local, sub, .. } => {
                 out.insert(*local);
@@ -516,367 +457,6 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             _ => {}
         }
     }
-
-    /// Matching only inspects a scrutinee unless a binding moves or mutably
-    /// borrows part of it. Use the checked binding modes so match ergonomics
-    /// and explicit `ref` bindings preserve borrowing captures.
-    fn pattern_use(&self, p: hir::PatId) -> Use {
-        match &self.body.pat(p).kind {
-            hir::PatKind::Binding { mode, local, sub } => {
-                let mode = self
-                    .r
-                    .borrow()
-                    .binding_modes
-                    .get(&p)
-                    .copied()
-                    .unwrap_or(*mode);
-                let use_ = match mode {
-                    hir::BindingMode::Ref { mutable: true } => Use::Mut,
-                    hir::BindingMode::Ref { mutable: false } => Use::Ref,
-                    hir::BindingMode::Value { .. } => {
-                        let ty = self.resolve(self.r.borrow().local_tys[local.index()]);
-                        if self.is_copy(ty) {
-                            Use::Ref
-                        } else {
-                            Use::Value
-                        }
-                    }
-                };
-                sub.map_or(use_, |sub| use_.max(self.pattern_use(sub)))
-            }
-            hir::PatKind::Struct { fields, .. } => fields
-                .iter()
-                .map(|field| self.pattern_use(field.pat))
-                .max()
-                .unwrap_or(Use::Ref),
-            hir::PatKind::TupleStruct { pats, .. }
-            | hir::PatKind::Tuple { pats, .. }
-            | hir::PatKind::Or(pats) => pats
-                .iter()
-                .map(|&pat| self.pattern_use(pat))
-                .max()
-                .unwrap_or(Use::Ref),
-            hir::PatKind::Box(pat) | hir::PatKind::Deref(pat) | hir::PatKind::Ref(pat, _) => {
-                self.pattern_use(*pat)
-            }
-            hir::PatKind::Slice {
-                before,
-                rest,
-                after,
-                ..
-            } => before
-                .iter()
-                .chain(rest.iter())
-                .chain(after)
-                .map(|&pat| self.pattern_use(pat))
-                .max()
-                .unwrap_or(Use::Ref),
-            _ => Use::Ref,
-        }
-    }
-
-    /// Records how locals are used in an expression: moved, mutated or read.
-    fn walk_uses(
-        &self,
-        e: ExprId,
-        inside: &mut FxHashSet<LocalId>,
-        uses: &mut FxHashMap<LocalId, Use>,
-        ctx: Use,
-    ) {
-        let note = |l: LocalId, u: Use, uses: &mut FxHashMap<LocalId, Use>| {
-            let entry = uses.entry(l).or_insert(u);
-            *entry = (*entry).max(u);
-        };
-        let (borrow, dereferenced) = {
-            let results = self.r.borrow();
-            let adjustments = results
-                .adjustments
-                .get(&e)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let borrow = adjustments
-                .iter()
-                .find_map(|adjustment| match adjustment.kind {
-                    Adjust::Borrow(mutability) => Some(mutability),
-                    _ => None,
-                });
-            let dereferenced = adjustments.iter().rev().find_map(|adjustment| {
-                matches!(adjustment.kind, Adjust::Deref(_)).then_some(adjustment.target)
-            });
-            (borrow, dereferenced)
-        };
-        let ctx = match borrow {
-            Some(Mutability::Mut) => Use::Mut,
-            Some(Mutability::Not) => Use::Ref,
-            // A by-value method can copy its receiver after autoderef.
-            // Copying the pointee only reads the captured reference.
-            None if ctx == Use::Value
-                && dereferenced.is_some_and(|ty| self.is_copy(self.resolve(ty))) =>
-            {
-                Use::Ref
-            }
-            None => ctx,
-        };
-        let expr = self.body.expr(e);
-        let walk =
-            |x: ExprId,
-             c: Use,
-             inside: &mut FxHashSet<LocalId>,
-             uses: &mut FxHashMap<LocalId, Use>| self.walk_uses(x, inside, uses, c);
-        match &expr.kind {
-            ExprKind::Path(hir::QPath::Resolved(None, p)) => {
-                if let Res::Local(l) = p.res {
-                    note(LocalId(l), ctx, uses);
-                }
-            }
-            ExprKind::AddrOf(_, m, x) => walk(
-                *x,
-                if *m == Mutability::Mut {
-                    Use::Mut
-                } else {
-                    Use::Ref
-                },
-                inside,
-                uses,
-            ),
-            ExprKind::Assign(l, r) => {
-                walk(*l, Use::Mut, inside, uses);
-                walk(*r, Use::Value, inside, uses);
-            }
-            ExprKind::AssignOp(_, l, r) => {
-                walk(*l, Use::Mut, inside, uses);
-                walk(*r, Use::Value, inside, uses);
-            }
-            ExprKind::InlineAsm(asm) => {
-                match asm.arm_instruction {
-                    Some(hir::ArmInlineAsm::ReadDit(output)) => {
-                        walk(output, Use::Mut, inside, uses)
-                    }
-                    Some(hir::ArmInlineAsm::WriteDit(input)) => {
-                        walk(input, Use::Value, inside, uses)
-                    }
-                    Some(hir::ArmInlineAsm::Neon {
-                        output,
-                        left,
-                        right,
-                        ..
-                    }) => {
-                        walk(output, Use::Mut, inside, uses);
-                        walk(left, Use::Value, inside, uses);
-                        if let Some(right) = right {
-                            walk(right, Use::Value, inside, uses);
-                        }
-                    }
-                    _ => {}
-                }
-                for barrier in &asm.register_barriers {
-                    walk(
-                        barrier.operand,
-                        if barrier.input_only {
-                            Use::Value
-                        } else {
-                            Use::Mut
-                        },
-                        inside,
-                        uses,
-                    );
-                }
-            }
-            ExprKind::Call(callee, args) => {
-                // Direct closure calls borrow their environment unless they
-                // consume it through FnOnce. MIR supplies that environment
-                // borrow separately from ordinary expression adjustments.
-                let callee_ty = {
-                    let results = self.r.borrow();
-                    results
-                        .adjustments
-                        .get(callee)
-                        .and_then(|a| a.last().map(|a| a.target))
-                        .unwrap_or(results.expr_tys[callee.index()])
-                };
-                let use_ = match *self.shallow(callee_ty).kind() {
-                    TyKind::Closure(c, a) if self.call_by_move(c, a).is_some() => Use::Value,
-                    TyKind::Closure(c, a) => match self.closure_kind(c, a) {
-                        Some(ClosureKind::Fn) => Use::Ref,
-                        Some(ClosureKind::FnMut) => Use::Mut,
-                        _ => Use::Value,
-                    },
-                    _ => Use::Value,
-                };
-                walk(*callee, use_, inside, uses);
-                for &arg in args {
-                    walk(arg, Use::Value, inside, uses);
-                }
-            }
-            ExprKind::Field(x, _) => {
-                let xt = self
-                    .r
-                    .borrow()
-                    .expr_tys
-                    .get(x.index())
-                    .copied()
-                    .unwrap_or(Ty::ERROR);
-                let is_ref = matches!(self.shallow(xt).kind(), TyKind::Ref(..));
-                let fty = self
-                    .r
-                    .borrow()
-                    .expr_tys
-                    .get(e.index())
-                    .copied()
-                    .unwrap_or(Ty::ERROR);
-                let u = if is_ref || self.is_copy(fty) {
-                    if ctx == Use::Mut { Use::Mut } else { Use::Ref }
-                } else {
-                    ctx
-                };
-                walk(*x, u, inside, uses);
-            }
-            ExprKind::Binary(op, l, r) => {
-                let u = if op.is_comparison() { Use::Ref } else { ctx };
-                walk(*l, u, inside, uses);
-                walk(*r, u, inside, uses);
-            }
-            ExprKind::Index(x, i) => {
-                walk(
-                    *x,
-                    if ctx == Use::Mut { Use::Mut } else { Use::Ref },
-                    inside,
-                    uses,
-                );
-                walk(*i, Use::Value, inside, uses);
-            }
-            ExprKind::Unary(urc_hir::UnOp::Deref, x) => {
-                let (owner, pointee) = {
-                    let results = self.r.borrow();
-                    (results.expr_tys[x.index()], results.expr_tys[e.index()])
-                };
-                // Moving out of Box consumes its contents. Capturing only a
-                // reference leaves the original box owning those moved bytes.
-                // Reads of Copy pointees and dereferences of borrowed owners
-                // still borrow the environment rather than consume it.
-                let use_ = if ctx == Use::Value
-                    && matches!(*self.shallow(owner).kind(), TyKind::Adt(def, _) if self.tcx.adt_def(def).is_box)
-                    && !self.is_copy(self.resolve(pointee))
-                {
-                    Use::Value
-                } else if ctx == Use::Mut {
-                    Use::Mut
-                } else {
-                    Use::Ref
-                };
-                walk(*x, use_, inside, uses);
-            }
-            ExprKind::MethodCall { receiver, args, .. } => {
-                let callee = self
-                    .r
-                    .borrow()
-                    .type_dependent
-                    .get(&e)
-                    .copied()
-                    .or_else(|| self.r.borrow().overloaded.get(&e).copied());
-                let rcvr_use = if let Some(callee) = callee {
-                    let sig = self.tcx.fn_sig(callee.def);
-                    if let Some(&first) = sig.inputs().first() {
-                        match *first.kind() {
-                            TyKind::Ref(_, Mutability::Mut) => Use::Mut,
-                            TyKind::Ref(_, Mutability::Not) => Use::Ref,
-                            _ => Use::Value,
-                        }
-                    } else {
-                        Use::Value
-                    }
-                } else {
-                    Use::Value
-                };
-                walk(*receiver, rcvr_use, inside, uses);
-                for &a in args {
-                    walk(a, Use::Value, inside, uses);
-                }
-            }
-            ExprKind::Let { pat, init } => {
-                self.collect_bindings(*pat, inside);
-                walk(*init, self.pattern_use(*pat), inside, uses);
-            }
-            ExprKind::Match {
-                scrutinee, arms, ..
-            } => {
-                let use_ = arms
-                    .iter()
-                    .map(|arm| self.pattern_use(arm.pat))
-                    .max()
-                    .unwrap_or(Use::Ref);
-                walk(*scrutinee, use_, inside, uses);
-                for a in arms {
-                    self.collect_bindings(a.pat, inside);
-                    if let Some(g) = a.guard {
-                        walk(g, Use::Value, inside, uses);
-                    }
-                    walk(a.body, Use::Value, inside, uses);
-                }
-            }
-            ExprKind::Block(b, _) | ExprKind::Loop { body: b, .. } => {
-                self.walk_block_uses(b, inside, uses)
-            }
-            ExprKind::Closure(id) => {
-                // It uses the environment the way it captures it.
-                self.analyze_closure(id.index());
-                let results = self.r.borrow();
-                let captured = results.closures[id.index()].iter().flat_map(|c| &c.upvars);
-                for up in captured {
-                    let use_ = match up.kind {
-                        CaptureKind::ByValue => Use::Value,
-                        CaptureKind::ByRef(Mutability::Mut) => Use::Mut,
-                        CaptureKind::ByRef(Mutability::Not) => Use::Ref,
-                    };
-                    note(up.local, use_, uses);
-                }
-            }
-            ExprKind::FormatArgs(f) => {
-                for &a in &f.args {
-                    walk(a, Use::Ref, inside, uses);
-                }
-            }
-            _ => {
-                for child in expr_children(&expr.kind) {
-                    walk(child, Use::Value, inside, uses);
-                }
-            }
-        }
-        let _ = Span::DUMMY;
-    }
-
-    fn walk_block_uses(
-        &self,
-        b: &hir::Block,
-        inside: &mut FxHashSet<LocalId>,
-        uses: &mut FxHashMap<LocalId, Use>,
-    ) {
-        for s in &b.stmts {
-            match &s.kind {
-                hir::StmtKind::Let { pat, init, els, .. } => {
-                    self.collect_bindings(*pat, inside);
-                    if let Some(i) = init {
-                        self.walk_uses(*i, inside, uses, self.pattern_use(*pat));
-                    }
-                    if let Some(e) = els {
-                        self.walk_block_uses(e, inside, uses);
-                    }
-                }
-                hir::StmtKind::Expr(e) => self.walk_uses(*e, inside, uses, Use::Value),
-            }
-        }
-        if let Some(t) = b.tail {
-            self.walk_uses(t, inside, uses, Use::Value);
-        }
-    }
-}
-
-/// How a closure uses a captured local, weakest first.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Use {
-    Ref,
-    Mut,
-    Value,
 }
 
 /// The sub-expressions of an expression (for walks that don't care about the kind).

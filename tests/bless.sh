@@ -9,7 +9,8 @@ files=${*:-*.rs}
 for f in $files; do
     f=$(basename "$f")
     name=${f%.rs}
-    RUSTC_BOOTSTRAP=1 rustc --edition 2021 --crate-type bin -C overflow-checks=off -C panic=abort \
+    edition=$(sed -n '1s,^// edition: ,,p' "$f")
+    RUSTC_BOOTSTRAP=1 rustc --edition "${edition:-2021}" --crate-type bin -C overflow-checks=off -C panic=abort \
         -C link-arg=-lc -A warnings "$f" -o "$tmp/$name"
     "$tmp/$name" > "$name.stdout"
     echo "blessed $name"

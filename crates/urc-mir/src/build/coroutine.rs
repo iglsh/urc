@@ -244,17 +244,8 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         let data = &hb.closures[c.index as usize];
         b.closure = Some((ClosureId(c.index), c));
         let result = tr.closures[c.index as usize].as_ref().unwrap();
-        for (i, up) in result.upvars.iter().enumerate() {
-            let p = env(tcx, ty).field(i as u32, cap[i]);
-            b.var_map.insert(
-                up.local,
-                match up.kind {
-                    _ if c.by_move => p,
-                    CaptureKind::ByValue => p,
-                    CaptureKind::ByRef(_) => p.deref(),
-                },
-            );
-        }
+        let env = env(tcx, ty);
+        b.bind_captures(result, &env, c.by_move);
         if !data.params.is_empty() {
             tcx.emit(
                 urc_span::Diag::error("async closure calls with parameters aren't supported yet")
@@ -654,7 +645,7 @@ fn operand(op: &mut Operand, f: &mut impl FnMut(&mut Place, bool)) {
         _ => {}
     }
 }
-fn visit_statement(s: &mut Statement, f: &mut impl FnMut(&mut Place, bool)) {
+pub(super) fn visit_statement(s: &mut Statement, f: &mut impl FnMut(&mut Place, bool)) {
     match &mut s.kind {
         StatementKind::Assign(p, r) => {
             match r {
@@ -686,7 +677,7 @@ fn visit_statement(s: &mut Statement, f: &mut impl FnMut(&mut Place, bool)) {
         StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
     }
 }
-fn visit_terminator(t: &mut Terminator, f: &mut impl FnMut(&mut Place, bool)) {
+pub(super) fn visit_terminator(t: &mut Terminator, f: &mut impl FnMut(&mut Place, bool)) {
     match &mut t.kind {
         TerminatorKind::SwitchInt { discr, .. } => operand(discr, f),
         TerminatorKind::Call {

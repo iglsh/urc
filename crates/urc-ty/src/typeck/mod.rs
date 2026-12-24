@@ -6,6 +6,7 @@
 //! as types become known. At the end, integer and float variables default, the queue must
 //! be empty, and every type is resolved ("writeback").
 
+mod captures;
 mod closure;
 mod coerce;
 mod expr;
@@ -68,12 +69,42 @@ pub enum CaptureKind {
     ByRef(Mutability),
 }
 
+/// A step from a captured variable to the captured place, with the type after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureProj {
+    Deref(Ty),
+    Field(u32, Ty),
+}
+
+/// A capture: a variable, or a place in one (`p.a`, `*r`).
 #[derive(Clone, Debug)]
 pub struct Upvar {
     pub local: LocalId,
+    pub projs: Vec<CaptureProj>,
     pub kind: CaptureKind,
-    /// The variable's type (the capture is this, or a reference to it).
+    /// The type of the captured place.
     pub ty: Ty,
+}
+
+impl Upvar {
+    /// How the by-move version of a coroutine captures it (see [`ClosureRef::by_move`]):
+    /// owned, unless it's behind a reference.
+    pub fn by_move_kind(&self) -> CaptureKind {
+        // Boxes are never captured through (`Captures`), so this is one of a reference.
+        let through_ref = |p: &CaptureProj| matches!(p, CaptureProj::Deref(_));
+        if self.projs.iter().any(through_ref) {
+            return self.kind;
+        }
+        CaptureKind::ByValue
+    }
+
+    /// The type of the closure's field.
+    pub fn field_ty(&self, kind: CaptureKind) -> Ty {
+        match kind {
+            CaptureKind::ByValue => self.ty,
+            CaptureKind::ByRef(m) => Ty::reference(self.ty, m),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +112,8 @@ pub struct ClosureResult {
     pub kind: ClosureKind,
     pub sig: FnSig,
     pub upvars: Vec<Upvar>,
+    /// Outside variables the body names, captured or not (`let _ = x;`).
+    pub mentioned: Vec<LocalId>,
     /// The closure's type (with its final arguments).
     pub ty: Ty,
 }
@@ -194,6 +227,8 @@ pub(crate) struct FnCtxt<'a, 'h> {
     pub env: std::sync::Arc<ParamEnv>,
     pub r: RefCell<TypeckResults>,
     obligations: RefCell<Vec<(Predicate, Span)>>,
+    /// Accepted `Fn*` obligations of closures whose kind wasn't known yet.
+    assumed_kinds: RefCell<Vec<(Predicate, Span)>>,
     solver_cache: SolverCache,
     /// The return type of the body being checked (closures push theirs).
     ret_tys: RefCell<Vec<Ty>>,
@@ -274,6 +309,7 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
             ..TypeckResults::default()
         }),
         obligations: RefCell::new(Vec::new()),
+        assumed_kinds: RefCell::new(Vec::new()),
         solver_cache: SolverCache::default(),
         ret_tys: RefCell::new(Vec::new()),
         awaited_output: Cell::new(None),
@@ -545,7 +581,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     SelectResult::Err => Err(false),
                 });
                 match r {
-                    Ok(Ok(nested)) => ObligationResult::Done(nested),
+                    Ok(Ok(nested)) => {
+                        if let TyKind::Closure(c, args) = *self.shallow(resolved.self_ty()).kind()
+                            && self
+                                .tcx
+                                .fn_trait_kind(resolved.def)
+                                .is_some_and(|kind| kind != ClosureKind::FnOnce)
+                            && crate::traits::ClosureInfo::closure_kind(self, c, args).is_none()
+                        {
+                            let mut assumed = self.assumed_kinds.borrow_mut();
+                            assumed.push((Predicate::Trait(resolved), span));
+                        }
+                        ObligationResult::Done(nested)
+                    }
                     Ok(Err(())) => ObligationResult::Error,
                     Err(true) => ObligationResult::Stuck,
                     Err(false) => ObligationResult::Error,
@@ -763,13 +811,25 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
         }
         self.select_where_possible();
-        self.analyze_closures();
+        self.analyze_closures(false);
         self.select_where_possible();
         self.fallback();
         self.select_where_possible();
+        self.analyze_closures(true);
+        self.select_where_possible();
+        self.check_assumed_kinds();
         self.check_casts();
         self.select_where_possible();
         self.report_ambiguities();
+    }
+
+    /// Closures were taken to implement what was asked of them before their kind was known.
+    fn check_assumed_kinds(&self) {
+        for (p, span) in self.assumed_kinds.take() {
+            if self.solver().evaluate(p) == crate::traits::Eval::Fails {
+                self.report_unsatisfied(p, span);
+            }
+        }
     }
 
     /// Default numeric variables and unresolved never-coercion targets.
@@ -982,12 +1042,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 c.ty = erase_infer(infcx.resolve_vars(c.ty));
                 for u in c.upvars.iter_mut() {
                     u.ty = erase_infer(infcx.resolve_vars(u.ty));
+                    for proj in u.projs.iter_mut() {
+                        let (CaptureProj::Deref(ty) | CaptureProj::Field(_, ty)) = proj;
+                        *ty = erase_infer(infcx.resolve_vars(*ty));
+                    }
                 }
             } else if let Some((sig, kind, ty)) = infos[i] {
                 *c = Some(ClosureResult {
                     kind: kind.unwrap_or(ClosureKind::Fn),
                     sig,
                     upvars: Vec::new(),
+                    mentioned: Vec::new(),
                     ty: erase_infer(infcx.resolve_vars(ty)),
                 });
             }
@@ -1073,7 +1138,7 @@ impl ClosureInfo for FnCtxt<'_, '_> {
                 .and_then(|x| x.and_then(|(_, k, _)| k))
                 .is_none()
             {
-                self.analyze_closure(c.index as usize);
+                self.analyze_closure(c.index as usize, false);
             }
             return self
                 .closure_info
@@ -1094,7 +1159,7 @@ impl ClosureInfo for FnCtxt<'_, '_> {
                 .and_then(|x| x.as_ref())
                 .is_none()
             {
-                self.analyze_closure(c.index as usize);
+                self.analyze_closure(c.index as usize, false);
             }
             return self
                 .r
@@ -1105,10 +1170,7 @@ impl ClosureInfo for FnCtxt<'_, '_> {
                     x.as_ref().map(|c| {
                         c.upvars
                             .iter()
-                            .map(|u| match u.kind {
-                                CaptureKind::ByValue => self.resolve(u.ty),
-                                CaptureKind::ByRef(m) => Ty::reference(self.resolve(u.ty), m),
-                            })
+                            .map(|u| self.resolve(u.field_ty(u.kind)))
                             .collect()
                     })
                 });

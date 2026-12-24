@@ -1,0 +1,17 @@
+drop ref env
+9
+7
+["a", "bcd"]
+5
+drop once
+4
+9
+24
+30
+30
+17
+retry "e0"
+retry "e1"
+2
+Ok([7, 8])
+drop once lent

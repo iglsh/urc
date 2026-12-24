@@ -12,7 +12,7 @@ use std::sync::Arc;
 use urc_hir as hir;
 use urc_hir::{BodyId, ClosureId, ExprId, LocalId, LoopId, Mutability};
 use urc_span::{FxHashMap, Span};
-use urc_ty::typeck::{CaptureKind, TypeckResults};
+use urc_ty::typeck::{CaptureKind, CaptureProj, TypeckResults};
 use urc_ty::{Args, ClosureRef, Ty, TyCtxt, TyKind};
 
 pub(crate) struct LoopScope {
@@ -63,7 +63,17 @@ pub(crate) struct Builder<'a, 'h> {
     pub closure: Option<(ClosureId, ClosureRef)>,
     pub overflow_checks: bool,
     pub coroutine: Option<coroutine::Suspensions>,
+    /// In a closure: stand-ins for the variables from outside, and what the closure has of
+    /// them. The body is built with the stand-ins; `finish` puts in the captured places.
+    outside: Vec<Local>,
+    captured: Vec<Captured>,
     pub scopes: Vec<Vec<Local>>,
+}
+
+/// A place in a variable from outside a closure, and where the closure has it.
+struct Captured {
+    place: Place,
+    env: Place,
 }
 
 /// Builds the MIR of a body (a function, constant or static).
@@ -181,21 +191,10 @@ pub fn build_closure(tcx: &TyCtxt<'_>, cref: ClosureRef, overflow_checks: bool) 
     } else {
         Place::local(env).deref()
     };
-    for (i, up) in result.upvars.iter().enumerate() {
-        let field_ty = match up.kind {
-            CaptureKind::ByValue => up.ty,
-            CaptureKind::ByRef(m) => Ty::reference(up.ty, m),
-        };
-        let p = env_place.field(i as u32, field_ty);
-        let place = match up.kind {
-            CaptureKind::ByValue => p,
-            CaptureKind::ByRef(_) => p.deref(),
-        };
-        b.var_map.insert(up.local, place);
-    }
     let pats: Vec<hir::PatId> = data.params.iter().map(|(p, _)| *p).collect();
     let param_tys: Vec<Ty> = result.sig.inputs().to_vec();
     let args = b.declare_params(&pats, &param_tys);
+    b.bind_captures(&result, &env_place, cref.by_move);
     let start = b.new_block();
     let block = b.bind_params(start, &pats, &args);
     let end = b.expr_into(Place::ret(), block, data.body);
@@ -224,11 +223,101 @@ impl<'a, 'h> Builder<'a, 'h> {
             closure: None,
             overflow_checks,
             coroutine: None,
+            outside: Vec::new(),
+            captured: Vec::new(),
             scopes: vec![Vec::new()],
         }
     }
 
-    fn finish(self, source: MirSource, arg_count: usize, c_variadic: bool) -> Body {
+    /// The outside variables a closure's body names stand for what it captured of them.
+    fn bind_captures(
+        &mut self,
+        result: &urc_ty::typeck::ClosureResult,
+        env: &Place,
+        by_move: bool,
+    ) {
+        let mut stand_ins = FxHashMap::default();
+        let captured = result.upvars.iter().map(|up| up.local);
+        for variable in result.mentioned.iter().copied().chain(captured) {
+            if !stand_ins.contains_key(&variable) {
+                let ty = self.norm(self.tr.local_tys[variable.index()]);
+                let local = self.new_local(ty, None, self.hir.local(variable).span, true);
+                stand_ins.insert(variable, local);
+                self.outside.push(local);
+                self.var_map.insert(variable, Place::local(local));
+            }
+        }
+        for (i, up) in result.upvars.iter().enumerate() {
+            let kind = if by_move { up.by_move_kind() } else { up.kind };
+            let field = env.field(i as u32, self.norm(up.field_ty(kind)));
+            self.captured.push(Captured {
+                place: self.capture_place(Place::local(stand_ins[&up.local]), up),
+                env: match kind {
+                    CaptureKind::ByValue => field,
+                    CaptureKind::ByRef(_) => field.deref(),
+                },
+            });
+        }
+    }
+
+    /// The place `up` captures, in the variable at `root`.
+    pub(crate) fn capture_place(&self, root: Place, up: &urc_ty::typeck::Upvar) -> Place {
+        up.projs.iter().fold(root, |place, proj| match *proj {
+            CaptureProj::Deref(_) => place.deref(),
+            CaptureProj::Field(i, ty) => place.field(i, self.norm(ty)),
+        })
+    }
+
+    /// Replaces the stand-ins for outside variables by the captured places.
+    fn resolve_captures(&mut self) {
+        if self.outside.is_empty() {
+            return;
+        }
+        let mut missing = None;
+        let mut resolve = |place: &mut Place, _moved: bool| {
+            if !self.outside.contains(&place.local) {
+                return;
+            }
+            let capture = self.captured.iter().find(|c| {
+                c.place.local == place.local
+                    && c.place.projection.len() <= place.projection.len()
+                    && c.place
+                        .projection
+                        .iter()
+                        .zip(&place.projection)
+                        .all(|(a, b)| match (a, b) {
+                            (PlaceElem::Field(a, _), PlaceElem::Field(b, _)) => a == b,
+                            _ => a == b,
+                        })
+            });
+            let Some(capture) = capture else {
+                missing = Some(place.clone());
+                return;
+            };
+            let rest = place.projection.split_off(capture.place.projection.len());
+            *place = capture.env.clone();
+            place.projection.extend(rest);
+        };
+        for block in &mut self.blocks {
+            for statement in &mut block.stmts {
+                coroutine::visit_statement(statement, &mut resolve);
+            }
+            if let Some(terminator) = &mut block.terminator {
+                coroutine::visit_terminator(terminator, &mut resolve);
+            }
+        }
+        for local in &self.outside {
+            self.locals[local.index()].ty = Ty::UNIT;
+        }
+        if let Some(place) = missing {
+            let message = format!("compiler bug: a closure uses `{place:?}` without capturing it");
+            self.tcx
+                .emit(urc_span::Diag::error(message).span(self.span, ""));
+        }
+    }
+
+    fn finish(mut self, source: MirSource, arg_count: usize, c_variadic: bool) -> Body {
+        self.resolve_captures();
         let mut blocks = self.blocks;
         // Blocks left open (after `return` or `break`) are unreachable.
         for b in blocks.iter_mut() {

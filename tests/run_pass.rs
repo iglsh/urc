@@ -1,5 +1,6 @@
 //! Compiles each program in `tests/run-pass` with urc, runs it, and compares its output
-//! with the `.stdout` file next to it (recorded from rustc by `tests/bless.sh`).
+//! with the `.stdout` file next to it (recorded from rustc by `tests/bless.sh`). A first
+//! line `// edition: 2018` picks another edition than 2021.
 
 use std::path::Path;
 use std::process::Command;
@@ -73,10 +74,13 @@ fn check(urc: &str, src: &Path, out_dir: &Path, opt_level: &str) -> Result<(), S
     let name = src.file_stem().unwrap().to_string_lossy().to_string();
     let expected = std::fs::read_to_string(src.with_extension("stdout"))
         .map_err(|_| format!("{name}: no .stdout (run tests/bless.sh)"))?;
+    let source = std::fs::read_to_string(src).unwrap();
+    let first_line = source.lines().next().unwrap_or_default();
+    let edition = first_line.strip_prefix("// edition: ").unwrap_or("2021");
     let exe = out_dir.join(&name);
     let c = support::output(
         Command::new(urc)
-            .args(["--edition", "2021", "-C", "overflow-checks=off"])
+            .args(["--edition", edition, "-C", "overflow-checks=off"])
             .arg(format!("-Copt-level={opt_level}"))
             .arg(src)
             .arg("-o")

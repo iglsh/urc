@@ -256,18 +256,15 @@ impl Resolver<'_> {
         Lookup::NotFound
     }
 
-    /// The crate root `$crate` means for a token: the crate of the macro that wrote it.
-    pub fn dollar_crate_root(&self, ident: Ident) -> DefId {
+    /// The crate root `$crate` means for a token: the crate of the macro that wrote it, or
+    /// for a transparent macro the crate it's expanded in, that of `scope`.
+    pub fn dollar_crate_root(&self, ident: Ident, scope: DefId) -> DefId {
         let expn = ident.span.ctxt.dollar_crate_expn();
-        let krate = self
-            .expn_crates
+        self.expn_crates
             .get(&expn)
+            .and_then(|krate| self.crate_roots.get(krate.0 as usize))
             .copied()
-            .unwrap_or(crate::CrateNum::LOCAL);
-        self.crate_roots
-            .get(krate.0 as usize)
-            .copied()
-            .unwrap_or(self.root)
+            .unwrap_or_else(|| self.crate_root_of(scope))
     }
 
     /// Resolves a path in `scope`; `ns` is the namespace of the last segment.
@@ -335,7 +332,7 @@ impl Resolver<'_> {
                         true
                     }
                     kw::DollarCrate => {
-                        module = Some(self.dollar_crate_root(seg));
+                        module = Some(self.dollar_crate_root(seg, scope));
                         true
                     }
                     kw::SelfLower if i == 0 => {

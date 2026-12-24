@@ -1055,9 +1055,13 @@ impl<'a, 'h> Builder<'a, 'h> {
                 let ty = self.norm(by_move.unwrap_or(result.ty));
                 let mut ops = Vec::with_capacity(result.upvars.len());
                 for up in &result.upvars {
-                    let p = self.var_place(up.local);
-                    ops.push(match up.kind {
-                        _ if by_move.is_some() => self.operand_from_place(p, self.norm(up.ty)),
+                    let root = self.var_place(up.local);
+                    let p = self.capture_place(root, up);
+                    let kind = match by_move {
+                        Some(_) => up.by_move_kind(),
+                        None => up.kind,
+                    };
+                    ops.push(match kind {
                         urc_ty::typeck::CaptureKind::ByValue => {
                             self.operand_from_place(p, self.norm(up.ty))
                         }
