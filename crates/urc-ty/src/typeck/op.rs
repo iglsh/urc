@@ -413,13 +413,6 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     _ => t.is_integral() || t == Ty::BOOL,
                 };
                 if builtin || t.is_error() {
-                    if op == UnOp::Neg && matches!(t.kind(), TyKind::Uint(_)) {
-                        self.emit(
-                            Diag::error(format!("cannot apply unary operator `-` to type `{t}`"))
-                                .code("E0600")
-                                .span(span, ""),
-                        );
-                    }
                     return t;
                 }
                 let (lang, method) = if op == UnOp::Neg {
@@ -427,19 +420,24 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 } else {
                     ("not", "not")
                 };
-                let Some(trait_) = self.tcx.lang_item(lang) else {
-                    self.emit(
-                        Diag::error(format!(
-                            "cannot apply unary operator `{}` to type `{}`",
-                            if op == UnOp::Neg { "-" } else { "!" },
-                            self.resolve(t)
-                        ))
-                        .code("E0600")
-                        .span(span, ""),
-                    );
+                let args = Args::from_tys(&[t]);
+                let trait_ = self.tcx.lang_item(lang).filter(|&trait_| {
+                    self.evaluate(Predicate::Trait(TraitRef::new(trait_, args))) != Eval::Fails
+                });
+                let Some(trait_) = trait_ else {
+                    let t = self.resolve(t);
+                    if !t.has_errors() {
+                        let op = if op == UnOp::Neg { "-" } else { "!" };
+                        self.emit(
+                            Diag::error(format!(
+                                "cannot apply unary operator `{op}` to type `{t}`"
+                            ))
+                            .code("E0600")
+                            .span(span, ""),
+                        );
+                    }
                     return Ty::ERROR;
                 };
-                let args = Args::from_tys(&[t]);
                 self.register_trait(trait_, args, span);
                 if let Some(m) = self.tcx.assoc_item(trait_, Symbol::intern(method), true) {
                     self.r

@@ -113,15 +113,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 if let Some(h) = expected.only_has_type() {
                     let _ = self.infcx.unify(target, h);
                 }
-                // Float literals (including block tails) use the float destination as a
-                // hint. This is not an equality constraint on a typed operand, and
-                // integer cast destinations must not constrain integer literals.
-                let hint = if target.is_float() {
-                    Expectation::Castable(target)
-                } else {
-                    Expectation::None
-                };
-                let from = self.check_expr_with(*x, hint);
+                // A hint for literals, not a constraint on a typed operand.
+                let from = self.check_expr_with(*x, Expectation::Castable(target));
                 self.check_cast(e, *x, from, target);
                 target
             }
@@ -627,9 +620,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     if h.is_integral() || matches!(h.kind(), TyKind::Infer(InferTy::IntVar(_))) {
                         return h;
                     }
-                    // `1 as f64`, `0 as *const T`, `65 as char`: the literal is an integer.
-                    if matches!(expected, Expectation::HasType(_)) && h.is_float() {
-                        // `let x: f64 = 1;` is an error in rustc; keep an integer var.
+                    // `65 as char`, `!0 as *const T`.
+                    match h.kind() {
+                        TyKind::Char => return Ty::U8,
+                        TyKind::RawPtr(..) | TyKind::FnDef(..) | TyKind::FnPtr(..) => {
+                            return Ty::USIZE;
+                        }
+                        _ => {}
                     }
                 }
                 self.infcx.new_int_var()

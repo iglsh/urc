@@ -62,6 +62,12 @@ impl Asm {
             }
         }
     }
+    pub fn breakpoint(&mut self) {
+        match self {
+            Self::Arm(a) => a.emit(0xd420_0020),
+            Self::X86(a) => a.code.push(0xcc),
+        }
+    }
     pub fn push_bytes(&self) -> i32 {
         if matches!(self, Self::Arm(_)) { 16 } else { 8 }
     }

@@ -174,6 +174,10 @@ impl<'a> InferCtxt<'a> {
         }
     }
 
+    pub(crate) fn in_probe(&self) -> bool {
+        self.t.borrow().in_snapshot > 0
+    }
+
     /// Identity of this exact inference state. Rollback restores the identity;
     /// a different speculative branch receives a new one, even if ids are reused.
     pub(crate) fn state(&self) -> u64 {

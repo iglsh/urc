@@ -6,6 +6,7 @@ mod constant;
 mod dynamic;
 pub mod elf;
 pub mod func;
+mod intrinsics;
 pub mod link;
 mod machine;
 pub mod macho;

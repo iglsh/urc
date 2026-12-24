@@ -2276,7 +2276,9 @@ fn source_artifact(path: &Path, session: &Session) -> PathBuf {
 
 fn extern_artifact_key(path: &Path) -> PathBuf {
     let companion = path.with_extension("rmeta");
-    let path = if path.extension().is_some_and(|ext| ext == "rlib") && companion.is_file() {
+    let path = if (path.extension().is_some_and(|ext| ext == "rlib") && companion.is_file())
+        || (is_shared_library(path) && has_source_interface(&companion))
+    {
         companion.as_path()
     } else {
         path
@@ -2284,12 +2286,22 @@ fn extern_artifact_key(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn is_proc_macro_dylib(p: &Path) -> bool {
+fn is_shared_library(p: &Path) -> bool {
     p.extension()
         .is_some_and(|ext| ext == "dylib" || ext == "so" || ext == "dll")
-        || p.to_string_lossy().ends_with(".dylib")
-        || p.to_string_lossy().ends_with(".so")
-        || p.to_string_lossy().ends_with(".dll")
+}
+
+fn has_source_interface(metadata: &Path) -> bool {
+    let mut start = [0; 9];
+    std::fs::File::open(metadata)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut start))
+        .is_ok_and(|()| &start == b"URC_META\n")
+}
+
+/// Shared libraries come from the host's compiler for macros, or from URC for `dylib` crates,
+/// which leave their interface next to them.
+fn is_proc_macro_dylib(p: &Path) -> bool {
+    is_shared_library(p) && !has_source_interface(&p.with_extension("rmeta"))
 }
 
 fn resolve_extern_source(name: &str, p: &Path, sess: &Session) -> Option<PathBuf> {

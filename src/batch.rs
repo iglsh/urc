@@ -222,7 +222,7 @@ fn prepare(manifest: &Path, native: bool) -> Result<Prepared, String> {
             && parsed.crate_types.iter().any(|kind| {
                 matches!(
                     kind,
-                    CrateType::Bin | CrateType::Cdylib | CrateType::Staticlib
+                    CrateType::Bin | CrateType::Cdylib | CrateType::Dylib | CrateType::Staticlib
                 )
             })
         {

@@ -202,8 +202,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let mut output = None;
         let fn_once_output = self.tcx.lang_item("fn_once_output");
         let async_output = self.tcx.lang_item("async_fn_once_output");
-        for (p, _) in self.obligations.borrow().iter() {
-            match p {
+        for obligation in self.obligations.borrow().iter() {
+            match &obligation.predicate {
                 Predicate::Trait(tr)
                     if self.tcx.fn_trait_kind(tr.def).is_some()
                         || self.tcx.async_fn_trait_kind(tr.def).is_some() =>
@@ -386,8 +386,38 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let Some(captures) = super::captures::Visitor::run(self, c, force) else {
             return;
         };
-        let kind = captures.kind;
-        let upvars = captures.upvars;
+        self.closure_info.borrow_mut()[i] = Some((sig, Some(captures.kind), ty));
+        self.r.borrow_mut().closures[i] = Some(ClosureResult {
+            kind: captures.kind,
+            sig,
+            upvars: captures.upvars,
+            mentioned: captures.mentioned,
+            ty,
+        });
+        self.record_closure(i);
+        if self.infcx.in_probe() {
+            self.unrecorded_closures.borrow_mut().push(i);
+        }
+    }
+
+    /// Records the closures analyzed in probes since the last time.
+    pub(super) fn record_closures(&self) {
+        if !self.infcx.in_probe() {
+            for i in self.unrecorded_closures.take() {
+                self.record_closure(i);
+            }
+        }
+    }
+
+    /// Puts what an analyzed closure captures, and its kind, in its type's arguments.
+    fn record_closure(&self, i: usize) {
+        let Some(ClosureResult {
+            kind, upvars, ty, ..
+        }) = self.r.borrow().closures[i].clone()
+        else {
+            return;
+        };
+        let c = &self.body.closures[i];
         let upvar_tys: Vec<Ty> = upvars.iter().map(|u| u.field_ty(u.kind)).collect();
         if let TyKind::Closure(_, args) | TyKind::Coroutine(_, args) = *ty.kind() {
             let s = args.as_slice();
@@ -406,14 +436,6 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 .infcx
                 .unify(s[n - 1].expect_ty(), Ty::tuple(&upvar_tys));
         }
-        self.closure_info.borrow_mut()[i] = Some((sig, Some(kind), ty));
-        self.r.borrow_mut().closures[i] = Some(ClosureResult {
-            kind,
-            sig,
-            upvars,
-            mentioned: captures.mentioned,
-            ty,
-        });
     }
 
     pub(super) fn is_copy(&self, t: Ty) -> bool {

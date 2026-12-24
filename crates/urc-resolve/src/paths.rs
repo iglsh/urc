@@ -293,13 +293,22 @@ impl Resolver<'_> {
             if i == 0 || (name == kw::Super && module.is_some()) {
                 let handled = match name {
                     kw::PathRoot => {
-                        // In Rust 2015 a source-written `::name` starts at this crate's root.
-                        // Compiler-generated paths such as a built-in derive's `::core`, however,
-                        // carry expansion hygiene and name an extern crate just as they do in
-                        // newer editions.
-                        if self.edition_of(scope).at_least_2018()
+                        // In Rust 2015 a source-written `::name` starts at this crate's root, or
+                        // else names an extern crate. Compiler-generated paths such as a built-in
+                        // derive's `::core`, however, carry expansion hygiene and name an extern
+                        // crate first, just as they do in newer editions.
+                        let relative = !self.edition_of(scope).at_least_2018();
+                        let root = self.crate_root_of(scope);
+                        let by_crate = !relative
                             || next_path_segment_is_from_expansion(path)
-                        {
+                            || path.get(1).is_some_and(|next| {
+                                let ns = if path.len() == 2 { ns } else { Ns::Type };
+                                matches!(
+                                    self.lookup_in_module_ident(root, *next, ns),
+                                    Lookup::NotFound
+                                )
+                            });
+                        if by_crate {
                             // `::crate_name::…`
                             let Some(next) = path.get(1) else {
                                 return PathResult::Failed {
@@ -316,6 +325,7 @@ impl Resolver<'_> {
                                     }
                                     continue;
                                 }
+                                None if relative => {}
                                 None => {
                                     return PathResult::Failed {
                                         span: next.span,

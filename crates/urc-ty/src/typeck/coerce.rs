@@ -176,6 +176,15 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 let Some(sig) = self.closure_sig_now(c, cargs) else {
                     return Err(TypeError::Mismatch(from, to));
                 };
+                if c.owner == self.owner
+                    && c.body == self.body_id.0
+                    && super::captures::Visitor::mentions_outside(
+                        self,
+                        &self.body.closures[c.index as usize],
+                    )
+                {
+                    return Err(TypeError::Mismatch(from, to));
+                }
                 // A non-capturing closure is a safe fn: an `unsafe fn` pointer takes it too.
                 self.infcx.unify(
                     Ty::fn_ptr(FnSig {
@@ -493,16 +502,31 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         if self.can_coerce(target, ty) {
             return ty;
         }
-        if let (TyKind::FnDef(d1, a1), TyKind::FnDef(d2, a2)) = (target.kind(), ty.kind()) {
-            let s1 = self.normalize_sig(self.tcx.fn_sig(*d1).subst(*a1));
-            let s2 = self.normalize_sig(self.tcx.fn_sig(*d2).subst(*a2));
-            let p1 = Ty::fn_ptr(s1);
-            let p2 = Ty::fn_ptr(s2);
-            if self.infcx.probe(|| self.infcx.unify(p1, p2)).is_ok() {
-                return p1;
-            }
+        // Functions, and closures that capture nothing, meet at their pointer type.
+        if let (Some(p1), Some(p2)) = (self.fn_item_pointer(target), self.fn_item_pointer(ty))
+            && self.infcx.probe(|| self.infcx.unify(p1, p2)).is_ok()
+            && self.can_coerce(target, p1)
+            && self.can_coerce(ty, p1)
+        {
+            return p1;
         }
         target
+    }
+
+    fn fn_item_pointer(&self, ty: Ty) -> Option<Ty> {
+        match *self.shallow(ty).kind() {
+            TyKind::FnDef(def, args) => Some(Ty::fn_ptr(
+                self.normalize_sig(self.tcx.fn_sig(def).subst(args)),
+            )),
+            TyKind::Closure(c, args) => {
+                let sig = FnSig {
+                    abi: Abi::Rust,
+                    ..self.closure_sig_now(c, args)?
+                };
+                Some(Ty::fn_ptr(sig))
+            }
+            _ => None,
+        }
     }
 
     /// Between arms: what this one's type says about those before it, for checking the next.

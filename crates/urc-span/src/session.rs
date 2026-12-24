@@ -201,7 +201,7 @@ impl Options {
         let native_binary = self.crate_types.iter().any(|kind| {
             matches!(
                 kind,
-                CrateType::Bin | CrateType::Cdylib | CrateType::Staticlib
+                CrateType::Bin | CrateType::Cdylib | CrateType::Dylib | CrateType::Staticlib
             )
         });
         self.emit

@@ -247,6 +247,26 @@ struct LoopCtxt {
     may_break: bool,
 }
 
+/// A predicate that must hold, with where it comes from.
+#[derive(Clone, Copy)]
+pub(crate) struct Obligation {
+    pub predicate: Predicate,
+    pub span: Span,
+    /// The predicate as it was when it couldn't be decided: while it is the same, it
+    /// still can't.
+    stalled: Option<Predicate>,
+}
+
+impl Obligation {
+    fn new(predicate: Predicate, span: Span) -> Obligation {
+        Obligation {
+            predicate,
+            span,
+            stalled: None,
+        }
+    }
+}
+
 pub(crate) struct FnCtxt<'a, 'h> {
     pub tcx: &'a TyCtxt<'h>,
     pub body: &'h hir::Body,
@@ -255,7 +275,9 @@ pub(crate) struct FnCtxt<'a, 'h> {
     pub infcx: InferCtxt<'a>,
     pub env: std::sync::Arc<ParamEnv>,
     pub r: RefCell<TypeckResults>,
-    obligations: RefCell<Vec<(Predicate, Span)>>,
+    obligations: RefCell<Vec<Obligation>>,
+    /// Closures analyzed in a probe: their type's arguments were rolled back with it.
+    pub(crate) unrecorded_closures: RefCell<Vec<usize>>,
     /// Accepted `Fn*` obligations of closures whose kind wasn't known yet.
     assumed_kinds: RefCell<Vec<(Predicate, Span)>>,
     solver_cache: SolverCache,
@@ -332,6 +354,7 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
         env,
         r: RefCell::new(TypeckResults::empty(body)),
         obligations: RefCell::new(Vec::new()),
+        unrecorded_closures: RefCell::new(Vec::new()),
         assumed_kinds: RefCell::new(Vec::new()),
         solver_cache: SolverCache::default(),
         ret_tys: RefCell::new(Vec::new()),
@@ -412,7 +435,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     }
 
     pub(crate) fn register(&self, p: Predicate, span: Span) {
-        self.obligations.borrow_mut().push((p, span));
+        self.obligations.borrow_mut().push(Obligation::new(p, span));
     }
 
     /// Replaces opaque types defined by this body with inference variables bound by
@@ -547,6 +570,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
 
     /// Processes the obligation queue until nothing more can be decided.
     pub(crate) fn select_where_possible(&self) {
+        self.record_closures();
         let mut rounds = 0;
         loop {
             rounds += 1;
@@ -558,15 +582,25 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             let n = pending.len();
             let mut progress = false;
             let mut keep = Vec::new();
-            for (p, span) in pending {
+            for mut obligation in pending {
+                let (p, span) = (obligation.predicate, obligation.span);
+                let now = self.stall_state(p);
+                if now.is_some() && now == obligation.stalled {
+                    keep.push(obligation);
+                    continue;
+                }
                 match self.process_obligation(p, span) {
                     ObligationResult::Done(nested) => {
                         progress = true;
                         for n in nested {
-                            self.obligations.borrow_mut().push((n, span));
+                            self.obligations.borrow_mut().push(Obligation::new(n, span));
                         }
                     }
-                    ObligationResult::Stuck => keep.push((p, span)),
+                    ObligationResult::Stuck => {
+                        // Trying can have learned something too.
+                        obligation.stalled = now.filter(|_| self.stall_state(p) == now);
+                        keep.push(obligation);
+                    }
                     ObligationResult::Error => {
                         progress = true;
                         self.report_unsatisfied(p, span);
@@ -583,6 +617,30 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             if obligations.len() == n && !added && !progress {
                 return;
             }
+        }
+    }
+
+    /// What deciding `p` depends on, or `None` if that isn't only its types.
+    fn stall_state(&self, p: Predicate) -> Option<Predicate> {
+        match p {
+            Predicate::Trait(tr) => {
+                let tr = self.infcx.resolve_trait_ref(tr);
+                // These look into closures, which can be analyzed at any time.
+                let structural = self.tcx.is_auto_trait(tr.def)
+                    || ["copy", "clone", "trivial_clone"]
+                        .iter()
+                        .any(|name| self.tcx.lang_item(name) == Some(tr.def));
+                let open = tr.args.flags() & flags::NEEDS_CLOSURE_INFO != 0;
+                (!structural || !open).then_some(Predicate::Trait(tr))
+            }
+            Predicate::Projection(alias, ty) => Some(Predicate::Projection(
+                AliasTy {
+                    args: self.infcx.resolve_args(alias.args),
+                    ..alias
+                },
+                self.resolve(ty),
+            )),
+            _ => None,
         }
     }
 
@@ -841,7 +899,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
 
     fn report_ambiguities(&self) {
         let pending = std::mem::take(&mut *self.obligations.borrow_mut());
-        for (p, span) in pending {
+        for Obligation {
+            predicate: p, span, ..
+        } in pending
+        {
             if self.tainted() {
                 break;
             }

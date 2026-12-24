@@ -1838,3 +1838,20 @@ fn transparent_macros_resolve_dollar_crate_in_the_crate_they_expand_in() {
     assert!(status.success());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn invalid_method_scopes_and_closure_coercions_match_rustc_codes() {
+    for (fixture, code, count) in [
+        ("methods_of_unimported_traits", "E0599", 2),
+        ("capturing_closure_to_fn", "E0308", 1),
+    ] {
+        let output = compile(&format!("tests/compile-fail/{fixture}.rs"));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{fixture}");
+        assert_eq!(
+            stderr.matches(&format!("error[{code}]")).count(),
+            count,
+            "{stderr}"
+        );
+    }
+}

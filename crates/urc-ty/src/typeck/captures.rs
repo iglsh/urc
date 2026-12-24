@@ -80,17 +80,12 @@ fn stronger(a: CaptureKind, b: CaptureKind) -> CaptureKind {
 }
 
 impl<'f, 'a, 'h> Visitor<'f, 'a, 'h> {
-    /// `None` when a type that decides a capture is still unknown (unless `force`d).
-    pub(super) fn run(
-        fcx: &'f FnCtxt<'a, 'h>,
-        closure: &'h hir::ClosureData,
-        force: bool,
-    ) -> Option<Captures> {
+    fn new(fcx: &'f FnCtxt<'a, 'h>, closure: &'h hir::ClosureData, force: bool) -> Self {
         let mut inside = FxHashSet::default();
         for (p, _) in &closure.params {
             fcx.collect_bindings(*p, &mut inside);
         }
-        let mut v = Visitor {
+        Visitor {
             fcx,
             closure,
             inside,
@@ -98,7 +93,23 @@ impl<'f, 'a, 'h> Visitor<'f, 'a, 'h> {
             uses: Vec::new(),
             uncertain: false,
             force,
-        };
+        }
+    }
+
+    /// Whether the closure names any variable from outside it.
+    pub(super) fn mentions_outside(fcx: &'f FnCtxt<'a, 'h>, closure: &'h hir::ClosureData) -> bool {
+        let mut v = Visitor::new(fcx, closure, false);
+        v.find_mentioned(closure.body);
+        !v.mentioned.is_empty()
+    }
+
+    /// `None` when a type that decides a capture is still unknown (unless `force`d).
+    pub(super) fn run(
+        fcx: &'f FnCtxt<'a, 'h>,
+        closure: &'h hir::ClosureData,
+        force: bool,
+    ) -> Option<Captures> {
+        let mut v = Visitor::new(fcx, closure, force);
         v.find_mentioned(closure.body);
         v.consume(closure.body);
         if v.uncertain && !force {

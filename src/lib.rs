@@ -260,15 +260,13 @@ pub(crate) fn compile_jobs(
         .emit
         .iter()
         .any(|(kind, _)| *kind == urc_span::session::EmitKind::Link)
-        && sess.opts.crate_types.iter().any(|kind| {
-            matches!(
-                kind,
-                urc_span::session::CrateType::Dylib | urc_span::session::CrateType::ProcMacro
-            )
-        })
+        && sess
+            .opts
+            .crate_types
+            .contains(&urc_span::session::CrateType::ProcMacro)
     {
         eprintln!(
-            "error: native Rust dylib and proc-macro artifacts are not implemented; host procedural macros must use the host toolchain"
+            "error: native proc-macro artifacts are not implemented; host procedural macros must use the host toolchain"
         );
         return 1;
     }
@@ -564,13 +562,22 @@ fn finish_compile(
     let is_bin = sess.opts.crate_types.iter().any(|t| {
         matches!(
             t,
-            urc_span::session::CrateType::Bin | urc_span::session::CrateType::Cdylib
+            urc_span::session::CrateType::Bin
+                | urc_span::session::CrateType::Cdylib
+                | urc_span::session::CrateType::Dylib
         )
     });
-    let shared = sess
+    // Rust consumers of a `dylib` compile what they use from its interface, like that of an
+    // `rlib`. The library itself holds what the crate exports to everyone else.
+    let rust_shared = sess
         .opts
         .crate_types
-        .contains(&urc_span::session::CrateType::Cdylib);
+        .contains(&urc_span::session::CrateType::Dylib);
+    let shared = rust_shared
+        || sess
+            .opts
+            .crate_types
+            .contains(&urc_span::session::CrateType::Cdylib);
     let staticlib = sess
         .opts
         .crate_types
@@ -690,7 +697,7 @@ fn finish_compile(
 
     // An early source interface has the exact same bytes as the final one.
     let rmeta_path = source_metadata::path(&sess, &crate_name);
-    if (wants_metadata || (wants_link && (rlib || !is_bin)))
+    if (wants_metadata || (wants_link && (rlib || rust_shared || !is_bin)))
         && published.is_none()
         && owner.is_none()
     {

@@ -246,7 +246,7 @@ fn traits_in_scope(r: &Resolver<'_>) -> FxHashMap<DefId, Vec<DefId>> {
             .iter()
             .filter(|((_, ns, _), _)| *ns == Ns::Type)
             .filter_map(|(_, b)| match b.res {
-                Res::Def(DefKind::Trait, t) => Some(t),
+                Res::Def(DefKind::Trait | DefKind::TraitAlias, t) => Some(t),
                 _ => None,
             })
             .collect();
@@ -254,7 +254,7 @@ fn traits_in_scope(r: &Resolver<'_>) -> FxHashMap<DefId, Vec<DefId>> {
         if !m.no_implicit_prelude {
             if let Some(prelude) = r.prelude_of(id).and_then(|p| r.modules.get(&p)) {
                 traits.extend(prelude.resolutions.values().filter_map(|b| match b.res {
-                    Res::Def(DefKind::Trait, t) => Some(t),
+                    Res::Def(DefKind::Trait | DefKind::TraitAlias, t) => Some(t),
                     _ => None,
                 }));
             }

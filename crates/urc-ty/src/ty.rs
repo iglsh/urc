@@ -286,6 +286,9 @@ fn compute_flags(kind: &TyKind) -> u8 {
             }
         }
         TyKind::Adt(_, args) | TyKind::FnDef(_, args) => f |= args_flags(args),
+        // A closure's arguments end with its kind, signature and captures: once those are
+        // known, the type says everything about it.
+        TyKind::Closure(_, args) if args_flags(args) & HAS_INFER == 0 => f |= args_flags(args),
         TyKind::Closure(_, args) | TyKind::Coroutine(_, args) => {
             f |= NEEDS_CLOSURE_INFO | args_flags(args)
         }

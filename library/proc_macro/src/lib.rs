@@ -102,6 +102,30 @@ impl Extend<TokenStream> for TokenStream {
     }
 }
 
+impl Extend<Group> for TokenStream {
+    fn extend<I: IntoIterator<Item = Group>>(&mut self, trees: I) {
+        self.inner.extend(trees.into_iter().map(TokenTree::Group));
+    }
+}
+
+impl Extend<Ident> for TokenStream {
+    fn extend<I: IntoIterator<Item = Ident>>(&mut self, trees: I) {
+        self.inner.extend(trees.into_iter().map(TokenTree::Ident));
+    }
+}
+
+impl Extend<Punct> for TokenStream {
+    fn extend<I: IntoIterator<Item = Punct>>(&mut self, trees: I) {
+        self.inner.extend(trees.into_iter().map(TokenTree::Punct));
+    }
+}
+
+impl Extend<Literal> for TokenStream {
+    fn extend<I: IntoIterator<Item = Literal>>(&mut self, trees: I) {
+        self.inner.extend(trees.into_iter().map(TokenTree::Literal));
+    }
+}
+
 impl IntoIterator for TokenStream {
     type Item = TokenTree;
     type IntoIter = token_stream::IntoIter;
@@ -154,6 +178,30 @@ impl TokenTree {
             TokenTree::Punct(p) => p.set_span(span),
             TokenTree::Literal(l) => l.set_span(span),
         }
+    }
+}
+
+impl From<Group> for TokenTree {
+    fn from(tree: Group) -> Self {
+        TokenTree::Group(tree)
+    }
+}
+
+impl From<Ident> for TokenTree {
+    fn from(tree: Ident) -> Self {
+        TokenTree::Ident(tree)
+    }
+}
+
+impl From<Punct> for TokenTree {
+    fn from(tree: Punct) -> Self {
+        TokenTree::Punct(tree)
+    }
+}
+
+impl From<Literal> for TokenTree {
+    fn from(tree: Literal) -> Self {
+        TokenTree::Literal(tree)
     }
 }
 
@@ -289,6 +337,18 @@ impl Punct {
     }
 }
 
+impl PartialEq<char> for Punct {
+    fn eq(&self, rhs: &char) -> bool {
+        self.ch == *rhs
+    }
+}
+
+impl PartialEq<Punct> for char {
+    fn eq(&self, rhs: &Punct) -> bool {
+        *self == rhs.ch
+    }
+}
+
 impl fmt::Display for Punct {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.ch)
@@ -413,7 +473,7 @@ impl fmt::Display for Literal {
     }
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, Debug)]
 pub struct Span;
 
 impl Span {
@@ -423,29 +483,17 @@ impl Span {
     pub fn parent(&self) -> Option<Span> { None }
     pub fn source(&self) -> Span { *self }
     pub fn byte_range(&self) -> core::ops::Range<usize> { 0..0 }
-    pub fn start(&self) -> LineColumn { LineColumn { line: 0, column: 0 } }
-    pub fn end(&self) -> LineColumn { LineColumn { line: 0, column: 0 } }
+    pub fn start(&self) -> Span { *self }
+    pub fn end(&self) -> Span { *self }
     pub fn line(&self) -> usize { 0 }
     pub fn column(&self) -> usize { 0 }
     pub fn join(&self, other: Span) -> Option<Span> { let _ = other; Some(*self) }
     pub fn resolved_at(&self, other: Span) -> Span { let _ = other; *self }
     pub fn located_at(&self, other: Span) -> Span { let _ = other; *self }
     pub fn source_text(&self) -> Option<String> { None }
-    pub fn source_file(&self) -> SourceFile { SourceFile }
-}
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub struct LineColumn {
-    pub line: usize,
-    pub column: usize,
-}
-
-#[derive(Clone, Debug)]
-pub struct SourceFile;
-
-impl SourceFile {
-    pub fn is_real(&self) -> bool { false }
-    pub fn path(&self) -> std::path::PathBuf { std::path::PathBuf::new() }
+    pub fn eq(&self, other: &Span) -> bool { let _ = other; true }
+    pub fn file(&self) -> String { String::new() }
+    pub fn local_file(&self) -> Option<std::path::PathBuf> { None }
 }
 
 #[derive(Clone, Debug)]
@@ -460,6 +508,8 @@ impl fmt::Display for LexError {
         write!(f, "lex error")
     }
 }
+
+impl std::error::Error for LexError {}
 
 pub fn is_available() -> bool {
     false

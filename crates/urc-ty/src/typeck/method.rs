@@ -222,27 +222,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 kind: Adjust::Borrow(m),
                 target: Ty::reference(self_ty, m),
             });
-        } else if let TyKind::Ref(inner, Mutability::Mut) =
-            *self.structurally_resolve(self_ty).kind()
-            && self
-                .tcx
-                .fn_sig(pick.method)
-                .inputs()
-                .first()
-                .is_some_and(|receiver| matches!(receiver.kind(), TyKind::Ref(..)))
-        {
-            // A borrowed method can match the existing &mut T candidate
-            // without an autoref. It still reborrows that reference. Moving
-            // a receiver field instead would suppress its owner's destructor.
-            // A by-value `self` method implemented for &mut T must still move.
-            receiver_mutability = Some(Mutability::Mut);
+        } else if let TyKind::Ref(inner, m) = *self.structurally_resolve(self_ty).kind() {
+            // A receiver that is a reference is reborrowed, also when `self` is by value: it
+            // isn't moved out of where it is, and a closure captures what it points to.
+            if m == Mutability::Mut {
+                receiver_mutability = Some(m);
+            }
             adj.push(Adjustment {
                 kind: Adjust::Deref(None),
                 target: inner,
             });
             adj.push(Adjustment {
-                kind: Adjust::Borrow(Mutability::Mut),
-                target: Ty::reference(inner, Mutability::Mut),
+                kind: Adjust::Borrow(m),
+                target: Ty::reference(inner, m),
             });
         }
         let adjusted = adj.last().map_or(self_ty, |a| a.target);
@@ -704,16 +696,6 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 }
             }
         }
-        // Opaque type: its traits' methods are callable without importing them.
-        if let TyKind::Alias(AliasKind::Opaque, a) = *step_ty.kind() {
-            for p in self.tcx.opaque_bounds(a.def, a.index) {
-                if let Predicate::Trait(t) = p
-                    && !extra_traits.contains(&t.def)
-                {
-                    extra_traits.push(t.def);
-                }
-            }
-        }
         let mut found = Vec::new();
         let object_receiver = matches!(object_ty.kind(), TyKind::Dynamic(_)).then_some(object_ty);
         let extra_methods = extra_traits.into_iter().filter_map(|trait_def| {
@@ -736,7 +718,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         for (m, container, object, requires_bound) in scoped.chain(extra_methods) {
             if let Some(applicability) =
                 self.method_match(m, container, step_ty, adjusted, arg_count, object)
-                && (!requires_bound || applicability == MethodMatch::Bound)
+                && (!requires_bound
+                    || applicability == MethodMatch::Bound
+                        && matches!(step_ty.kind(), TyKind::Param(..)))
                 && !found.iter().any(|(method, _, _)| *method == m)
             {
                 found.push((m, container, applicability));
@@ -772,7 +756,26 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         if let Some(candidates) = self.method_candidates.borrow().get(&key) {
             return candidates.clone();
         }
-        let lexical = self.traits_here();
+        let mut lexical = self.traits_here();
+        // A trait alias in scope brings the traits it names.
+        let mut next = 0;
+        while let Some(&def) = lexical.get(next) {
+            next += 1;
+            if self.tcx.hir.def_kind(def) == DefKind::TraitAlias {
+                let alias_self = Ty::param(
+                    self.tcx.generics_of(def).parent_count,
+                    urc_span::kw::SelfUpper,
+                );
+                for predicate in self.tcx.predicates_of(def).iter() {
+                    if let Predicate::Trait(named) = predicate
+                        && named.self_ty() == alias_self
+                        && !lexical.contains(&named.def)
+                    {
+                        lexical.push(named.def);
+                    }
+                }
+            }
+        }
         let mut traits = lexical.clone();
         for predicate in &self.env.preds {
             if let Predicate::Trait(trait_ref) = predicate

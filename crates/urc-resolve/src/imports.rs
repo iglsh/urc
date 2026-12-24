@@ -256,7 +256,9 @@ impl Resolver<'_> {
                     }
                     if target.name == kw::Underscore {
                         // `use Trait as _;`: the trait is in scope for method calls.
-                        if let Res::Def(crate::DefKind::Trait, t) = b.res {
+                        if let Res::Def(crate::DefKind::Trait | crate::DefKind::TraitAlias, t) =
+                            b.res
+                        {
                             if !self.modules[&module].anon_traits.contains(&t) {
                                 self.modules.get_mut(&module).unwrap().anon_traits.push(t);
                                 self.propagate_anon_trait_to_glob_importers(module, t);

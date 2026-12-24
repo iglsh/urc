@@ -486,13 +486,16 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
     }
 
     fn supertrait_paths(&self, def: DefId) -> impl Iterator<Item = (DefId, &hir::Path)> {
-        let item = match self.tcx.hir.get_item(def).map(|item| &item.kind) {
-            Some(hir::ItemKind::Trait(item)) => Some(item),
-            _ => None,
+        let (generics, supertraits) = match self.tcx.hir.get_item(def).map(|item| &item.kind) {
+            Some(hir::ItemKind::Trait(item)) => (Some(&item.generics), item.supertraits.as_slice()),
+            Some(hir::ItemKind::TraitAlias { generics, bounds }) => {
+                (Some(generics), bounds.as_slice())
+            }
+            _ => (None, &[][..]),
         };
-        let where_self = item
+        let where_self = generics
             .into_iter()
-            .flat_map(|item| &item.generics.predicates)
+            .flat_map(|generics| &generics.predicates)
             .filter_map(move |predicate| {
                 let hir::WherePredicate::Bound { ty, bounds } = predicate else {
                     return None;
@@ -501,24 +504,22 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
                     if path.res == (Res::SelfTyParam { trait_: def }))
                 .then_some(bounds.as_slice())
             });
-        where_self
-            .flatten()
-            .chain(item.into_iter().flat_map(|item| &item.supertraits))
-            .filter_map(|bound| {
-                let hir::GenericBound::Trait {
-                    trait_ref,
-                    negative: false,
-                    maybe: false,
-                    ..
-                } = bound
-                else {
-                    return None;
-                };
-                let Res::Def(DefKind::Trait, supertrait) = trait_ref.path.res else {
-                    return None;
-                };
-                Some((supertrait, &trait_ref.path))
-            })
+        where_self.flatten().chain(supertraits).filter_map(|bound| {
+            let hir::GenericBound::Trait {
+                trait_ref,
+                negative: false,
+                maybe: false,
+                ..
+            } = bound
+            else {
+                return None;
+            };
+            let Res::Def(DefKind::Trait | DefKind::TraitAlias, supertrait) = trait_ref.path.res
+            else {
+                return None;
+            };
+            Some((supertrait, &trait_ref.path))
+        })
     }
 
     /// The traits a type is known to implement where it's written: bounds on a type
@@ -586,7 +587,8 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
                                 maybe: false,
                                 ..
                             } = b
-                                && let Res::Def(DefKind::Trait, t) = trait_ref.path.res
+                                && let Res::Def(DefKind::Trait | DefKind::TraitAlias, t) =
+                                    trait_ref.path.res
                                 && self.may_supply_assoc_ty(t, name)
                             {
                                 let seg_args = trait_ref

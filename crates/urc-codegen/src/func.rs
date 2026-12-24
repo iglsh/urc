@@ -38,7 +38,7 @@ enum Base {
 /// A place: its address (`base + disp`), type and layout, and for unsized places the
 /// metadata (in a register).
 #[derive(Clone, Debug)]
-struct PlaceRef {
+pub(crate) struct PlaceRef {
     base: Base,
     disp: i32,
     ty: Ty,
@@ -47,7 +47,7 @@ struct PlaceRef {
 }
 
 impl PlaceRef {
-    fn mem(&self, extra: i32) -> Mem {
+    pub(crate) fn mem(&self, extra: i32) -> Mem {
         let base = match self.base {
             Base::Rbp => Reg::Rbp,
             Base::Reg(r) => r,
@@ -58,13 +58,13 @@ impl PlaceRef {
 
 /// Which registers a place computation may use.
 #[derive(Clone, Copy)]
-struct Regs {
+pub(crate) struct Regs {
     addr: Reg,
     meta: Reg,
     scratch: Reg,
 }
 
-const DEST: Regs = Regs {
+pub(crate) const DEST: Regs = Regs {
     addr: Reg::R11,
     meta: Reg::R10,
     scratch: Reg::R9,
@@ -85,10 +85,10 @@ pub struct CompiledFn {
 }
 
 pub(crate) struct FnGen<'c, 'a, 'h> {
-    cx: &'c CodegenCx<'a, 'h>,
+    pub(crate) cx: &'c CodegenCx<'a, 'h>,
     inst: Instance,
-    body: Arc<Body>,
-    a: Asm,
+    pub(crate) body: Arc<Body>,
+    pub(crate) a: Asm,
     loc: Vec<Loc>,
     tys: Vec<Ty>,
     labels: Vec<Label>,
@@ -131,7 +131,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
     }
 
-    fn mono(&self, t: Ty) -> Ty {
+    pub(crate) fn mono(&self, t: Ty) -> Ty {
         // Place projections repeatedly carry the same generic aggregate and
         // associated types. Normalize each template once for this instance.
         // Concrete non-projection types already need no substitution work.
@@ -146,18 +146,35 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         result
     }
 
-    fn layout(&self, t: Ty) -> Result<Arc<Layout>, String> {
+    pub(crate) fn layout(&self, t: Ty) -> Result<Arc<Layout>, String> {
         self.cx
             .lcx
             .layout_of(t)
             .map_err(|e| format!("can't lay out `{t}`: {e:?}"))
     }
 
-    fn alloc(&mut self, size: u64, align: u64) -> i32 {
+    pub(crate) fn alloc(&mut self, size: u64, align: u64) -> i32 {
         let align = align.clamp(1, 16) as i32;
         self.frame = align_up(self.frame + size.max(1) as i32, align);
         self.max_frame = self.max_frame.max(self.frame);
         -self.frame
+    }
+
+    fn add_slot(&mut self, ty: Ty) -> Result<(), String> {
+        let layout = self.layout(ty)?;
+        let loc = if layout.size == 0 {
+            Loc::Zst
+        } else {
+            Loc::Stack(self.alloc(layout.size, layout.align))
+        };
+        self.loc.push(loc);
+        Ok(())
+    }
+
+    /// Gives the body's newest local its type and place.
+    pub(crate) fn add_local(&mut self, ty: Ty) -> Result<(), String> {
+        self.tys.push(ty);
+        self.add_slot(ty)
     }
 
     fn arm(&self) -> bool {
@@ -380,18 +397,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             self.ret_mode = PassMode::Indirect;
         }
         for (i, &t) in self.tys.clone().iter().enumerate() {
-            let l = self
-                .layout(t)
-                .map_err(|error| format!("local _{i}: {error}"))?;
-            let loc = if i == 0 && self.ret_mode == PassMode::Indirect {
+            if i == 0 && self.ret_mode == PassMode::Indirect {
                 let slot = self.alloc(8, 8);
-                Loc::Indirect(slot)
-            } else if l.size == 0 {
-                Loc::Zst
+                self.loc.push(Loc::Indirect(slot));
             } else {
-                Loc::Stack(self.alloc(l.size, l.align))
-            };
-            self.loc.push(loc);
+                self.add_slot(t)
+                    .map_err(|error| format!("local _{i}: {error}"))?;
+            }
         }
         let locals_frame = self.frame;
         // Snapshot incoming registers before materializing any aggregate. Copying
@@ -581,7 +593,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     // ---------------------------------------------------------------------------------------
     // Memory helpers
 
-    fn store_sized(&mut self, m: Mem, r: Reg, size: u64) {
+    pub(crate) fn store_sized(&mut self, m: Mem, r: Reg, size: u64) {
         match size {
             0 => {}
             1 => self.a.store(Size::B8, m, r),
@@ -607,7 +619,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
     }
 
-    fn load_sized(&mut self, r: Reg, m: Mem, size: u64) {
+    pub(crate) fn load_sized(&mut self, r: Reg, m: Mem, size: u64) {
         match size {
             1 => self.a.load_zx(Size::B8, r, m),
             2 => self.a.load_zx(Size::B16, r, m),
@@ -618,7 +630,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
 
     /// Copies `size` bytes; clobbers rax and private machine scratch registers
     /// (and rcx/rsi/rdi for large copies).
-    fn copy_mem(&mut self, dst: Mem, src: Mem, size: u64) {
+    pub(crate) fn copy_mem(&mut self, dst: Mem, src: Mem, size: u64) {
         if size > 128 {
             self.a.lea(Reg::Rax, src);
             self.a.push(Reg::Rsi);
@@ -690,7 +702,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     // ---------------------------------------------------------------------------------------
     // Places
 
-    fn place(&mut self, p: &Place, regs: Regs) -> Result<PlaceRef, String> {
+    pub(crate) fn place(&mut self, p: &Place, regs: Regs) -> Result<PlaceRef, String> {
         let ty = self.tys[p.local.index()];
         let layout = self.layout(ty)?;
         let mut pr = match self.loc[p.local.index()] {
@@ -916,7 +928,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     // ---------------------------------------------------------------------------------------
     // Operands
 
-    fn operand_ty(&self, op: &Operand) -> Ty {
+    pub(crate) fn operand_ty(&self, op: &Operand) -> Ty {
         match op {
             Operand::Constant(c) => self.mono(c.ty),
             Operand::Copy(p) | Operand::Move(p) => {
@@ -945,7 +957,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     }
 
     /// Stores an operand's value at `dst` (whose type matches).
-    fn store_operand(&mut self, dst: Mem, op: &Operand, size: u64) -> Result<(), String> {
+    pub(crate) fn store_operand(
+        &mut self,
+        dst: Mem,
+        op: &Operand,
+        size: u64,
+    ) -> Result<(), String> {
         if size == 0 {
             return Ok(());
         }
@@ -1180,7 +1197,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         Ok(ty)
     }
 
-    fn load_ext(&mut self, r: Reg, m: Mem, size: u64, signed: bool) {
+    pub(crate) fn load_ext(&mut self, r: Reg, m: Mem, size: u64, signed: bool) {
         match (size, signed) {
             (0, _) => self.a.mov_ri(r, 0),
             (1, false) => self.a.load_zx(Size::B8, r, m),
@@ -1239,7 +1256,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         Ok(())
     }
 
-    fn assign(&mut self, p: &Place, rv: &Rvalue) -> Result<(), String> {
+    pub(crate) fn assign(&mut self, p: &Place, rv: &Rvalue) -> Result<(), String> {
         let dty = self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, p));
         let dl = self.layout(dty)?;
         if dl.size == 0 && !matches!(rv, Rvalue::Aggregate(..)) {
@@ -2870,7 +2887,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     }
                     return Ok(());
                 }
-                let Some(inst) = self.cx.resolve(def, fargs) else {
+                let Some(mut inst) = self.cx.resolve(def, fargs) else {
                     if std::env::var_os("URC_DEBUG_MONO").is_some() {
                         eprintln!(
                             "unresolved mono call: {} {:?}, in {:?}",
@@ -2897,7 +2914,11 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     ));
                 };
                 if let InstanceKind::Intrinsic(d) = inst.kind {
-                    return self.intrinsic(d, inst.args, args, dest, span);
+                    let name = self.cx.tcx.hir.name(d);
+                    if !crate::intrinsics::uses_library_body(name.as_str()) {
+                        return self.intrinsic_named(name.as_str(), d, inst.args, args, dest, span);
+                    }
+                    inst.kind = InstanceKind::Item(d);
                 }
                 if let InstanceKind::Foreign(_) = inst.kind {
                     let symbol = self.cx.symbol_for(inst);
@@ -3441,7 +3462,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         Ok(())
     }
 
-    fn simd_shape(&self, ty: Ty) -> Result<(Ty, u64, u64), String> {
+    pub(crate) fn simd_shape(&self, ty: Ty) -> Result<(Ty, u64, u64), String> {
         if let TyKind::Adt(def, args) = *ty.kind() {
             let adt = self.cx.tcx.adt_def(def);
             if adt.repr.simd && adt.non_enum_variant().fields.len() == 1 {
@@ -3730,20 +3751,19 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         self.a.alu_rr(Alu::Or, Size::B64, Reg::Rax, Reg::Rdx);
     }
 
-    fn intrinsic(
+    pub(crate) fn intrinsic_named(
         &mut self,
+        name: &str,
         def: urc_hir::DefId,
         iargs: urc_ty::Args,
         args: &[Operand],
         dest: &Place,
         span: Span,
     ) -> Result<(), String> {
-        let name = self.cx.tcx.hir.name(def);
         let function = name
-            .as_str()
             .strip_suffix("f32")
-            .or_else(|| name.as_str().strip_suffix("f64"))
-            .unwrap_or(name.as_str());
+            .or_else(|| name.strip_suffix("f64"))
+            .unwrap_or(name);
         let function = if function == "powf" { "pow" } else { function };
         if matches!(
             function,
@@ -3773,7 +3793,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             self.a.store_f(double, d.mem(0), Xmm(0));
             return Ok(());
         }
-        match name.as_str() {
+        match name {
             "round_ties_even" | "round_ties_even_f32" | "round_ties_even_f64" => {
                 let double = self.load_float(&args[0], Xmm(0))?;
                 self.a.movq_from_xmm(double, Reg::Rax, Xmm(0));
@@ -3896,7 +3916,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.a.ucomi(double, Xmm(1), Xmm(0));
                 self.a.jcc(Cond::P, left);
                 self.a.jcc(
-                    if name.as_str().starts_with("maximum") {
+                    if name.starts_with("maximum") {
                         Cond::Ae
                     } else {
                         Cond::Be
@@ -4018,7 +4038,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     if element.is_integral() {
                         self.load_sized(Reg::Rax, src, size);
                         self.load_sized(Reg::Rcx, rhs, size);
-                        match name.as_str() {
+                        match name {
                             "simd_add" => self.a.alu_rr(Alu::Add, Size::B64, Reg::Rax, Reg::Rcx),
                             "simd_sub" => self.a.alu_rr(Alu::Sub, Size::B64, Reg::Rax, Reg::Rcx),
                             _ => self.a.mul_low(Size::B64, Reg::Rax, Reg::Rcx),
@@ -4028,7 +4048,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         let double = size == 8;
                         self.a.load_f(double, Xmm(0), src);
                         self.a.load_f(double, Xmm(1), rhs);
-                        let opcode = match name.as_str() {
+                        let opcode = match name {
                             "simd_add" => 0x58,
                             "simd_sub" => 0x5c,
                             _ => 0x59,
@@ -4057,7 +4077,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let result = self.alloc(total, 16);
                 self.store_operand(mem(Reg::Rbp, left), &args[0], total)?;
                 self.store_operand(mem(Reg::Rbp, right), &args[1], total)?;
-                let shift = if name.as_str() == "simd_shl" {
+                let shift = if name == "simd_shl" {
                     Shift::Shl
                 } else if element.is_signed() {
                     Shift::Sar
@@ -4098,14 +4118,14 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let source_ty = self.operand_ty(&args[0]);
                 let (element, count, size) = self.simd_shape(source_ty)?;
                 let output_ty = self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, dest));
-                let insert = name.as_str().starts_with("simd_insert");
+                let insert = name.starts_with("simd_insert");
                 if self.operand_ty(&args[1]) != Ty::U32
                     || (!insert && output_ty != element)
                     || (insert && (output_ty != source_ty || self.operand_ty(&args[2]) != element))
                 {
                     return Err("SIMD lane type mismatch".into());
                 }
-                let index = if name.as_str().ends_with("_dyn") {
+                let index = if name.ends_with("_dyn") {
                     None
                 } else {
                     let index = self.constant_bits(&args[1])?;
@@ -4225,7 +4245,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     let offset = (lane * size) as i32;
                     self.load_sized(Reg::Rax, mem(Reg::Rbp, left + offset), size);
                     self.load_sized(Reg::Rcx, mem(Reg::Rbp, right + offset), size);
-                    let op = match name.as_str() {
+                    let op = match name {
                         "simd_or" => Alu::Or,
                         "simd_and" => Alu::And,
                         "simd_xor" => Alu::Xor,
@@ -4234,7 +4254,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     self.a
                         .alu_rr(op, Size::from_bytes(size), Reg::Rax, Reg::Rcx);
                     if matches!(op, Alu::Cmp) {
-                        let condition = match (name.as_str(), element.is_signed()) {
+                        let condition = match (name, element.is_signed()) {
                             ("simd_eq", _) => Cond::E,
                             ("simd_ne", _) => Cond::Ne,
                             ("simd_lt", true) => Cond::L,
@@ -4372,7 +4392,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.store_operand(mem(Reg::Rbp, left), &args[0], total)?;
                 self.store_operand(mem(Reg::Rbp, right), &args[1], total)?;
                 let signed = element.is_signed();
-                let add = name.as_str() == "simd_saturating_add";
+                let add = name == "simd_saturating_add";
                 let width = Size::from_bytes(size);
                 for lane in 0..count {
                     let offset = (lane * size) as i32;
@@ -4399,7 +4419,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                             .into(),
                     );
                 }
-                let condition = match (name.as_str() == "simd_reduce_max", element.is_signed()) {
+                let condition = match (name == "simd_reduce_max", element.is_signed()) {
                     (true, true) => Cond::L,
                     (true, false) => Cond::B,
                     (false, true) => Cond::G,
@@ -4424,7 +4444,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let total = count * size;
                 let value = self.alloc(total, 16);
                 self.store_operand(mem(Reg::Rbp, value), &args[0], total)?;
-                let all = name.as_str() == "simd_reduce_all";
+                let all = name == "simd_reduce_all";
                 self.a.mov_ri(Reg::R8, if all { u64::MAX } else { 0 });
                 let mut offset = 0;
                 while offset < total {
@@ -4562,9 +4582,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.a.bind(retry);
                 self.a.store(Size::B64, mem(Reg::Rbp, observed), Reg::Rax);
                 self.a.load(Size::B64, Reg::Rdx, mem(Reg::Rbp, operand));
-                if name.as_str() != "atomic_xchg" {
+                if name != "atomic_xchg" {
                     self.a.mov_rr(Size::B64, Reg::Rcx, Reg::Rax);
-                    let op = match name.as_str() {
+                    let op = match name {
                         "atomic_or" => Alu::Or,
                         "atomic_and" | "atomic_nand" => Alu::And,
                         "atomic_xor" => Alu::Xor,
@@ -4574,10 +4594,10 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     };
                     self.a
                         .alu_rr(op, Size::from_bytes(size), Reg::Rcx, Reg::Rdx);
-                    if name.as_str() == "atomic_nand" {
+                    if name == "atomic_nand" {
                         self.a.not(Size::from_bytes(size), Reg::Rcx);
                     }
-                    let condition = match name.as_str() {
+                    let condition = match name {
                         "atomic_min" => Some(Cond::G),
                         "atomic_max" => Some(Cond::L),
                         "atomic_umin" => Some(Cond::A),
@@ -4646,7 +4666,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.store_operand(mem(Reg::Rbp, input), &args[0], size)?;
                 self.load_scalar(&args[1], Reg::Rcx)?;
                 // Express both directions as a right rotation with a wrapped count.
-                if name.as_str() == "rotate_left" {
+                if name == "rotate_left" {
                     self.a.neg(Size::B32, Reg::Rcx);
                 }
                 self.a
@@ -4707,7 +4727,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     for word in 0..2 {
                         self.a
                             .load(Size::B64, Reg::Rax, mem(Reg::Rbp, input + word * 8));
-                        if name.as_str() == "bswap" {
+                        if name == "bswap" {
                             self.a.swap_bytes(Reg::Rax, Reg::Rax);
                         } else {
                             self.a.reverse_bits(Reg::Rax, Reg::Rax);
@@ -4720,7 +4740,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     Ok(())
                 } else {
                     self.load_scalar(&args[0], Reg::Rax)?;
-                    if name.as_str() == "bswap" {
+                    if name == "bswap" {
                         self.a.swap_bytes(Reg::Rax, Reg::Rax);
                     } else {
                         self.a.reverse_bits(Reg::Rax, Reg::Rax);
@@ -4733,7 +4753,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 }
             }
             "cttz" | "cttz_nonzero" | "ctlz" | "ctlz_nonzero" => {
-                let leading = name.as_str().starts_with("ctlz");
+                let leading = name.starts_with("ctlz");
                 let ty = self.operand_ty(&args[0]);
                 let size = self.layout(ty)?.size;
                 if size > 8 {
@@ -4798,7 +4818,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     return Err(format!("{name} requires an integer operand, got {ty}"));
                 }
                 let signed = ty.is_signed();
-                let add = name.as_str() == "saturating_add";
+                let add = name == "saturating_add";
                 if size == 16 {
                     return self.saturating_integer128(dest, args, signed, add);
                 }
@@ -4857,8 +4877,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             | "unchecked_rem" | "unchecked_shl" | "unchecked_shr" | "add_with_overflow"
             | "sub_with_overflow" | "mul_with_overflow" | "offset" | "arith_offset"
             | "disjoint_bitor" | "three_way_compare" => {
-                let checked = name.as_str().ends_with("_with_overflow");
-                let op = match name.as_str() {
+                let checked = name.ends_with("_with_overflow");
+                let op = match name {
                     "wrapping_add" | "unchecked_add" | "add_with_overflow" => BinOp::Add,
                     "wrapping_sub" | "unchecked_sub" | "sub_with_overflow" => BinOp::Sub,
                     "wrapping_mul" | "unchecked_mul" | "mul_with_overflow" => BinOp::Mul,
@@ -5002,11 +5022,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     .load(Size::B64, registers[0], mem(Reg::Rbp, slots[1]));
                 self.a
                     .load(Size::B64, registers[1], mem(Reg::Rbp, slots[0]));
-                self.a.call_sym(if name.as_str() == "copy" {
-                    "memmove"
-                } else {
-                    "memcpy"
-                });
+                self.a
+                    .call_sym(if name == "copy" { "memmove" } else { "memcpy" });
                 Ok(())
             }
             "volatile_load" | "volatile_store" => {
@@ -5022,7 +5039,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     // Keep the access inline and stage the value away from the raw
                     // pointer while evaluating the other operand.
                     let value = self.alloc(size, layout.align);
-                    if name.as_str() == "volatile_store" {
+                    if name == "volatile_store" {
                         self.store_operand(mem(Reg::Rbp, value), &args[1], size)?;
                         self.a.load(Size::B64, Reg::Rsi, mem(Reg::Rbp, pointer));
                         self.copy_mem(mem(Reg::Rsi, 0), mem(Reg::Rbp, value), size);
@@ -5034,7 +5051,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     }
                     return Ok(());
                 }
-                if name.as_str() == "volatile_store" {
+                if name == "volatile_store" {
                     self.load_scalar(&args[1], Reg::Rax)?;
                     self.a.load(Size::B64, Reg::Rsi, mem(Reg::Rbp, pointer));
                     self.a
@@ -5171,18 +5188,14 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
             "vtable_size" | "vtable_align" => {
                 self.load_scalar(&args[0], Reg::Rax)?;
-                let offset = if name.as_str() == "vtable_size" {
-                    8
-                } else {
-                    16
-                };
+                let offset = if name == "vtable_size" { 8 } else { 16 };
                 self.a.load(Size::B64, Reg::Rax, mem(Reg::Rax, offset));
                 self.store_result(dest, 8)
             }
             "size_of_val" | "align_of_val" => {
                 let ty = iargs.ty(0);
                 let layout = self.layout(ty)?;
-                let align = name.as_str() == "align_of_val";
+                let align = name == "align_of_val";
                 if !matches!(layout.abi, Abi::Aggregate { sized: false }) {
                     self.a
                         .mov_ri(Reg::Rax, if align { layout.align } else { layout.size });
@@ -5199,14 +5212,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             "size_of" | "min_align_of" | "align_of" => {
                 let t = iargs.ty(0);
                 let l = self.layout(t)?;
-                self.a.mov_ri(
-                    Reg::Rax,
-                    if name.as_str() == "size_of" {
-                        l.size
-                    } else {
-                        l.align
-                    },
-                );
+                self.a
+                    .mov_ri(Reg::Rax, if name == "size_of" { l.size } else { l.align });
                 self.store_result(dest, 8)
             }
             "abort" | "abort_immediate" | "unreachable" => {
@@ -5237,7 +5244,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 }
                 Ok(())
             }
-            other => Err(format!("the intrinsic `{other}` isn't supported yet")),
+            _ => self.composed_intrinsic(name, def, iargs, args, dest, span),
         }
     }
 }
