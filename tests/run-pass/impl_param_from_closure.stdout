@@ -1,0 +1,8 @@
+[1]
+Ok(P(AliasTerm(PhantomData<impl_param_from_closure::Tcx<'_>>, 1), Some(Term("hi"))))
+[2]
+Ok(P(AliasTerm(PhantomData<impl_param_from_closure::Tcx<'_>>, 2), Some(Term("hi"))))
+yes
+[3]
+Ok(P(AliasTerm(PhantomData<impl_param_from_closure::Tcx<'_>>, 3), Some(Term("hi"))))
+Err(Obl { t: 4, x: Term("hi") })

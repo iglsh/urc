@@ -581,6 +581,9 @@ impl<'a, 'h> Solver<'a, 'h> {
                                         let _ = self.infcx.unify(n, t);
                                     }
                                 } else {
+                                    // `Result<I::Term, ?E>`: the parts must be comparable.
+                                    let n = self.normalize(self.infcx.resolve_vars(n), &mut next);
+                                    let t = self.normalize(self.infcx.resolve_vars(t), &mut next);
                                     let _ = self.infcx.unify(n, t);
                                 }
                                 next.extend(nested);
@@ -1653,7 +1656,7 @@ impl<'a, 'h> Solver<'a, 'h> {
                     .subst(alias.args),
             );
         };
-        if alias.index != 0 || alias.args.has_params() || alias.args.has_infer() {
+        if alias.args.has_params() || alias.args.has_infer() {
             return None;
         }
         let count = self.tcx.generics_of(trait_).count() as usize;
@@ -1680,7 +1683,46 @@ impl<'a, 'h> Solver<'a, 'h> {
         }
         let mut args = container_args.as_slice().to_vec();
         args.extend_from_slice(method_args);
-        Some(self.tcx.fn_sig(method).output().subst(Args::new(&args)))
+        let provided = self.tcx.fn_sig(method).output().subst(Args::new(&args));
+        self.match_opaque(alias, provided)
+    }
+
+    /// What stands for the trait method's `impl Trait` in the type an implementation returns:
+    /// `u8` for `Option<impl Copy>` and `Option<u8>`.
+    fn match_opaque(&self, alias: AliasTy, provided: Ty) -> Option<Ty> {
+        let declared = self.tcx.fn_sig(alias.def).output().subst(alias.args);
+        if matches!(declared.kind(), TyKind::Alias(AliasKind::Opaque, a) if *a == alias) {
+            return Some(provided);
+        }
+        let mut opaques = OpaqueVars {
+            infcx: self.infcx,
+            method: alias.def,
+            vars: Vec::new(),
+        };
+        let mut pending = Vec::new();
+        let declared = opaques.fold_ty(declared);
+        let declared = self.normalize(declared, &mut pending);
+        let provided = self.normalize(provided, &mut pending);
+        self.infcx.unify(declared, provided).ok()?;
+        // `impl Iterator<Item = impl Copy>`: the inner one shows in the outer one's bounds.
+        let mut next = 0;
+        while next < opaques.vars.len() && !opaques.vars.iter().any(|v| v.0 == alias.index) {
+            let (index, _) = opaques.vars[next];
+            next += 1;
+            for bound in self.tcx.opaque_bounds(alias.def, index) {
+                if let Predicate::Projection(projection, term) = bound.subst(alias.args) {
+                    let ty = Ty::new(TyKind::Alias(AliasKind::Projection, projection));
+                    let ty = opaques.fold_ty(ty);
+                    let ty = self.normalize(ty, &mut pending);
+                    let term = opaques.fold_ty(term);
+                    self.infcx.unify(ty, term).ok()?;
+                }
+            }
+        }
+        self.solve_now(pending);
+        let (_, var) = opaques.vars.iter().find(|v| v.0 == alias.index)?;
+        let ty = self.infcx.resolve_vars(*var);
+        (!ty.has_infer()).then_some(ty)
     }
 
     /// An item of an impl, or (specialization) of a less specific impl it specializes that
@@ -2005,7 +2047,7 @@ impl<'a, 'h> Solver<'a, 'h> {
                     if !nested.is_empty() {
                         self.solve_now(nested);
                     }
-                    let ty = self.normalize_keep(ty);
+                    let ty = self.normalize_keep(self.infcx.resolve_vars(ty));
                     let t = self.normalize_keep(self.infcx.resolve_vars(t));
                     if self.infcx.unify(t, ty).is_ok() {
                         Eval::Holds
@@ -2017,7 +2059,7 @@ impl<'a, 'h> Solver<'a, 'h> {
                 }
                 Projected::Rigid => {
                     let a = Ty::new(TyKind::Alias(AliasKind::Projection, alias));
-                    let ty = self.normalize_keep(ty);
+                    let ty = self.normalize_keep(self.infcx.resolve_vars(ty));
                     if self.infcx.unify(a, ty).is_ok() {
                         Eval::Holds
                     } else if a.has_aliases() || ty.has_aliases() {
@@ -2592,5 +2634,28 @@ impl TypeFolder for Normalizer<'_, '_, '_> {
             }
         }
         t
+    }
+}
+
+/// Puts inference variables for the `impl Trait` types of a method's return type.
+struct OpaqueVars<'a, 'b> {
+    infcx: &'a InferCtxt<'b>,
+    method: DefId,
+    vars: Vec<(u32, Ty)>,
+}
+
+impl crate::fold::TypeFolder for OpaqueVars<'_, '_> {
+    fn fold_ty(&mut self, t: Ty) -> Ty {
+        if let TyKind::Alias(AliasKind::Opaque, alias) = *t.kind()
+            && alias.def == self.method
+        {
+            if let Some((_, var)) = self.vars.iter().find(|v| v.0 == alias.index) {
+                return *var;
+            }
+            let var = self.infcx.new_ty_var(urc_span::Span::DUMMY);
+            self.vars.push((alias.index, var));
+            return var;
+        }
+        crate::fold::super_fold_ty(t, self)
     }
 }
