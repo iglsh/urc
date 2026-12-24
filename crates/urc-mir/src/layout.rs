@@ -1,13 +1,14 @@
 //! Memory layout of types: size, alignment, field offsets, enum tags, and how values are
 //! passed (in one register, two, or memory).
 //!
-//! `repr(Rust)` layout is unspecified, so urc keeps fields in declaration order (simple
-//! and deterministic). What Rust guarantees is honored: `repr(C)`, `packed`, `align`,
-//! `transparent`, and niches where the null-pointer optimization is promised
-//! (`Option<&T>`, `Option<Box<T>>`, `Option<NonNull<T>>`, `Option<NonZero*>`, `Option<fn()>`).
+//! Fields and tags go where rustc puts them (see [`shape`]).
 
+mod shape;
+
+use shape::{Calculator, Kind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use urc_hir::Repr;
 use urc_hir::{DefId, FloatTy, IntTy, UintTy};
 use urc_span::FxHashMap;
 use urc_ty::collect::AdtDef;
@@ -267,6 +268,10 @@ pub struct LayoutCx<'a, 'h> {
     pub ptr: u64,
     drop_cache: RwLock<FxHashMap<Ty, bool>>,
     const_lengths: RwLock<FxHashMap<Const, u64>>,
+    /// Structs whose last field can be unsized.
+    unsized_tails: RwLock<FxHashMap<DefId, bool>>,
+    unsafe_cell: Option<DefId>,
+    unsafe_pinned: Option<DefId>,
     opaque_coroutine_drop: bool,
     mcx: Option<&'a crate::mono::MonoCtxt<'a, 'h>>,
     coroutines: RwLock<FxHashMap<urc_ty::ClosureRef, Arc<crate::build::coroutine::CoroutineBody>>>,
@@ -286,6 +291,9 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
             ptr: tcx.pointer_width as u64 / 8,
             drop_cache: RwLock::new(FxHashMap::default()),
             const_lengths: RwLock::new(FxHashMap::default()),
+            unsized_tails: RwLock::new(FxHashMap::default()),
+            unsafe_cell: tcx.lang_item("unsafe_cell"),
+            unsafe_pinned: tcx.lang_item("unsafe_pinned"),
             opaque_coroutine_drop: false,
             coroutines: RwLock::new(FxHashMap::default()),
             mcx: None,
@@ -526,7 +534,9 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
             TyKind::Ref(inner, _) => self.pointer_layout(inner, true),
             TyKind::RawPtr(inner, _) => self.pointer_layout(inner, false),
             TyKind::FnPtr(_) => Layout::scalar(self.ptr_scalar(true), ptr),
-            TyKind::FnDef(..) => self.struct_layout(&[], false, None, None, false)?,
+            TyKind::FnDef(..) => self
+                .aggregate(&[], &Repr::default(), Kind::AlwaysSized)
+                .unwrap(),
             TyKind::Str => self.unsized_array(Ty::U8)?,
             TyKind::Slice(e) => self.unsized_array(e)?,
             TyKind::Dynamic(_) | TyKind::Foreign(_) => Layout {
@@ -566,7 +576,8 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
                     .iter()
                     .map(|&t| self.layout_of(t))
                     .collect::<Result<_, _>>()?;
-                self.struct_layout(&fields, false, None, None, false)?
+                self.aggregate(&fields, &Repr::default(), Kind::MaybeUnsized)
+                    .ok_or(LayoutError::SizeOverflow(ty))?
             }
             TyKind::Coroutine(c, args) => {
                 let fields = self
@@ -574,7 +585,9 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
                     .iter()
                     .map(|ty| self.layout_of(*ty))
                     .collect::<Result<Vec<_>, _>>()?;
-                let mut layout = self.struct_layout(&fields, false, None, None, false)?;
+                let mut layout = self
+                    .aggregate(&fields, &Repr::default(), Kind::AlwaysSized)
+                    .ok_or(LayoutError::SizeOverflow(ty))?;
                 // Suspension slots are MaybeUninit storage. A never-typed
                 // temporary on an unreachable loop edge does not make the
                 // future uninhabited, and inactive slots supply no niches.
@@ -588,7 +601,8 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
                     .iter()
                     .map(|&t| self.layout_of(t))
                     .collect::<Result<_, _>>()?;
-                self.struct_layout(&fields, false, None, None, false)?
+                self.aggregate(&fields, &Repr::default(), Kind::AlwaysSized)
+                    .ok_or(LayoutError::SizeOverflow(ty))?
             }
             TyKind::Adt(d, args) => self.adt_layout(ty, d, args)?,
             TyKind::Param(..) | TyKind::Infer(_) | TyKind::Alias(..) | TyKind::Error => {
@@ -647,87 +661,29 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
         })
     }
 
-    /// Fields in order, each at the next offset its alignment allows.
-    fn struct_layout(
-        &self,
-        fields: &[Arc<Layout>],
-        c: bool,
-        packed: Option<u64>,
-        align: Option<u64>,
-        transparent: bool,
-    ) -> Result<Layout, LayoutError> {
-        let _ = c;
-        let mut offset = 0u64;
-        let mut max_align = 1u64;
-        let mut offsets = Vec::with_capacity(fields.len());
-        let mut sized = true;
-        let mut uninhabited = false;
-        let mut niche: Option<(u64, Scalar)> = None;
-        for f in fields {
-            let a = match packed {
-                Some(p) => f.align.min(p),
-                None => f.align,
-            };
-            offset = align_to(offset, a);
-            offsets.push(offset);
-            if let Some((o, s)) = f.niche
-                && niche.is_none_or(|(_, n)| s.niche_count(self.ptr) > n.niche_count(self.ptr))
-            {
-                niche = Some((offset + o, s));
-            }
-            offset += f.size;
-            max_align = max_align.max(a);
-            sized &= !f.is_unsized();
-            uninhabited |= matches!(f.abi, Abi::Uninhabited);
-        }
-        if let Some(a) = align {
-            max_align = max_align.max(a);
-        }
-        let size = align_to(offset, max_align);
-        // Newtypes and pairs keep their scalar ABI, so they go in registers.
-        let non_zst: Vec<(usize, &Arc<Layout>)> = fields
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.size > 0 || matches!(f.abi, Abi::Uninhabited))
-            .collect();
-        let abi = if uninhabited {
-            Abi::Uninhabited
-        } else if !sized {
-            Abi::Aggregate { sized: false }
-        } else if packed.is_some() {
-            Abi::Aggregate { sized: true }
-        } else if non_zst.len() == 1 && non_zst[0].1.size == size && offsets[non_zst[0].0] == 0 {
-            match non_zst[0].1.abi {
-                a @ (Abi::Scalar(_) | Abi::ScalarPair(..)) => a,
-                _ => Abi::Aggregate { sized: true },
-            }
-        } else if non_zst.len() == 2 && !transparent {
-            match (non_zst[0].1.abi, non_zst[1].1.abi) {
-                (Abi::Scalar(a), Abi::Scalar(b)) => {
-                    let (o0, o1) = (offsets[non_zst[0].0], offsets[non_zst[1].0]);
-                    let b_off = align_to(a.prim.size(self.ptr), b.prim.align(self.ptr));
-                    if o0 == 0
-                        && o1 == b_off
-                        && align_to(b_off + b.prim.size(self.ptr), max_align) == size
-                    {
-                        Abi::ScalarPair(a, b)
-                    } else {
-                        Abi::Aggregate { sized: true }
-                    }
-                }
-                _ => Abi::Aggregate { sized: true },
-            }
-        } else {
-            Abi::Aggregate { sized: true }
+    fn aggregate(&self, fields: &[Arc<Layout>], repr: &Repr, kind: Kind) -> Option<Layout> {
+        Calculator { ptr: self.ptr }.univariant(fields, repr, kind)
+    }
+
+    /// Whether some value of this struct has an unsized last field.
+    fn maybe_unsized(&self, adt: &AdtDef) -> bool {
+        let Some(last) = adt.non_enum_variant().fields.last() else {
+            return false;
         };
-        Ok(Layout {
-            size,
-            align: max_align,
-            abi,
-            fields: FieldsShape::Arbitrary { offsets },
-            variants: Variants::Single { index: 0 },
-            niche,
-        })
+        if let Some(known) = self.unsized_tails.read().unwrap().get(&adt.def) {
+            return *known;
+        }
+        let Some(sized) = self.tcx.lang_item("sized") else {
+            return false;
+        };
+        let env = urc_ty::traits::ParamEnv::for_item(self.tcx, adt.def);
+        let infcx = urc_ty::infer::InferCtxt::new(self.tcx);
+        let solver =
+            urc_ty::traits::Solver::new(self.tcx, &infcx, &env, &urc_ty::traits::NoClosures);
+        let goal = urc_ty::TraitRef::new(sized, Args::from_tys(&[last.ty]));
+        let answer = solver.evaluate(urc_ty::Predicate::Trait(goal)) == urc_ty::traits::Eval::Fails;
+        self.unsized_tails.write().unwrap().insert(adt.def, answer);
+        answer
     }
 
     fn adt_layout(&self, ty: Ty, d: DefId, args: Args) -> Result<Layout, LayoutError> {
@@ -765,8 +721,28 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
         }
         if adt.is_struct() {
             let fields = field_layouts(0)?;
-            let mut l =
-                self.struct_layout(&fields, repr.c, repr.packed, repr.align, repr.transparent)?;
+            let kind = if self.maybe_unsized(&adt) {
+                Kind::MaybeUnsized
+            } else {
+                Kind::AlwaysSized
+            };
+            let mut l = self
+                .aggregate(&fields, repr, kind)
+                .ok_or(LayoutError::SizeOverflow(ty))?;
+            if repr.simd {
+                l.align = l.align.max(l.size.next_power_of_two());
+                l.size = align_to(l.size, l.align);
+            }
+            // Other references may change what a cell holds: its niches aren't stable.
+            if [self.unsafe_cell, self.unsafe_pinned].contains(&Some(d)) {
+                let full = |s: Scalar| Scalar::full(s.prim, self.ptr);
+                l.niche = None;
+                l.abi = match l.abi {
+                    Abi::Scalar(s) => Abi::Scalar(full(s)),
+                    Abi::ScalarPair(a, b) => Abi::ScalarPair(full(a), full(b)),
+                    other => other,
+                };
+            }
             // `#[rustc_layout_scalar_valid_range_start(1)]` (`NonNull`, `NonZero` internals).
             if let Some(start) = self.valid_range_start(d)
                 && let Abi::Scalar(mut s) = l.abi
@@ -833,173 +809,9 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
                     .collect::<Result<_, _>>()
             })
             .collect::<Result<_, _>>()?;
-        let absent = |v: &Vec<Arc<Layout>>| v.iter().any(|f| matches!(f.abi, Abi::Uninhabited));
-        let discrs = self.discriminants(adt);
-        let explicit_repr = adt.repr.int.is_some() || adt.repr.c;
-        // A single variant without explicit discriminants: a struct.
-        if n == 1 && !explicit_repr && adt.variants[0].discr_body.is_none() {
-            let mut l = self.struct_layout(&variant_fields[0], false, None, None, false)?;
-            l.variants = Variants::Single { index: 0 };
-            return Ok(l);
-        }
-        // Niche filling: one variant with data, the others empty.
-        if !explicit_repr && n > 1 {
-            let dataful: Vec<usize> = (0..n)
-                .filter(|&v| variant_fields[v].iter().any(|f| f.size > 0))
-                .collect();
-            if dataful.len() == 1 {
-                let dv = dataful[0];
-                let others_empty = (0..n)
-                    .filter(|&v| v != dv)
-                    .all(|v| variant_fields[v].iter().all(|f| f.size == 0));
-                let st = self.struct_layout(&variant_fields[dv], false, None, None, false)?;
-                // Niche encoding describes one contiguous range of empty
-                // variants. A dataful variant in the middle needs a direct tag.
-                if others_empty
-                    && (dv == 0 || dv + 1 == n)
-                    && let Some((niche_off, niche)) = st.niche
-                {
-                    let needed = (n - 1) as u128;
-                    if niche.niche_count(self.ptr) >= needed {
-                        let mask = niche.mask(self.ptr);
-                        let niche_start = niche.end.wrapping_add(1) & mask;
-                        let variants_start = if dv == 0 { 1 } else { 0 };
-                        let variants_end = if dv + 1 == n {
-                            (n - 2) as u32
-                        } else {
-                            (n - 1) as u32
-                        };
-                        let tag = Scalar {
-                            prim: niche.prim,
-                            start: niche.start,
-                            end: niche.end.wrapping_add(needed) & mask,
-                        };
-                        let variants: Vec<Arc<Layout>> = (0..n)
-                            .map(|v| {
-                                let mut l = if v == dv {
-                                    st.clone()
-                                } else {
-                                    self.struct_layout(&variant_fields[v], false, None, None, false)
-                                        .unwrap()
-                                };
-                                l.variants = Variants::Single { index: v as u32 };
-                                Arc::new(l)
-                            })
-                            .collect();
-                        let abi = match st.abi {
-                            Abi::Scalar(_) if niche_off == 0 => Abi::Scalar(tag),
-                            Abi::ScalarPair(a, b) => {
-                                if niche_off == 0 {
-                                    Abi::ScalarPair(tag, b)
-                                } else {
-                                    Abi::ScalarPair(a, tag)
-                                }
-                            }
-                            _ => Abi::Aggregate { sized: true },
-                        };
-                        let remaining = Scalar {
-                            start: tag.start,
-                            end: tag.end,
-                            ..niche
-                        };
-                        return Ok(Layout {
-                            size: st.size,
-                            align: st.align,
-                            abi,
-                            fields: FieldsShape::Arbitrary {
-                                offsets: vec![niche_off],
-                            },
-                            variants: Variants::Multiple {
-                                tag,
-                                encoding: TagEncoding::Niche {
-                                    untagged: dv as u32,
-                                    variants_start,
-                                    variants_end,
-                                    niche_start,
-                                },
-                                tag_offset: niche_off,
-                                variants,
-                            },
-                            niche: (remaining.niche_count(self.ptr) > 0)
-                                .then_some((niche_off, remaining)),
-                        });
-                    }
-                }
-            }
-        }
-        // A tag first, then each variant's fields.
-        let (min, max) = discrs.iter().fold((i128::MAX, i128::MIN), |(lo, hi), &d| {
-            (lo.min(d), hi.max(d))
-        });
-        let (tag_int, signed) = match adt.repr.int {
-            Some(p) => {
-                let t = urc_ty::lower_ty::prim_ty(p);
-                match *t.kind() {
-                    TyKind::Int(i) => (int_of(i, self.usize_int()), true),
-                    TyKind::Uint(u) => (uint_of(u, self.usize_int()), false),
-                    _ => (Integer::I32, true),
-                }
-            }
-            None if adt.repr.c => (Integer::I32, true),
-            None => (Integer::fitting(min, max, min < 0), min < 0),
-        };
-        let tag_size = tag_int.size();
-        let mask = if tag_size >= 16 {
-            u128::MAX
-        } else {
-            (1u128 << (tag_size * 8)) - 1
-        };
-        let tag = Scalar {
-            prim: Primitive::Int(tag_int, signed),
-            start: (min as u128) & mask,
-            end: (max as u128) & mask,
-        };
-        let tag_layout = Arc::new(Layout::scalar(tag, self.ptr));
-        let mut size = tag_size;
-        let mut align = tag_size;
-        let mut variants = Vec::with_capacity(n);
-        for (v, fields) in variant_fields.iter().enumerate() {
-            let mut all = vec![tag_layout.clone()];
-            all.extend(fields.iter().cloned());
-            let mut l = self.struct_layout(&all, true, None, None, false)?;
-            // Variant layouts list only the variant's own fields.
-            if let FieldsShape::Arbitrary { offsets } = &mut l.fields {
-                offsets.remove(0);
-            }
-            if absent(fields) {
-                l.abi = Abi::Uninhabited;
-            }
-            size = size.max(l.size);
-            align = align.max(l.align);
-            l.variants = Variants::Single { index: v as u32 };
-            variants.push(Arc::new(l));
-        }
-        if let Some(a) = adt.repr.align {
-            align = align.max(a);
-        }
-        let size = align_to(size, align);
-        let all_uninhabited = variant_fields.iter().all(absent);
-        let abi = if all_uninhabited {
-            Abi::Uninhabited
-        } else if variant_fields.iter().all(|f| f.iter().all(|l| l.size == 0)) {
-            Abi::Scalar(tag)
-        } else {
-            Abi::Aggregate { sized: true }
-        };
-        let _ = ty;
-        Ok(Layout {
-            size,
-            align,
-            abi,
-            fields: FieldsShape::Arbitrary { offsets: vec![0] },
-            variants: Variants::Multiple {
-                tag,
-                encoding: TagEncoding::Direct,
-                tag_offset: 0,
-                variants,
-            },
-            niche: (tag.niche_count(self.ptr) > 0).then_some((0, tag)),
-        })
+        Calculator { ptr: self.ptr }
+            .enumeration(&variant_fields, &adt.repr, &self.discriminants(adt))
+            .ok_or(LayoutError::SizeOverflow(ty))
     }
 
     /// The layout of a variant (for `Downcast`).
