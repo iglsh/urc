@@ -7,6 +7,7 @@
 
 use super::{Adjust, CaptureKind, CaptureProj, FnCtxt, Upvar};
 use crate::collect::ClosureKind;
+use crate::traits::Eval;
 use crate::ty::*;
 use urc_hir as hir;
 use urc_hir::{ExprId, ExprKind, LocalId, Mutability, PatId, PatKind, Res};
@@ -354,10 +355,11 @@ impl<'f, 'a, 'h> Visitor<'f, 'a, 'h> {
     fn consume_place(&mut self, place: Option<Place>) {
         let Some(place) = place else { return };
         let ty = place.ty();
-        if self.fcx.is_copy(ty) {
-            return self.borrow(Some(place), Mutability::Not);
+        match self.fcx.evaluate_copy(ty) {
+            Eval::Holds => return self.borrow(Some(place), Mutability::Not),
+            Eval::Ambiguous => self.uncertain = true,
+            Eval::Fails => {}
         }
-        self.uncertain |= self.fcx.shallow(ty).is_ty_var();
         self.uses.push((place, CaptureKind::ByValue));
     }
 

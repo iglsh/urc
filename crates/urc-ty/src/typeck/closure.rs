@@ -449,10 +449,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     }
 
     pub(super) fn is_copy(&self, t: Ty) -> bool {
+        self.evaluate_copy(t) == Eval::Holds
+    }
+
+    pub(super) fn evaluate_copy(&self, t: Ty) -> Eval {
         let Some(copy) = self.tcx.lang_item("copy") else {
-            return t.is_scalar() || matches!(t.kind(), TyKind::Ref(_, Mutability::Not));
+            return match t.is_scalar() || matches!(t.kind(), TyKind::Ref(_, Mutability::Not)) {
+                true => Eval::Holds,
+                false => Eval::Fails,
+            };
         };
-        self.evaluate(Predicate::Trait(TraitRef::new(copy, Args::from_tys(&[t])))) == Eval::Holds
+        self.evaluate(Predicate::Trait(TraitRef::new(copy, Args::from_tys(&[t]))))
     }
 
     pub(super) fn collect_bindings(&self, p: hir::PatId, out: &mut FxHashSet<LocalId>) {
