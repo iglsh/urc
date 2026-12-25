@@ -628,21 +628,28 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                                 variants,
                             } => {
                                 let bytes = tag.prim.size(8);
-                                if bytes > 8 {
-                                    return Err(
-                                        "drop glue for 128-bit enum tags isn't supported yet"
-                                            .into(),
-                                    );
-                                }
-                                let mask = u64::MAX >> (64 - bytes * 8);
+                                let mask = u64::MAX >> (64 - bytes.min(8) * 8);
                                 a.load(Size::B64, Reg::Rcx, mem(Reg::Rbp, -8));
+                                if bytes == 16 {
+                                    let high = mem(Reg::Rcx, *tag_offset as i32 + 8);
+                                    a.load(Size::B64, Reg::R8, high);
+                                }
                                 a.load_zx(
                                     Size::from_bytes(bytes),
                                     Reg::Rcx,
                                     mem(Reg::Rcx, *tag_offset as i32),
                                 );
+                                // The upper half of a 16-byte tag must match as well.
+                                let expect_high = |a: &mut machine::Asm, value: u128| {
+                                    if bytes == 16 {
+                                        a.mov_ri(Reg::Rdx, (value >> 64) as u64);
+                                        a.alu_rr(machine::Alu::Cmp, Size::B64, Reg::R8, Reg::Rdx);
+                                        a.jcc(machine::Cond::Ne, next);
+                                    }
+                                };
                                 match encoding {
                                     TagEncoding::Direct => {
+                                        expect_high(&mut a, discrs[variant_index] as u128);
                                         a.mov_ri(Reg::Rdx, discrs[variant_index] as u64 & mask);
                                         a.alu_rr(machine::Alu::Cmp, Size::B64, Reg::Rcx, Reg::Rdx);
                                         a.jcc(machine::Cond::Ne, next);
@@ -670,6 +677,18 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                                                     Reg::Rdx,
                                                 );
                                             }
+                                            let matches = a.new_label();
+                                            if bytes == 16 {
+                                                a.mov_ri(Reg::Rdx, (niche_start >> 64) as u64);
+                                                a.alu_rr(
+                                                    machine::Alu::Sbb,
+                                                    Size::B64,
+                                                    Reg::R8,
+                                                    Reg::Rdx,
+                                                );
+                                                a.alu_ri(machine::Alu::Cmp, Size::B64, Reg::R8, 0);
+                                                a.jcc(machine::Cond::Ne, matches);
+                                            }
                                             a.mov_ri(
                                                 Reg::Rdx,
                                                 (variants_end - variants_start) as u64,
@@ -681,12 +700,14 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                                                 Reg::Rdx,
                                             );
                                             a.jcc(machine::Cond::Be, next);
+                                            a.bind(matches);
                                         } else if (*variants_start..=*variants_end)
                                             .contains(&(variant_index as u32))
                                         {
                                             let value = niche_start.wrapping_add(
                                                 variant_index as u128 - *variants_start as u128,
                                             );
+                                            expect_high(&mut a, value);
                                             a.mov_ri(Reg::Rdx, value as u64 & mask);
                                             a.alu_rr(
                                                 machine::Alu::Cmp,

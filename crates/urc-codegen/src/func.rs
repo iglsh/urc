@@ -1438,7 +1438,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             Rvalue::Discriminant(sp) => {
                 let src = self.place(sp, SRC)?;
                 self.read_discriminant(&src)?;
-                self.store_result(p, dl.size)
+                self.store_discriminant(p, dl.size)
             }
             Rvalue::Aggregate(kind, ops) => self.aggregate(p, kind, ops, &dl),
             Rvalue::Repeat(op, n) => {
@@ -2121,7 +2121,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let fl = self.layout(from)?;
                 // An enum's storage is not its discriminant. Extract the tag
                 // before widening, including sign extension of negative tags.
-                if let TyKind::Adt(def, _) = *from.kind() {
+                if let TyKind::Adt(..) = from.kind() {
                     let src = match a {
                         Operand::Copy(sp) | Operand::Move(sp) => self.place(sp, SRC)?,
                         Operand::Constant(_) => {
@@ -2137,19 +2137,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         }
                     };
                     self.read_discriminant(&src)?;
-                    if tl.size <= 8 {
-                        return self.store_result(p, tl.size);
-                    }
-                    let slot = self.alloc(16, 16);
-                    self.a.store(Size::B64, mem(Reg::Rbp, slot), Reg::Rax);
-                    if urc_mir::discriminant_ty(&self.cx.tcx.adt_def(def)).is_signed() {
-                        self.a.shift_ri(Shift::Sar, Size::B64, Reg::Rax, 63);
-                    } else {
-                        self.a.mov_ri(Reg::Rax, 0);
-                    }
-                    self.a.store(Size::B64, mem(Reg::Rbp, slot + 8), Reg::Rax);
-                    let d = self.place(p, DEST)?;
-                    self.copy_mem(d.mem(0), mem(Reg::Rbp, slot), 16);
+                    self.store_discriminant(p, tl.size)?;
                     return Ok(());
                 }
                 if fl.size > 8 || tl.size > 8 {
@@ -2521,19 +2509,35 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     // ---------------------------------------------------------------------------------------
     // Enums
 
-    /// Reads an enum's discriminant into rax.
+    /// Stores the discriminant in rdx:rax into a place of `size` bytes.
+    fn store_discriminant(&mut self, p: &Place, size: u64) -> Result<(), String> {
+        if size <= 8 {
+            return self.store_result(p, size);
+        }
+        let slot = self.alloc(16, 16);
+        self.a.store(Size::B64, mem(Reg::Rbp, slot), Reg::Rax);
+        self.a.store(Size::B64, mem(Reg::Rbp, slot + 8), Reg::Rdx);
+        let d = self.place(p, DEST)?;
+        self.copy_mem(d.mem(0), mem(Reg::Rbp, slot), 16);
+        Ok(())
+    }
+
+    /// Reads an enum's discriminant into rdx:rax, extended as its type is signed or not.
     fn read_discriminant(&mut self, src: &PlaceRef) -> Result<(), String> {
         let ty = src.ty;
         let TyKind::Adt(d, _) = *ty.kind() else {
             self.a.mov_ri(Reg::Rax, 0);
+            self.a.mov_ri(Reg::Rdx, 0);
             return Ok(());
         };
         let adt = self.cx.tcx.adt_def(d);
+        let wide_type = urc_mir::discriminant_ty(&adt);
         let discrs = urc_mir::discriminants(self.cx.tcx, &adt);
         match &src.layout.variants {
             Variants::Single { index } => {
                 let v = discrs.get(*index as usize).copied().unwrap_or(0);
                 self.a.mov_ri(Reg::Rax, v as u64);
+                self.a.mov_ri(Reg::Rdx, (v >> 64) as u64);
             }
             Variants::Multiple {
                 tag,
@@ -2542,10 +2546,15 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 ..
             } => {
                 let size = tag.prim.size(8);
+                if size == 16 {
+                    let high = src.mem(*tag_offset as i32 + 8);
+                    self.a.load(Size::B64, Reg::Rdx, high);
+                }
                 let signed = matches!(tag.prim, urc_mir::layout::Primitive::Int(_, true));
                 self.load_ext(Reg::Rax, src.mem(*tag_offset as i32), size, signed);
                 match encoding {
-                    TagEncoding::Direct => {}
+                    TagEncoding::Direct if size == 16 => {}
+                    TagEncoding::Direct => self.extend_discriminant(wide_type),
                     TagEncoding::Niche {
                         untagged,
                         variants_start,
@@ -2565,6 +2574,14 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                             self.a.mov_ri(Reg::Rcx, mask);
                             self.a.alu_rr(Alu::And, Size::B64, Reg::Rax, Reg::Rcx);
                         }
+                        if size == 16 {
+                            // A difference with a high half is out of every range.
+                            self.a.mov_ri(Reg::Rcx, (*niche_start >> 64) as u64);
+                            self.a.alu_rr(Alu::Sbb, Size::B64, Reg::Rdx, Reg::Rcx);
+                            self.a.mov_ri(Reg::Rcx, u64::MAX);
+                            self.a.alu_ri(Alu::Cmp, Size::B64, Reg::Rdx, 0);
+                            self.a.cmov(Cond::Ne, Reg::Rax, Reg::Rcx);
+                        }
                         // Compute the niche result before the comparison: ADD
                         // must not overwrite the flags consumed by CMOV/CSEL.
                         self.a.mov_rr(Size::B64, Reg::Rdx, Reg::Rax);
@@ -2578,11 +2595,22 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                             discrs.get(*untagged as usize).copied().unwrap_or(0) as u64,
                         );
                         self.a.cmov(Cond::Be, Reg::Rax, Reg::Rdx);
+                        self.extend_discriminant(wide_type);
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Extends the discriminant in rax into rdx.
+    fn extend_discriminant(&mut self, ty: Ty) {
+        if ty.is_signed() {
+            self.a.mov_rr(Size::B64, Reg::Rdx, Reg::Rax);
+            self.a.shift_ri(Shift::Sar, Size::B64, Reg::Rdx, 63);
+        } else {
+            self.a.mov_ri(Reg::Rdx, 0);
+        }
     }
 
     /// Writes the tag for variant `v` of the enum at `d`.
@@ -2720,8 +2748,28 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 targets,
                 otherwise,
             } => {
-                let ty = self.load_scalar(discr, Reg::Rax)?;
-                let size = self.layout(ty)?.size;
+                let ty = self.operand_ty(discr);
+                if self.layout(ty)?.size == 16 {
+                    let slot = self.alloc(16, 16);
+                    self.store_operand(mem(Reg::Rbp, slot), discr, 16)?;
+                    self.a.load(Size::B64, Reg::Rax, mem(Reg::Rbp, slot));
+                    self.a.load(Size::B64, Reg::Rdx, mem(Reg::Rbp, slot + 8));
+                    for (v, b) in targets {
+                        let next = self.a.new_label();
+                        self.a.mov_ri(Reg::Rcx, *v as u64);
+                        self.a.alu_rr(Alu::Cmp, Size::B64, Reg::Rax, Reg::Rcx);
+                        self.a.jcc(Cond::Ne, next);
+                        self.a.mov_ri(Reg::Rcx, (*v >> 64) as u64);
+                        self.a.alu_rr(Alu::Cmp, Size::B64, Reg::Rdx, Reg::Rcx);
+                        let l = self.labels[b.index()];
+                        self.a.jcc(Cond::E, l);
+                        self.a.bind(next);
+                    }
+                    let l = self.labels[otherwise.index()];
+                    self.a.jmp(l);
+                    return Ok(());
+                }
+                self.load_scalar(discr, Reg::Rax)?;
                 for (v, b) in targets {
                     let v = if ty.is_signed() {
                         urc_ty::consteval::sext(*v, ty, self.cx.tcx.pointer_width) as i64
@@ -2737,7 +2785,6 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     let l = self.labels[b.index()];
                     self.a.jcc(Cond::E, l);
                 }
-                let _ = size;
                 let l = self.labels[otherwise.index()];
                 self.a.jmp(l);
             }
@@ -4737,9 +4784,6 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let ty = iargs.ty(0);
                 let dty = self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, dest));
                 let size = self.layout(dty)?.size;
-                if size > 8 {
-                    return Err("128-bit enum discriminants aren't supported yet".into());
-                }
                 self.load_scalar(&args[0], Reg::Rsi)?;
                 let value = PlaceRef {
                     base: Base::Reg(Reg::Rsi),
@@ -4749,7 +4793,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     meta: None,
                 };
                 self.read_discriminant(&value)?;
-                self.store_result(dest, size)
+                self.store_discriminant(dest, size)
             }
             "rotate_left" | "rotate_right" => {
                 let ty = self.operand_ty(&args[0]);

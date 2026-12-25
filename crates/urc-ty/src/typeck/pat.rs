@@ -74,7 +74,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     /// A constant pattern's item, arguments and type.
     fn const_pat(&self, q: &hir::QPath, span: Span) -> Option<(urc_hir::DefId, Args, Ty)> {
         let (def, args) = match q {
-            hir::QPath::Resolved(_, p) => match p.res {
+            hir::QPath::Resolved(Some(qself), p) => match self.qualified_item(qself, p, span)? {
+                (DefKind::AssocConst, d, args) => (d, args),
+                _ => return None,
+            },
+            hir::QPath::Resolved(None, p) => match p.res {
                 Res::Def(DefKind::Const | DefKind::AssocConst, d) => {
                     let seg_args = p.segments.last().and_then(|s| s.args.as_deref());
                     let args = self.lowerer_args(d, seg_args, &[], None, span);

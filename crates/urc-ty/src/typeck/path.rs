@@ -95,33 +95,44 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         lowerer.lower_args(def, args, parent, self_ty, span)
     }
 
+    /// The item `<qself as Trait>::item` names, with the trait's arguments and its own.
+    pub(crate) fn qualified_item(
+        &self,
+        qself: &hir::Ty,
+        path: &hir::Path,
+        span: Span,
+    ) -> Option<(DefKind, DefId, Args)> {
+        let self_ty = self.lower_ty(qself);
+        let Res::Def(kind, item) = path.res else {
+            return None;
+        };
+        let trait_ = self.tcx.assoc_container(item)?;
+        let trait_seg = path
+            .segments
+            .len()
+            .checked_sub(2)
+            .map(|i| &path.segments[i]);
+        let trait_args = self.qualified_trait_args(
+            trait_,
+            trait_seg.and_then(|s| s.args.as_deref()),
+            self_ty,
+            span,
+        );
+        self.register_trait(trait_, trait_args, span);
+        let own = path.segments.last().and_then(|s| s.args.as_deref());
+        let args = self.lowerer_args(item, own, trait_args.as_slice(), None, span);
+        Some((kind, item, args))
+    }
+
     pub(crate) fn check_path_expr(&self, e: ExprId, q: &hir::QPath, expected: Expectation) -> Ty {
         let span = self.span(e);
         let _ = expected;
         match q {
             hir::QPath::Resolved(Some(qself), path) => {
                 // `<T as Trait>::item`
-                let self_ty = self.lower_ty(qself);
-                let Res::Def(kind, item) = path.res else {
+                let Some((kind, item, args)) = self.qualified_item(qself, path, span) else {
                     return Ty::ERROR;
                 };
-                let Some(trait_) = self.tcx.assoc_container(item) else {
-                    return Ty::ERROR;
-                };
-                let trait_seg = path
-                    .segments
-                    .len()
-                    .checked_sub(2)
-                    .map(|i| &path.segments[i]);
-                let trait_args = self.qualified_trait_args(
-                    trait_,
-                    trait_seg.and_then(|s| s.args.as_deref()),
-                    self_ty,
-                    span,
-                );
-                self.register_trait(trait_, trait_args, span);
-                let own = path.segments.last().and_then(|s| s.args.as_deref());
-                let args = self.lowerer_args(item, own, trait_args.as_slice(), None, span);
                 self.r
                     .borrow_mut()
                     .type_dependent
@@ -373,40 +384,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 return Some((kind, v.def, adt_args));
             }
         }
-        // Inherent items.
         let mut private = None;
-        if let Some(st) = simplify(base) {
-            for imp in self.tcx.inherent_impls(st, name) {
-                let Some(item) = self.tcx.assoc_item(imp, name, true) else {
-                    continue;
-                };
-                let matched = self.infcx.commit_if_ok(|| {
-                    let solver = self.solver();
-                    let args = solver.fresh_args(imp);
-                    let mut pending = Vec::new();
-                    let receiver =
-                        solver.normalize(self.tcx.type_of(imp).subst(args), &mut pending);
-                    self.infcx.unify(receiver, base).map_err(|_| ())?;
-                    if pending.iter().any(|&p| self.evaluate(p) == Eval::Fails) {
-                        return Err(());
-                    }
-                    // A trait's item can still be meant.
-                    if !self.can_use(item) {
-                        private = Some(item);
-                        return Err(());
-                    }
-                    Ok((args, pending))
-                });
-                let Ok((impl_args, pending)) = matched else {
-                    continue;
-                };
-                for predicate in pending {
-                    self.register(predicate, span);
-                }
-                let args =
-                    self.lowerer_args(item, seg.args.as_deref(), impl_args.as_slice(), None, span);
-                return Some((self.tcx.hir.def_kind(item), item, args));
-            }
+        if let Some(found) = self.inherent_item(base, seg, span, true, &mut private) {
+            return Some(found);
         }
         // A type parameter's declared bounds take precedence over blanket
         // implementations of other traits in scope. In `impl<P: Typed> Any for
@@ -494,6 +474,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
         }
         if found.is_none() {
+            // Naming the bound that isn't met says more than that nothing was found.
+            found = self.inherent_item(base, seg, span, false, &mut private);
+        }
+        if found.is_none() {
             let b = self.resolve(base);
             if let Some(item) = private {
                 self.report_private(item, seg.ident.span);
@@ -506,6 +490,56 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
         }
         found
+    }
+
+    /// The inherent associated item `base::seg`. With `bounds_hold`, impls whose bounds
+    /// can't hold for `base` are passed over: a trait's item of that name is meant then.
+    fn inherent_item(
+        &self,
+        base: Ty,
+        seg: &hir::PathSegment,
+        span: Span,
+        bounds_hold: bool,
+        private: &mut Option<DefId>,
+    ) -> Option<(DefKind, DefId, Args)> {
+        let name = seg.ident.name;
+        for imp in self.tcx.inherent_impls(simplify(base)?, name) {
+            let Some(item) = self.tcx.assoc_item(imp, name, true) else {
+                continue;
+            };
+            let matched = self.infcx.commit_if_ok(|| {
+                let solver = self.solver();
+                let args = solver.fresh_args(imp);
+                let mut pending = Vec::new();
+                let receiver = solver.normalize(self.tcx.type_of(imp).subst(args), &mut pending);
+                self.infcx.unify(receiver, base).map_err(|_| ())?;
+                if pending.iter().any(|&p| self.evaluate(p) == Eval::Fails) {
+                    return Err(());
+                }
+                if bounds_hold && !args.is_empty() {
+                    let bounds = self.tcx.predicates_of(imp);
+                    if (bounds.iter()).any(|p| self.evaluate(p.subst(args)) == Eval::Fails) {
+                        return Err(());
+                    }
+                }
+                // A trait's item can still be meant.
+                if !self.can_use(item) {
+                    *private = Some(item);
+                    return Err(());
+                }
+                Ok((args, pending))
+            });
+            let Ok((impl_args, pending)) = matched else {
+                continue;
+            };
+            for predicate in pending {
+                self.register(predicate, span);
+            }
+            let args =
+                self.lowerer_args(item, seg.args.as_deref(), impl_args.as_slice(), None, span);
+            return Some((self.tcx.hir.def_kind(item), item, args));
+        }
+        None
     }
 
     /// The ADT type and variant a struct expression or pattern path names.

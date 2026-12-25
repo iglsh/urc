@@ -892,6 +892,96 @@ impl TyCtxt<'_> {
         (self.identity_args(member).is_empty() && members.next().is_none()).then_some(member)
     }
 
+    /// The inherent associated constant `base::name` as `owner` sees it, and the arguments
+    /// of its impl. The outer `None`: which one it is can't be told yet.
+    #[allow(clippy::option_option)]
+    fn inherent_const(
+        &self,
+        owner: DefId,
+        base: Ty,
+        name: urc_span::Symbol,
+    ) -> Option<Option<(DefId, Args)>> {
+        use crate::traits::{Eval, NoClosures, ParamEnv, Solver};
+        let shape = crate::collect::simplify(base)?;
+        for imp in self.inherent_impls(shape, name) {
+            let Some(item) = self.assoc_item(imp, name, true) else {
+                continue;
+            };
+            if self.hir.def_kind(item) != DefKind::AssocConst {
+                continue;
+            }
+            if self.identity_args(imp).is_empty() && self.type_of(imp) == base {
+                return Some(Some((item, Args::EMPTY)));
+            }
+            let infcx = crate::infer::InferCtxt::new(self);
+            let env = if base.has_params() {
+                ParamEnv::try_for_item(self, owner)?
+            } else {
+                std::sync::Arc::new(ParamEnv::empty())
+            };
+            let solver = Solver::new(self, &infcx, &env, &NoClosures);
+            let args = solver.fresh_args(imp);
+            let mut pending = Vec::new();
+            let receiver = solver.normalize(self.type_of(imp).subst(args), &mut pending);
+            if infcx.unify(receiver, base).is_err() {
+                continue;
+            }
+            let bounds = self.predicates_of(imp);
+            pending.extend(bounds.iter().map(|bound| bound.subst(args)));
+            if pending.iter().any(|&p| solver.evaluate(p) == Eval::Fails) {
+                continue;
+            }
+            solver.solve_now(pending);
+            let args = infcx.resolve_args(args);
+            return (!args.has_infer()).then_some(Some((item, args)));
+        }
+        Some(None)
+    }
+
+    /// The constant that `member` of the trait `trait_def` is for `self_ty`: its impl's,
+    /// or the trait's default. Nothing while that can't be told, as for a parameter.
+    fn trait_const(
+        &self,
+        owner: DefId,
+        trait_def: DefId,
+        member: DefId,
+        self_ty: Ty,
+    ) -> Option<(DefId, Args)> {
+        use crate::traits::{Eval, NoClosures, ParamEnv, SelectResult, SelectionKind, Solver};
+        if self.identity_args(trait_def).len() != 1
+            || self.hir.def_kind(member) != DefKind::AssocConst
+            || self_ty.has_infer()
+            || self_ty.has_params()
+        {
+            return None;
+        }
+        let infcx = crate::infer::InferCtxt::new(self);
+        let env = ParamEnv::try_for_item(self, owner)?;
+        let solver = Solver::new(self, &infcx, &env, &NoClosures);
+        let trait_args = Args::from_tys(&[self_ty]);
+        let tr = TraitRef::new(trait_def, trait_args);
+        if solver.evaluate(Predicate::Trait(tr)) != Eval::Holds {
+            return None;
+        }
+        let SelectResult::Ok(selection) = solver.select(tr) else {
+            return None;
+        };
+        let SelectionKind::Impl { def, args } = selection.kind else {
+            return None;
+        };
+        solver.solve_now(selection.nested);
+        let impl_args = infcx.resolve_args(args);
+        if impl_args.has_infer() {
+            return None;
+        }
+        let name = self.hir.item(member).name;
+        Some(
+            solver
+                .impl_item(def, impl_args, name, true)
+                .unwrap_or((member, trait_args)),
+        )
+    }
+
     fn const_size_of(&self, ty: Ty, depth: u32) -> Option<u128> {
         if depth > 64 {
             return None;
@@ -2135,21 +2225,18 @@ impl TyCtxt<'_> {
                     }
                 }
                 Res::Def(DefKind::Const | DefKind::AssocConst, d) => {
-                    let item = self.hir.get_item(d)?;
-                    let hir::ItemKind::Const { body: Some(cb), .. } = &item.kind else {
-                        return None;
-                    };
-                    let member_args = if let Some(base) = base
+                    let (d, member_args) = if let Some(base) = base
                         && let Some(owner) = self.assoc_container(d)
                         && self.is_trait(owner)
                     {
-                        if self.identity_args(owner).len() != 1 {
-                            return None;
-                        }
                         let self_ty = TyLowerer::new(self, b.owner).lower(base).subst(args);
-                        Args::from_tys(&[self_ty])
+                        self.trait_const(b.owner, owner, d, self_ty)?
                     } else {
-                        args
+                        (d, args)
+                    };
+                    let hir::ItemKind::Const { body: Some(cb), .. } = &self.hir.get_item(d)?.kind
+                    else {
+                        return None;
                     };
                     let ty = self.type_of(d).subst(member_args);
                     match self
@@ -2225,29 +2312,29 @@ impl TyCtxt<'_> {
                     };
                     return Some(Val::Bits(min_val, base_ty));
                 }
-                let st = crate::collect::simplify(base_ty)?;
-                for imp in self.inherent_impls(st, seg.ident.name) {
-                    if let Some(item) = self.assoc_item(imp, seg.ident.name, true) {
-                        let item_hir = self.hir.get_item(item)?;
-                        let hir::ItemKind::Const { body: Some(cb), .. } = &item_hir.kind else {
-                            continue;
+                match self.inherent_const(b.owner, base_ty, seg.ident.name)? {
+                    Some((item, impl_args)) => {
+                        let hir::ItemKind::Const { body: Some(cb), .. } =
+                            &self.hir.get_item(item)?.kind
+                        else {
+                            return None;
                         };
-                        let ty = self.type_of(item);
-                        match self
-                            .eval_const_body_in(context, *cb, ty, Args::EMPTY)
-                            .kind()
-                        {
-                            ConstKind::Value(v) => return Some(Val::Bits(v, ty)),
-                            _ => {}
-                        }
+                        let ty = self.type_of(item).subst(impl_args);
+                        return match self.eval_const_body_in(context, *cb, ty, impl_args).kind() {
+                            ConstKind::Value(v) => Some(Val::Bits(v, ty)),
+                            _ => None,
+                        };
                     }
+                    None => {}
                 }
                 let trait_def = match seg.res {
                     Res::Def(DefKind::AssocConst, member) => self.assoc_container(member),
                     _ => self.assoc_container(b.owner),
                 };
+                let trait_def = trait_def.filter(|&def| self.is_trait(def));
+                let closed = !base_ty.has_infer() && !base_ty.has_params();
                 if let Some(trait_def) = trait_def
-                    && self.is_trait(trait_def)
+                    && !closed
                 {
                     for &imp in self.trait_impls(trait_def) {
                         if self.type_of(imp).subst(args) != base_ty {
@@ -2267,61 +2354,21 @@ impl TyCtxt<'_> {
                             return Some(Val::Bits(v, ty));
                         }
                     }
-                    if self.identity_args(trait_def).len() == 1
-                        && let Some(item) = self.assoc_item(trait_def, seg.ident.name, true)
-                        && let Some(item_hir) = self.hir.get_item(item)
-                        && let hir::ItemKind::Const { body: Some(cb), .. } = &item_hir.kind
-                    {
-                        let member_args = Args::from_tys(&[base_ty]);
-                        let ty = self.type_of(item).subst(member_args);
-                        if let ConstKind::Value(v) = self
-                            .eval_const_body_in(context, *cb, ty, member_args)
-                            .kind()
-                        {
-                            return Some(Val::Bits(v, ty));
-                        }
-                    }
                 }
                 // A primitive or concrete type can name a constant from a
                 // lexically imported trait, including a default with no impl
                 // override. Such paths do not carry a resolved trait in HIR.
-                if !base_ty.has_infer() && !base_ty.has_params() {
-                    use crate::traits::{
-                        Eval, NoClosures, ParamEnv, SelectResult, SelectionKind, Solver,
-                    };
-                    let infcx = crate::infer::InferCtxt::new(self);
-                    let env = ParamEnv::try_for_item(self, b.owner)?;
-                    let solver = Solver::new(self, &infcx, &env, &NoClosures);
+                if closed {
                     let mut selected = None;
-                    for &trait_def in self.hir.traits_in_scope.get(&b.scope).into_iter().flatten() {
-                        if self.identity_args(trait_def).len() != 1 {
-                            continue;
-                        }
+                    let in_scope = self.hir.traits_in_scope.get(&b.scope);
+                    for &trait_def in trait_def.iter().chain(in_scope.into_iter().flatten()) {
                         let Some(member) = self.assoc_item(trait_def, seg.ident.name, true) else {
                             continue;
                         };
-                        if self.hir.def_kind(member) != DefKind::AssocConst {
-                            continue;
-                        }
-                        let trait_args = Args::from_tys(&[base_ty]);
-                        let tr = TraitRef::new(trait_def, trait_args);
-                        if solver.evaluate(Predicate::Trait(tr)) != Eval::Holds {
-                            continue;
-                        }
-                        let SelectResult::Ok(selection) = solver.select(tr) else {
+                        let Some(value) = self.trait_const(b.owner, trait_def, member, base_ty)
+                        else {
                             continue;
                         };
-                        let SelectionKind::Impl { def, args } = selection.kind else {
-                            continue;
-                        };
-                        solver.solve_now(selection.nested);
-                        let impl_args = infcx.resolve_args(args);
-                        if impl_args.has_infer() {
-                            continue;
-                        }
-                        let value = solver
-                            .impl_item(def, impl_args, seg.ident.name, true)
-                            .unwrap_or((member, trait_args));
                         if selected.is_some_and(|previous| previous != value) {
                             return None;
                         }
