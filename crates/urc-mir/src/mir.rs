@@ -74,14 +74,35 @@ pub struct Body {
     pub span: Span,
     /// The C-variadic `...` parameter of an extern fn definition.
     pub c_variadic: bool,
-    /// Where a panic passing through this function goes. The blocks reachable from there
-    /// follow all others, and end in `Resume`.
+    /// Where a panic passing through this function goes. The blocks reachable from there end
+    /// in `Resume`. [`Body::settle_unwinding`] moves it to the blocks.
     pub unwind: Option<BasicBlock>,
+    /// Constants of code that was removed. Whether they can be evaluated still matters.
+    pub required: Vec<Constant>,
 }
 
 impl Body {
     pub fn local_ty(&self, l: Local) -> Ty {
         self.locals[l.index()].ty
+    }
+
+    /// Has every block tell where a panic goes, in place of the body.
+    pub fn settle_unwinding(&mut self) {
+        let Some(entry) = self.unwind.take() else {
+            return;
+        };
+        for block in &mut self.blocks {
+            block.scope.unwind = Unwind::Cleanup(entry);
+        }
+        let mut cleanup = vec![entry];
+        while let Some(block) = cleanup.pop() {
+            let block = &mut self.blocks[block.index()];
+            if block.scope.unwind != Unwind::Terminate {
+                block.scope.unwind = Unwind::Terminate;
+                let terminator = block.terminator.as_ref();
+                cleanup.extend(terminator.map_or(Vec::new(), |t| t.kind.successors()));
+            }
+        }
     }
 
     pub fn args(&self) -> impl Iterator<Item = Local> {
@@ -93,6 +114,38 @@ impl Body {
 pub struct BasicBlockData {
     pub stmts: Vec<Statement>,
     pub terminator: Option<Terminator>,
+    pub scope: Scope,
+}
+
+/// What a block inherits from the functions it is inlined into.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scope {
+    pub unwind: Unwind,
+    pub caller: Caller,
+}
+
+/// Where a panic goes that leaves a call of the block. Drop elaboration decides it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Unwind {
+    /// To the function's caller.
+    #[default]
+    Continue,
+    /// To this block, which leads to a `Resume`.
+    Cleanup(BasicBlock),
+    /// Nowhere: the block cleans up after another panic.
+    Terminate,
+}
+
+/// The `Location::caller()` of the block's code.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Caller {
+    /// The place itself.
+    #[default]
+    Own,
+    /// What the function was called with: it has `#[track_caller]`.
+    Function,
+    /// The place of an inlined call.
+    Call(Span),
 }
 
 #[derive(Clone, Debug)]
@@ -363,8 +416,9 @@ pub enum ConstValue {
     Unevaluated(Const),
     /// A constant item, by its definition.
     Item(DefId, Args),
-    /// An inline const expression in a body, evaluated after substitution.
-    Expr(urc_hir::BodyId, urc_hir::ExprId),
+    /// An inline const expression in a body, evaluated after substitution: with these
+    /// arguments, or those of the instance.
+    Expr(urc_hir::BodyId, urc_hir::ExprId, Option<Args>),
     /// The default value of a field, with the arguments of its type.
     FieldDefault(urc_hir::BodyId, Args),
 }
@@ -403,6 +457,8 @@ pub enum TerminatorKind {
     Unreachable,
     /// Continues the panic whose cleanup is done.
     Resume,
+    /// Ends the program: a panic that was to continue is already in another one's cleanup.
+    Terminate,
     Call {
         func: Operand,
         args: Vec<Operand>,
@@ -485,6 +541,17 @@ impl AsmOperand {
 }
 
 impl TerminatorKind {
+    /// Whether a panic can come out of it.
+    pub fn may_unwind(&self) -> bool {
+        matches!(
+            self,
+            TerminatorKind::Call { .. }
+                | TerminatorKind::Drop { .. }
+                | TerminatorKind::Assert { .. }
+                | TerminatorKind::InlineAsm { .. }
+        )
+    }
+
     pub fn successors(&self) -> Vec<BasicBlock> {
         match self {
             TerminatorKind::Goto(b) => vec![*b],
@@ -495,9 +562,10 @@ impl TerminatorKind {
                 v.push(*otherwise);
                 v
             }
-            TerminatorKind::Return | TerminatorKind::Unreachable | TerminatorKind::Resume => {
-                Vec::new()
-            }
+            TerminatorKind::Return
+            | TerminatorKind::Unreachable
+            | TerminatorKind::Resume
+            | TerminatorKind::Terminate => Vec::new(),
             TerminatorKind::Call { target, .. } => target.iter().copied().collect(),
             TerminatorKind::Drop { target, .. } | TerminatorKind::Assert { target, .. } => {
                 vec![*target]

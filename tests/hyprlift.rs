@@ -78,7 +78,7 @@ fn static_callbacks_and_recursion_are_discovered_by_emission() {
 }
 
 #[test]
-fn release_does_not_instantiate_functions_in_removed_branches() {
+fn removed_branches_do_not_instantiate_functions() {
     let f = Fixture::new(
         "dead-edge",
         r#"
@@ -91,13 +91,10 @@ fn release_does_not_instantiate_functions_in_removed_branches() {
     "#,
         true,
     );
-    let release = success(f.compile("2", &[], "app"));
-    assert!(String::from_utf8_lossy(&release.stderr).contains("1 branches folded"));
-    success(Command::new(f.0.join("app")).output().unwrap());
-    let debug = f.compile("0", &["--emit=obj"], "debug.o");
-    assert!(!debug.status.success());
-    assert!(String::from_utf8_lossy(&debug.stderr).contains("only be used as a clobber"));
-    assert!(!f.0.join("debug.o").exists());
+    for opt in ["0", "2"] {
+        success(f.compile(opt, &[], "app"));
+        success(Command::new(f.0.join("app")).output().unwrap());
+    }
 }
 
 #[test]

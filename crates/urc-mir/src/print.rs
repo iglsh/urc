@@ -15,7 +15,7 @@ fn operand(o: &Operand) -> String {
             ConstValue::Unevaluated(k) => format!("const {k:?}"),
             ConstValue::Item(d, _) => format!("const item {d:?}"),
             ConstValue::FieldDefault(body, _) => format!("field default {body:?}"),
-            ConstValue::Expr(body, expr) => format!("const expr {body:?} {expr:?}"),
+            ConstValue::Expr(body, expr, _) => format!("const expr {body:?} {expr:?}"),
         },
     }
 }
@@ -112,6 +112,7 @@ pub fn body_to_string(b: &Body) -> String {
                 TerminatorKind::Return => "return".into(),
                 TerminatorKind::Unreachable => "unreachable".into(),
                 TerminatorKind::Resume => "resume".into(),
+                TerminatorKind::Terminate => "terminate".into(),
                 TerminatorKind::Call {
                     func,
                     args,

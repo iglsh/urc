@@ -265,6 +265,7 @@ impl Cleanup<'_> {
             .projection
             .extend_from_slice(&value.place.projection[self.env_len..]);
         body.blocks.push(BasicBlockData {
+            scope: Scope::default(),
             stmts: vec![Statement {
                 kind: StatementKind::Assign(
                     flag.clone(),
@@ -283,6 +284,7 @@ impl Cleanup<'_> {
         });
         let test = BasicBlock(body.blocks.len() as u32);
         body.blocks.push(BasicBlockData {
+            scope: Scope::default(),
             stmts: Vec::new(),
             terminator: Some(Terminator {
                 kind: TerminatorKind::SwitchInt {
@@ -312,6 +314,7 @@ pub fn body(
         arg_count: 1,
         c_variadic: false,
         unwind: None,
+        required: Vec::new(),
         span,
         locals: vec![
             LocalDecl {
@@ -329,10 +332,12 @@ pub fn body(
         ],
         blocks: vec![
             BasicBlockData {
+                scope: Scope::default(),
                 stmts: Vec::new(),
                 terminator: None,
             },
             BasicBlockData {
+                scope: Scope::default(),
                 stmts: Vec::new(),
                 terminator: Some(Terminator {
                     kind: TerminatorKind::Return,

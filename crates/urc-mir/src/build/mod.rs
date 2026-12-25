@@ -39,6 +39,7 @@ fn failed_body(source: MirSource, span: Span) -> Body {
         }],
         arg_count: 0,
         blocks: vec![BasicBlockData {
+            scope: Scope::default(),
             stmts: Vec::new(),
             terminator: Some(Terminator {
                 kind: TerminatorKind::Unreachable,
@@ -48,6 +49,7 @@ fn failed_body(source: MirSource, span: Span) -> Body {
         span,
         c_variadic: false,
         unwind: None,
+        required: Vec::new(),
     }
 }
 
@@ -401,6 +403,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             span: self.span,
             c_variadic,
             unwind: None,
+            required: Vec::new(),
         }
     }
 
@@ -435,6 +438,7 @@ impl<'a, 'h> Builder<'a, 'h> {
 
     pub(crate) fn new_block(&mut self) -> BasicBlock {
         self.blocks.push(BasicBlockData {
+            scope: Scope::default(),
             stmts: Vec::new(),
             terminator: None,
         });

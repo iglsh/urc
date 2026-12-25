@@ -123,7 +123,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 block,
                 Val::Op(Operand::constant(
                     self.norm(adjs[0].target),
-                    ConstValue::Expr(self.body_id, e),
+                    ConstValue::Expr(self.body_id, e, None),
                 )),
             )
         } else {
@@ -296,7 +296,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 block,
                 Val::Op(Operand::constant(
                     ty,
-                    ConstValue::Expr(self.body_id, *inner),
+                    ConstValue::Expr(self.body_id, *inner, None),
                 )),
             ),
             ExprKind::Path(hir::QPath::Resolved(None, p)) if matches!(p.res, Res::Local(_)) => {
@@ -694,7 +694,10 @@ impl<'a, 'h> Builder<'a, 'h> {
                 self.assign(
                     block,
                     dest,
-                    Rvalue::Use(Operand::constant(ty, ConstValue::Expr(self.body_id, *x))),
+                    Rvalue::Use(Operand::constant(
+                        ty,
+                        ConstValue::Expr(self.body_id, *x, None),
+                    )),
                     span,
                 );
                 block
@@ -710,7 +713,10 @@ impl<'a, 'h> Builder<'a, 'h> {
                     self.assign(
                         block,
                         dest,
-                        Rvalue::Use(Operand::constant(ty, ConstValue::Expr(self.body_id, e))),
+                        Rvalue::Use(Operand::constant(
+                            ty,
+                            ConstValue::Expr(self.body_id, e, None),
+                        )),
                         span,
                     );
                     return block;

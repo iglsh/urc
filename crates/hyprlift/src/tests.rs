@@ -5,6 +5,7 @@ use urc_ty::Ty;
 
 fn block(stmts: Vec<StatementKind>, kind: TerminatorKind) -> BasicBlockData {
     BasicBlockData {
+        scope: Scope::default(),
         stmts: stmts
             .into_iter()
             .map(|kind| Statement {
@@ -35,6 +36,7 @@ fn body(blocks: Vec<BasicBlockData>) -> Body {
         span: Span::DUMMY,
         c_variadic: false,
         unwind: None,
+        required: Vec::new(),
     }
 }
 

@@ -1,13 +1,16 @@
-//! Hyprlift's first optimization tier. Work is bounded by the size of one body:
-//! no whole-program IR, inlining loop, alias speculation, or fixed-point passes.
+//! Hyprlift, the MIR optimizer. Work is bounded by the size of one body: there is no
+//! whole-program IR and no alias speculation. Inlining hands it bodies to simplify.
 //!
 //! This is an optimizer, not a Rust safety checker. Its input must eventually
 //! come from an ownership-checked frontend. Never use optimization as evidence
 //! that the current experimental frontend enforces borrowing or lifetimes.
 
 use urc_mir::mir::*;
+use urc_mir::visit::edges_mut;
 use urc_span::FxHashMap;
 use urc_ty::TyKind;
+
+pub mod simplify;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Statistics {
@@ -112,7 +115,6 @@ fn fold_drop_flags(body: &mut Body, flags: &[Local], stats: &mut Statistics) {
     let mut incoming = vec![None; body.blocks.len()];
     let mut queue = VecDeque::new();
     let mut queued = vec![false; body.blocks.len()];
-    // A panic can arrive with any combination of flags.
     for entry in body.unwind.into_iter().chain([BasicBlock::START]) {
         incoming[entry.index()] = Some(vec![2; flags.len()]);
         queued[entry.index()] = true;
@@ -132,7 +134,11 @@ fn fold_drop_flags(body: &mut Body, flags: &[Local], stats: &mut Statistics) {
         };
         let next = choice(&term.kind, &state)
             .map_or_else(|| term.kind.successors(), |target| vec![target]);
-        for target in next {
+        let cleanup = match body.blocks[block].scope.unwind {
+            Unwind::Cleanup(entry) if term.kind.may_unwind() => Some(entry),
+            _ => None,
+        };
+        for target in next.into_iter().chain(cleanup) {
             let target = target.index();
             let changed = if let Some(old) = &mut incoming[target] {
                 let mut changed = false;
@@ -275,34 +281,7 @@ fn propagate_scalars(body: &mut Body, stats: &mut Statistics) {
     }
 }
 
-fn edges_mut(term: &mut TerminatorKind, mut f: impl FnMut(&mut BasicBlock)) {
-    match term {
-        TerminatorKind::Goto(target)
-        | TerminatorKind::Drop { target, .. }
-        | TerminatorKind::Assert { target, .. } => f(target),
-        TerminatorKind::SwitchInt {
-            targets, otherwise, ..
-        } => {
-            for (_, target) in targets {
-                f(target);
-            }
-            f(otherwise);
-        }
-        TerminatorKind::Call { target, .. } => {
-            if let Some(target) = target {
-                f(target);
-            }
-        }
-        TerminatorKind::InlineAsm {
-            destination,
-            labels,
-            ..
-        } => destination.iter_mut().chain(labels).for_each(f),
-        TerminatorKind::Return | TerminatorKind::Unreachable | TerminatorKind::Resume => {}
-    }
-}
-
-fn thread_jumps(body: &mut Body, stats: &mut Statistics) {
+pub(crate) fn thread_jumps(body: &mut Body, stats: &mut Statistics) {
     let count = body.blocks.len();
     let mut resolved = vec![None; count];
     let mut visiting = vec![false; count];
@@ -343,8 +322,11 @@ fn thread_jumps(body: &mut Body, stats: &mut Statistics) {
         }
     }
     for block in &mut body.blocks {
+        if let Unwind::Cleanup(entry) = &mut block.scope.unwind {
+            *entry = resolved[entry.index()].unwrap();
+        }
         if let Some(term) = &mut block.terminator {
-            edges_mut(&mut term.kind, |edge| {
+            edges_mut(&mut term.kind, &mut |edge| {
                 let target = resolved[edge.index()].unwrap();
                 if *edge != target {
                     *edge = target;
@@ -355,7 +337,7 @@ fn thread_jumps(body: &mut Body, stats: &mut Statistics) {
     }
 }
 
-fn prune_blocks(body: &mut Body) {
+pub(crate) fn prune_blocks(body: &mut Body) {
     let mut live = vec![false; body.blocks.len()];
     let mut work = vec![BasicBlock::START];
     live[0] = true;
@@ -364,8 +346,18 @@ fn prune_blocks(body: &mut Body) {
         work.push(unwind);
     }
     while let Some(block) = work.pop() {
-        if let Some(term) = &mut body.blocks[block.index()].terminator {
-            edges_mut(&mut term.kind, |next| {
+        let block = &mut body.blocks[block.index()];
+        if let Some(term) = &mut block.terminator {
+            // Only a panic needs to know where it goes.
+            if let Unwind::Cleanup(entry) = block.scope.unwind {
+                if !term.kind.may_unwind() {
+                    block.scope.unwind = Unwind::Continue;
+                } else if !live[entry.index()] {
+                    live[entry.index()] = true;
+                    work.push(entry);
+                }
+            }
+            edges_mut(&mut term.kind, &mut |next| {
                 if !live[next.index()] {
                     live[next.index()] = true;
                     work.push(*next);
@@ -393,7 +385,12 @@ fn prune_blocks(body: &mut Body) {
                 .stmts
                 .retain(|s| !matches!(s.kind, StatementKind::Nop));
             if let Some(term) = &mut block.terminator {
-                edges_mut(&mut term.kind, |target| *target = remap[target.index()]);
+                edges_mut(&mut term.kind, &mut |target| {
+                    *target = remap[target.index()]
+                });
+            }
+            if let Unwind::Cleanup(entry) = &mut block.scope.unwind {
+                *entry = remap[entry.index()];
             }
         }
         keep

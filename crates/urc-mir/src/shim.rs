@@ -45,6 +45,7 @@ impl ShimBuilder {
 
     fn block(&mut self) -> BasicBlock {
         self.blocks.push(BasicBlockData {
+            scope: Scope::default(),
             stmts: Vec::new(),
             terminator: None,
         });
@@ -95,6 +96,7 @@ impl ShimBuilder {
             span: Span::DUMMY,
             c_variadic: false,
             unwind: None,
+            required: Vec::new(),
         }
     }
 }

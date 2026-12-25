@@ -153,7 +153,9 @@ pub fn constructor(tcx: &TyCtxt<'_>, body_id: BodyId) -> Body {
         span: hb.span,
         c_variadic: false,
         unwind: None,
+        required: Vec::new(),
         blocks: vec![BasicBlockData {
+            scope: Scope::default(),
             stmts: vec![Statement {
                 kind: StatementKind::Assign(
                     Place::ret(),
@@ -472,6 +474,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         }
     }
     body.blocks.push(BasicBlockData {
+        scope: Scope::default(),
         stmts: Vec::new(),
         terminator: Some(Terminator {
             kind: TerminatorKind::Return,
@@ -534,6 +537,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
             ),
         };
         body.blocks.push(BasicBlockData {
+            scope: Scope::default(),
             stmts,
             terminator: Some(Terminator {
                 kind,
@@ -543,6 +547,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     }
     let invalid = BasicBlock(body.blocks.len() as u32);
     body.blocks.push(BasicBlockData {
+        scope: Scope::default(),
         stmts: Vec::new(),
         terminator: Some(Terminator {
             kind: TerminatorKind::Unreachable,
@@ -572,6 +577,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     let entry = body.blocks.len() as u32;
     body.unwind = Some(BasicBlock(entry));
     body.blocks.push(BasicBlockData {
+        scope: Scope::default(),
         stmts: Vec::new(),
         terminator: Some(Terminator {
             kind: TerminatorKind::SwitchInt {
@@ -583,6 +589,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         }),
     });
     body.blocks.push(BasicBlockData {
+        scope: Scope::default(),
         stmts: vec![Statement {
             kind: StatementKind::Assign(state, Rvalue::Use(scalar(Ty::U32, u128::from(PANICKED)))),
             span: hb.span,
@@ -597,6 +604,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         }),
     });
     body.blocks.push(BasicBlockData {
+        scope: Scope::default(),
         stmts: Vec::new(),
         terminator: Some(Terminator {
             kind: TerminatorKind::Resume,
@@ -649,6 +657,7 @@ fn elaborate_scoped_drops(
             if let Some(root) = root(&statement) {
                 let next = BasicBlock(body.blocks.len() as u32);
                 body.blocks.push(BasicBlockData {
+                    scope: Scope::default(),
                     stmts: Vec::new(),
                     terminator: None,
                 });

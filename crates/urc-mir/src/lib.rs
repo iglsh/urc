@@ -8,6 +8,7 @@ pub mod mir;
 pub mod mono;
 pub mod print;
 pub mod shim;
+pub mod visit;
 pub mod vtable;
 
 use urc_hir::DefId;

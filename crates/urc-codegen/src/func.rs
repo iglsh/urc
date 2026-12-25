@@ -143,8 +143,12 @@ pub(crate) struct FnGen<'c, 'a, 'h> {
     caller_slot: Option<i32>,
     /// The exception being unwound, while cleaning up.
     exception_slot: i32,
-    /// The call that continues a panic after the cleanup.
-    resume: Option<(Label, Label)>,
+    /// Where the calls from a place on unwind to. `None` lets a panic pass.
+    regions: Vec<(Label, Option<Unwind>)>,
+    /// The caller's location in the current block.
+    caller: Caller,
+    /// The block whose code follows.
+    next_block: usize,
     mono_types: RefCell<urc_span::FxHashMap<Ty, Ty>>,
 }
 
@@ -174,7 +178,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             c_abi: false,
             caller_slot: None,
             exception_slot: 0,
-            resume: None,
+            regions: Vec::new(),
+            caller: Caller::Own,
+            next_block: 0,
             mono_types: RefCell::new(urc_span::FxHashMap::default()),
         }
     }
@@ -349,71 +355,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     // The function
 
     pub(crate) fn compile(mut self) -> Result<(CompiledFn, Option<CompiledFn>), String> {
-        // Inline consts are evaluated even when their result occupies no stack
-        // space. Otherwise `const { assert!(false) }` could disappear as a ZST.
-        let validate = |op: &Operand| -> Result<(), String> {
-            if let Operand::Constant(c) = op {
-                self.inline_const_image(&c.kind, self.mono(c.ty))?;
-            }
-            Ok(())
-        };
-        for block in &self.body.blocks {
-            for statement in &block.stmts {
-                if let StatementKind::Assign(_, rv) = &statement.kind {
-                    let mut result = Ok(());
-                    urc_mir::mono::for_each_operand(rv, &mut |op| {
-                        if result.is_ok() {
-                            result = validate(op);
-                        }
-                    });
-                    result?;
-                }
-            }
-            if let Some(Terminator {
-                kind: TerminatorKind::Call { func, args, .. },
-                ..
-            }) = &block.terminator
-            {
-                validate(func)?;
-                for arg in args {
-                    validate(arg)?;
-                }
-            }
+        for constant in &self.body.required {
+            self.cx.check_constant(constant)?;
         }
-        // Validate inline consts on the original body before removing dead
-        // branches. A failing const assertion must remain a compile error.
-        // Arc::make_mut keeps the generic MIR used by const evaluation intact.
-        // Coroutine lowering already tracks frame initialization and cleanup.
-        // Its projected Assigns include initialization of uninitialized/moved
-        // slots through Pin/raw frame pointers, not ordinary borrowed writes.
         self.c_abi = self.cx.instance_abi(self.inst).uses_c_calling_convention();
         let unwinding = self.cx.unwinding();
         let nounwind = unwinding && self.cx.nounwind(self.inst);
-        let resumes = matches!(self.inst.kind, InstanceKind::CoroutinePoll(_)) && unwinding;
-        let drop_flags = if !resumes
-            && matches!(
-                self.inst.kind,
-                InstanceKind::CoroutinePoll(_) | InstanceKind::CoroutineDrop(_)
-            ) {
-            Vec::new()
-        } else {
-            urc_mir::drop_elab::elaborate(
-                self.cx.tcx,
-                &self.cx.lcx,
-                self.inst.args,
-                Arc::make_mut(&mut self.body),
-                unwinding,
-            )
-        };
-        if !unwinding && self.body.unwind.is_some() {
-            Arc::make_mut(&mut self.body).unwind = None;
-        }
-        let stats = hyprlift::optimize_with_drop_flags(
-            Arc::make_mut(&mut self.body),
-            self.cx.release,
-            &drop_flags,
-        );
-        *self.cx.lift_stats.lock().unwrap() += stats;
         if let Ok(filter) = std::env::var("URC_DEBUG_MONO") {
             let owner = match self.inst.kind {
                 InstanceKind::Item(d) => Some(d),
@@ -447,7 +394,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 .store(Size::B64, mem(Reg::Rbp, slot), self.caller_register());
             self.caller_slot = Some(slot);
         }
-        if body.unwind.is_some() {
+        let cleans = |block: &BasicBlockData| matches!(block.scope.unwind, Unwind::Cleanup(_));
+        if body.blocks.iter().any(cleans) {
             self.exception_slot = self.alloc(8, 8);
         }
         // Slots.
@@ -563,9 +511,16 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         for (i, bb) in body.blocks.iter().enumerate() {
             let label = self.labels[i];
             self.a.bind(label);
-            if body.unwind == Some(BasicBlock(i as u32)) {
-                self.a
-                    .store(Size::B64, mem(Reg::Rbp, self.exception_slot), Reg::Rax);
+            self.next_block = i + 1;
+            self.caller = bb.scope.caller;
+            let may_unwind = bb.terminator.as_ref().is_some_and(|t| t.kind.may_unwind());
+            if may_unwind
+                && self
+                    .regions
+                    .last()
+                    .is_none_or(|(_, last)| *last != Some(bb.scope.unwind))
+            {
+                self.regions.push((label, Some(bb.scope.unwind)));
             }
             for s in &bb.stmts {
                 // MIR locals own all values that survive a statement. Emitter
@@ -622,55 +577,56 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         ))
     }
 
-    /// The landing pad of all calls: the cleanup, or for a function that can't unwind the end
-    /// of the program, which it also is when the cleanup itself panics.
+    /// The landing pads of the calls: cleanup blocks, or for a function that can't unwind the
+    /// end of the program, which it also is when the cleanup itself panics.
     fn landing_pads(&mut self, nounwind: bool) -> Vec<crate::unwind::Site> {
-        let entry = self.body.unwind.map(|entry| self.labels[entry.index()]);
-        if entry.is_none() && !nounwind {
-            return Vec::new();
-        }
-        let terminate = self.a.new_label();
-        self.a.bind(terminate);
-        let reason = if entry.is_none() {
-            "panic_cannot_unwind"
-        } else {
-            "panic_in_cleanup"
-        };
-        self.cx.terminate(&mut self.a, reason);
         use crate::unwind::{Action, Site};
-        let site = |start, end, pad| Site {
-            start,
-            end,
-            pad,
-            action: if pad == terminate {
-                Action::Terminate
-            } else {
-                Action::Cleanup
-            },
-        };
-        let start = self.labels[0];
-        let Some(entry) = entry else {
-            return vec![site(start, terminate, terminate)];
-        };
-        // The cleanup comes last, but needn't start with its entry.
-        let mut cleanup = vec![self.body.unwind.unwrap()];
-        let mut first = cleanup[0];
-        let mut seen = urc_span::FxHashSet::default();
-        while let Some(block) = cleanup.pop() {
-            if seen.insert(block) {
-                first = first.min(block);
-                let terminator = self.body.blocks[block.index()].terminator.as_ref();
-                cleanup.extend(terminator.map_or(Vec::new(), |t| t.kind.successors()));
+        let mut regions = std::mem::take(&mut self.regions);
+        let end = self.a.new_label();
+        self.a.bind(end);
+        regions.push((end, None));
+        let mut pads: Vec<(Unwind, Label)> = Vec::new();
+        let mut sites = Vec::new();
+        for pair in regions.windows(2) {
+            let [(start, unwind), (end, _)] = pair else {
+                unreachable!()
+            };
+            let Some(unwind) = *unwind else { continue };
+            if unwind == Unwind::Continue && !nounwind {
+                continue;
             }
-        }
-        let first = self.labels[first.index()];
-        let mut sites = vec![site(start, first, entry)];
-        match self.resume {
-            Some((before, after)) => {
-                sites.push(site(first, before, terminate));
-                sites.push(site(after, terminate, terminate));
-            }
-            None => sites.push(site(first, terminate, terminate)),
+            let known = pads.iter().find(|(known, _)| *known == unwind);
+            let pad = match known {
+                Some((_, pad)) => *pad,
+                None => {
+                    let pad = self.a.new_label();
+                    self.a.bind(pad);
+                    match unwind {
+                        Unwind::Cleanup(entry) => {
+                            let slot = mem(Reg::Rbp, self.exception_slot);
+                            self.a.store(Size::B64, slot, Reg::Rax);
+                            self.a.jmp(self.labels[entry.index()]);
+                        }
+                        Unwind::Continue => {
+                            self.cx.terminate(&mut self.a, "panic_cannot_unwind");
+                        }
+                        Unwind::Terminate => {
+                            self.cx.terminate(&mut self.a, "panic_in_cleanup");
+                        }
+                    }
+                    pads.push((unwind, pad));
+                    pad
+                }
+            };
+            sites.push(Site {
+                start: *start,
+                end: *end,
+                pad,
+                action: match unwind {
+                    Unwind::Cleanup(_) => Action::Cleanup,
+                    _ => Action::Terminate,
+                },
+            });
         }
         sites
     }
@@ -682,12 +638,17 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     }
 
     fn load_caller_location(&mut self, reg: Reg, span: Span) -> Result<(), String> {
-        if let Some(slot) = self.caller_slot {
-            self.a.load(Size::B64, reg, mem(Reg::Rbp, slot));
-        } else {
-            let location = self.cx.caller_location_image(span)?;
-            self.a.lea_rip(reg, location.relocs[0].symbol, 0);
-        }
+        let span = match self.caller {
+            Caller::Own => span,
+            Caller::Call(span) => span,
+            Caller::Function => {
+                let slot = self.caller_slot.ok_or("function without a caller")?;
+                self.a.load(Size::B64, reg, mem(Reg::Rbp, slot));
+                return Ok(());
+            }
+        };
+        let location = self.cx.caller_location_image(span)?;
+        self.a.lea_rip(reg, location.relocs[0].symbol, 0);
         Ok(())
     }
 
@@ -1240,6 +1201,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
             ConstValue::Expr(..) | ConstValue::FieldDefault(..) => {
                 let image = self
+                    .cx
                     .inline_const_image(&c.kind, ty)?
                     .ok_or("inline constant without a value")?;
                 if image.bytes.len() as u64 != size {
@@ -2737,12 +2699,15 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     // ---------------------------------------------------------------------------------------
     // Terminators
 
+    fn jump(&mut self, target: BasicBlock) {
+        if target.index() != self.next_block {
+            self.a.jmp(self.labels[target.index()]);
+        }
+    }
+
     fn terminator(&mut self, t: &Terminator) -> Result<(), String> {
         match &t.kind {
-            TerminatorKind::Goto(b) => {
-                let l = self.labels[b.index()];
-                self.a.jmp(l);
-            }
+            TerminatorKind::Goto(b) => self.jump(*b),
             TerminatorKind::SwitchInt {
                 discr,
                 targets,
@@ -2765,8 +2730,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         self.a.jcc(Cond::E, l);
                         self.a.bind(next);
                     }
-                    let l = self.labels[otherwise.index()];
-                    self.a.jmp(l);
+                    self.jump(*otherwise);
                     return Ok(());
                 }
                 self.load_scalar(discr, Reg::Rax)?;
@@ -2785,8 +2749,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     let l = self.labels[b.index()];
                     self.a.jcc(Cond::E, l);
                 }
-                let l = self.labels[otherwise.index()];
-                self.a.jmp(l);
+                self.jump(*otherwise);
             }
             TerminatorKind::Return => self.ret()?,
             TerminatorKind::Unreachable => self.a.ud2(),
@@ -2797,12 +2760,14 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let argument = self.arg_regs()[0];
                 self.a
                     .load(Size::B64, argument, mem(Reg::Rbp, self.exception_slot));
-                let [before, after] = [self.a.new_label(), self.a.new_label()];
+                let before = self.a.new_label();
                 self.a.bind(before);
+                self.regions.push((before, None));
                 self.a.call_sym(crate::unwind::RESUME);
                 self.a.ud2();
-                self.a.bind(after);
-                self.resume = Some((before, after));
+            }
+            TerminatorKind::Terminate => {
+                self.cx.terminate(&mut self.a, "panic_in_cleanup");
             }
             TerminatorKind::Call {
                 func,
@@ -2812,10 +2777,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             } => {
                 self.call(func, args, destination, t.span)?;
                 match target {
-                    Some(b) => {
-                        let l = self.labels[b.index()];
-                        self.a.jmp(l);
-                    }
+                    Some(b) => self.jump(*b),
                     None => self.a.ud2(),
                 }
             }
@@ -2846,8 +2808,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         self.a.call_sym(symbol);
                     }
                 }
-                let l = self.labels[target.index()];
-                self.a.jmp(l);
+                self.jump(*target);
             }
             TerminatorKind::Assert {
                 cond,
@@ -3608,23 +3569,6 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         Err(format!("unsupported SIMD layout `{ty}`"))
     }
 
-    /// The value of an inline const expression or a field's default value.
-    fn inline_const_image(
-        &self,
-        kind: &ConstValue,
-        ty: Ty,
-    ) -> Result<Option<crate::constant::Image>, String> {
-        let (body, expr, args) = match *kind {
-            ConstValue::Expr(body, expr) => (body, expr, self.inst.args),
-            ConstValue::FieldDefault(body, args) => {
-                let args = args.subst(self.inst.args);
-                (body, self.cx.tcx.hir.body(body).value, args)
-            }
-            _ => return Ok(None),
-        };
-        self.cx.const_expr_image(body, expr, ty, args).map(Some)
-    }
-
     /// Constant-required intrinsics accept literals, const items and inline consts.
     pub(crate) fn constant_bits(&self, operand: &Operand) -> Result<u128, String> {
         let Operand::Constant(c) = operand else {
@@ -3633,9 +3577,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         match &c.kind {
             ConstValue::Scalar(bits) => Ok(*bits),
             ConstValue::Unevaluated(value) => self.cx.eval_const(value.subst(self.inst.args)),
-            ConstValue::Expr(body, expr) => self
+            ConstValue::Expr(body, expr, args) => self
                 .cx
-                .const_expr_image(*body, *expr, self.mono(c.ty), self.inst.args)?
+                .const_expr_image(*body, *expr, c.ty, args.unwrap_or(self.inst.args))?
                 .bits()
                 .ok_or_else(|| "non-scalar intrinsic constant".into()),
             ConstValue::Item(def, args) => {
@@ -4441,9 +4385,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     return Err("SIMD shuffle indices must be a constant vector".into());
                 };
                 let indices = match &index.kind {
-                    ConstValue::Expr(body, expr) => {
-                        self.cx
-                            .const_expr_image(*body, *expr, index_ty, self.inst.args)?
+                    ConstValue::Expr(body, expr, args) => {
+                        let args = args.unwrap_or(self.inst.args);
+                        self.cx.const_expr_image(*body, *expr, index_ty, args)?
                     }
                     ConstValue::Item(def, args) => {
                         let args = args.subst(self.inst.args);

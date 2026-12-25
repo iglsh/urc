@@ -6,6 +6,7 @@ mod constant;
 mod dynamic;
 pub mod elf;
 pub mod func;
+mod inline;
 mod inline_asm;
 mod intrinsics;
 pub mod link;
@@ -63,6 +64,7 @@ pub struct CodegenCx<'a, 'h> {
     /// Whether something calls the stub that catches panics.
     catches: std::sync::atomic::AtomicBool,
     lift_stats: Mutex<hyprlift::Statistics>,
+    finals: Mutex<FxHashMap<Instance, inline::Final>>,
     prebuilt: Prebuilt,
     rodata: Mutex<Rodata>,
     symbols: urc_span::cache::ShardedCache<Instance, Name>,
@@ -210,6 +212,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             personality: std::sync::OnceLock::new(),
             catches: std::sync::atomic::AtomicBool::new(false),
             lift_stats: Mutex::new(hyprlift::Statistics::default()),
+            finals: Mutex::default(),
             prebuilt: cache.prebuilt,
             rodata: Mutex::new(Rodata {
                 names: cache.rodata,
@@ -1267,7 +1270,11 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
         }
         let function = func::FnGen::new(cx, inst, body.ok_or("no body".to_string())?);
         let Some((asm, operands)) = function.naked_asm() else {
-            let (body, wrapper) = function.compile()?;
+            let body = cx.final_body(inst);
+            if cx.tcx.dcx.has_errors() {
+                return Err(None);
+            }
+            let (body, wrapper) = func::FnGen::new(cx, inst, body?).compile()?;
             return Ok(std::iter::once(body).chain(wrapper).collect());
         };
         let symbol = cx.symbol_for(inst);

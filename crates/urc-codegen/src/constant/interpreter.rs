@@ -240,9 +240,10 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                         };
                         self.cx.item_image(def, args, ty, self.depth + 1)
                     }
-                    ConstValue::Expr(body, expr) => {
+                    ConstValue::Expr(body, expr, args) => {
+                        let args = args.unwrap_or(self.args);
                         self.cx
-                            .inline_expr_image_at(*body, *expr, ty, self.args, self.depth + 1)
+                            .inline_expr_image_at(*body, *expr, ty, args, self.depth + 1)
                     }
                     ConstValue::FieldDefault(body, args) => {
                         let expr = self.cx.tcx.hir.body(*body).value;

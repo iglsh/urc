@@ -131,6 +131,7 @@ fn append(
 ) -> BasicBlock {
     let id = BasicBlock(body.blocks.len() as u32);
     body.blocks.push(BasicBlockData {
+        scope: Scope::default(),
         stmts,
         terminator: Some(Terminator { kind, span }),
     });
