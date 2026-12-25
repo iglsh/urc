@@ -21,6 +21,8 @@ const RECORD: &str = "--urc-record-image";
 const PATIENCE: Duration = Duration::from_secs(120);
 /// Images nobody has used for so long are removed.
 const RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// They are large. This many of those used last stay.
+const LIMIT: usize = 6;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -234,10 +236,11 @@ fn record(opts: &Options, output: &Path) -> std::io::Result<()> {
     result
 }
 
-/// Removes the images of executables that were replaced, and those nobody uses.
+/// Removes the images of executables that were replaced, and those that are used least.
 fn remove_old(place: &Place) {
     let kind = |name: &str| name.rsplit('-').nth(1).map(str::to_owned);
     let stamp = kind(&place.name);
+    let mut kept = Vec::new();
     for entry in std::fs::read_dir(&place.directory)
         .into_iter()
         .flatten()
@@ -245,10 +248,17 @@ fn remove_old(place: &Place) {
     {
         let name = entry.file_name().to_string_lossy().into_owned();
         let replaced = name.starts_with(&place.executable) && kind(&name) != stamp;
-        let unused = entry.metadata().and_then(|file| file.modified());
-        let unused = unused.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > RETENTION));
-        if replaced || unused {
+        let used = entry.metadata().and_then(|file| file.modified());
+        let age = used.ok().and_then(|time| time.elapsed().ok());
+        let age = age.unwrap_or_default();
+        if replaced || age > RETENTION {
             let _ = std::fs::remove_file(entry.path());
+        } else if name.ends_with(".image") {
+            kept.push((age, entry.path()));
         }
+    }
+    kept.sort();
+    for (_, image) in kept.into_iter().skip(LIMIT) {
+        let _ = std::fs::remove_file(image);
     }
 }

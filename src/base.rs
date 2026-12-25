@@ -92,6 +92,7 @@ impl Base {
         let sess: &'static Session = Box::leak(Box::new(sess));
         let mut resolver = urc_resolve::resolve_sysroot(sess)?;
         let mut krate = urc_hir::lower_crate(&resolver, None);
+        resolver.release_ast();
         let mut compiled = Compiled::build(sess, &krate);
         if sess.dcx.has_errors() {
             if std::env::var_os("URC_DEBUG_PREBUILD").is_some() {
@@ -123,7 +124,7 @@ impl Compiled {
             .with_opt_level("3")
             .with_panic_abort(panic_abort);
         let code = cx.prebuild(&urc_mir::mono::library_roots(&tcx));
-        let mono = mcx.into_cache();
+        let mono = mcx.into_small_cache();
         Compiled {
             answers: tcx.into_answers(),
             mono,

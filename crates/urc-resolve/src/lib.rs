@@ -589,6 +589,29 @@ impl<'s> Resolver<'s> {
         self.lang_items.get(&Symbol::intern(name)).copied()
     }
 
+    /// Lets go of the syntax trees, once they are lowered. Those of macros still say how to
+    /// expand them.
+    pub fn release_ast(&mut self) {
+        let is_macro = |item: &ast::Item| matches!(item.kind, ast::ItemKind::MacroDef(_));
+        for node in &mut self.nodes {
+            if !matches!(node, ItemNode::Item(item) if is_macro(item)) {
+                *node = ItemNode::None;
+            }
+        }
+        for invocation in self.invocations.iter_mut().filter(|call| call.done) {
+            invocation.attrs = Vec::new();
+            invocation.kind = InvocKind::Attr {
+                path: ast::Path {
+                    segments: Vec::new(),
+                    span: Span::DUMMY,
+                },
+                body: Vec::new(),
+                args: Vec::new(),
+                harness_fallback: None,
+            };
+        }
+    }
+
     /// Makes room for the definitions of a crate that goes on from this one.
     pub fn reserve_room(&mut self) {
         use urc_span::ROOM;

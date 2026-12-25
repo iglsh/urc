@@ -113,6 +113,27 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
         }
     }
 
+    /// Leaves out what's not likely to be asked for again when every function that could be
+    /// is compiled.
+    pub fn into_small_cache(self) -> MonoCache {
+        let tcx = self.tcx;
+        let useful = |key: &MirKey| {
+            let MirKey::Body(body) = key else { return true };
+            let owner = tcx.hir.body(*body).owner;
+            let item = tcx.hir.get_item(owner).map(|item| &item.kind);
+            // Constants of the program can call them.
+            let constant = matches!(item, Some(hir::ItemKind::Fn(f)) if f.sig.is_const);
+            constant || !tcx.all_params(owner).is_empty()
+        };
+        let cache = self.into_cache();
+        cache.mir.lock().unwrap().retain(|key, body| {
+            // A copy has no room to grow.
+            *body = Arc::new(Body::clone(body));
+            useful(key)
+        });
+        cache
+    }
+
     pub fn into_cache(self) -> MonoCache {
         MonoCache {
             mir: self.mir,

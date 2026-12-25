@@ -853,7 +853,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
         self.synthetic = Some(Vec::new());
         self.synthetic_base = generics.count();
         self.opaque_count = 0;
-        let mut inputs = Vec::new();
+        let mut inputs = Vec::with_capacity(f.sig.decl.inputs.len());
         let mut names = Vec::new();
         for p in &f.sig.decl.inputs {
             if matches!(p.ty.kind, ast::TyKind::CVarArgs) {
@@ -1361,6 +1361,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
             ast::GenericArgs::AngleBracketed { args, span } => {
                 let mut out = GenericArgs {
                     span: *span,
+                    args: Vec::with_capacity(args.len()),
                     ..GenericArgs::default()
                 };
                 for a in args {

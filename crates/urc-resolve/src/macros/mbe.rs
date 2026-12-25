@@ -199,7 +199,10 @@ impl DefParser<'_> {
         let mut out = Vec::new();
         while let Some(t) = self.peek() {
             match t.kind {
-                TokenKind::Close(d) if Some(d) == end => return Ok(out),
+                TokenKind::Close(d) if Some(d) == end => {
+                    out.shrink_to_fit();
+                    return Ok(out);
+                }
                 TokenKind::Close(_) => return Err(err(t.span, "unbalanced delimiter in macro")),
                 TokenKind::Open(delim) => {
                     self.pos += 1;
@@ -227,6 +230,7 @@ impl DefParser<'_> {
         if end.is_some() {
             return Err(err(Span::DUMMY, "unclosed delimiter in macro"));
         }
+        out.shrink_to_fit();
         Ok(out)
     }
 

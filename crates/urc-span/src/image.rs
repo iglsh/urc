@@ -100,13 +100,47 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Allocator<A> {
 }
 
 /// The memory being recorded. A recording process has one thread that does anything.
+///
+/// Most blocks are only for a while, and what they leave behind would be most of an image. So
+/// recording is done twice: the first time, by a process that's gone then, is to find out which
+/// blocks last. As the same things happen again, they can be told by their numbers.
 mod arena {
     use super::{Layout, RESERVED, START};
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU8, AtomicU32, AtomicUsize, Ordering::Relaxed};
 
-    static END: AtomicUsize = AtomicUsize::new(START);
-    /// Free blocks by size class; each has the address of the next in its first word.
-    static FREE: [AtomicUsize; 512] = [const { AtomicUsize::new(0) }; 512];
+    /// Where the blocks that don't last are, the second time.
+    const SCRATCH: usize = START + RESERVED / 2;
+    /// How many blocks a recording can have.
+    pub const PLAN: usize = 1 << 28;
+
+    struct Region {
+        start: usize,
+        end: AtomicUsize,
+        /// Free blocks by size class; each has the address of the next in its first word.
+        free: [AtomicUsize; 512],
+    }
+
+    impl Region {
+        const fn new(start: usize) -> Region {
+            Region {
+                start,
+                end: AtomicUsize::new(start),
+                free: [const { AtomicUsize::new(0) }; 512],
+            }
+        }
+    }
+
+    static LASTING: Region = Region::new(START);
+    static PASSING: Region = Region::new(SCRATCH);
+    /// Has a byte for each block, which both recordings share. The first one leaves in it
+    /// whether the block lasts.
+    static BLOCKS: AtomicUsize = AtomicUsize::new(0);
+    const LASTS: u8 = 1;
+    /// The numbers of the blocks at each address there can be one, the first time.
+    static NUMBERS: AtomicUsize = AtomicUsize::new(0);
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    static SECOND: AtomicUsize = AtomicUsize::new(0);
+    static LIVE_SCRATCH: AtomicUsize = AtomicUsize::new(0);
 
     /// Up to 1 KiB in steps of 16 bytes, then eight steps for each power of two.
     fn class(size: usize) -> (usize, usize) {
@@ -121,46 +155,100 @@ mod arena {
         (64 + (power - 10) * 8 + steps, (1 << power) + steps * step)
     }
 
+    /// How much memory [`start`] wants.
+    pub const NUMBERS_SIZE: usize = RESERVED / 2 / 16 * 4;
+
+    /// Starts a recording. Both tables have to be zeroed, and stay. The second recording gets
+    /// the `blocks` of the first one.
+    pub fn start(blocks: *mut u8, numbers: *mut u8, second: bool) {
+        BLOCKS.store(blocks as usize, Relaxed);
+        NUMBERS.store(numbers as usize, Relaxed);
+        SECOND.store(second.into(), Relaxed);
+    }
+
+    fn block(number: usize) -> &'static AtomicU8 {
+        // SAFETY: `start` got a table of `PLAN` bytes.
+        unsafe { &*(BLOCKS.load(Relaxed) as *const AtomicU8).add(number) }
+    }
+
+    fn number_at(address: usize) -> &'static AtomicU32 {
+        // SAFETY: `start` got a table for the first half of the arena.
+        unsafe { &*(NUMBERS.load(Relaxed) as *const AtomicU32).add((address - START) / 16) }
+    }
+
     /// Blocks are always zeroed.
     pub fn alloc(layout: Layout) -> *mut u8 {
         let (index, size) = class(layout.size());
-        if layout.align() <= 16 {
-            let block = FREE[index].load(Relaxed);
-            if block != 0 {
-                let block = block as *mut u8;
-                // SAFETY: `free` wrote the word, to a block that nobody has used since. The rest
-                // of the block is zero.
-                unsafe {
-                    FREE[index].store(block.cast::<usize>().read(), Relaxed);
-                    block.cast::<usize>().write(0);
-                }
-                return block;
-            }
-        }
-        let start = END.load(Relaxed).next_multiple_of(layout.align().max(16));
-        let end = start + size;
-        if end > START + RESERVED {
+        let number = NEXT.fetch_add(1, Relaxed);
+        if number == PLAN {
             return std::ptr::null_mut();
         }
-        END.store(end, Relaxed);
+        let second = SECOND.load(Relaxed) != 0;
+        let lasts = !second || block(number).load(Relaxed) & LASTS != 0;
+        let region = if lasts { &LASTING } else { &PASSING };
+        if second {
+            // Should the recordings differ, the image only gets larger than it has to be.
+            LIVE_SCRATCH.fetch_add((!lasts).into(), Relaxed);
+        } else {
+            block(number).store(LASTS | (index as u8) << 1, Relaxed);
+        }
+        let mut start = 0;
+        if layout.align() <= 16 {
+            start = region.free[index].load(Relaxed);
+        }
+        if start != 0 {
+            let block = start as *mut usize;
+            // SAFETY: `free` wrote the word, to a block that nobody has used since. The rest
+            // of the block is zero.
+            unsafe {
+                region.free[index].store(block.read(), Relaxed);
+                block.write(0);
+            }
+        } else {
+            let end = region.end.load(Relaxed);
+            start = end.next_multiple_of(layout.align().max(16));
+            if start + size > region.start + RESERVED / 2 {
+                return std::ptr::null_mut();
+            }
+            region.end.store(start + size, Relaxed);
+        }
+        if !second {
+            number_at(start).store(number as u32, Relaxed);
+        }
         start as *mut u8
     }
 
     /// # Safety
     /// The block is one `alloc` returned for this layout, and nothing uses it any more.
-    pub unsafe fn free(block: *mut u8, layout: Layout) {
+    pub unsafe fn free(start: *mut u8, layout: Layout) {
         let (index, size) = class(layout.size());
+        let address = start as usize;
+        let region = if address < SCRATCH {
+            &LASTING
+        } else {
+            &PASSING
+        };
+        if SECOND.load(Relaxed) == 0 {
+            block(number_at(address).load(Relaxed) as usize).fetch_and(!LASTS, Relaxed);
+        } else if address >= SCRATCH {
+            LIVE_SCRATCH.fetch_sub(1, Relaxed);
+        }
         // What was in the block can be different in each process, like addresses on the stack.
         // SAFETY: that's the size and the least alignment of the blocks in this class.
         unsafe {
-            block.write_bytes(0, size);
-            block.cast::<usize>().write(FREE[index].load(Relaxed));
+            start.write_bytes(0, size);
+            start
+                .cast::<usize>()
+                .write(region.free[index].load(Relaxed));
         }
-        FREE[index].store(block as usize, Relaxed);
+        region.free[index].store(address, Relaxed);
     }
 
+    /// How much of the arena has something in it.
     pub fn used() -> usize {
-        END.load(Relaxed) - START
+        let scratch = LIVE_SCRATCH.load(Relaxed) != 0;
+        let region = if scratch { &PASSING } else { &LASTING };
+        region.end.load(Relaxed) - START
     }
 }
 
@@ -232,15 +320,38 @@ mod files {
         if !is_enabled() || !restarted || roots.iter().any(|root| root.is_used()) {
             return Err(io::Error::other("this process can't record"));
         }
-        // SAFETY: a new anonymous mapping, at a place the system may refuse.
-        unsafe {
-            let flags = libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE;
-            let access = libc::PROT_READ | libc::PROT_WRITE;
-            let place = START as *mut libc::c_void;
-            if libc::mmap(place, RESERVED, access, flags, -1, 0) != place {
+        let map = |place: usize, size: usize, sharing: i32| {
+            // SAFETY: a new anonymous mapping, at a place the system may refuse.
+            let memory = unsafe {
+                let flags = sharing | libc::MAP_ANON | libc::MAP_NORESERVE;
+                let access = libc::PROT_READ | libc::PROT_WRITE;
+                libc::mmap(place as *mut libc::c_void, size, access, flags, -1, 0)
+            };
+            if memory == libc::MAP_FAILED || (place != 0 && memory as usize != place) {
                 return Err(io::Error::other("the place for the arena is taken"));
             }
+            Ok(memory.cast::<u8>())
+        };
+        map(START, RESERVED, libc::MAP_PRIVATE)?;
+        let blocks = map(0, arena::PLAN, libc::MAP_SHARED)?;
+        let numbers = map(0, arena::NUMBERS_SIZE, libc::MAP_PRIVATE)?;
+        // SAFETY: only this thread does anything. The other process goes on with it, and ends
+        // without what a process does at its end.
+        unsafe {
+            let first = libc::fork();
+            if first == 0 {
+                arena::start(blocks, numbers, false);
+                RECORDING.store(true, Ordering::Relaxed);
+                let value = std::hint::black_box(make().map(Box::new));
+                RECORDING.store(false, Ordering::Relaxed);
+                libc::_exit(value.is_none().into());
+            }
+            let mut status = 0;
+            if first == -1 || libc::waitpid(first, &mut status, 0) != first || status != 0 {
+                return Err(io::Error::other("the first recording failed"));
+            }
         }
+        arena::start(blocks, numbers, true);
         RECORDING.store(true, Ordering::Relaxed);
         let value = make().map(Box::new);
         let mut addresses = [0; MAX_ROOTS];

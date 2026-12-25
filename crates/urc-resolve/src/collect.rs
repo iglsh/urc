@@ -2245,6 +2245,15 @@ impl<'s> Resolver<'s> {
         if !self.no_core && self.crate_name != sym::core && !loaded_core {
             if let Some(core_path) = find_sysroot_crate(self.sess, "core") {
                 self.load_extern_crate(sym::core, &core_path, None);
+            } else {
+                let name = if self.no_std { "core" } else { "std" };
+                let error = Diag::error(format!("can't find crate for `{name}`"));
+                self.sess.dcx.emit(
+                    error
+                        .code("E0463")
+                        .help("it is compiled from the source in a Rust toolchain: `rustup component add rust-src` installs it"),
+                );
+                return;
             }
         }
         if !self.no_core

@@ -98,7 +98,10 @@ impl LowerCtx<'_, '_> {
         value: ExprId,
         span: Span,
     ) -> BodyId {
-        let b = self.body_stack.pop().expect("body started");
+        let mut b = self.body_stack.pop().expect("body started");
+        b.exprs.shrink_to_fit();
+        b.pats.shrink_to_fit();
+        b.locals.shrink_to_fit();
         let id = self.new_body_id();
         let scope = self.current_scope();
         self.bodies.push((
@@ -468,7 +471,7 @@ impl LowerCtx<'_, '_> {
             self.b().scopes.push(s);
         }
         self.push_rib();
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(block.stmts.len());
         let mut macro_ribs = 0;
         let mut tail = None;
         let n = block.stmts.len();
