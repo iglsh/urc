@@ -291,7 +291,9 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
             return Some(inst);
         }
         let inst = self.resolve_uncached(def, args)?;
-        if !args.has_infer() && !inst.args.has_infer() && !self.tcx.dcx.has_errors() {
+        // Another crate compiled after this one may have another allocator.
+        let own = self.owner.is_some() && matches!(inst.kind, InstanceKind::AllocatorShim { .. });
+        if !own && !args.has_infer() && !inst.args.has_infer() && !self.tcx.dcx.has_errors() {
             self.resolved.insert((def, args), inst);
         }
         Some(inst)

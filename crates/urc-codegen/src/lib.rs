@@ -74,6 +74,9 @@ pub struct CodegenCx<'a, 'h> {
     drop_glues: Mutex<Named<(Ty, bool), ((Ty, bool), Name)>>,
     type_ids: type_id::TypeIds,
     pub(crate) assembly: Mutex<inline_asm::Assembly>,
+    /// Whether another crate is compiled after this one, with the same options.
+    keep: bool,
+    finished: Mutex<Option<prebuilt::Finished>>,
 }
 
 /// Things known by symbol, and those that aren't in the object yet.
@@ -220,7 +223,15 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             drop_glues: named(cache.drop_glues),
             type_ids: cache.type_ids.resume(),
             assembly: Mutex::default(),
+            keep: false,
+            finished: Mutex::default(),
         }
+    }
+
+    /// Has [`codegen`] leave what [`Self::into_cache`] needs.
+    pub fn with_reuse(mut self, reuse: bool) -> Self {
+        self.keep = reuse;
+        self
     }
 
     pub fn with_opt_level(mut self, level: &str) -> Self {
@@ -1334,6 +1345,10 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
             }
             self.compile_all(&requested)?;
             for ((ty, shallow), name) in glues {
+                if let Some(node) = cx.prebuilt.function(name) {
+                    self.reach(node);
+                    continue;
+                }
                 let glue = cx.compile_drop_glue(ty, shallow, name);
                 self.compiled.push(glue.map_err(Failure::Other)?);
             }
@@ -1411,6 +1426,14 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
                 NodeKind::Constant(index) => {
                     self.constants.insert(*index);
                 }
+                // A crate can refer to what another one exports without depending on it. This
+                // one may have something else of that name.
+                NodeKind::Missing(Instance {
+                    kind: InstanceKind::Item(def),
+                    ..
+                })
+                | NodeKind::MissingStatic(def)
+                    if !cx.mcx.in_crate(*def) => {}
                 NodeKind::Missing(inst) => {
                     let inst = match inst.kind {
                         InstanceKind::AllocatorShim { function, .. } => {
@@ -1490,6 +1513,7 @@ pub fn codegen(
         static_images,
         reached,
         constants: live,
+        done,
         ..
     } = emission;
     // Small images keep one-instruction calls. Large arm64 images can place
@@ -1505,6 +1529,9 @@ pub fn codegen(
             .sum::<usize>()
             + prebuilt_code
             >= 64 * 1024 * 1024;
+    // Assembly isn't kept, and which functions have some isn't known.
+    let keep = cx.keep && !extended_calls && cx.assembly.lock().unwrap().len() == 0;
+    let mut finished = keep.then(|| prebuilt::Finished::new(cx, &done, &static_images));
     if extended_calls {
         compiled.extend(prebuilt_functions().map(|function| function.to_owned()));
         // C runtime objects follow this object's text at link time. Keep the
@@ -1670,11 +1697,18 @@ pub fn codegen(
     live.sort_unstable();
     for index in live {
         let (name, value) = &mut pool.entries[index];
-        let (name, value) = (std::mem::take(name), value.clone());
+        let (name, value) = (*name, value.clone());
         value.emit(name, &mut obj, &mut defined);
     }
     drop(pool);
     let mut rodata = std::mem::take(&mut *cx.rodata.lock().unwrap());
+    if let Some(finished) = &mut finished {
+        finished.rodata = Rodata {
+            names: std::mem::take(&mut rodata.names),
+            bytes: rodata.bytes.clone(),
+            new: rodata.new.clone(),
+        };
+    }
     let mut tables = std::mem::take(&mut cx.vtables.lock().unwrap().new);
     tables.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     for table in &tables {
@@ -1698,6 +1732,11 @@ pub fn codegen(
             global: false,
             kind: SymKind::Object,
         });
+    }
+    if let Some(mut finished) = finished {
+        finished.functions = compiled;
+        finished.vtables = tables;
+        *cx.finished.lock().unwrap() = Some(finished);
     }
     if obj.frames.iter().any(|frame| frame.data.is_some()) {
         obj.personality = cx.personality();

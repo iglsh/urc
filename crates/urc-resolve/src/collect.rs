@@ -212,7 +212,10 @@ impl<'s> Resolver<'s> {
             }
         }
         // What the crate can name is up to its own attributes and `--extern`s.
-        self.extern_prelude.clear();
+        // The root of a workspace has none: there, its dependencies' are what counts.
+        let batch = sess.opts.batch_check;
+        self.extern_prelude
+            .retain(|name, _| batch && matches!(name.as_str(), "core" | "alloc" | "std"));
         self.used_externs = Default::default();
         self.unavailable_crates.clear();
         self.source_files.clear();
@@ -248,7 +251,8 @@ pub(crate) fn new_resolver<'s>(
         if !cfg::process_attrs(sess, edition, attrs) {
             parsed.krate.items.clear();
         }
-        base = base.filter(|_| !cfg::has_attr(attrs, "no_core"));
+        // A workspace's own root has nothing in it. Those of its crates are checked by Igel.
+        base = base.filter(|_| sess.opts.batch_check || !cfg::has_attr(attrs, "no_core"));
     }
     let mut r = match base {
         Some(mut base) => {

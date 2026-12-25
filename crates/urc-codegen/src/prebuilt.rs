@@ -7,12 +7,12 @@ use crate::constant::{Image, Pool};
 use crate::func::{CompiledFn, FnView};
 use crate::unwind::CallSite;
 use crate::x86_64::asm::Reloc;
-use crate::{CodegenCx, Emission, VTable, type_id};
+use crate::{CodegenCx, Emission, Rodata, VTable, type_id};
 use urc_hir::DefId;
 use urc_mir::layout::LayoutCache;
 use urc_mir::mono::{Instance, InstanceKind};
-use urc_span::FxHashMap;
 use urc_span::Symbol as Name;
+use urc_span::{FxHashMap, FxHashSet};
 use urc_ty::{PredList, Ty};
 
 #[derive(Default)]
@@ -123,6 +123,39 @@ impl Prebuilt {
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
+
+    fn push(&mut self, node: Made, edges: &[u32]) {
+        let kind = match node {
+            Made::Function(function) => NodeKind::Function {
+                symbol: function.symbol,
+                global: function.global,
+                code: Part::append(&mut self.code, &function.code),
+                relocs: Part::append(&mut self.relocs, &function.relocs),
+                sites: (function.unwind).map(|sites| Part::append(&mut self.sites, &sites)),
+            },
+            Made::Rodata(name, bytes) => {
+                NodeKind::Rodata(name, Part::append(&mut self.rodata, &bytes))
+            }
+            Made::Other(kind) => kind,
+        };
+        let edges = Part::append(&mut self.edges, edges);
+        self.nodes.push(Node { kind, edges });
+    }
+
+    /// Adds nodes. Only those that aren't `private` can be found by their symbols.
+    fn extend(&mut self, nodes: Vec<(Name, Made)>, private: &FxHashSet<Name>, pool: &Pool) {
+        let first = self.nodes.len() as u32;
+        let places = nodes.iter().zip(first..);
+        let places: FxHashMap<Name, u32> = places.map(|((name, _), at)| (*name, at)).collect();
+        for (_, node) in nodes {
+            let edges = edges(&node, pool, |symbol| {
+                places.get(&symbol).copied().or_else(|| self.find(symbol))
+            });
+            self.push(node, &edges);
+        }
+        let public = places.iter().filter(|(name, _)| !private.contains(*name));
+        self.index.extend(public);
+    }
 }
 
 /// The nodes of a [`Prebuilt`] to be.
@@ -145,21 +178,7 @@ impl Parts {
     }
 
     fn edges(&self, node: &Made, pool: &Pool) -> Vec<u32> {
-        let targets = |relocs: &[Reloc]| -> Vec<Name> { relocs.iter().map(|r| r.symbol).collect() };
-        let symbols = match node {
-            Made::Function(function) => targets(&function.relocs),
-            Made::Other(NodeKind::Static(_, image)) => targets(&image.relocs),
-            Made::Other(NodeKind::Constant(index)) => targets(&pool.entries[*index].1.relocs),
-            Made::Other(NodeKind::VTable(table)) => table.references().collect(),
-            _ => Vec::new(),
-        };
-        let mut edges: Vec<u32> = symbols
-            .iter()
-            .filter_map(|symbol| self.index.get(symbol).copied())
-            .collect();
-        edges.sort_unstable();
-        edges.dedup();
-        edges
+        edges(node, pool, |symbol| self.index.get(&symbol).copied())
     }
 
     fn finish(self, pool: &Pool) -> Prebuilt {
@@ -184,23 +203,10 @@ impl Parts {
         let mut out = Prebuilt::default();
         let mut nodes: Vec<_> = self.nodes.into_iter().map(Some).collect();
         for node in order {
-            let kind = match nodes[node as usize].take().expect("each node once") {
-                Made::Function(function) => NodeKind::Function {
-                    symbol: function.symbol,
-                    global: function.global,
-                    code: Part::append(&mut out.code, &function.code),
-                    relocs: Part::append(&mut out.relocs, &function.relocs),
-                    sites: (function.unwind).map(|sites| Part::append(&mut out.sites, &sites)),
-                },
-                Made::Rodata(name, bytes) => {
-                    NodeKind::Rodata(name, Part::append(&mut out.rodata, &bytes))
-                }
-                Made::Other(kind) => kind,
-            };
+            let made = nodes[node as usize].take().expect("each node once");
             let edges = edges[node as usize].iter();
             let edges: Vec<u32> = edges.map(|&edge| places[edge as usize]).collect();
-            let edges = Part::append(&mut out.edges, &edges);
-            out.nodes.push(Node { kind, edges });
+            out.push(made, &edges);
         }
         out.index = self.index;
         for node in out.index.values_mut() {
@@ -208,6 +214,22 @@ impl Parts {
         }
         out
     }
+}
+
+/// The nodes that `find` has for what `node` refers to.
+fn edges(node: &Made, pool: &Pool, find: impl Fn(Name) -> Option<u32>) -> Vec<u32> {
+    let targets = |relocs: &[Reloc]| -> Vec<Name> { relocs.iter().map(|r| r.symbol).collect() };
+    let symbols = match node {
+        Made::Function(function) => targets(&function.relocs),
+        Made::Other(NodeKind::Static(_, image)) => targets(&image.relocs),
+        Made::Other(NodeKind::Constant(index)) => targets(&pool.entries[*index].1.relocs),
+        Made::Other(NodeKind::VTable(table)) => table.references().collect(),
+        _ => Vec::new(),
+    };
+    let mut edges: Vec<u32> = symbols.iter().filter_map(|&symbol| find(symbol)).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    edges
 }
 
 /// What a [`CodegenCx`] made, for a crate that extends the one it was for.
@@ -229,7 +251,114 @@ impl Cache {
     }
 }
 
+/// What one of several crates left for those after it.
+pub(crate) struct Finished {
+    /// The symbols other crates may have too, for something else.
+    private: FxHashSet<Name>,
+    /// What has to be compiled again for each crate that uses it.
+    missing: Vec<(Name, NodeKind)>,
+    statics: Vec<(DefId, Image)>,
+    pub(crate) functions: Vec<CompiledFn>,
+    pub(crate) rodata: Rodata,
+    pub(crate) vtables: Vec<VTable>,
+}
+
+impl Finished {
+    pub(crate) fn new(
+        cx: &CodegenCx<'_, '_>,
+        done: &FxHashSet<Instance>,
+        statics: &FxHashMap<DefId, Image>,
+    ) -> Finished {
+        let named = |def| {
+            let item = cx.tcx.hir.get_item(def);
+            item.is_some_and(|item| item.attrs.no_mangle || item.attrs.export_name.is_some())
+        };
+        let mut private = FxHashSet::default();
+        let mut missing = Vec::new();
+        for &inst in done {
+            let shim = matches!(inst.kind, InstanceKind::AllocatorShim { .. });
+            let named = matches!(inst.kind, InstanceKind::Item(def) if named(def));
+            if shim || named {
+                let symbol = cx.symbol_for(inst);
+                for symbol in [symbol, crate::func::tracked_symbol(symbol)] {
+                    missing.push((symbol, NodeKind::Missing(inst)));
+                    if named {
+                        private.insert(symbol);
+                    }
+                }
+            }
+        }
+        let mut kept = Vec::new();
+        for (&def, image) in statics {
+            if named(def) {
+                let symbol = cx.static_symbol(def);
+                private.insert(symbol);
+                missing.push((symbol, NodeKind::MissingStatic(def)));
+            } else {
+                kept.push((def, image.clone()));
+            }
+        }
+        // In an order that's the same every time.
+        missing.sort_unstable_by_key(|(name, _)| name.as_str());
+        kept.sort_unstable_by_key(|(def, _)| *def);
+        Finished {
+            private,
+            missing,
+            statics: kept,
+            functions: Vec::new(),
+            rodata: Rodata::default(),
+            vtables: Vec::new(),
+        }
+    }
+}
+
 impl CodegenCx<'_, '_> {
+    /// For the next crate, after [`crate::codegen`] of this one. It gets the functions both
+    /// need as they are. `None` if they can't be used again.
+    pub fn into_cache(self) -> Option<Cache> {
+        let finished = self.finished.into_inner().unwrap()?;
+        let constants = self.constants.into_inner().unwrap();
+        let mut prebuilt = self.prebuilt;
+        let known: FxHashSet<Name> = finished.missing.iter().map(|(name, _)| *name).collect();
+        let mut nodes: Vec<(Name, Made)> = Vec::new();
+        for (name, kind) in finished.missing {
+            nodes.push((name, Made::Other(kind)));
+        }
+        for function in finished.functions {
+            if !known.contains(&function.symbol) {
+                nodes.push((function.symbol, Made::Function(function)));
+            }
+        }
+        for (def, image) in finished.statics {
+            let name = crate::mangle::static_symbol(self.tcx, def);
+            nodes.push((name, Made::Other(NodeKind::Static(def, image))));
+        }
+        for (name, offset, size) in finished.rodata.new {
+            let bytes = finished.rodata.bytes[offset as usize..][..size as usize].to_vec();
+            nodes.push((name, Made::Rodata(name, bytes)));
+        }
+        for table in finished.vtables {
+            nodes.push((table.name, Made::Other(NodeKind::VTable(table))));
+        }
+        // They are numbered: the last ones are new.
+        let old = |name: &Name| prebuilt.find(*name).is_some();
+        let new = constants.entries.iter().enumerate().rev();
+        for (index, (name, _)) in new.take_while(|(_, (name, _))| !old(name)) {
+            nodes.push((*name, Made::Other(NodeKind::Constant(index))));
+        }
+        prebuilt.extend(nodes, &finished.private, &constants);
+        Some(Cache {
+            layouts: self.lcx.into_cache(),
+            prebuilt,
+            rodata: finished.rodata.names,
+            symbols: self.symbols,
+            constants,
+            vtables: self.vtables.into_inner().unwrap().names,
+            drop_glues: self.drop_glues.into_inner().unwrap().names,
+            type_ids: self.type_ids,
+        })
+    }
+
     /// Compiles functions, and everything they need, for the crates that will extend this one.
     /// What can't be compiled is left to those that use it.
     pub fn prebuild(self, instances: &[Instance]) -> Cache {

@@ -53,6 +53,15 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
 }
 
+/// Whether URC wrote the file. rustc's metadata can be large.
+pub(crate) fn is_interface(path: &Path) -> bool {
+    let mut start = [0; 8];
+    std::fs::File::open(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut start))
+        .is_ok_and(|()| &start == b"URC_META")
+}
+
+/// Writes the interface of a crate, which is how to read its source.
 ///
 /// `reads` are the environment variables the crate's own source uses.
 pub(crate) fn write(

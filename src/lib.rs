@@ -177,8 +177,8 @@ pub fn print_info(what: &[String], opts: &Options) -> i32 {
                             {
                                 continue;
                             }
-                            if let Ok(metadata) = std::fs::read_to_string(entry.path())
-                                && metadata.starts_with("URC_META")
+                            if source_metadata::is_interface(&entry.path())
+                                && let Ok(metadata) = std::fs::read_to_string(entry.path())
                                 && let Some(source) = metadata
                                     .lines()
                                     .find_map(|line| line.strip_prefix("source="))
@@ -494,7 +494,11 @@ pub(crate) fn compile_jobs(
             return abort(&sess);
         }
         if sess.opts.batch_check {
-            for job in jobs {
+            let mut shared = Kept::new((mono, code), extends);
+            // The options that what's in there was compiled with. Anything goes with std.
+            let key = |opts: &Options| (opts.opt_level != "0", opts.panic, opts.overflow_checks);
+            let mut last = extends.then(|| (None, sess.opts.panic, sess.opts.overflow_checks));
+            for (index, job) in jobs.iter().enumerate() {
                 if let Some(progress) = sess.opts.progress {
                     progress(&job.interface, "building", false);
                 }
@@ -517,6 +521,17 @@ pub(crate) fn compile_jobs(
                 ARTIFACT_CAPTURE.with(|capture| *capture.borrow_mut() = Some(Vec::new()));
                 let input = session.opts.input.as_ref().unwrap();
                 let name = session.opts.crate_name.as_deref().unwrap();
+                let (release, panic, overflow) = key(&job.options);
+                let fits = last.is_none_or(|last| {
+                    last.0.is_none_or(|last| last == release)
+                        && (last.1, last.2) == (panic, overflow)
+                });
+                let mut own = Kept::new(Default::default(), false);
+                let caches = if fits { &mut shared } else { &mut own };
+                let more = fits
+                    && jobs[index + 1..]
+                        .iter()
+                        .any(|job| key(&job.options) == (release, panic, overflow));
                 let code = finish_compile(
                     &session,
                     &dev,
@@ -528,8 +543,13 @@ pub(crate) fn compile_jobs(
                     &mut timer,
                     &mut None,
                     &[],
-                    Kept::new(Default::default(), false),
+                    caches,
+                    more,
                 );
+                if fits {
+                    let empty = shared.1.is_empty();
+                    last = (!empty).then_some((Some(release), panic, overflow));
+                }
                 let artifacts =
                     ARTIFACT_CAPTURE.with(|capture| capture.borrow_mut().take().unwrap());
                 if code != 0 {
@@ -565,7 +585,8 @@ pub(crate) fn compile_jobs(
             &mut timer,
             &mut published,
             &own_env,
-            Kept::new((mono, code), extends),
+            &mut Kept::new((mono, code), extends),
+            false,
         )
     });
     if code == 0 && !has_image {
@@ -585,7 +606,9 @@ fn finish_compile(
     timer: &mut Timer,
     published: &mut Option<source_metadata::Published>,
     own_env: &[String],
-    compiled: Kept<(urc_mir::mono::MonoCache, urc_codegen::Cache)>,
+    caches: &mut Kept<(urc_mir::mono::MonoCache, urc_codegen::Cache)>,
+    // Whether to leave them for another crate.
+    more: bool,
 ) -> i32 {
     let krate = tcx.hir;
     let wants_obj = sess
@@ -647,7 +670,7 @@ fn finish_compile(
     // `igl check --compiler urc` and dependency scans substantially cheaper.
     let mut assembly = None;
     let object = if needs_native {
-        let (mono, code) = compiled.into_inner();
+        let (mono, code) = std::mem::take(&mut **caches);
         let extends = !code.is_empty();
         let mcx = urc_mir::mono::MonoCtxt::resume(mono, tcx, sess.opts.overflow_checks);
         let mut mcx = Kept::new(mcx.with_crate(owner), extends);
@@ -674,7 +697,7 @@ fn finish_compile(
         let cx = urc_codegen::CodegenCx::resume(code, tcx, &mcx, sess.target())
             .with_opt_level(&sess.opts.opt_level)
             .with_panic_abort(sess.opts.panic == urc_span::session::PanicStrategy::Abort);
-        let cx = Kept::new(cx, extends);
+        let cx = Kept::new(cx.with_reuse(more), extends);
         let no_main = owner.map_or(tcx.hir.no_main, |id| tcx.hir.crate_no_main[id as usize]);
         let entry = owner.map_or(tcx.hir.entry, |id| tcx.hir.crate_entries[id as usize]);
         let c_main = if !shared && !staticlib && !no_main {
@@ -713,6 +736,9 @@ fn finish_compile(
                 }
             }
             timer.stage("assemble");
+        }
+        if more && let Some(code) = cx.into_inner().into_cache() {
+            **caches = (mcx.into_inner().into_cache(), code);
         }
         Some(out.object)
     } else {
