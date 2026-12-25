@@ -276,7 +276,7 @@ impl CodegenCx<'_, '_> {
         self.concrete_types(inst.args, &mut body);
         // Inline consts are evaluated even when nothing uses the result: `const {
         // assert!(false) }` is an error. That comes before unreachable code is removed.
-        self.check_constants(&mut body)?;
+        self.settle_constants(&mut body)?;
         let unwinding = self.unwinding();
         let coroutine = matches!(
             inst.kind,
@@ -322,15 +322,41 @@ impl CodegenCx<'_, '_> {
         .body(body);
     }
 
-    fn check_constants(&self, body: &mut Body) -> Result<(), String> {
+    /// Puts in the values of scalar constants. That lets generic code that decides by one
+    /// lose the branches that aren't for this instance.
+    fn settle_constants(&self, body: &mut Body) -> Result<(), String> {
         let mut result = Ok(());
         let mut check = |operand: &mut Operand| {
-            if result.is_ok()
-                && let Operand::Constant(constant) = operand
-            {
-                result = self
-                    .inline_const_image(&constant.kind, constant.ty)
-                    .map(|_| ());
+            let Operand::Constant(constant) = operand else {
+                return;
+            };
+            if result.is_err() {
+                return;
+            }
+            let image = match self.inline_const_image(&constant.kind, constant.ty) {
+                Ok(image) => image,
+                Err(error) => {
+                    result = Err(error);
+                    return;
+                }
+            };
+            if !matches!(
+                constant.ty.kind(),
+                TyKind::Bool | TyKind::Char | TyKind::Int(_) | TyKind::Uint(_) | TyKind::Float(_)
+            ) {
+                return;
+            }
+            // Errors are for the code that uses it, unless nothing does.
+            let bits = match constant.kind {
+                ConstValue::Unevaluated(value) => self.eval_const(value).ok(),
+                ConstValue::Item(def, args) => self
+                    .resolved_image(def, args, constant.ty)
+                    .ok()
+                    .and_then(|image| image.bits()),
+                _ => image.and_then(|image| image.bits()),
+            };
+            if let Some(bits) = bits {
+                constant.kind = ConstValue::Scalar(bits);
             }
         };
         for block in &mut body.blocks {
@@ -562,18 +588,25 @@ impl CodegenCx<'_, '_> {
     pub(crate) fn check_constant(&self, constant: &Constant) -> Result<(), String> {
         match constant.kind {
             ConstValue::Unevaluated(value) => self.eval_const(value).map(|_| ()),
-            ConstValue::Item(def, args) => {
-                let (def, args) = match self.resolve(def, args) {
-                    Some(Instance {
-                        kind: InstanceKind::Item(def),
-                        args,
-                    }) => (def, args),
-                    _ => (def, args),
-                };
-                self.const_item_image(def, args, constant.ty).map(|_| ())
-            }
+            ConstValue::Item(def, args) => self.resolved_image(def, args, constant.ty).map(|_| ()),
             _ => Ok(()),
         }
+    }
+
+    fn resolved_image(
+        &self,
+        def: hir::DefId,
+        args: Args,
+        ty: Ty,
+    ) -> Result<crate::constant::Image, String> {
+        let (def, args) = match self.resolve(def, args) {
+            Some(Instance {
+                kind: InstanceKind::Item(def),
+                args,
+            }) => (def, args),
+            _ => (def, args),
+        };
+        self.const_item_image(def, args, ty)
     }
 }
 

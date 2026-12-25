@@ -8,7 +8,7 @@ use crate::aarch64::{self, BinaryFloat};
 use crate::func::{DEST, FnGen, Loc};
 use crate::homes::{Home, Part};
 use crate::machine::*;
-use urc_mir::layout::Layout;
+use urc_mir::layout::{Layout, Primitive, TagEncoding, Variants};
 use urc_mir::mir::*;
 use urc_ty::{Ty, TyKind};
 
@@ -240,7 +240,12 @@ impl FnGen<'_, '_, '_> {
                 }
             }
             Held::Int(part) => self.extend(dst, part.reg, part.size, signed),
-            Held::Float(x, double) => self.a.movq_from_xmm(double, dst, x),
+            Held::Float(x, double) => {
+                self.a.movq_from_xmm(double, dst, x);
+                if signed && !double {
+                    self.extend(dst, dst, 4, true);
+                }
+            }
         }
     }
 
@@ -253,7 +258,7 @@ impl FnGen<'_, '_, '_> {
     }
 
     /// A register with an integer operand, extended by its type: its own, or `scratch`.
-    fn int(&mut self, operand: &Operand, scratch: Reg) -> Result<Reg, String> {
+    pub(crate) fn int(&mut self, operand: &Operand, scratch: Reg) -> Result<Reg, String> {
         if let Some(place) = operand.place()
             && let Some(Held::Int(part)) = self.held(place)
             && (part.size == 8 || part.signed == self.operand_ty(operand).is_signed())
@@ -539,10 +544,9 @@ impl FnGen<'_, '_, '_> {
         let ty = self.operand_ty(a);
         let layout = self.layout(ty)?;
         let (size, signed) = (layout.size, ty.is_signed());
-        if !matches!(size, 1 | 2 | 4 | 8) || !matches!(op, BinOp::Add | BinOp::Sub) {
+        if !matches!(size, 1 | 2 | 4 | 8) {
             return Ok(None);
         }
-        let alu = alu(op).unwrap();
         // The operands may still need their registers, but not after this.
         let wide = size == 8;
         let mut condition = match (signed, op) {
@@ -550,15 +554,29 @@ impl FnGen<'_, '_, '_> {
             _ => Cond::B,
         };
         // Narrow ones are done with all bits. The result fits if extending doesn't change it.
-        let full = wide || size < 4;
-        if let Some(imm) = self.small(b) {
+        let mut narrow = size < 4;
+        let full = wide || narrow;
+        if op == BinOp::Mul {
+            let (left, right) = self.ints(a, b)?;
+            if wide {
+                self.arm_asm().mul_checked(signed, Reg::Rax, left, right);
+                condition = Cond::Ne;
+            } else {
+                self.arm_asm().mul3(Reg::Rax, left, right);
+                narrow = true;
+            }
+        } else if !matches!(op, BinOp::Add | BinOp::Sub) {
+            return Ok(None);
+        } else if let Some(imm) = self.small(b) {
             let left = self.int(a, Reg::Rax)?;
+            let alu = alu(op).unwrap();
             self.arm_asm().op3_imm(alu, full, Reg::Rax, left, imm);
         } else {
             let (left, right) = self.ints(a, b)?;
+            let alu = alu(op).unwrap();
             self.arm_asm().op3(alu, full, Reg::Rax, left, right);
         }
-        if size < 4 {
+        if narrow {
             self.extend(Reg::Rcx, Reg::Rax, size, signed);
             self.arm_asm()
                 .op3(Alu::Cmp, true, Reg::Rcx, Reg::Rcx, Reg::Rax);
@@ -594,6 +612,9 @@ impl FnGen<'_, '_, '_> {
         let StatementKind::Assign(place, value) = &statement.kind else {
             return Ok(false);
         };
+        if let Rvalue::Discriminant(of) = value {
+            return self.discriminant_end(place, of, terminator);
+        }
         if !place.is_local()
             || !matches!(
                 self.tys[place.local.index()].kind(),
@@ -656,16 +677,7 @@ impl FnGen<'_, '_, '_> {
             label
         };
         match (on_true, on_false) {
-            (Some(yes), Some(no)) => {
-                if yes.index() == self.next_block {
-                    let label = self.block_label(no);
-                    self.a.jcc(condition.negate(), label);
-                } else {
-                    let label = self.block_label(yes);
-                    self.a.jcc(condition, label);
-                    self.jump(no);
-                }
-            }
+            (Some(yes), Some(no)) => self.branch(condition, yes, no),
             (Some(yes), None) => {
                 let fail = cold(self);
                 self.a.jcc(condition.negate(), fail);
@@ -679,6 +691,214 @@ impl FnGen<'_, '_, '_> {
             (None, None) => unreachable!(),
         }
         Ok(true)
+    }
+
+    pub(crate) fn branch(&mut self, condition: Cond, yes: BasicBlock, no: BasicBlock) {
+        if yes.index() == self.next_block {
+            let label = self.block_label(no);
+            self.a.jcc(condition.negate(), label);
+        } else {
+            let label = self.block_label(yes);
+            self.a.jcc(condition, label);
+            self.jump(no);
+        }
+    }
+
+    /// Ends a block that decides by the variant of an enum.
+    fn discriminant_end(
+        &mut self,
+        place: &Place,
+        of: &Place,
+        terminator: &Terminator,
+    ) -> Result<bool, String> {
+        let TerminatorKind::SwitchInt {
+            discr,
+            targets,
+            otherwise,
+        } = &terminator.kind
+        else {
+            return Ok(false);
+        };
+        if !place.is_local()
+            || discr.place() != Some(place)
+            || self.reads[place.local.index()] != [1, 0]
+        {
+            return Ok(false);
+        }
+        let Some([niche, other]) = self.compare_niche(of)? else {
+            return Ok(false);
+        };
+        let bits = self.layout(self.tys[place.local.index()])?.size as u32 * 8;
+        let target = |value: i128| {
+            let same =
+                |&&(tested, _): &&(u128, BasicBlock)| (tested ^ value as u128) << (128 - bits) == 0;
+            targets
+                .iter()
+                .find(same)
+                .map_or(*otherwise, |found| found.1)
+        };
+        self.branch(Cond::E, target(niche), target(other));
+        Ok(true)
+    }
+
+    /// The part of a value that says which variant it is, in a register.
+    fn tag(&mut self, of: &Place, offset: i32, size: u64, signed: bool) -> Result<Reg, String> {
+        if let Some(home) = self.home(of)
+            && let Some((start, ..)) = self.within(self.tys[of.local.index()], &of.projection)
+        {
+            let parts = match home {
+                Home::One(a) => [Some(a), None],
+                Home::Two(a, b) => [Some(a), Some(b)],
+                Home::Float(..) => [None, None],
+            };
+            let mut parts = parts.into_iter().flatten();
+            if let Some(part) =
+                parts.find(|part| (part.offset, part.size) == (start + offset, size))
+            {
+                if size == 8 || part.signed == signed {
+                    return Ok(part.reg);
+                }
+                self.extend(Reg::Rax, part.reg, size, signed);
+                return Ok(Reg::Rax);
+            }
+        }
+        let source = self.place(of, crate::func::SRC)?;
+        self.load_ext(Reg::Rax, source.mem(offset), size, signed);
+        Ok(Reg::Rax)
+    }
+
+    /// Compares the tag of an enum that has one variant in a niche with that niche. The result
+    /// has the discriminants of that variant and of the other one.
+    fn compare_niche(&mut self, of: &Place) -> Result<Option<[i128; 2]>, String> {
+        let ty = urc_mir::mono::place_ty(self.cx.tcx, &self.body, of);
+        let ty = self.mono(ty);
+        let layout = self.layout(ty)?;
+        let (
+            TyKind::Adt(def, _),
+            Variants::Multiple {
+                tag,
+                encoding:
+                    TagEncoding::Niche {
+                        untagged,
+                        variants_start,
+                        variants_end,
+                        niche_start,
+                    },
+                tag_offset,
+                ..
+            },
+        ) = (ty.kind(), &layout.variants)
+        else {
+            return Ok(None);
+        };
+        let size = tag.prim.size(8);
+        if variants_start != variants_end || !matches!(size, 1 | 2 | 4 | 8) {
+            return Ok(None);
+        }
+        let discriminants = urc_mir::discriminants(self.cx.tcx, &self.cx.tcx.adt_def(*def));
+        let value = |variant: u32| discriminants.get(variant as usize).copied().unwrap_or(0);
+        let values = [value(*variants_start), value(*untagged)];
+        let tag = self.tag(of, *tag_offset as i32, size, false)?;
+        let niche = *niche_start as u64 & (u64::MAX >> (64 - size * 8));
+        if niche < 4096 {
+            self.arm_asm()
+                .op3_imm(Alu::Cmp, true, tag, tag, niche as u32);
+        } else {
+            self.a.mov_ri(Reg::Rcx, niche);
+            self.arm_asm().op3(Alu::Cmp, true, tag, tag, Reg::Rcx);
+        }
+        Ok(Some(values))
+    }
+
+    /// `place = discriminant(of)`, for the simpler encodings.
+    pub(crate) fn scalar_discriminant(
+        &mut self,
+        place: &Place,
+        of: &Place,
+        size: u64,
+    ) -> Result<bool, String> {
+        if size > 8 {
+            return Ok(false);
+        }
+        let dst = self.target(place);
+        if let Some(values) = self.compare_niche(of)? {
+            match values {
+                [1, 0] => self.a.setcc(Cond::E, dst),
+                [0, 1] => self.a.setcc(Cond::Ne, dst),
+                [niche, other] => {
+                    self.a.mov_ri(Reg::Rcx, niche as u64);
+                    self.a.mov_ri(Reg::Rax, other as u64);
+                    self.a.cmov(Cond::E, Reg::Rax, Reg::Rcx);
+                    self.store_result(place, size)?;
+                    return Ok(true);
+                }
+            }
+            self.finish(place, dst, size, true)?;
+            return Ok(true);
+        }
+        let ty = urc_mir::mono::place_ty(self.cx.tcx, &self.body, of);
+        let layout = self.layout(ty)?;
+        let Variants::Multiple {
+            tag,
+            encoding: TagEncoding::Direct,
+            tag_offset,
+            ..
+        } = &layout.variants
+        else {
+            return Ok(false);
+        };
+        let tag_size = tag.prim.size(8);
+        if tag_size > 8 {
+            return Ok(false);
+        }
+        let signed = matches!(tag.prim, Primitive::Int(_, true));
+        let tag = self.tag(of, *tag_offset as i32, tag_size, signed)?;
+        self.a.mov_rr(Size::B64, dst, tag);
+        self.finish(place, dst, size, false)?;
+        Ok(true)
+    }
+
+    /// A cast that only changes the type or the width. `false` if it isn't that simple.
+    pub(crate) fn scalar_cast(
+        &mut self,
+        place: &Place,
+        kind: CastKind,
+        operand: &Operand,
+        to: &Layout,
+    ) -> Result<bool, String> {
+        let ty = self.operand_ty(operand);
+        let from = self.layout(ty)?;
+        match kind {
+            CastKind::PtrToPtr | CastKind::Transmute if from.size == to.size => {
+                self.copy_held(place, operand)
+            }
+            CastKind::PtrToPtr => {
+                // Without its metadata.
+                if let Some(from) = operand.place().filter(|from| from.is_local())
+                    && let Some(Home::Two(address, _)) = self.home(from)
+                    && to.size == 8
+                {
+                    self.a.mov_rr(Size::B64, Reg::Rax, address.reg);
+                    self.store_result(place, 8)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            }
+            CastKind::IntToInt | CastKind::PtrToAddr | CastKind::AddrToPtr => {
+                if from.size > 8 || to.size > 8 || matches!(ty.kind(), TyKind::Adt(..)) {
+                    return Ok(false);
+                }
+                let source = self.int(operand, Reg::Rax)?;
+                if let Some(held) = self.held(place) {
+                    self.store_held(held, source);
+                } else {
+                    let d = self.place(place, DEST)?;
+                    self.store_sized(d.mem(0), source, to.size);
+                }
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 
     /// Copies a value to or from registers. `false` if neither side is in any.

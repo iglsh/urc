@@ -578,6 +578,19 @@ impl Asm {
     pub fn mul3(&mut self, dst: Reg, a: Reg, b: Reg) {
         self.emit(0x9b007c00 | (reg(b) << 16) | (reg(a) << 5) | reg(dst));
     }
+    /// `dst = a * b` for 64 bits. The operands and `dst` can be the same. `NE` if it overflowed.
+    pub fn mul_checked(&mut self, signed: bool, dst: Reg, a: Reg, b: Reg) {
+        let high = if signed { 0x9b407c00 } else { 0x9bc07c00 };
+        self.emit(high | (reg(b) << 16) | (reg(a) << 5) | 16);
+        self.mul3(dst, a, b);
+        if signed {
+            // cmp x16, dst, asr #63
+            self.emit(0xeb80fc1f | (reg(dst) << 16) | (16 << 5));
+        } else {
+            self.emit(0xf100001f | (16 << 5));
+        }
+        self.flags = Flags::Sub;
+    }
     pub fn div3(&mut self, signed: bool, remainder: bool, dst: Reg, a: Reg, b: Reg) {
         let code = if signed { 0x9ac00c00 } else { 0x9ac00800 };
         self.emit(code | (reg(b) << 16) | (reg(a) << 5) | 16);

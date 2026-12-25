@@ -230,6 +230,7 @@ pub(crate) fn assign(body: &Body, tys: &[Ty], layouts: &[Arc<Layout>]) -> Homes 
         facts.range[arg.index()] = (0, 0);
     }
     let mut calls = Vec::new();
+    let mut related: Vec<(Piece, Piece)> = Vec::new();
     for (index, block) in body.blocks.iter().enumerate() {
         let factor = if block.scope.unwind == Unwind::Terminate {
             0
@@ -239,13 +240,13 @@ pub(crate) fn assign(body: &Body, tys: &[Ty], layouts: &[Arc<Layout>]) -> Homes 
         for (i, statement) in block.stmts.iter().enumerate() {
             let at = starts[index] + 2 * i as u32;
             // These read everything before they write, so a register can change hands.
-            let last = matches!(
-                &statement.kind,
-                StatementKind::Assign(
-                    _,
-                    Rvalue::Use(_) | Rvalue::BinaryOp(..) | Rvalue::UnaryOp(..)
-                )
-            );
+            let last = match &statement.kind {
+                StatementKind::Assign(place, value) => {
+                    copies(place, value, &mut |to, from| related.push((to, from)));
+                    !matches!(value, Rvalue::Repeat(..) | Rvalue::BytesEq(..))
+                }
+                _ => false,
+            };
             visit::statement_places(statement, &mut |place, usage| {
                 facts.place(index, factor, place, usage, at, at + u32::from(last))
             });
@@ -261,7 +262,9 @@ pub(crate) fn assign(body: &Body, tys: &[Ty], layouts: &[Arc<Layout>]) -> Homes 
                 if panics && usage == PlaceUse::Write && place.is_local() {
                     facts.mention(factor, place.local.index(), at);
                 } else {
-                    facts.place(index, factor, place, usage, at, at);
+                    // Where the result goes is worked out after the call.
+                    let read = at + u32::from(usage == PlaceUse::Write);
+                    facts.place(index, factor, place, usage, read, at + 1);
                 }
             });
             match &terminator.kind {
@@ -351,6 +354,28 @@ pub(crate) fn assign(body: &Body, tys: &[Ty], layouts: &[Arc<Layout>]) -> Homes 
         let length = interval.end - interval.start;
         (std::cmp::Reverse(interval.weight), length, interval.local)
     });
+    // Copies cost nothing between values in the same register.
+    let mut partners: Vec<Vec<(usize, Piece)>> = vec![Vec::new(); count];
+    let part = |piece: &Piece| match (shapes[piece.0], piece.1) {
+        (Some(Shape::Float(_)), None | Some(0)) | (Some(Shape::Ints(_)), None) => Some(0),
+        (Some(Shape::Ints(parts)), Some(field)) => {
+            let offset = layouts[piece.0].field_offset(field) as i32;
+            let mut parts = parts.iter().flatten();
+            parts.position(|part| part.0 == offset)
+        }
+        _ => None,
+    };
+    for (to, from) in &related {
+        if let (Some(a), Some(b)) = (part(to), part(from)) {
+            partners[to.0].push((a, (from.0, Some(b))));
+            partners[from.0].push((b, (to.0, Some(a))));
+            if to.1.is_none() && from.1.is_none() {
+                partners[to.0].push((1, (from.0, Some(1))));
+                partners[from.0].push((1, (to.0, Some(1))));
+            }
+        }
+    }
+    let mut chosen: Vec<[Option<usize>; 2]> = vec![[None; 2]; count];
     let mut ints = Pool::new(SCRATCH.len(), SAVED.len());
     let mut floats = Pool::new(SCRATCH_FLOATS, SAVED_FLOATS);
     let int = |index: usize| match index.checked_sub(SCRATCH.len()) {
@@ -358,9 +383,20 @@ pub(crate) fn assign(body: &Body, tys: &[Ty], layouts: &[Arc<Layout>]) -> Homes 
         None => SCRATCH[index],
     };
     for interval in &intervals {
+        let local = interval.local as usize;
+        let float = matches!(interval.shape, Shape::Float(_));
+        let wanted = |part: usize| {
+            let same = partners[local].iter().filter(move |found| found.0 == part);
+            same.filter(|(_, (other, _))| matches!(shapes[*other], Some(Shape::Float(_))) == float)
+                .filter_map(|&(_, (other, piece))| chosen[other][piece?])
+                .collect::<Vec<_>>()
+        };
+        let wanted = [wanted(0), wanted(1)];
+        let mut mine = [None; 2];
         let home = match interval.shape {
-            Shape::Float(double) => floats.take(interval, 1).map(|index| {
+            Shape::Float(double) => floats.take(interval, &wanted[..1]).map(|index| {
                 let index = index[0];
+                mine[0] = Some(index);
                 let number = match index.checked_sub(SCRATCH_FLOATS) {
                     Some(saved) => FIRST_SAVED_FLOAT + saved as u8,
                     None => FIRST_SCRATCH_FLOAT + index as u8,
@@ -376,20 +412,57 @@ pub(crate) fn assign(body: &Body, tys: &[Ty], layouts: &[Arc<Layout>]) -> Homes 
                 };
                 match parts {
                     [Some(a), Some(b)] => ints
-                        .take(interval, 2)
+                        .take(interval, &wanted)
+                        .inspect(|index| mine = [Some(index[0]), Some(index[1])])
                         .map(|index| Home::Two(part(a, index[0]), part(b, index[1]))),
                     [Some(a), None] => ints
-                        .take(interval, 1)
+                        .take(interval, &wanted[..1])
+                        .inspect(|index| mine[0] = Some(index[0]))
                         .map(|index| Home::One(part(a, index[0]))),
                     _ => None,
                 }
             }
         };
-        homes.of[interval.local as usize] = home;
+        homes.of[local] = home;
+        chosen[local] = mine;
     }
     homes.saved = ints.saved_pairs();
     homes.saved_floats = floats.saved_pairs();
     homes
+}
+
+/// A local, or one of its fields.
+type Piece = (usize, Option<usize>);
+
+/// The copies that an assignment consists of.
+fn copies(to: &Place, value: &Rvalue, found: &mut impl FnMut(Piece, Piece)) {
+    let piece = |place: &Place| match place.projection.as_slice() {
+        [] => Some((place.local.index(), None)),
+        [PlaceElem::Field(field, _)] => Some((place.local.index(), Some(*field as usize))),
+        _ => None,
+    };
+    let Some(to) = piece(to) else { return };
+    match value {
+        Rvalue::Use(from) | Rvalue::Cast(_, from, _) => {
+            if let Some(from) = from.place().and_then(piece) {
+                found(to, from);
+            }
+        }
+        // A counter is best updated in place.
+        Rvalue::BinaryOp(_, from, _) => {
+            if let Some(from) = from.place().and_then(piece) {
+                found(to, from);
+            }
+        }
+        Rvalue::Aggregate(_, operands) if to.1.is_none() => {
+            for (i, operand) in operands.iter().enumerate() {
+                if let Some(from) = operand.place().and_then(piece) {
+                    found((to.0, Some(i)), from);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn successors(block: &BasicBlockData) -> Vec<usize> {
@@ -476,30 +549,34 @@ impl Pool {
         Pool { scratch, taken }
     }
 
-    fn take(&mut self, interval: &Interval, count: usize) -> Option<Vec<usize>> {
+    /// Registers for the parts of a value: preferably one of those `wanted` for each.
+    fn take(&mut self, interval: &Interval, wanted: &[Vec<usize>]) -> Option<Vec<usize>> {
         let first = if interval.crosses { self.scratch } else { 0 };
-        let free = |taken: &Vec<(u32, u32)>| {
-            let mut taken = taken.iter();
-            !taken.any(|&(start, end)| start <= interval.end && interval.start <= end)
-        };
-        let mut found = Vec::with_capacity(count);
-        for index in first..self.taken.len() {
+        let usable = |index: usize| {
             // Saving another register has to pay off.
             let new = index >= self.scratch && self.taken[index].is_empty();
-            if new && interval.weight < 4 {
-                break;
-            }
-            if free(&self.taken[index]) {
-                found.push(index);
-                if found.len() == count {
-                    for &index in &found {
-                        self.taken[index].push((interval.start, interval.end));
-                    }
-                    return Some(found);
-                }
+            let mut taken = self.taken[index].iter();
+            index >= first
+                && !(new && interval.weight < 4)
+                && !taken.any(|&(start, end)| start <= interval.end && interval.start <= end)
+        };
+        let mut found: Vec<Option<usize>> = vec![None; wanted.len()];
+        for (part, wanted) in wanted.iter().enumerate() {
+            let mut wanted = wanted.iter().copied();
+            found[part] = wanted.find(|&index| usable(index) && !found.contains(&Some(index)));
+        }
+        let mut free = first..self.taken.len();
+        for part in 0..found.len() {
+            if found[part].is_none() {
+                let index = free.find(|&index| usable(index) && !found.contains(&Some(index)))?;
+                found[part] = Some(index);
             }
         }
-        None
+        let found: Vec<usize> = found.into_iter().flatten().collect();
+        for &index in &found {
+            self.taken[index].push((interval.start, interval.end));
+        }
+        Some(found)
     }
 
     fn saved_pairs(&self) -> usize {

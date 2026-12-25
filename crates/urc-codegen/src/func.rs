@@ -1653,6 +1653,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.store_result(p, 8)
             }
             Rvalue::Discriminant(sp) => {
+                if self.arm() && self.scalar_discriminant(p, sp, dl.size)? {
+                    return Ok(());
+                }
                 let src = self.place(sp, SRC)?;
                 self.read_discriminant(&src)?;
                 self.store_discriminant(p, dl.size)
@@ -2363,6 +2366,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     fn cast(&mut self, p: &Place, kind: CastKind, a: &Operand, to: Ty) -> Result<(), String> {
         let from = self.operand_ty(a);
         let tl = self.layout(to)?;
+        if self.arm() && self.scalar_cast(p, kind, a, &tl)? {
+            return Ok(());
+        }
         match kind {
             CastKind::IntToInt | CastKind::PtrToAddr | CastKind::AddrToPtr => {
                 let fl = self.layout(from)?;
@@ -3018,18 +3024,27 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     self.jump(*otherwise);
                     return Ok(());
                 }
-                self.load_scalar(discr, Reg::Rax)?;
-                for (v, b) in targets {
+                let value = if self.arm() {
+                    self.int(discr, Reg::Rax)?
+                } else {
+                    self.load_scalar(discr, Reg::Rax)?;
+                    Reg::Rax
+                };
+                for (i, (v, b)) in targets.iter().enumerate() {
                     let v = if ty.is_signed() {
                         urc_ty::consteval::sext(*v, ty, self.cx.tcx.pointer_width) as i64
                     } else {
                         *v as i64
                     };
                     if v >= i32::MIN as i64 && v <= i32::MAX as i64 {
-                        self.a.alu_ri(Alu::Cmp, Size::B64, Reg::Rax, v as i32);
+                        self.a.alu_ri(Alu::Cmp, Size::B64, value, v as i32);
                     } else {
                         self.a.mov_ri(Reg::Rcx, v as u64);
-                        self.a.alu_rr(Alu::Cmp, Size::B64, Reg::Rax, Reg::Rcx);
+                        self.a.alu_rr(Alu::Cmp, Size::B64, value, Reg::Rcx);
+                    }
+                    if self.arm() && i + 1 == targets.len() {
+                        self.branch(Cond::E, *b, *otherwise);
+                        return Ok(());
                     }
                     let l = self.labels[b.index()];
                     self.a.jcc(Cond::E, l);
