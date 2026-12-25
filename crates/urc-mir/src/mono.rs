@@ -3,9 +3,10 @@
 
 use crate::mir::*;
 use crate::{build, monomorphize};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use urc_hir as hir;
 use urc_hir::{BodyId, DefId, DefKind};
+use urc_span::sync::Mutex;
 use urc_span::{FxHashMap, FxHashSet};
 use urc_ty::infer::InferCtxt;
 use urc_ty::traits::{NoClosures, ParamEnv, SelectResult, SelectionKind, Solver};
@@ -80,17 +81,44 @@ pub struct MonoCtxt<'a, 'h> {
     coroutines: Mutex<FxHashMap<ClosureRef, Arc<build::coroutine::CoroutineBody>>>,
 }
 
+/// What a [`MonoCtxt`] made, for a crate that extends the one it was for.
+#[derive(Default)]
+pub struct MonoCache {
+    mir: Mutex<FxHashMap<MirKey, Arc<Body>>>,
+    shims: Mutex<FxHashMap<Instance, Arc<Body>>>,
+    resolved: urc_span::cache::ShardedCache<(DefId, Args), Instance>,
+    coroutines: Mutex<FxHashMap<ClosureRef, Arc<build::coroutine::CoroutineBody>>>,
+}
+
 impl<'a, 'h> MonoCtxt<'a, 'h> {
     pub fn new(tcx: &'a TyCtxt<'h>, overflow_checks: bool) -> Self {
+        Self::resume(MonoCache::default(), tcx, overflow_checks)
+    }
+
+    /// The options have to be those of the context `cache` is from.
+    pub fn resume(cache: MonoCache, tcx: &'a TyCtxt<'h>, overflow_checks: bool) -> Self {
+        if !tcx.hir.special.allocators.is_empty() {
+            let default = |inst: &Instance| matches!(inst.kind, InstanceKind::AllocatorShim { .. });
+            cache.resolved.retain(|_, inst| !default(inst));
+        }
         MonoCtxt {
             owner: None,
             tcx,
             overflow_checks,
             panic_abort: false,
-            mir: Mutex::new(FxHashMap::default()),
-            shims: Mutex::new(FxHashMap::default()),
-            resolved: Default::default(),
-            coroutines: Mutex::new(FxHashMap::default()),
+            mir: cache.mir,
+            shims: cache.shims,
+            resolved: cache.resolved,
+            coroutines: cache.coroutines,
+        }
+    }
+
+    pub fn into_cache(self) -> MonoCache {
+        MonoCache {
+            mir: self.mir,
+            shims: self.shims,
+            resolved: self.resolved,
+            coroutines: self.coroutines,
         }
     }
 
@@ -301,13 +329,13 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
                         // The panic runtime and std refer to each other's
                         // internal symbols through foreign declarations. Their
                         // source bodies still need demand-driven emission.
+                        let candidates = tcx.hir.special.internal.get(&it.name);
                         let implementations = || {
-                            tcx.hir.items.iter().flatten().filter(|item| {
-                            item.name == it.name
-                                && item.attrs.rustc.iter().any(|attr| attr.as_str() == "rustc_std_internal_symbol")
-                                && matches!(&item.kind, hir::ItemKind::Fn(f) if !f.foreign && f.body.is_some())
-                                && self.owner.is_none_or(|owner| tcx.hir.crate_dependencies[owner as usize][tcx.hir.def_krates[item.def.0 as usize] as usize])
-                        })
+                            candidates
+                                .into_iter()
+                                .flatten()
+                                .copied()
+                                .filter(|&def| self.in_crate(def))
                         };
                         // Both panic runtimes can be there: the strategy picks one.
                         let unwanted = if self.panic_abort {
@@ -316,10 +344,10 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
                             "panic_abort::"
                         };
                         let implementation = implementations()
-                            .find(|item| !tcx.def_path(item.def).starts_with(unwanted))
+                            .find(|&def| !tcx.def_path(def).starts_with(unwanted))
                             .or_else(|| implementations().next());
                         if let Some(implementation) = implementation {
-                            return Some(Instance::item(implementation.def, args));
+                            return Some(Instance::item(implementation, args));
                         }
                     }
                     if matches!(
@@ -332,17 +360,11 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
                     {
                         let allocators: Vec<_> = tcx
                             .hir
-                            .items
+                            .special
+                            .allocators
                             .iter()
-                            .flatten()
-                            .filter(|item| {
-                                item.attrs.global_allocator
-                                    && self.owner.is_none_or(|owner| {
-                                        tcx.hir.crate_dependencies[owner as usize]
-                                            [tcx.hir.def_krates[item.def.0 as usize] as usize]
-                                    })
-                            })
-                            .map(|item| item.def)
+                            .copied()
+                            .filter(|&def| self.in_crate(def))
                             .collect();
                         if allocators.len() > 1 {
                             return None;
@@ -652,6 +674,38 @@ pub fn for_each_operand(rv: &Rvalue, f: &mut dyn FnMut(&Operand)) {
     }
 }
 
+/// Whether a function is part of what programs may well use. Not all that `f16` and `f128` have
+/// is implemented.
+fn is_common(path: &str) -> bool {
+    let within = |prefix: &&str| path.starts_with(*prefix);
+    ["std::", "alloc::"].iter().any(within) && !["std::f16::", "std::f128::"].iter().any(within)
+}
+
+/// What to compile of the standard library ahead of the programs that use it: the start of a
+/// program, and every function of `alloc` and `std` without generic arguments.
+pub fn library_roots(tcx: &TyCtxt<'_>) -> Vec<Instance> {
+    let start = tcx.lang_item("start");
+    let mut out: Vec<_> = start
+        .map(|def| Instance::item(def, Args::from_tys(&[Ty::UNIT])))
+        .into_iter()
+        .collect();
+    for item in tcx.hir.items.iter().flatten() {
+        if let hir::ItemKind::Fn(f) = &item.kind
+            && f.body.is_some()
+            && !f.foreign
+            && !item.attrs.rustc_intrinsic
+            && !item.attrs.naked
+            && is_common(&tcx.def_path(item.def))
+            && tcx.all_params(item.def).is_empty()
+            // An impl with unmet where-clauses has methods nothing can call.
+            && tcx.predicates_of(item.def).is_empty()
+        {
+            out.push(Instance::item(item.def, Args::EMPTY));
+        }
+    }
+    out
+}
+
 /// The program's roots: `main` for binaries, and every function that must exist by name
 /// (`#[no_mangle]`, `#[export_name]`).
 pub fn roots(tcx: &TyCtxt<'_>, mcx: &MonoCtxt<'_, '_>) -> Vec<Instance> {
@@ -664,19 +718,15 @@ pub fn roots_for_crate(
     owner: Option<u32>,
 ) -> Vec<Instance> {
     let mut out = Vec::new();
-    for item in tcx.hir.items.iter().flatten() {
+    for &def in &tcx.hir.special.exported {
         if let Some(owner) = owner
             && !tcx.hir.crate_dependencies[owner as usize]
-                [tcx.hir.def_krates[item.def.0 as usize] as usize]
+                [tcx.hir.def_krates[def.0 as usize] as usize]
         {
             continue;
         }
-        if let hir::ItemKind::Fn(f) = &item.kind
-            && f.body.is_some()
-            && (item.attrs.no_mangle || item.attrs.export_name.is_some())
-            && tcx.generics_of(item.def).count() == 0
-        {
-            out.push(Instance::item(item.def, Args::EMPTY));
+        if tcx.generics_of(def).count() == 0 {
+            out.push(Instance::item(def, Args::EMPTY));
         }
     }
     let no_main = owner.map_or(tcx.hir.no_main, |id| tcx.hir.crate_no_main[id as usize]);

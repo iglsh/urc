@@ -1,7 +1,7 @@
 //! Independent compiler queries should not serialize behind one cache lock.
+use crate::sync::Mutex;
 use crate::{FxBuildHasher, FxHashMap};
 use std::hash::{BuildHasher, Hash};
-use std::sync::Mutex;
 
 const SHARDS: usize = 32;
 
@@ -28,6 +28,12 @@ impl<K: Eq + Hash, V> ShardedCache<K, V> {
         V: Clone,
     {
         self.shard(key).lock().unwrap().get(key).cloned()
+    }
+
+    pub fn retain(&self, mut keep: impl FnMut(&K, &mut V) -> bool) {
+        for shard in &self.shards {
+            shard.0.lock().unwrap().retain(&mut keep);
+        }
     }
 
     pub fn insert(&self, key: K, value: V) -> Option<V> {

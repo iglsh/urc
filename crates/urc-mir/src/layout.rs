@@ -261,6 +261,15 @@ pub enum LayoutError {
     SizeOverflow(Ty),
 }
 
+/// The answers of a [`LayoutCx`], for a crate that extends the one it was for.
+#[derive(Default)]
+pub struct LayoutCache {
+    layouts: RwLock<FxHashMap<Ty, Arc<Layout>>>,
+    drops: RwLock<FxHashMap<Ty, bool>>,
+    const_lengths: RwLock<FxHashMap<Const, u64>>,
+    unsized_tails: RwLock<FxHashMap<DefId, bool>>,
+}
+
 pub struct LayoutCx<'a, 'h> {
     pub tcx: &'a TyCtxt<'h>,
     identity: u64,
@@ -309,9 +318,31 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
     }
 
     pub fn with_mono(tcx: &'a TyCtxt<'h>, mcx: &'a crate::mono::MonoCtxt<'a, 'h>) -> Self {
-        let mut layout = Self::new(tcx);
-        layout.mcx = Some(mcx);
-        layout
+        Self::resume(LayoutCache::default(), tcx, mcx)
+    }
+
+    pub fn resume(
+        cache: LayoutCache,
+        tcx: &'a TyCtxt<'h>,
+        mcx: &'a crate::mono::MonoCtxt<'a, 'h>,
+    ) -> Self {
+        LayoutCx {
+            cache: cache.layouts,
+            drop_cache: cache.drops,
+            const_lengths: cache.const_lengths,
+            unsized_tails: cache.unsized_tails,
+            mcx: Some(mcx),
+            ..Self::new(tcx)
+        }
+    }
+
+    pub fn into_cache(self) -> LayoutCache {
+        LayoutCache {
+            layouts: self.cache,
+            drops: self.drop_cache,
+            const_lengths: self.const_lengths,
+            unsized_tails: self.unsized_tails,
+        }
     }
 
     pub fn coroutine_body(

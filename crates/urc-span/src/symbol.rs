@@ -8,14 +8,14 @@
 //! name until it exits.
 
 use crate::Span;
+use crate::sync::{Global, Mutex};
 use std::cell::RefCell;
 use std::fmt;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Symbol(u32);
 
 impl Symbol {
@@ -50,6 +50,24 @@ impl Symbol {
             || self == kw::SelfUpper
             || self == kw::DollarCrate
             || self == kw::PathRoot
+    }
+}
+
+impl From<&str> for Symbol {
+    fn from(s: &str) -> Symbol {
+        Symbol::intern(s)
+    }
+}
+
+impl PartialEq<&str> for Symbol {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl From<String> for Symbol {
+    fn from(s: String) -> Symbol {
+        Symbol::intern(&s)
     }
 }
 
@@ -115,7 +133,7 @@ thread_local! {
     };
 }
 
-struct Interner {
+pub(crate) struct Interner {
     shards: [Mutex<Shard>; SHARDS],
     strings: StringTable,
 }
@@ -127,8 +145,11 @@ struct Shard {
 }
 
 fn interner() -> &'static Interner {
-    static INTERNER: OnceLock<Interner> = OnceLock::new();
-    INTERNER.get_or_init(|| {
+    INTERNER.get()
+}
+
+pub(crate) static INTERNER: Global<Interner> = Global::new(|| {
+    {
         let interner = Interner {
             shards: std::array::from_fn(|_| {
                 Mutex::new(Shard {
@@ -144,8 +165,8 @@ fn interner() -> &'static Interner {
             assert_eq!(sym.0 as usize, i, "duplicate predefined symbol `{s}`");
         }
         interner
-    })
-}
+    }
+});
 
 fn hash_str(s: &str) -> u64 {
     let mut h = rustc_hash::FxBuildHasher.build_hasher();

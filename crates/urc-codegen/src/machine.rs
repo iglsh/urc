@@ -3,6 +3,7 @@
 //! caller-saved registers and never uses Apple's reserved x18 register.
 pub use crate::x86_64::asm::{Alu, Cond, Label, Mem, Reg, Reloc, Shift, Size, Xmm, mem};
 use crate::{aarch64, x86_64};
+use urc_span::Symbol as Name;
 use urc_span::target::Arch;
 
 pub enum Asm {
@@ -76,7 +77,7 @@ impl Asm {
         }
     }
     /// `Rax` = the address of a thread-local.
-    pub fn thread_local(&mut self, symbol: &str, apple: bool) {
+    pub fn thread_local(&mut self, symbol: impl Into<Name>, apple: bool) {
         match self {
             Self::Arm(a) => a.thread_local(symbol),
             Self::X86(a) => a.thread_local(symbol, apple),
@@ -125,7 +126,7 @@ impl Asm {
         zx_rr(from: Size, dst: Reg, src: Reg);
         sx_rr(from: Size, dst: Reg, src: Reg);
         lea(dst: Reg, m: Mem);
-        lea_rip(dst: Reg, symbol: &str, addend: i64);
+        lea_rip(dst: Reg, symbol: impl Into<Name>, addend: i64);
         alu_rr(op: Alu, s: Size, dst: Reg, src: Reg);
         alu_ri(op: Alu, s: Size, dst: Reg, imm: i32);
         test_rr(s: Size, a: Reg, b: Reg);
@@ -148,7 +149,7 @@ impl Asm {
         cmov(c: Cond, dst: Reg, src: Reg);
         jmp(l: Label);
         jcc(c: Cond, l: Label);
-        call_sym(symbol: &str);
+        call_sym(symbol: impl Into<Name>);
         call_r(r: Reg);
         jmp_r(r: Reg);
         push(r: Reg);

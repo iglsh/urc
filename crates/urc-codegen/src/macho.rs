@@ -98,7 +98,7 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
         .into_iter()
         .enumerate()
         .map(|(i, offset)| Symbol {
-            name: format!("GCC_except_table{i}"),
+            name: format!("GCC_except_table{i}").into(),
             global: false,
             section: Section::LanguageData,
             offset,
@@ -211,7 +211,7 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
     for s in &symbols {
         stridx.push(strings.len() as u32);
         strings.push(b'_');
-        strings.extend_from_slice(s.name.as_bytes());
+        strings.extend_from_slice(s.name.as_str().as_bytes());
         strings.push(0);
     }
 

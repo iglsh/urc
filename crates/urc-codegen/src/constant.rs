@@ -37,9 +37,9 @@ impl Image {
     /// Emits the initial value of a thread-local.
     pub(crate) fn emit_thread_local(
         self,
-        name: String,
+        name: Name,
         obj: &mut Object,
-        defined: &mut FxHashMap<String, ()>,
+        defined: &mut FxHashSet<Name>,
         apple: bool,
     ) {
         obj.thread_align = obj.thread_align.max(self.align);
@@ -54,8 +54,8 @@ impl Image {
             reloc.offset += offset;
             obj.relocs.push((Section::ThreadData, reloc));
         }
-        let mut symbol = |name: String, section, offset, size| {
-            defined.insert(name.clone(), ());
+        let mut symbol = |name: Name, section, offset, size| {
+            defined.insert(name);
             obj.symbols.push(Symbol {
                 name,
                 section,
@@ -70,12 +70,12 @@ impl Image {
         }
         // Code reaches it through a descriptor: a function that finds this thread's copy,
         // that function's key, and what the copy starts as.
-        let initial = format!("{name}$tlv$init");
-        symbol(initial.clone(), Section::ThreadData, offset, size);
+        let initial = Name::from(format!("{name}$tlv$init"));
+        symbol(initial, Section::ThreadData, offset, size);
         let descriptor = obj.thread_vars.len() as u64;
         symbol(name, Section::ThreadVars, descriptor, 24);
         obj.thread_vars.extend([0; 24]);
-        for (offset, symbol) in [(0, "_tlv_bootstrap".to_owned()), (16, initial)] {
+        for (offset, symbol) in [(0, "_tlv_bootstrap".into()), (16, initial)] {
             obj.relocs.push((
                 Section::ThreadVars,
                 Reloc {
@@ -88,7 +88,7 @@ impl Image {
         }
     }
 
-    pub(crate) fn emit(self, name: String, obj: &mut Object, defined: &mut FxHashMap<String, ()>) {
+    pub(crate) fn emit(self, name: Name, obj: &mut Object, defined: &mut FxHashSet<Name>) {
         obj.data_align = obj.data_align.max(self.align);
         let offset = (obj.data.len() as u64).next_multiple_of(self.align.max(1));
         obj.data.resize(offset as usize, 0);
@@ -102,7 +102,7 @@ impl Image {
             reloc.offset += offset;
             obj.relocs.push((Section::Data, reloc));
         }
-        defined.insert(name.clone(), ());
+        defined.insert(name);
         obj.symbols.push(Symbol {
             name,
             section: Section::Data,
@@ -170,14 +170,20 @@ impl Image {
 
 #[derive(Default)]
 pub(crate) struct Pool {
-    pub entries: Vec<(String, Image)>,
-    allocation_indices: FxHashMap<String, usize>,
-    mutable_locals: urc_span::FxHashSet<String>,
+    pub entries: Vec<(Name, Image)>,
+    allocation_indices: FxHashMap<Name, usize>,
+    mutable_locals: urc_span::FxHashSet<Name>,
     values: FxHashMap<(DefId, Args, Ty), Image>,
-    symbols: FxHashMap<(DefId, Args, Ty), String>,
+    symbols: FxHashMap<(DefId, Args, Ty), Name>,
     expressions: FxHashMap<(BodyId, ExprId, Args, Ty), Image>,
     static_values: FxHashMap<DefId, Image>,
     type_names: FxHashMap<Ty, Image>,
+}
+
+impl Pool {
+    pub(crate) fn index_of(&self, symbol: Name) -> Option<usize> {
+        self.allocation_indices.get(&symbol).copied()
+    }
 }
 
 type Locals = FxHashMap<LocalId, (Ty, Image)>;
@@ -412,12 +418,12 @@ impl CodegenCx<'_, '_> {
         Ok(result)
     }
 
-    pub(crate) fn intern_const_image(&self, value: Image) -> String {
+    pub(crate) fn intern_const_image(&self, value: Image) -> Name {
         let mut pool = self.constants.lock().unwrap();
-        let name = format!(".Lurc.const.{}", pool.entries.len());
+        let name = Name::from(format!(".Lurc.const.{}", pool.entries.len()));
         let index = pool.entries.len();
-        pool.allocation_indices.insert(name.clone(), index);
-        pool.entries.push((name.clone(), value));
+        pool.allocation_indices.insert(name, index);
+        pool.entries.push((name, value));
         name
     }
 
@@ -425,16 +431,16 @@ impl CodegenCx<'_, '_> {
         self.item_image(def, args, ty, 0)
     }
 
-    pub(crate) fn const_item_symbol(&self, def: DefId, args: Args, ty: Ty, value: Image) -> String {
+    pub(crate) fn const_item_symbol(&self, def: DefId, args: Args, ty: Ty, value: Image) -> Name {
         let mut pool = self.constants.lock().unwrap();
         if let Some(name) = pool.symbols.get(&(def, args, ty)) {
-            return name.clone();
+            return *name;
         }
-        let name = format!(".Lurc.const.{}", pool.entries.len());
+        let name = Name::from(format!(".Lurc.const.{}", pool.entries.len()));
         let index = pool.entries.len();
-        pool.allocation_indices.insert(name.clone(), index);
-        pool.entries.push((name.clone(), value));
-        pool.symbols.insert((def, args, ty), name.clone());
+        pool.allocation_indices.insert(name, index);
+        pool.entries.push((name, value));
+        pool.symbols.insert((def, args, ty), name);
         name
     }
 
@@ -615,7 +621,7 @@ impl CodegenCx<'_, '_> {
             .iter()
             .find(|r| r.offset == 0)
             .ok_or("constant dereference without a symbolic pointer")?;
-        let value = self.allocation_image(&reloc.symbol)?;
+        let value = self.allocation_image(reloc.symbol)?;
         let offset = u64::try_from(reloc.addend).map_err(|_| "negative constant pointer offset")?;
         let mut output = self.empty_image(ty)?;
         let element_size = match *ty.kind() {
@@ -649,12 +655,15 @@ impl CodegenCx<'_, '_> {
         value.field(offset, output)
     }
 
-    fn allocation_image(&self, symbol: &str) -> Result<Image, String> {
+    fn allocation_image(&self, symbol: Name) -> Result<Image, String> {
         {
             let pool = self.constants.lock().unwrap();
-            if let Some(&index) = pool.allocation_indices.get(symbol) {
+            if let Some(&index) = pool.allocation_indices.get(&symbol) {
                 return Ok(pool.entries[index].1.clone());
             }
+        }
+        if let Some(image) = self.prebuilt.static_image(symbol) {
+            return Ok(image.clone());
         }
         let def = self
             .requested_statics

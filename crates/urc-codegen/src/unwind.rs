@@ -1,8 +1,8 @@
 //! Unwinding: which calls of a function lead to which landing pad when they panic, and the
 //! tables that tell the platform's unwinder. All values live in the frame, so a landing pad
 //! needs nothing but the frame pointer, and every frame unwinds the same way.
-use crate::CodegenCx;
 use crate::machine::{Asm, Label, Reg, Size, mem};
+use crate::{CodegenCx, Name};
 use urc_mir::mono::Instance;
 use urc_span::target::Arch;
 
@@ -115,18 +115,16 @@ impl CodegenCx<'_, '_> {
     }
 
     /// The function that tells the unwinder what a frame does with a panic.
-    pub(crate) fn personality(&self) -> Option<&str> {
-        self.personality
-            .get_or_init(|| {
-                let def = self.tcx.lang_item("eh_personality")?;
-                if self.panic_abort || self.tcx.generics_of(def).count() != 0 {
-                    return None;
-                }
-                let inst = Instance::item(def, urc_ty::Args::EMPTY);
-                self.request(inst);
-                Some(self.symbol_for(inst))
-            })
-            .as_deref()
+    pub(crate) fn personality(&self) -> Option<Name> {
+        *self.personality.get_or_init(|| {
+            let def = self.tcx.lang_item("eh_personality")?;
+            if self.panic_abort || self.tcx.generics_of(def).count() != 0 {
+                return None;
+            }
+            let inst = Instance::item(def, urc_ty::Args::EMPTY);
+            self.request(inst);
+            Some(self.symbol_for(inst))
+        })
     }
 
     /// Ends the program over a panic that can't go on, with the message of a lang item.
@@ -139,7 +137,7 @@ impl CodegenCx<'_, '_> {
             }
             _ => "abort".into(),
         };
-        a.call_sym(&symbol);
+        a.call_sym(symbol);
         a.ud2();
     }
 

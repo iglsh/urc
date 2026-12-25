@@ -1,7 +1,9 @@
 //! URC (Ultra Rust Compiler): the native Rust compiler for the Igel build system.
 
 pub mod args;
+mod base;
 mod batch;
+mod image;
 mod native_link;
 mod runtime;
 mod source_metadata;
@@ -9,10 +11,22 @@ mod sysroot;
 mod target_features;
 
 use args::{Command, DevFlags};
+use base::Kept;
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 use urc_span::session::{Options, Session};
+
+pub use urc_span::image::{Allocator, enable as enable_images};
+
+static EMBEDDED_LINKER: std::sync::OnceLock<urc_codegen::link::Embedded> =
+    std::sync::OnceLock::new();
+
+/// For an executable that is also a linker: urc calls it, instead of starting the executable,
+/// when that's the linker to use.
+pub fn embed_linker(linker: urc_codegen::link::Embedded) {
+    let _ = EMBEDDED_LINKER.set(linker);
+}
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -28,6 +42,9 @@ where
         .collect();
     if !raw_args.is_empty() {
         raw_args.remove(0);
+    }
+    if let Some(code) = image::run(&raw_args) {
+        return code;
     }
     if let Some(position) = raw_args
         .iter()
@@ -87,18 +104,6 @@ where
     }
 }
 
-fn active_sysroot() -> Option<PathBuf> {
-    let output = std::process::Command::new("rustc")
-        .args(["--print", "sysroot"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = std::str::from_utf8(&output.stdout).ok()?.trim();
-    (!stdout.is_empty()).then(|| PathBuf::from(stdout))
-}
-
 pub fn print_info(what: &[String], opts: &Options) -> i32 {
     for w in what {
         match w.as_str() {
@@ -138,7 +143,7 @@ pub fn print_info(what: &[String], opts: &Options) -> i32 {
             }
             "host-tuple" => println!("{}", urc_span::target::Target::host().triple),
             "target-libdir" => {
-                let sysroot = opts.sysroot.clone().or_else(active_sysroot);
+                let sysroot = opts.sysroot.clone().or_else(sysroot::active);
                 let directory = sysroot.unwrap_or_default().join("lib/rustlib");
                 println!(
                     "{}",
@@ -146,7 +151,7 @@ pub fn print_info(what: &[String], opts: &Options) -> i32 {
                 );
             }
             "sysroot" => {
-                let sysroot = opts.sysroot.clone().or_else(active_sysroot);
+                let sysroot = opts.sysroot.clone().or_else(sysroot::active);
                 if let Some(root) = sysroot {
                     println!("{}", root.display());
                 } else {
@@ -252,7 +257,7 @@ pub(crate) fn compile_jobs(
         last: Instant::now(),
     };
     if opts.sysroot.is_none() && !dev.interface_only {
-        opts.sysroot = active_sysroot();
+        opts.sysroot = sysroot::active();
     }
     if let Some(toolchain) = &opts.sysroot
         && !dev.interface_only
@@ -261,6 +266,9 @@ pub(crate) fn compile_jobs(
     {
         opts.sysroot = Some(sysroot);
     }
+    let base = (!dev.interface_only).then(|| image::load(&opts)).flatten();
+    timer.stage("image");
+    let has_image = base.is_some();
     let sess = Session::new(opts);
     if sess
         .opts
@@ -312,7 +320,21 @@ pub(crate) fn compile_jobs(
             }
         };
     }
-    let resolver = urc_resolve::resolve_crate(&sess, &crate_name, &input);
+    // `URC_BASE=1`: as with an image, but made on the spot.
+    let base = base.or_else(|| {
+        std::env::var_os("URC_BASE")?;
+        base::Base::build(&sess.opts).map(Box::new)
+    });
+    timer.stage("standard library");
+    let (base, compiled) = match base.map(|base| *base) {
+        Some(base) => (Some(base.resolver), Some((base.krate, base.compiled))),
+        None => (None, None),
+    };
+    let resolver = urc_resolve::resolve_crate(&sess, &crate_name, &input, base);
+    // Not every crate can be compiled on top of it.
+    let extends = resolver.base.defs > 0;
+    let compiled = compiled.filter(|_| extends);
+    let (base_hir, compiled) = compiled.unzip();
     timer.stage("parse, expand, resolve");
     if dev.dump.iter().any(|d| d == "defs") {
         dump_defs(&resolver);
@@ -382,19 +404,25 @@ pub(crate) fn compile_jobs(
     } else {
         None
     };
-    let krate = urc_hir::lower_crate(&resolver);
+    let krate = urc_hir::lower_crate(&resolver, base_hir);
     timer.stage("lower to HIR");
     // Reclaim the expanded AST alongside checking/codegen/linking when an
     // idle worker can do it. A single-worker compilation frees it immediately
     // so it cannot retain both representations until the end of the build.
-    let resolver = if rayon::current_num_threads() == 1 {
+    let resolver = if extends {
+        // Little of it is this crate's.
+        std::mem::forget(resolver);
+        None
+    } else if rayon::current_num_threads() == 1 {
         drop(resolver);
         timer.stage("release AST");
         None
     } else {
         Some(resolver)
     };
-    rayon::scope(|scope| {
+    let krate = Kept::new(krate, extends);
+    let compiled = Kept::new(compiled.unwrap_or_default(), extends);
+    let code = rayon::scope(|scope| {
         let timings = sess.opts.time_passes;
         if let Some(resolver) = resolver {
             scope.spawn(move |_| {
@@ -434,10 +462,12 @@ pub(crate) fn compile_jobs(
                 return 1;
             }
         }
-        let mut tcx = urc_ty::TyCtxt::new(&krate, &sess.dcx, sess.target().pointer_width);
-        tcx.native_c_layout = urc_codegen::supports_target(sess.target());
-        tcx.overflow_checks = sess.opts.overflow_checks;
-        tcx.interpreter = Some(urc_codegen::const_interpreter(sess.target()));
+        let base::Compiled {
+            answers,
+            mono,
+            code,
+        } = compiled.into_inner();
+        let mut tcx = Kept::new(base::type_context(&sess, &krate, answers), extends);
         if let Some(progress) = sess.opts.progress {
             let mut interfaces = vec![None; krate.checked_crates.len()];
             for (interface, &owner) in &krate.source_crates {
@@ -498,6 +528,7 @@ pub(crate) fn compile_jobs(
                     &mut timer,
                     &mut None,
                     &[],
+                    Kept::new(Default::default(), false),
                 );
                 let artifacts =
                     ARTIFACT_CAPTURE.with(|capture| capture.borrow_mut().take().unwrap());
@@ -534,8 +565,13 @@ pub(crate) fn compile_jobs(
             &mut timer,
             &mut published,
             &own_env,
+            Kept::new((mono, code), extends),
         )
-    })
+    });
+    if code == 0 && !has_image {
+        image::make_in_background(&sess.opts);
+    }
+    code
 }
 
 fn finish_compile(
@@ -549,6 +585,7 @@ fn finish_compile(
     timer: &mut Timer,
     published: &mut Option<source_metadata::Published>,
     own_env: &[String],
+    compiled: Kept<(urc_mir::mono::MonoCache, urc_codegen::Cache)>,
 ) -> i32 {
     let krate = tcx.hir;
     let wants_obj = sess
@@ -610,8 +647,10 @@ fn finish_compile(
     // `igl check --compiler urc` and dependency scans substantially cheaper.
     let mut assembly = None;
     let object = if needs_native {
-        let mut mcx =
-            urc_mir::mono::MonoCtxt::new(&tcx, sess.opts.overflow_checks).with_crate(owner);
+        let (mono, code) = compiled.into_inner();
+        let extends = !code.is_empty();
+        let mcx = urc_mir::mono::MonoCtxt::resume(mono, tcx, sess.opts.overflow_checks);
+        let mut mcx = Kept::new(mcx.with_crate(owner), extends);
         mcx.panic_abort = sess.opts.panic == urc_span::session::PanicStrategy::Abort;
         let roots = urc_mir::mono::roots_for_crate(&tcx, &mcx, owner);
         // Normal builds start emitting roots immediately. Eager collection is
@@ -632,9 +671,10 @@ fn finish_compile(
         if sess.dcx.has_errors() {
             return abort(&sess);
         }
-        let cx = urc_codegen::CodegenCx::new(&tcx, &mcx, sess.target())
+        let cx = urc_codegen::CodegenCx::resume(code, tcx, &mcx, sess.target())
             .with_opt_level(&sess.opts.opt_level)
             .with_panic_abort(sess.opts.panic == urc_span::session::PanicStrategy::Abort);
+        let cx = Kept::new(cx, extends);
         let no_main = owner.map_or(tcx.hir.no_main, |id| tcx.hir.crate_no_main[id as usize]);
         let entry = owner.map_or(tcx.hir.entry, |id| tcx.hir.crate_entries[id as usize]);
         let c_main = if !shared && !staticlib && !no_main {
@@ -766,6 +806,7 @@ fn finish_compile(
                 return 1;
             }
         }
+        let cache = sysroot::cache_directory();
         let req = urc_codegen::link::LinkRequest {
             environment,
             target: sess.target(),
@@ -778,6 +819,9 @@ fn finish_compile(
             search_paths: &native.search_paths,
             pie: true,
             shared,
+            cache: cache.as_deref(),
+            // It needn't free its memory, which adds up in a batch.
+            embedded: EMBEDDED_LINKER.get().copied().filter(|_| owner.is_none()),
         };
         let r = urc_codegen::link::link(&req);
         if !wants_obj && !staticlib {

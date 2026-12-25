@@ -1,8 +1,14 @@
 //! Linking: runs the C compiler driver (`cc`, or `-C linker`) the way rustc does, which
 //! finds the C runtime and libc and runs the linker (`-fuse-ld` picks hyprlnk or another).
 
+mod direct;
+
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+/// A linker in this executable: takes a command line, the name first, and gives the exit code.
+pub type Embedded = fn(Vec<OsString>) -> i32;
 
 pub struct LinkRequest<'a> {
     /// Producer-specific linker/SDK/driver environment for shared native jobs.
@@ -20,6 +26,9 @@ pub struct LinkRequest<'a> {
     pub pie: bool,
     /// A C-compatible dynamic library rather than an executable.
     pub shared: bool,
+    /// Where to keep how the C compiler calls the linker.
+    pub cache: Option<&'a Path>,
+    pub embedded: Option<Embedded>,
 }
 
 pub fn link(req: &LinkRequest<'_>) -> Result<(), String> {
@@ -106,13 +115,26 @@ pub fn link(req: &LinkRequest<'_>) -> Result<(), String> {
     if direct {
         cmd.arg(format!("-fuse-ld={}", linker.display()));
     }
-    let out = cmd
+    // A linker that isn't the C compiler's own can treat its caller in its own way.
+    let driver = direct || req.linker.is_none();
+    if apple
+        && driver
+        && let Some(cache) = req.cache
+        && let Some(result) = direct::link(&cmd, &req.objects, req.output, cache, req.embedded)
+    {
+        return result;
+    }
+    run(cmd)
+}
+
+fn run(mut linker: Command) -> Result<(), String> {
+    let name = Path::new(linker.get_program()).display().to_string();
+    let out = linker
         .output()
-        .map_err(|e| format!("couldn't run the linker `{}`: {e}", linker.display()))?;
+        .map_err(|e| format!("couldn't run the linker `{name}`: {e}"))?;
     if !out.status.success() {
         return Err(format!(
-            "linking with `{}` failed: {}\n{}",
-            linker.display(),
+            "linking with `{name}` failed: {}\n{}",
             out.status,
             String::from_utf8_lossy(&out.stderr)
         ));

@@ -76,6 +76,7 @@ impl Resolver<'_> {
                 .defs
                 .iter()
                 .enumerate()
+                .skip(self.base.defs)
                 .filter_map(|(index, def)| {
                     if def.krate != self.current_krate {
                         return None;

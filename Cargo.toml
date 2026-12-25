@@ -51,6 +51,7 @@ rustc-hash = "2"
 hashbrown = { version = "0.17", default-features = false, features = ["inline-more", "default-hasher"] }
 unicode-ident = "1"
 memchr = "2"
+libc = "0.2"
 smallvec = { version = "1", features = ["union", "const_generics"] }
 
 [profile.release]

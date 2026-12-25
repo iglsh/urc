@@ -133,6 +133,67 @@ fn interfaces(sysroot: &Path, opts: &Options) -> PathBuf {
         .join("lib")
 }
 
+/// The sysroot of the `rustc` in the path.
+pub(crate) fn active() -> Option<PathBuf> {
+    // Asking takes longer than most compilations.
+    let known =
+        choice().and_then(|key| Some(cache_directory()?.join(format!("active-{key:016x}"))));
+    if let Some(known) = &known
+        && let Ok(sysroot) = std::fs::read_to_string(known)
+        && Path::new(&sysroot).join("lib").is_dir()
+    {
+        return Some(sysroot.into());
+    }
+    let output = std::process::Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sysroot = std::str::from_utf8(&output.stdout).ok()?.trim();
+    if sysroot.is_empty() {
+        return None;
+    }
+    if let Some(known) = known {
+        let unfinished = known.with_extension(std::process::id().to_string());
+        let _ = std::fs::create_dir_all(known.with_file_name(""))
+            .and_then(|()| std::fs::write(&unfinished, sysroot))
+            .and_then(|()| std::fs::rename(&unfinished, &known));
+    }
+    Some(sysroot.into())
+}
+
+/// Identifies what decides which toolchain `rustc` is: the executable and, as that can be
+/// rustup's, all that rustup goes by.
+fn choice() -> Option<u64> {
+    let modified = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|file| file.modified())
+            .ok()
+    };
+    let mut hasher = std::hash::DefaultHasher::new();
+    let path = std::env::var_os("PATH")?;
+    let rustc = std::env::split_paths(&path)
+        .map(|directory| directory.join(format!("rustc{}", std::env::consts::EXE_SUFFIX)))
+        .find(|file| file.is_file())?;
+    (&rustc, modified(&rustc)).hash(&mut hasher);
+    for name in ["RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "CARGO_HOME"] {
+        std::env::var_os(name).hash(&mut hasher);
+    }
+    let rustup = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
+    let rustup = rustup.or_else(|| Some(PathBuf::from(std::env::var_os("HOME")?).join(".rustup")));
+    modified(&rustup?.join("settings.toml")).hash(&mut hasher);
+    let directory = std::env::current_dir().ok()?;
+    directory.hash(&mut hasher);
+    for directory in directory.ancestors() {
+        for name in ["rust-toolchain", "rust-toolchain.toml"] {
+            modified(&directory.join(name)).hash(&mut hasher);
+        }
+    }
+    Some(hasher.finish())
+}
+
 /// The sysroot to compile with, given a toolchain's: that one if it holds urc's interfaces,
 /// else the one made from it. `None` if its sources aren't complete.
 pub(crate) fn prepare(toolchain: &Path, opts: &Options) -> Option<PathBuf> {
@@ -170,7 +231,7 @@ pub(crate) fn prepare(toolchain: &Path, opts: &Options) -> Option<PathBuf> {
     ready.is_dir().then_some(ready)
 }
 
-fn cache_directory() -> Option<PathBuf> {
+pub(crate) fn cache_directory() -> Option<PathBuf> {
     let set = |name| std::env::var_os(name).filter(|value| !value.is_empty());
     if let Some(directory) = set("URC_CACHE_DIR") {
         return Some(PathBuf::from(directory));

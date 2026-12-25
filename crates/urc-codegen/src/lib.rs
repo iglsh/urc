@@ -12,16 +12,21 @@ pub mod link;
 mod machine;
 pub mod macho;
 mod mangle;
+mod prebuilt;
 mod type_id;
 mod unwind;
 pub mod x86_64;
 
+pub use prebuilt::{Cache, Prebuilt};
+
 use elf::{Object, Section, SymKind, Symbol};
-use std::sync::Mutex;
+use prebuilt::NodeKind;
 use urc_hir as hir;
 use urc_hir::DefId;
 use urc_mir::layout::LayoutCx;
 use urc_mir::mono::{Instance, InstanceKind, MonoCtxt};
+pub(crate) use urc_span::Symbol as Name;
+use urc_span::sync::Mutex;
 use urc_span::target::{Arch, Target};
 use urc_span::{FxHashMap, FxHashSet};
 use urc_ty::{Abi, Args, Const, ConstKind, Ty, TyCtxt, TyKind};
@@ -54,29 +59,98 @@ pub struct CodegenCx<'a, 'h> {
     release: bool,
     panic_abort: bool,
     /// The symbol of the personality function, if panics unwind.
-    personality: std::sync::OnceLock<Option<String>>,
+    personality: std::sync::OnceLock<Option<Name>>,
     /// Whether something calls the stub that catches panics.
     catches: std::sync::atomic::AtomicBool,
     lift_stats: Mutex<hyprlift::Statistics>,
-    rodata: Mutex<(Vec<u8>, FxHashMap<Vec<u8>, String>, Vec<(String, u64, u64)>)>,
-    symbols: urc_span::cache::ShardedCache<Instance, String>,
+    prebuilt: Prebuilt,
+    rodata: Mutex<Rodata>,
+    symbols: urc_span::cache::ShardedCache<Instance, Name>,
     /// Instances code generation found it needs that collection didn't (panic functions).
     requested: Mutex<Vec<Instance>>,
     requested_statics: Mutex<Vec<DefId>>,
     constants: Mutex<constant::Pool>,
-    vtables: Mutex<FxHashMap<(Ty, urc_ty::PredList), VTable>>,
-    drop_glues: Mutex<FxHashMap<(Ty, bool), String>>,
+    vtables: Mutex<Named<(Ty, urc_ty::PredList), VTable>>,
+    drop_glues: Mutex<Named<(Ty, bool), ((Ty, bool), Name)>>,
     type_ids: type_id::TypeIds,
     pub(crate) assembly: Mutex<inline_asm::Assembly>,
 }
 
-struct VTable {
-    name: String,
+/// Things known by symbol, and those that aren't in the object yet.
+#[derive(Default)]
+struct Named<K, V> {
+    names: FxHashMap<K, Name>,
+    new: Vec<V>,
+}
+
+#[derive(Default)]
+struct Rodata {
+    names: FxHashMap<Vec<u8>, Name>,
+    bytes: Vec<u8>,
+    /// Name, offset and size of what `bytes` has.
+    new: Vec<(Name, u64, u64)>,
+}
+
+pub(crate) struct VTable {
+    name: Name,
     size: u64,
     align: u64,
-    methods: Vec<String>,
-    upcasts: Vec<String>,
-    drop: Option<String>,
+    methods: Vec<Name>,
+    upcasts: Vec<Name>,
+    drop: Option<Name>,
+}
+
+impl Rodata {
+    fn add(&mut self, name: Name, bytes: &[u8]) {
+        while self.bytes.len() % 8 != 0 {
+            self.bytes.push(0);
+        }
+        let offset = self.bytes.len() as u64;
+        self.bytes.extend_from_slice(bytes);
+        self.new.push((name, offset, bytes.len() as u64));
+    }
+}
+
+impl VTable {
+    fn references(&self) -> impl Iterator<Item = Name> + '_ {
+        let symbols = self.drop.iter().chain(&self.methods).chain(&self.upcasts);
+        symbols.copied()
+    }
+
+    fn emit(&self, obj: &mut Object, defined: &mut FxHashSet<Name>) {
+        while obj.data.len() % 8 != 0 {
+            obj.data.push(0);
+        }
+        let start = obj.data.len() as u64;
+        let word = |obj: &mut Object, value: u64, symbol: Option<&Name>| {
+            let offset = obj.data.len() as u64;
+            obj.data.extend_from_slice(&value.to_le_bytes());
+            if let Some(symbol) = symbol {
+                let reloc = Reloc {
+                    offset,
+                    symbol: *symbol,
+                    kind: RelocKind::Abs64,
+                    addend: 0,
+                };
+                obj.relocs.push((Section::Data, reloc));
+            }
+        };
+        word(obj, 0, self.drop.as_ref());
+        word(obj, self.size, None);
+        word(obj, self.align, None);
+        for symbol in self.methods.iter().chain(&self.upcasts) {
+            word(obj, 0, Some(symbol));
+        }
+        defined.insert(self.name);
+        obj.symbols.push(Symbol {
+            name: self.name,
+            section: Section::Data,
+            offset: start,
+            size: obj.data.len() as u64 - start,
+            global: false,
+            kind: SymKind::Object,
+        });
+    }
 }
 
 /// The calls of drop glue.
@@ -89,7 +163,7 @@ struct Steps {
 impl Steps {
     const SLOT: i32 = -24;
 
-    fn call(&mut self, a: &mut machine::Asm, callee: &str) {
+    fn call(&mut self, a: &mut machine::Asm, callee: Name) {
         if !self.exception {
             return a.call_sym(callee);
         }
@@ -108,24 +182,43 @@ impl Steps {
 
 impl<'a, 'h> CodegenCx<'a, 'h> {
     pub fn new(tcx: &'a TyCtxt<'h>, mcx: &'a MonoCtxt<'a, 'h>, target: &'a Target) -> Self {
+        Self::resume(Cache::default(), tcx, mcx, target)
+    }
+
+    /// Goes on with what was made for the crate this one extends, for the same target and with
+    /// the same options.
+    pub fn resume(
+        cache: Cache,
+        tcx: &'a TyCtxt<'h>,
+        mcx: &'a MonoCtxt<'a, 'h>,
+        target: &'a Target,
+    ) -> Self {
+        fn named<K, V>(names: FxHashMap<K, Name>) -> Mutex<Named<K, V>> {
+            let new = Vec::new();
+            Mutex::new(Named { names, new })
+        }
         CodegenCx {
             target,
             tcx,
             mcx,
-            lcx: LayoutCx::with_mono(tcx, mcx),
+            lcx: LayoutCx::resume(cache.layouts, tcx, mcx),
             release: false,
             panic_abort: false,
             personality: std::sync::OnceLock::new(),
             catches: std::sync::atomic::AtomicBool::new(false),
             lift_stats: Mutex::new(hyprlift::Statistics::default()),
-            rodata: Mutex::new((Vec::new(), FxHashMap::default(), Vec::new())),
-            symbols: Default::default(),
+            prebuilt: cache.prebuilt,
+            rodata: Mutex::new(Rodata {
+                names: cache.rodata,
+                ..Rodata::default()
+            }),
+            symbols: cache.symbols,
             requested: Mutex::new(Vec::new()),
             requested_statics: Mutex::new(Vec::new()),
-            constants: Mutex::new(constant::Pool::default()),
-            vtables: Mutex::new(FxHashMap::default()),
-            drop_glues: Mutex::new(FxHashMap::default()),
-            type_ids: type_id::TypeIds::default(),
+            constants: Mutex::new(cache.constants),
+            vtables: named(cache.vtables),
+            drop_glues: named(cache.drop_glues),
+            type_ids: cache.type_ids.resume(),
             assembly: Mutex::default(),
         }
     }
@@ -144,6 +237,12 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
         *self.lift_stats.lock().unwrap()
     }
 
+    /// A function of the bundled std that the compiler calls.
+    fn hook(&self, path: &str) -> Option<DefId> {
+        let mut hooks = self.tcx.hir.special.hooks.iter().copied();
+        hooks.find(|&def| self.tcx.def_path(def) == path)
+    }
+
     pub fn request(&self, inst: Instance) {
         self.requested.lock().unwrap().push(inst);
     }
@@ -153,7 +252,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
     }
 
     /// The linker-visible name of an instance.
-    pub fn symbol_for(&self, inst: Instance) -> String {
+    pub fn symbol_for(&self, inst: Instance) -> Name {
         if let Some(s) = self.symbols.get(&inst) {
             return s;
         }
@@ -222,23 +321,18 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
     }
 
     /// A symbol for bytes in read-only data (deduplicated).
-    pub fn rodata_symbol(&self, bytes: &[u8]) -> String {
-        let mut g = self.rodata.lock().unwrap();
-        if let Some(s) = g.1.get(bytes) {
-            return s.clone();
+    pub fn rodata_symbol(&self, bytes: &[u8]) -> Name {
+        let mut rodata = self.rodata.lock().unwrap();
+        if let Some(name) = rodata.names.get(bytes) {
+            return *name;
         }
-        let name = format!(".Lurc.rodata.{}", g.1.len());
-        while g.0.len() % 8 != 0 {
-            g.0.push(0);
-        }
-        let off = g.0.len() as u64;
-        g.0.extend_from_slice(bytes);
-        g.1.insert(bytes.to_vec(), name.clone());
-        g.2.push((name.clone(), off, bytes.len() as u64));
+        let name = Name::from(format!(".Lurc.rodata.{}", rodata.names.len()));
+        rodata.names.insert(bytes.to_vec(), name);
+        rodata.add(name, bytes);
         name
     }
 
-    pub fn static_symbol(&self, def: DefId) -> String {
+    pub fn static_symbol(&self, def: DefId) -> Name {
         mangle::static_symbol(self.tcx, def)
     }
 
@@ -274,9 +368,9 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             .all(|&byte| discriminants.contains(&(byte as i128)))
     }
 
-    pub fn vtable_symbol(&self, ty: Ty, object: urc_ty::PredList) -> Result<String, String> {
-        if let Some(table) = self.vtables.lock().unwrap().get(&(ty, object)) {
-            return Ok(table.name.clone());
+    pub fn vtable_symbol(&self, ty: Ty, object: urc_ty::PredList) -> Result<Name, String> {
+        if let Some(name) = self.vtables.lock().unwrap().names.get(&(ty, object)) {
+            return Ok(*name);
         }
         let drop = self.needs_drop(ty).then(|| self.drop_glue_symbol(ty));
         let layout = self
@@ -298,7 +392,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             let symbol = self.symbol_for(inst);
             methods.push(
                 if self.tracked_definition(Instance::item(def, args)).is_some() {
-                    func::tracked_symbol(&symbol)
+                    func::tracked_symbol(symbol)
                 } else {
                     symbol
                 },
@@ -309,8 +403,13 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             .map(|object| self.vtable_symbol(ty, object))
             .collect::<Result<Vec<_>, _>>()?;
         let mut tables = self.vtables.lock().unwrap();
-        let name = format!(".Lurc.vtable.{}", tables.len());
-        let table = tables.entry((ty, object)).or_insert(VTable {
+        let name = Name::from(format!(".Lurc.vtable.{}", tables.names.len()));
+        // Another thread can have been faster.
+        if let Some(name) = tables.names.get(&(ty, object)) {
+            return Ok(*name);
+        }
+        tables.names.insert((ty, object), name);
+        tables.new.push(VTable {
             name,
             size: layout.size,
             align: layout.align,
@@ -318,20 +417,22 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             upcasts,
             drop,
         });
-        Ok(table.name.clone())
+        Ok(name)
     }
 
-    pub fn drop_glue_symbol(&self, ty: Ty) -> String {
+    pub fn drop_glue_symbol(&self, ty: Ty) -> Name {
         self.drop_glue_symbol_for(ty, false)
     }
 
-    pub(crate) fn drop_glue_symbol_for(&self, ty: Ty, shallow: bool) -> String {
+    pub(crate) fn drop_glue_symbol_for(&self, ty: Ty, shallow: bool) -> Name {
         let mut glues = self.drop_glues.lock().unwrap();
-        if let Some(name) = glues.get(&(ty, shallow)) {
-            return name.clone();
+        let key = (ty, shallow);
+        if let Some(name) = glues.names.get(&key) {
+            return *name;
         }
-        let name = format!(".Lurc.drop.{}", glues.len());
-        glues.insert((ty, shallow), name.clone());
+        let name = Name::from(format!(".Lurc.drop.{}", glues.names.len()));
+        glues.names.insert(key, name);
+        glues.new.push((key, name));
         name
     }
 
@@ -427,7 +528,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
         &self,
         ty: Ty,
         shallow: bool,
-        symbol: String,
+        symbol: Name,
     ) -> Result<func::CompiledFn, String> {
         if shallow && !matches!(ty.kind(), TyKind::Adt(def, _) if self.tcx.adt_def(*def).is_box) {
             return Err(format!("shallow drop of non-Box type `{ty}`"));
@@ -459,7 +560,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             a.store(Size::B64, mem(Reg::Rbp, -16), metadata_arg);
         }
         let call_at =
-            |a: &mut Asm, steps: &mut Steps, offset: i32, callee: &str, metadata: bool| {
+            |a: &mut Asm, steps: &mut Steps, offset: i32, callee: Name, metadata: bool| {
                 a.load(Size::B64, arg, mem(Reg::Rbp, -8));
                 if offset != 0 {
                     a.alu_ri(machine::Alu::Add, Size::B64, arg, offset);
@@ -483,11 +584,11 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                 a.load(Size::B64, metadata_arg, mem(Reg::Rcx, 8));
             }
             a.load(Size::B64, arg, mem(Reg::Rcx, 0));
-            steps.call(&mut a, &symbol);
+            steps.call(&mut a, symbol);
         }
         if let Some(inst) = self.explicit_drop(ty)? {
             self.request(inst);
-            call_at(&mut a, &mut steps, 0, &self.symbol_for(inst), wide);
+            call_at(&mut a, &mut steps, 0, self.symbol_for(inst), wide);
         }
         match *ty.kind() {
             TyKind::Adt(def, args) => {
@@ -614,14 +715,14 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                                     a.load(Size::B64, arg, mem(Reg::Rbp, -8));
                                     a.alu_rr(machine::Alu::Add, Size::B64, arg, Reg::R8);
                                     a.load(Size::B64, metadata_arg, mem(Reg::Rbp, -16));
-                                    steps.call(&mut a, &field_symbol);
+                                    steps.call(&mut a, field_symbol);
                                     continue;
                                 }
                                 call_at(
                                     &mut a,
                                     &mut steps,
                                     variant_layout.field_offset(i) as i32,
-                                    &field_symbol,
+                                    field_symbol,
                                     self.lcx.pointee_metadata(field_ty).is_some(),
                                 );
                             }
@@ -640,7 +741,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                     args,
                 };
                 self.request(inst);
-                call_at(&mut a, &mut steps, 0, &self.symbol_for(inst), false);
+                call_at(&mut a, &mut steps, 0, self.symbol_for(inst), false);
             }
             TyKind::Tuple(_) | TyKind::Closure(..) => {
                 let fields = match *ty.kind() {
@@ -660,7 +761,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                             &mut a,
                             &mut steps,
                             layout.field_offset(i) as i32,
-                            &field_symbol,
+                            field_symbol,
                             self.lcx.pointee_metadata(field_ty).is_some(),
                         );
                     }
@@ -687,7 +788,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
                     a.test_rr(Size::B64, Reg::Rcx, Reg::Rcx);
                     a.jcc(machine::Cond::E, done);
                     a.load(Size::B64, arg, mem(Reg::Rbp, -8));
-                    steps.call(&mut a, &callee);
+                    steps.call(&mut a, callee);
                     a.load(Size::B64, Reg::Rcx, mem(Reg::Rbp, -16));
                     a.alu_ri(machine::Alu::Sub, Size::B64, Reg::Rcx, 1);
                     a.store(Size::B64, mem(Reg::Rbp, -16), Reg::Rcx);
@@ -1083,27 +1184,268 @@ fn codegen_failure(
     }
 }
 
-/// Demand-driven emission. Start with roots, then drain function, static and
-/// drop-glue requests made by emitted code. There is no eager transitive MIR
-/// collection barrier, and a function removed by hyprlift creates no requests.
+enum Failure {
+    Functions(Vec<Option<(Instance, String)>>),
+    Other(String),
+}
+
+/// Demand-driven emission: compiles what is requested, then what that requests, until
+/// nothing is missing.
+struct Emission<'c, 'a, 'h> {
+    cx: &'c CodegenCx<'a, 'h>,
+    compiled: Vec<func::CompiledFn>,
+    static_images: FxHashMap<DefId, constant::Image>,
+    done: FxHashSet<Instance>,
+    statics_done: FxHashSet<DefId>,
+    /// What the program needs of what was compiled ahead, in the order it was found.
+    reached: Vec<u32>,
+    reached_set: FxHashSet<u32>,
+    /// The constant allocations that something refers to. Const execution takes the addresses
+    /// of temporary locals: the others aren't part of the program.
+    constants: FxHashSet<usize>,
+    /// How many of `compiled` and of the new vtables have been searched for references.
+    searched: (usize, usize),
+}
+
+impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
+    fn new(cx: &'c CodegenCx<'a, 'h>) -> Self {
+        Emission {
+            cx,
+            compiled: Vec::new(),
+            static_images: FxHashMap::default(),
+            done: FxHashSet::default(),
+            statics_done: FxHashSet::default(),
+            reached: Vec::new(),
+            reached_set: FxHashSet::default(),
+            constants: FxHashSet::default(),
+            searched: (0, 0),
+        }
+    }
+
+    fn request(&self, instances: impl IntoIterator<Item = Instance>) {
+        self.cx.requested.lock().unwrap().extend(instances);
+    }
+
+    /// The function and, if it has one, its wrapper for callers that don't pass a location.
+    fn compile(&self, inst: Instance) -> Result<Vec<func::CompiledFn>, Option<String>> {
+        let cx = self.cx;
+        let body = cx.mcx.instance_mir(inst);
+        if cx.tcx.dcx.has_errors() {
+            return Err(None);
+        }
+        let function = func::FnGen::new(cx, inst, body.ok_or("no body".to_string())?);
+        let Some((asm, operands)) = function.naked_asm() else {
+            let (body, wrapper) = function.compile()?;
+            return Ok(std::iter::once(body).chain(wrapper).collect());
+        };
+        let symbol = cx.symbol_for(inst);
+        function.emit_naked(&asm, &operands, symbol, cx.is_exported(inst))?;
+        Ok(Vec::new())
+    }
+
+    fn compile_all(&mut self, list: &[Instance]) -> Result<(), Failure> {
+        use rayon::prelude::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        // Enough errors to see what is wrong; compiling on is of no use then.
+        let failed = AtomicUsize::new(0);
+        let results: Vec<_> = list
+            .par_iter()
+            .map(|&inst| {
+                if self.cx.tcx.dcx.has_errors() || failed.load(Ordering::Relaxed) >= 20 {
+                    return Err(None);
+                }
+                self.compile(inst).map_err(|error| {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                    error.map(|error| (inst, error))
+                })
+            })
+            .collect();
+        if results.iter().any(Result::is_err) {
+            let errors = results.into_iter().filter_map(Result::err).collect();
+            return Err(Failure::Functions(errors));
+        }
+        self.compiled
+            .extend(results.into_iter().flatten().flatten());
+        Ok(())
+    }
+
+    fn requested_functions(&mut self) -> Vec<Instance> {
+        let mut requested = std::mem::take(&mut *self.cx.requested.lock().unwrap());
+        requested.retain(|&inst| self.done.insert(inst) && self.cx.mcx.has_body(inst));
+        requested
+    }
+
+    fn requested_statics(&mut self) -> Vec<DefId> {
+        let mut statics = std::mem::take(&mut *self.cx.requested_statics.lock().unwrap());
+        statics.retain(|&def| self.statics_done.insert(def));
+        statics.sort_unstable();
+        statics
+    }
+
+    /// The initial value of a static, unless it is defined elsewhere.
+    fn static_image(&self, def: DefId) -> Result<Option<constant::Image>, String> {
+        match self.cx.tcx.hir.get_item(def).map(|item| &item.kind) {
+            Some(hir::ItemKind::Static { foreign: true, .. }) => Ok(None),
+            Some(hir::ItemKind::Static {
+                body: Some(body), ..
+            }) => {
+                let ty = self.cx.tcx.type_of(def);
+                let image = self.cx.const_body_image(*body, ty, Args::EMPTY);
+                image.map(Some)
+            }
+            _ => Err("static has no initializer".into()),
+        }
+    }
+
+    fn run(&mut self) -> Result<(), Failure> {
+        let cx = self.cx;
+        loop {
+            let statics = self.requested_statics();
+            let mut requested = self.requested_functions();
+            let glues = std::mem::take(&mut cx.drop_glues.lock().unwrap().new);
+            if statics.is_empty() && requested.is_empty() && glues.is_empty() {
+                break;
+            }
+            for def in statics {
+                if !cx.prebuilt.is_empty()
+                    && let Some(node) = cx.prebuilt.find(cx.static_symbol(def))
+                    && matches!(cx.prebuilt.nodes[node as usize].kind, NodeKind::Static(..))
+                {
+                    self.reach(node);
+                    continue;
+                }
+                match self.static_image(def) {
+                    Ok(Some(image)) => {
+                        self.search_image(&image);
+                        self.static_images.insert(def, image);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        let path = cx.tcx.def_path(def);
+                        return Err(Failure::Other(format!("static `{path}`: {error}")));
+                    }
+                }
+            }
+            if !cx.prebuilt.is_empty() {
+                requested.retain(|&inst| {
+                    let node = cx.prebuilt.function(cx.symbol_for(inst));
+                    node.inspect(|&node| self.reach(node)).is_none()
+                });
+            }
+            self.compile_all(&requested)?;
+            for ((ty, shallow), name) in glues {
+                let glue = cx.compile_drop_glue(ty, shallow, name);
+                self.compiled.push(glue.map_err(Failure::Other)?);
+            }
+            self.search();
+        }
+        if cx.catches.load(std::sync::atomic::Ordering::Relaxed)
+            && cx.prebuilt.find(unwind::CATCH.into()).is_none()
+        {
+            self.compiled.push(cx.compile_catch());
+        }
+        Ok(())
+    }
+
+    /// Finds what the new functions and vtables refer to.
+    fn search(&mut self) {
+        let compiled = std::mem::take(&mut self.compiled);
+        for function in &compiled[self.searched.0..] {
+            for reloc in &function.relocs {
+                self.search_symbol(reloc.symbol);
+            }
+        }
+        self.searched.0 = compiled.len();
+        self.compiled = compiled;
+        if self.cx.prebuilt.is_empty() {
+            return;
+        }
+        let tables = &self.cx.vtables;
+        let symbols: Vec<Name> = tables.lock().unwrap().new[self.searched.1..]
+            .iter()
+            .inspect(|_| self.searched.1 += 1)
+            .flat_map(|table| table.references())
+            .collect();
+        for symbol in symbols {
+            self.search_symbol(symbol);
+        }
+    }
+
+    fn search_image(&mut self, image: &constant::Image) {
+        for reloc in &image.relocs {
+            self.search_symbol(reloc.symbol);
+        }
+    }
+
+    fn search_symbol(&mut self, symbol: Name) {
+        let index = self.cx.constants.lock().unwrap().index_of(symbol);
+        if let Some(index) = index {
+            self.search_constant(index);
+        } else if let Some(node) = self.cx.prebuilt.find(symbol) {
+            self.reach(node);
+        }
+    }
+
+    fn search_constant(&mut self, index: usize) {
+        if self.constants.insert(index) {
+            let relocs = {
+                let pool = self.cx.constants.lock().unwrap();
+                pool.entries[index].1.relocs.clone()
+            };
+            for reloc in relocs {
+                self.search_symbol(reloc.symbol);
+            }
+        }
+    }
+
+    fn reach(&mut self, node: u32) {
+        let cx = self.cx;
+        let mut work = vec![node];
+        while let Some(node) = work.pop() {
+            if !self.reached_set.insert(node) {
+                continue;
+            }
+            self.reached.push(node);
+            work.extend_from_slice(cx.prebuilt.edges(node));
+            match &cx.prebuilt.nodes[node as usize].kind {
+                NodeKind::Constant(index) => {
+                    self.constants.insert(*index);
+                }
+                NodeKind::Missing(inst) => {
+                    let inst = match inst.kind {
+                        InstanceKind::AllocatorShim { function, .. } => {
+                            cx.resolve(function, inst.args).unwrap_or(*inst)
+                        }
+                        _ => *inst,
+                    };
+                    cx.request(inst);
+                }
+                NodeKind::MissingStatic(def) => cx.requested_statics.lock().unwrap().push(*def),
+                NodeKind::MissingGlue(ty, shallow, name) => {
+                    let glue = ((*ty, *shallow), *name);
+                    cx.drop_glues.lock().unwrap().new.push(glue);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Compiles the program from its roots. There is no eager transitive MIR collection barrier,
+/// and a function removed by hyprlift creates no requests.
 pub fn codegen(
     cx: &CodegenCx<'_, '_>,
     instances: &[Instance],
     statics: &[DefId],
     c_main: Option<Instance>,
 ) -> CodegenOutput {
-    use rayon::prelude::*;
     let runtime_start = c_main.and_then(|main| {
         let InstanceKind::Item(def) = main.kind else {
             return None;
         };
         let result = cx.tcx.fn_sig(def).subst(main.args).output();
-        let bundled = cx.tcx.hir.items.iter().flatten().find(|item| {
-            item.name.as_str() == "__urc_run_main"
-                && cx.tcx.def_path(item.def) == "std::rt::__urc_run_main"
-        });
-        let def = bundled
-            .map(|item| item.def)
+        let def = cx
+            .hook("std::rt::__urc_run_main")
             .or_else(|| cx.tcx.lang_item("start"))?;
         let start = Instance::item(def, Args::from_tys(&[result]));
         cx.request(start);
@@ -1127,167 +1469,44 @@ pub fn codegen(
             ] };
         }
     }
-    let compile_all =
-        |list: &[Instance]| -> Result<Vec<func::CompiledFn>, Vec<Option<(Instance, String)>>> {
-            // Enough errors to see what is wrong; compiling on is of no use then.
-            let failed = std::sync::atomic::AtomicUsize::new(0);
-            let results: Vec<_> = list
-                .par_iter()
-                .filter(|i| cx.mcx.has_body(**i))
-                .map(|&inst| {
-                    if cx.tcx.dcx.has_errors()
-                        || failed.load(std::sync::atomic::Ordering::Relaxed) >= 20
-                    {
-                        return Err(None);
-                    }
-                    let compiled = match cx.mcx.instance_mir(inst) {
-                        _ if cx.tcx.dcx.has_errors() => return Err(None),
-                        None => Err("no body".to_string()),
-                        Some(body) => {
-                            let function = func::FnGen::new(cx, inst, body);
-                            match function.naked_asm() {
-                                Some((asm, operands)) => function
-                                    .emit_naked(
-                                        &asm,
-                                        &operands,
-                                        cx.symbol_for(inst),
-                                        cx.is_exported(inst),
-                                    )
-                                    .map(|()| None),
-                                None => function.compile().map(Some),
-                            }
-                        }
-                    };
-                    compiled.map_err(|e| {
-                        failed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        Some((inst, e))
-                    })
-                })
-                .collect();
-            if results.iter().any(Result::is_err) {
-                return Err(results.into_iter().filter_map(Result::err).collect());
-            }
-            Ok(results
-                .into_iter()
-                .filter_map(Result::ok)
-                .flatten()
-                .flat_map(|(body, wrapper)| std::iter::once(body).chain(wrapper))
-                .collect())
-        };
-    // After a backend error, don't compile thousands of unusable functions, drain
-    // their late requests, or assemble an object that cannot be linked.
-    let mut done = FxHashSet::default();
-    let roots: Vec<_> = instances
-        .iter()
-        .copied()
-        .filter(|i| done.insert(*i))
-        .collect();
-    let mut compiled = match compile_all(&roots) {
-        Ok(functions) => functions,
-        Err(error) => return codegen_failure(cx, error),
-    };
+    let mut emission = Emission::new(cx);
+    emission.request(instances.iter().copied());
     if let Err(error) = inline_asm::global_asm(cx) {
         return codegen_failure(cx, vec![Some((instances[0], error))]);
     }
-    let mut all_statics: FxHashSet<DefId> = statics.iter().copied().collect();
-    // Reserve every root before emission so recursion and repeated requests
-    // cannot schedule it twice. The same set lives through every frontier.
-    let mut glues_done = FxHashSet::default();
-    let mut static_images = FxHashMap::default();
-    let mut statics_done = FxHashSet::default();
-    loop {
-        all_statics.extend(std::mem::take(&mut *cx.requested_statics.lock().unwrap()));
-        let mut pending_statics: Vec<_> = all_statics
-            .iter()
-            .copied()
-            .filter(|def| !statics_done.contains(def))
-            .collect();
-        pending_statics.sort();
-        let has_statics = !pending_statics.is_empty();
-        for def in pending_statics {
-            statics_done.insert(def);
-            let item = cx.tcx.hir.get_item(def);
-            if let Some(hir::Item {
-                kind: hir::ItemKind::Static { foreign: true, .. },
-                ..
-            }) = item
-            {
-                continue;
-            }
-            let value = match item.map(|item| &item.kind) {
-                Some(hir::ItemKind::Static {
-                    body: Some(body), ..
-                }) => cx.const_body_image(*body, cx.tcx.type_of(def), Args::EMPTY),
-                _ => Err("static has no initializer".into()),
-            };
-            match value {
-                Ok(value) => {
-                    static_images.insert(def, value);
-                }
-                Err(error) => {
-                    return CodegenOutput {
-                        object: Vec::new(),
-                        assembly: None,
-                        errors: vec![format!("static `{}`: {error}", cx.tcx.def_path(def))],
-                    };
-                }
-            }
-        }
-        let requested: Vec<Instance> = std::mem::take(&mut *cx.requested.lock().unwrap())
-            .into_iter()
-            .filter(|i| !done.contains(i))
-            .collect();
-        let has_requested = !requested.is_empty();
-        if has_requested {
-            let more: Vec<Instance> = requested.into_iter().filter(|i| done.insert(*i)).collect();
-            match compile_all(&more) {
-                Ok(functions) => compiled.extend(functions),
-                Err(error) => return codegen_failure(cx, error),
-            };
-        }
-        let glues: Vec<_> = cx
-            .drop_glues
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(ty, _)| !glues_done.contains(*ty))
-            .map(|(&ty, name)| (ty, name.clone()))
-            .collect();
-        if !has_requested
-            && !has_statics
-            && glues.is_empty()
-            && cx.requested_statics.lock().unwrap().is_empty()
-        {
-            break;
-        }
-        for ((ty, shallow), name) in glues {
-            glues_done.insert((ty, shallow));
-            match cx.compile_drop_glue(ty, shallow, name) {
-                Ok(function) => compiled.push(function),
-                Err(error) => {
-                    return CodegenOutput {
-                        object: Vec::new(),
-                        assembly: None,
-                        errors: vec![error],
-                    };
-                }
-            }
-        }
+    cx.requested_statics.lock().unwrap().extend(statics);
+    if let Err(errors) = emission.run() {
+        return match errors {
+            Failure::Functions(errors) => codegen_failure(cx, errors),
+            Failure::Other(error) => CodegenOutput {
+                object: Vec::new(),
+                assembly: None,
+                errors: vec![error],
+            },
+        };
     }
-    if cx.catches.load(std::sync::atomic::Ordering::Relaxed) {
-        compiled.push(cx.compile_catch());
-    }
+    let Emission {
+        mut compiled,
+        static_images,
+        reached,
+        constants: live,
+        ..
+    } = emission;
     // Small images keep one-instruction calls. Large arm64 images can place
     // callees or import stubs beyond BL's range, so extend their calls before
     // function concatenation; all symbol/relocation offsets then follow the
     // ordinary object assembly path. Leave headroom for linker-created data.
+    let prebuilt_functions = || reached.iter().filter_map(|&node| cx.prebuilt.code(node));
+    let prebuilt_code: usize = prebuilt_functions().map(|f| f.code.len() + 15).sum();
     let extended_calls = cx.target.arch == Arch::Aarch64
         && compiled
             .iter()
             .map(|function| function.code.len() + 15)
             .sum::<usize>()
+            + prebuilt_code
             >= 64 * 1024 * 1024;
     if extended_calls {
+        compiled.extend(prebuilt_functions().map(|function| function.to_owned()));
         // C runtime objects follow this object's text at link time. Keep the
         // explicitly exported Rust runtime entry points beside that boundary,
         // so their C callers do not branch across the entire Rust image.
@@ -1310,15 +1529,15 @@ pub fn codegen(
         ..Object::default()
     };
     let errors = Vec::new();
-    let mut defined: FxHashMap<String, ()> = FxHashMap::default();
+    let mut defined: FxHashSet<Name> = FxHashSet::default();
     let mut text_relocs: Vec<Reloc> = Vec::new();
-    let mut add_fn = |obj: &mut Object, f: func::CompiledFn, text_relocs: &mut Vec<Reloc>| {
+    let mut add_fn = |obj: &mut Object, f: func::FnView<'_>, text_relocs: &mut Vec<Reloc>| {
         while obj.text.len() % 16 != 0 {
             obj.text.push(0xCC);
         }
         let off = obj.text.len() as u64;
-        obj.text.extend_from_slice(&f.code);
-        if let Some(sites) = &f.unwind {
+        obj.text.extend_from_slice(f.code);
+        if let Some(sites) = f.unwind {
             let data = (!sites.is_empty()).then(|| {
                 while !obj.language_data.len().is_multiple_of(4) {
                     obj.language_data.push(0);
@@ -1333,11 +1552,12 @@ pub fn codegen(
                 data,
             });
         }
-        for mut r in f.relocs {
+        for r in f.relocs {
+            let mut r = r.clone();
             r.offset += off;
             text_relocs.push(r);
         }
-        defined.insert(f.symbol.clone(), ());
+        defined.insert(f.symbol);
         obj.symbols.push(Symbol {
             name: f.symbol,
             section: Section::Text,
@@ -1347,8 +1567,13 @@ pub fn codegen(
             kind: SymKind::Func,
         });
     };
-    for function in compiled {
-        add_fn(&mut obj, function, &mut text_relocs);
+    for function in &compiled {
+        add_fn(&mut obj, function.view(), &mut text_relocs);
+    }
+    if !extended_calls {
+        for function in prebuilt_functions() {
+            add_fn(&mut obj, function, &mut text_relocs);
+        }
     }
     // `main` for C runtimes, calling the Rust `main`.
     if let Some(main) = c_main {
@@ -1357,13 +1582,10 @@ pub fn codegen(
         use x86_64::asm::Reg;
         let frame = a.prologue();
         a.patch_frame(frame, 0);
-        if let Some(initializer) = cx.tcx.hir.items.iter().flatten().find(|item| {
-            item.name.as_str() == "__urc_init_args"
-                && cx.tcx.def_path(item.def) == "std::env::__urc_init_args"
-        }) {
+        if let Some(initializer) = cx.hook("std::env::__urc_init_args") {
             // argc/argv are already in the platform's C argument registers;
             // the entry prologue leaves them intact on both supported ISAs.
-            a.call_sym(&cx.symbol_for(Instance::item(initializer.def, Args::EMPTY)));
+            a.call_sym(cx.symbol_for(Instance::item(initializer, Args::EMPTY)));
         }
         if let Some(start) = runtime_start {
             // Let typed Rust MIR call main with its real return ABI, report
@@ -1389,10 +1611,10 @@ pub fn codegen(
                     a.mov_ri(Reg::Rcx, 0);
                 }
             }
-            a.lea_rip(argument, &target, 0);
-            a.call_sym(&cx.symbol_for(start));
+            a.lea_rip(argument, target, 0);
+            a.call_sym(cx.symbol_for(start));
         } else {
-            a.call_sym(&target);
+            a.call_sym(target);
             a.mov_ri(Reg::Rax, 0);
         }
         a.epilogue();
@@ -1409,13 +1631,14 @@ pub fn codegen(
         }
         add_fn(
             &mut obj,
-            x86_64::func::CompiledFn {
+            func::CompiledFn {
                 symbol: "main".into(),
                 code,
                 relocs,
                 global: true,
                 unwind: cx.unwinding().then(Vec::new),
-            },
+            }
+            .view(),
             &mut text_relocs,
         );
     }
@@ -1423,41 +1646,17 @@ pub fn codegen(
     // can be the only reference keeping a function or another static alive.
     let mut static_images: Vec<_> = static_images.into_iter().collect();
     static_images.sort_by_key(|(def, _)| *def);
-    let allocations = std::mem::take(&mut cx.constants.lock().unwrap().entries);
-    let allocation_index: FxHashMap<_, _> = allocations
-        .iter()
-        .enumerate()
-        .map(|(index, (name, _))| (name.as_str(), index))
-        .collect();
-    // Const execution takes addresses of temporary locals. Only allocations
-    // reachable from machine code or a static initializer belong in the object.
-    let mut work: Vec<_> = text_relocs
-        .iter()
-        .map(|reloc| reloc.symbol.clone())
-        .chain(
-            static_images
-                .iter()
-                .flat_map(|(_, image)| image.relocs.iter().map(|reloc| reloc.symbol.clone())),
-        )
-        .collect();
-    let mut live = FxHashSet::default();
-    while let Some(symbol) = work.pop() {
-        if let Some(&index) = allocation_index.get(symbol.as_str())
-            && live.insert(index)
-        {
-            work.extend(
-                allocations[index]
-                    .1
-                    .relocs
-                    .iter()
-                    .map(|reloc| reloc.symbol.clone()),
-            );
-        }
-    }
-    drop(allocation_index);
-    for (def, value) in static_images {
+    let prebuilt_nodes = || {
+        let nodes = reached.iter();
+        nodes.map(|&node| &cx.prebuilt.nodes[node as usize].kind)
+    };
+    let prebuilt_statics = prebuilt_nodes().filter_map(|kind| match kind {
+        NodeKind::Static(def, image) => Some((*def, image.clone())),
+        _ => None,
+    });
+    for (def, value) in static_images.into_iter().chain(prebuilt_statics) {
         let name = cx.static_symbol(def);
-        if defined.contains_key(&name) {
+        if defined.contains(&name) {
             continue;
         }
         if cx.is_thread_local(def) {
@@ -1466,96 +1665,56 @@ pub fn codegen(
             value.emit(name, &mut obj, &mut defined);
         }
     }
-    for (index, (name, value)) in allocations.into_iter().enumerate() {
-        if live.contains(&index) {
-            value.emit(name, &mut obj, &mut defined);
+    let mut pool = cx.constants.lock().unwrap();
+    let mut live: Vec<_> = live.into_iter().collect();
+    live.sort_unstable();
+    for index in live {
+        let (name, value) = &mut pool.entries[index];
+        let (name, value) = (std::mem::take(name), value.clone());
+        value.emit(name, &mut obj, &mut defined);
+    }
+    drop(pool);
+    let mut rodata = std::mem::take(&mut *cx.rodata.lock().unwrap());
+    let mut tables = std::mem::take(&mut cx.vtables.lock().unwrap().new);
+    tables.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    for table in &tables {
+        table.emit(&mut obj, &mut defined);
+    }
+    for kind in prebuilt_nodes() {
+        match kind {
+            NodeKind::Rodata(name, bytes) => rodata.add(*name, cx.prebuilt.rodata(*bytes)),
+            NodeKind::VTable(table) => table.emit(&mut obj, &mut defined),
+            _ => {}
         }
     }
-    let rodata = cx.rodata.lock().unwrap();
-    obj.rodata = rodata.0.clone();
-    for (name, off, size) in &rodata.2 {
-        defined.insert(name.clone(), ());
+    obj.rodata = rodata.bytes;
+    for (name, offset, size) in rodata.new {
+        defined.insert(name);
         obj.symbols.push(Symbol {
-            name: name.clone(),
+            name,
             section: Section::Rodata,
-            offset: *off,
-            size: *size,
-            global: false,
-            kind: SymKind::Object,
-        });
-    }
-    for table in cx.vtables.lock().unwrap().values() {
-        while obj.data.len() % 8 != 0 {
-            obj.data.push(0);
-        }
-        let off = obj.data.len() as u64;
-        let drop_offset = obj.data.len() as u64;
-        obj.data.extend_from_slice(&0u64.to_le_bytes());
-        if let Some(symbol) = &table.drop {
-            obj.relocs.push((
-                Section::Data,
-                Reloc {
-                    offset: drop_offset,
-                    symbol: symbol.clone(),
-                    kind: RelocKind::Abs64,
-                    addend: 0,
-                },
-            ));
-        }
-        obj.data.extend_from_slice(&table.size.to_le_bytes());
-        obj.data.extend_from_slice(&table.align.to_le_bytes());
-        for method in &table.methods {
-            let offset = obj.data.len() as u64;
-            obj.data.extend_from_slice(&0u64.to_le_bytes());
-            obj.relocs.push((
-                Section::Data,
-                Reloc {
-                    offset,
-                    symbol: method.clone(),
-                    kind: RelocKind::Abs64,
-                    addend: 0,
-                },
-            ));
-        }
-        for symbol in &table.upcasts {
-            let offset = obj.data.len() as u64;
-            obj.data.extend_from_slice(&0u64.to_le_bytes());
-            obj.relocs.push((
-                Section::Data,
-                Reloc {
-                    offset,
-                    symbol: symbol.clone(),
-                    kind: RelocKind::Abs64,
-                    addend: 0,
-                },
-            ));
-        }
-        defined.insert(table.name.clone(), ());
-        obj.symbols.push(Symbol {
-            name: table.name.clone(),
-            section: Section::Data,
-            offset: off,
-            size: obj.data.len() as u64 - off,
+            offset,
+            size,
             global: false,
             kind: SymKind::Object,
         });
     }
     if obj.frames.iter().any(|frame| frame.data.is_some()) {
-        obj.personality = cx.personality().map(str::to_owned);
+        obj.personality = cx.personality();
     }
     let assembly = cx.assembly.lock().unwrap();
     for symbol in &mut obj.symbols {
         symbol.global |= assembly.referenced.contains(&symbol.name);
     }
     // Everything referenced but not defined here: undefined (the linker finds it).
-    let mut undefined: Vec<String> = text_relocs
+    let mut undefined: Vec<Name> = text_relocs
         .iter()
-        .map(|r| r.symbol.clone())
-        .chain(obj.relocs.iter().map(|(_, r)| r.symbol.clone()))
-        .chain(obj.personality.clone())
-        .filter(|s| !defined.contains_key(s))
+        .map(|r| r.symbol)
+        .chain(obj.relocs.iter().map(|(_, r)| r.symbol))
+        .chain(obj.personality)
+        .filter(|s| !defined.contains(s))
         .collect();
-    undefined.sort();
+    undefined.sort_unstable_by_key(|name| name.as_str());
     undefined.dedup();
     for s in undefined {
         obj.symbols.push(Symbol {

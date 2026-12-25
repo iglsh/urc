@@ -39,6 +39,7 @@ id!(ClosureId, "closure");
 // -------------------------------------------------------------------------------------------
 // Crate and items
 
+#[derive(Default)]
 pub struct Crate {
     pub source_crates: FxHashMap<std::path::PathBuf, u32>,
     pub crate_entries: Vec<Option<DefId>>,
@@ -65,6 +66,8 @@ pub struct Crate {
     /// Root checking sees its complete dependency closure; dependency inference
     /// must not acquire new candidates from downstream crates.
     pub crate_dependencies: Vec<Vec<bool>>,
+    /// The crates whose scopes name something of another crate.
+    pub crate_edges: urc_span::FxHashSet<(u32, u32)>,
     /// The crates whose impls count in the one being compiled: unused `--extern`s don't.
     pub used_crates: Vec<bool>,
     /// Source-backed metadata and compiler/sysroot interfaces. Their headers
@@ -83,29 +86,93 @@ pub struct Crate {
     /// The `main` function of a binary crate, if any.
     pub entry: Option<DefId>,
     pub features: urc_span::FxHashSet<Symbol>,
+    pub special: SpecialItems,
+}
+
+/// Items the compiler looks for by what they are, not by name or type.
+#[derive(Default)]
+pub struct SpecialItems {
+    /// Functions other languages can call.
+    pub exported: Vec<DefId>,
+    /// Bodies of functions std's crates declare to each other as foreign.
+    pub internal: FxHashMap<Symbol, Vec<DefId>>,
+    pub allocators: Vec<DefId>,
+    pub assembly: Vec<DefId>,
+    /// Functions named `__urc_…`, in the bundled std.
+    pub hooks: Vec<DefId>,
+    /// Functions that define the hidden types of aliases.
+    pub opaque_definers: Vec<DefId>,
+}
+
+impl SpecialItems {
+    pub fn add(&mut self, item: &Item) {
+        if item.attrs.global_allocator {
+            self.allocators.push(item.def);
+        }
+        match &item.kind {
+            ItemKind::GlobalAsm(_) => self.assembly.push(item.def),
+            ItemKind::Fn(f) if f.body.is_some() => {
+                if item.attrs.no_mangle || item.attrs.export_name.is_some() {
+                    self.exported.push(item.def);
+                }
+                let mut attrs = item.attrs.rustc.iter();
+                if !f.foreign && attrs.any(|a| a.as_str() == "rustc_std_internal_symbol") {
+                    self.internal.entry(item.name).or_default().push(item.def);
+                }
+                if item.name.as_str().starts_with("__urc_") {
+                    self.hooks.push(item.def);
+                }
+                if !item.attrs.define_opaque.is_empty() {
+                    self.opaque_definers.push(item.def);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 impl Crate {
     /// Diagnostic and symbol paths are rarely needed for most dependency items.
     /// Snapshot just the naming information so a lazy namer can outlive this HIR.
     pub fn definition_paths(&self) -> DefinitionPaths {
-        DefinitionPaths {
-            crate_name: self.crate_name,
-            nodes: self
-                .def_names
-                .iter()
-                .enumerate()
-                .map(|(i, &name)| PathNode {
-                    name,
-                    parent: self.def_parents[i],
-                    is_impl: matches!(self.def_kinds[i], DefKind::Impl { .. }),
-                })
-                .collect(),
-            cached: (0..self.def_names.len())
-                .map(|_| std::sync::OnceLock::new())
-                .collect(),
+        let mut paths = DefinitionPaths::default();
+        self.extend_definition_paths(&mut paths);
+        paths
+    }
+
+    /// Adds the definitions that `paths`, of the crate this one goes on from, doesn't have.
+    pub fn extend_definition_paths(&self, paths: &mut DefinitionPaths) {
+        paths.crate_name = self.crate_name;
+        let node = |i: usize| PathNode {
+            name: self.def_names[i],
+            parent: self.def_parents[i],
+            is_impl: matches!(self.def_kinds[i], DefKind::Impl { .. }),
+        };
+        let from = paths.nodes.len();
+        paths.nodes.extend((from..self.def_names.len()).map(node));
+        paths
+            .cached
+            .resize_with(paths.nodes.len(), std::sync::OnceLock::new);
+        let root = self.root.0 as usize;
+        if root < from {
+            paths.nodes[root] = node(root);
+            paths.cached[root] = std::sync::OnceLock::new();
         }
     }
+    /// Makes room for the definitions of a crate that goes on from this one.
+    pub fn reserve_room(&mut self) {
+        use urc_span::ROOM;
+        self.items.reserve_exact(ROOM);
+        self.bodies.reserve_exact(ROOM);
+        self.impls.reserve_exact(ROOM);
+        self.def_kinds.reserve_exact(ROOM);
+        self.def_parents.reserve_exact(ROOM);
+        self.def_names.reserve_exact(ROOM);
+        self.def_spans.reserve_exact(ROOM);
+        self.def_krates.reserve_exact(ROOM);
+        self.traits_in_scope.reserve(ROOM / 4);
+    }
+
     pub fn is_local(&self, def: DefId) -> bool {
         self.def_krates.get(def.0 as usize).copied().unwrap_or(0) == 0
     }
@@ -196,6 +263,7 @@ struct PathNode {
     is_impl: bool,
 }
 
+#[derive(Default)]
 pub struct DefinitionPaths {
     crate_name: Symbol,
     nodes: Vec<PathNode>,
@@ -203,6 +271,11 @@ pub struct DefinitionPaths {
 }
 
 impl DefinitionPaths {
+    pub fn reserve_room(&mut self) {
+        self.nodes.reserve_exact(urc_span::ROOM);
+        self.cached.reserve_exact(urc_span::ROOM);
+    }
+
     pub fn get(&self, def: DefId) -> String {
         let Some(node) = self.nodes.get(def.0 as usize) else {
             return format!("{def:?}");

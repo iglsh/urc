@@ -9,9 +9,9 @@
 mod encode;
 mod registers;
 
-use crate::CodegenCx;
 use crate::func::{DEST, FnGen};
 use crate::machine::{Alu, Asm, Cond, Reg, Size, mem};
+use crate::{CodegenCx, Name};
 use registers::{Bank, Register};
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -30,10 +30,14 @@ pub(crate) struct Assembly {
     /// By symbol, so the text doesn't depend on the order functions are compiled in.
     pieces: BTreeMap<String, String>,
     /// What the assembly refers to: these symbols must be visible outside the main object.
-    pub(crate) referenced: FxHashSet<String>,
+    pub(crate) referenced: FxHashSet<Name>,
 }
 
 impl Assembly {
+    pub(crate) fn len(&self) -> usize {
+        self.pieces.len()
+    }
+
     /// The assembler's input, if there is any.
     pub(crate) fn finish(&self, target: &Target) -> Option<String> {
         if self.pieces.is_empty() {
@@ -202,7 +206,7 @@ impl FnGen<'_, '_, '_> {
             let symbol = self.asm_function(asm, &template, &slots, &taken, labels.len());
             let argument = self.arg_regs()[0];
             self.a.lea(argument, at(0));
-            self.a.call_sym(&symbol);
+            self.a.call_sym(symbol);
             if !labels.is_empty() {
                 let slot = self.alloc(8, 8);
                 self.a.store(Size::B64, mem(Reg::Rbp, slot), Reg::Rax);
@@ -377,7 +381,7 @@ impl FnGen<'_, '_, '_> {
         &self,
         asm: &InlineAsm,
         operands: &[AsmOperand],
-        symbol: String,
+        symbol: Name,
         exported: bool,
     ) -> Result<(), String> {
         let target = self.cx.target;
@@ -394,7 +398,7 @@ impl FnGen<'_, '_, '_> {
         let template = render(target, asm, &rendered, &[])?;
         let mut text = String::new();
         if asm.kind == AsmMacro::NakedAsm {
-            text.push_str(&function_header(target, &symbol, exported));
+            text.push_str(&function_header(target, symbol.as_str(), exported));
         }
         let intel = target.arch == Arch::X86_64 && !asm.options.contains(AsmOptions::ATT_SYNTAX);
         if intel {
@@ -409,7 +413,12 @@ impl FnGen<'_, '_, '_> {
             // It may have left another section active.
             text.push_str(".text\n");
         }
-        self.cx.assembly.lock().unwrap().pieces.insert(symbol, text);
+        self.cx
+            .assembly
+            .lock()
+            .unwrap()
+            .pieces
+            .insert(symbol.to_string(), text);
         Ok(())
     }
 
@@ -441,7 +450,7 @@ impl FnGen<'_, '_, '_> {
             self.cx.symbol_for(instance)
         };
         let mut assembly = self.cx.assembly.lock().unwrap();
-        let name = symbol_text(self.cx.target, &symbol);
+        let name = symbol_text(self.cx.target, symbol.as_str());
         assembly.referenced.insert(symbol);
         Ok(name)
     }
@@ -449,12 +458,12 @@ impl FnGen<'_, '_, '_> {
 
 /// Emits the `global_asm!`s of a crate and what it depends on.
 pub(crate) fn global_asm(cx: &CodegenCx<'_, '_>) -> Result<(), String> {
-    for item in cx.tcx.hir.items.iter().flatten() {
-        if !matches!(item.kind, hir::ItemKind::GlobalAsm(_)) || !cx.mcx.in_crate(item.def) {
+    for &def in &cx.tcx.hir.special.assembly {
+        if !cx.mcx.in_crate(def) {
             continue;
         }
         let instance = Instance {
-            kind: InstanceKind::Item(item.def),
+            kind: InstanceKind::Item(def),
             args: Args::EMPTY,
         };
         let Some(body) = cx.mcx.instance_mir(instance) else {
@@ -463,8 +472,8 @@ pub(crate) fn global_asm(cx: &CodegenCx<'_, '_>) -> Result<(), String> {
         let function = FnGen::new(cx, instance, body);
         if let Some((asm, operands)) = function.naked_asm() {
             // In source order, before the functions.
-            let key = format!("\0{:010}", item.def.0);
-            function.emit_naked(&asm, &operands, key, false)?;
+            let key = format!("\0{:010}", def.0);
+            function.emit_naked(&asm, &operands, key.into(), false)?;
         }
     }
     Ok(())

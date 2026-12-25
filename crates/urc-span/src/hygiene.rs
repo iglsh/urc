@@ -12,8 +12,9 @@
 //! that don't apply: locals compare [`SyntaxContext::normalize_to_macro_rules`], items compare
 //! [`SyntaxContext::normalize_to_macros_2_0`].
 
+use crate::sync::Global;
 use crate::{Edition, Span, SyntaxContext};
-use std::sync::{OnceLock, RwLock};
+use std::sync::RwLock;
 
 thread_local! {
     // Marks and contexts are immutable once interned, and IDs are never reused.
@@ -79,7 +80,7 @@ struct ContextData {
     opaque_and_semi: SyntaxContext,
 }
 
-struct HygieneData {
+pub(crate) struct HygieneData {
     expns: Vec<ExpnData>,
     contexts: Vec<ContextData>,
     /// (parent, expn, transparency) → context, so equal chains get equal contexts.
@@ -87,8 +88,11 @@ struct HygieneData {
 }
 
 fn data() -> &'static RwLock<HygieneData> {
-    static DATA: OnceLock<RwLock<HygieneData>> = OnceLock::new();
-    DATA.get_or_init(|| {
+    DATA.get()
+}
+
+pub(crate) static DATA: Global<RwLock<HygieneData>> = Global::new(|| {
+    {
         RwLock::new(HygieneData {
             expns: vec![ExpnData {
                 kind: ExpnKind::Root,
@@ -110,8 +114,8 @@ fn data() -> &'static RwLock<HygieneData> {
             }],
             interned: Default::default(),
         })
-    })
-}
+    }
+});
 
 impl ExpnId {
     pub fn fresh(data_: ExpnData) -> ExpnId {

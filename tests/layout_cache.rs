@@ -9,8 +9,8 @@ fn recent_layouts_are_isolated_between_targets_and_parallel_contexts() {
     let input = root.join("input.rs");
     std::fs::write(&input, "#![no_core]\n").unwrap();
     let session = Session::new(Options::default());
-    let resolver = urc_resolve::resolve_crate(&session, "layout_test", &input);
-    let hir = urc_hir::lower_crate(&resolver);
+    let resolver = urc_resolve::resolve_crate(&session, "layout_test", &input, None);
+    let hir = urc_hir::lower_crate(&resolver, None);
     assert!(!session.dcx.has_errors());
     let narrow = TyCtxt::new(&hir, &session.dcx, 32);
     let wide = TyCtxt::new(&hir, &session.dcx, 64);

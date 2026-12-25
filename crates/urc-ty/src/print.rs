@@ -13,6 +13,10 @@ pub fn set_namer(f: Namer) {
     *NAMER.write().unwrap() = Some(f);
 }
 
+pub fn clear_namer() {
+    *NAMER.write().unwrap() = None;
+}
+
 pub fn def_name(def: DefId) -> String {
     match &*NAMER.read().unwrap() {
         Some(f) => f(def),

@@ -25,6 +25,11 @@ use urc_hir as hir;
 use urc_hir::{BodyId, DefId};
 use urc_span::{Diag, DiagCtxt, FxHashMap, Symbol};
 
+/// This crate's tables of the whole process.
+pub fn image_roots() -> [&'static dyn urc_span::sync::Root; 1] {
+    [&ty::INTERNERS]
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct CommonLangItems {
     pub sized: Option<DefId>,
@@ -76,6 +81,9 @@ pub struct TyCtxt<'h> {
     q: collect::Queries,
     typeck: Vec<OnceLock<Arc<typeck::TypeckResults>>>,
     named_opaque_bodies: FxHashMap<DefId, Vec<BodyId>>,
+    /// Where the bodies and impls start that aren't those of a crate this one goes on from.
+    first_body: usize,
+    first_impl: usize,
     const_values: RwLock<FxHashMap<(BodyId, Ty, Args, bool), Const>>,
     /// For the constants in types (array lengths, const arguments, discriminants) that are
     /// more than the evaluator in `consteval` handles. The driver sets it: the interpreter
@@ -84,6 +92,29 @@ pub struct TyCtxt<'h> {
     /// What the interpreter couldn't evaluate either.
     failed_consts: RwLock<urc_span::FxHashSet<(BodyId, Ty, Args)>>,
     closed_evaluations: RwLock<urc_span::FxHashSet<ty::TraitRef>>,
+}
+
+/// The answers of a [`TyCtxt`], without the crate they are about. An answer about a crate's
+/// definitions stays true when more crates come after it.
+#[derive(Default)]
+pub struct Answers {
+    paths: Arc<hir::DefinitionPaths>,
+    q: collect::Queries,
+    typeck: Vec<OnceLock<Arc<typeck::TypeckResults>>>,
+    const_values: RwLock<FxHashMap<(BodyId, Ty, Args, bool), Const>>,
+    failed_consts: RwLock<urc_span::FxHashSet<(BodyId, Ty, Args)>>,
+    closed_evaluations: RwLock<urc_span::FxHashSet<ty::TraitRef>>,
+}
+
+impl Answers {
+    /// Makes room for the definitions of a crate that goes on from this one.
+    pub fn reserve_room(&mut self) {
+        self.q.reserve_room();
+        self.typeck.reserve_exact(urc_span::ROOM);
+        if let Some(paths) = Arc::get_mut(&mut self.paths) {
+            paths.reserve_room();
+        }
+    }
 }
 
 thread_local! {
@@ -143,10 +174,33 @@ impl<'h> TyCtxt<'h> {
     }
 
     pub fn new(hir: &'h hir::Crate, dcx: &'h DiagCtxt, pointer_width: u32) -> TyCtxt<'h> {
-        let n = hir.items.len();
-        let paths = Arc::new(hir.definition_paths());
+        Self::resume(Answers::default(), hir, dcx, pointer_width)
+    }
+
+    /// Goes on with what was found out about the crate that `hir` extends.
+    pub fn resume(
+        answers: Answers,
+        hir: &'h hir::Crate,
+        dcx: &'h DiagCtxt,
+        pointer_width: u32,
+    ) -> TyCtxt<'h> {
+        let Answers {
+            mut paths,
+            mut q,
+            mut typeck,
+            const_values,
+            failed_consts,
+            closed_evaluations,
+        } = answers;
+        match Arc::get_mut(&mut paths) {
+            Some(paths) => hir.extend_definition_paths(paths),
+            None => paths = Arc::new(hir.definition_paths()),
+        }
+        let (first_body, first_impl) = (typeck.len(), q.indexed());
+        q.extend(hir);
+        typeck.resize_with(hir.bodies.len(), OnceLock::new);
         let mut named_opaque_bodies: FxHashMap<DefId, Vec<BodyId>> = FxHashMap::default();
-        for item in hir.items.iter().flatten() {
+        for item in hir.special.opaque_definers.iter().map(|&def| hir.item(def)) {
             if let hir::ItemKind::Fn(f) = &item.kind
                 && let Some(body) = f.body
             {
@@ -199,13 +253,28 @@ impl<'h> TyCtxt<'h> {
             native_c_layout: false,
             overflow_checks: true,
             common_lang,
-            q: collect::Queries::new(n),
-            typeck: (0..hir.bodies.len()).map(|_| OnceLock::new()).collect(),
+            q,
+            typeck,
+            first_body,
+            first_impl,
             named_opaque_bodies,
-            const_values: RwLock::new(FxHashMap::default()),
+            const_values,
             interpreter: None,
-            failed_consts: Default::default(),
-            closed_evaluations: RwLock::new(urc_span::FxHashSet::default()),
+            failed_consts,
+            closed_evaluations,
+        }
+    }
+
+    /// What was found out, for a crate that extends this one.
+    pub fn into_answers(self) -> Answers {
+        print::clear_namer();
+        Answers {
+            paths: self.paths,
+            q: self.q,
+            typeck: self.typeck,
+            const_values: self.const_values,
+            failed_consts: self.failed_consts,
+            closed_evaluations: self.closed_evaluations,
         }
     }
 
@@ -344,7 +413,7 @@ impl<'h> TyCtxt<'h> {
         };
         let mut wrappers = urc_span::FxHashSet::default();
         let mut coercions = Vec::new();
-        for &def in &self.hir.impls {
+        for &def in &self.hir.impls[self.first_impl..] {
             if !self.hir.is_checked(def) {
                 continue;
             }
@@ -429,12 +498,14 @@ impl<'h> TyCtxt<'h> {
     pub fn typeck_all(&self) {
         use rayon::prelude::*;
         self.validate_coerce_pointee();
-        (0..self.hir.bodies.len()).into_par_iter().for_each(|i| {
-            let body = self.hir.body(BodyId(i as u32));
-            if self.hir.is_checked(body.owner) {
-                let _ = self.typeck(BodyId(i as u32));
-            }
-        });
+        (self.first_body..self.hir.bodies.len())
+            .into_par_iter()
+            .for_each(|i| {
+                let body = self.hir.body(BodyId(i as u32));
+                if self.hir.is_checked(body.owner) {
+                    let _ = self.typeck(BodyId(i as u32));
+                }
+            });
         self.validate_named_opaques();
     }
 
@@ -525,7 +596,7 @@ impl<'h> TyCtxt<'h> {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         self.validate_coerce_pointee();
         let mut counts = vec![0; self.hir.checked_crates.len()];
-        for body in &self.hir.bodies {
+        for body in &self.hir.bodies[self.first_body..] {
             if self.hir.is_checked(body.owner) {
                 counts[self.hir.def_krates[body.owner.0 as usize] as usize] += 1;
             }
@@ -537,19 +608,21 @@ impl<'h> TyCtxt<'h> {
         }
         let remaining: Vec<_> = counts.into_iter().map(AtomicUsize::new).collect();
         let started: Vec<_> = remaining.iter().map(|_| AtomicBool::new(false)).collect();
-        (0..self.hir.bodies.len()).into_par_iter().for_each(|i| {
-            let body = self.hir.body(BodyId(i as u32));
-            if self.hir.is_checked(body.owner) {
-                let owner = self.hir.def_krates[body.owner.0 as usize];
-                if !started[owner as usize].swap(true, Ordering::Relaxed) {
-                    checked(owner, false);
+        (self.first_body..self.hir.bodies.len())
+            .into_par_iter()
+            .for_each(|i| {
+                let body = self.hir.body(BodyId(i as u32));
+                if self.hir.is_checked(body.owner) {
+                    let owner = self.hir.def_krates[body.owner.0 as usize];
+                    if !started[owner as usize].swap(true, Ordering::Relaxed) {
+                        checked(owner, false);
+                    }
+                    let _ = self.typeck(BodyId(i as u32));
+                    if remaining[owner as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
+                        checked(owner, true);
+                    }
                 }
-                let _ = self.typeck(BodyId(i as u32));
-                if remaining[owner as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
-                    checked(owner, true);
-                }
-            }
-        });
+            });
         self.validate_named_opaques();
     }
 }

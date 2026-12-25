@@ -4,9 +4,10 @@
 use crate::CodegenCx;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 use urc_hir::DefId;
 use urc_span::FxHashMap;
+use urc_span::sync::Mutex;
 use urc_ty::{Args, GenericArg, Ty, TyKind};
 
 struct Hash128(DefaultHasher, DefaultHasher);
@@ -33,74 +34,121 @@ impl Hasher for Hash128 {
 
 #[derive(Default)]
 pub struct TypeIds {
-    definitions: OnceLock<Vec<u128>>,
+    keys: Keys,
     values: Mutex<FxHashMap<Ty, u128>>,
 }
 
+/// What stands for each definition in a hash.
+#[derive(Default)]
+struct Keys {
+    /// Those of the crate this one goes on from. Only the root is different in this crate.
+    known: Vec<u128>,
+    root: OnceLock<u128>,
+    /// The others.
+    new: OnceLock<Vec<u128>>,
+}
+
 impl TypeIds {
+    /// For a crate that extends the one these were for.
+    pub fn resume(mut self) -> TypeIds {
+        self.keys.root = OnceLock::new();
+        self.keys
+            .known
+            .extend(self.keys.new.take().into_iter().flatten());
+        self
+    }
+
     pub fn get(&self, cx: &CodegenCx<'_, '_>, ty: Ty) -> Result<u128, String> {
         if let Some(&value) = self.values.lock().unwrap().get(&ty) {
             return Ok(value);
         }
-        let definitions = self.definitions.get_or_init(|| definition_keys(cx));
         let mut hash = Hash128::new();
-        hash_ty(cx, definitions, ty, &mut hash)?;
+        hash_ty(cx, &self.keys, ty, &mut hash)?;
         let value = hash.value();
         self.values.lock().unwrap().insert(ty, value);
         Ok(value)
     }
 }
 
-fn definition_keys(cx: &CodegenCx<'_, '_>) -> Vec<u128> {
-    let hir = cx.tcx.hir;
-    // The bundled std map scans its entries. Keep this pass over every
-    // definition on the same hash table as the compiler's other interners.
-    let mut siblings =
-        FxHashMap::with_capacity_and_hasher(hir.def_names.len(), urc_span::FxBuildHasher);
-    let mut ordinals = Vec::with_capacity(hir.def_names.len());
-    for index in 0..hir.def_names.len() {
-        let def = DefId(index as u32);
-        let ordinal = siblings
-            .entry((
-                hir.parent(def),
-                hir.name(def),
-                std::mem::discriminant(&hir.def_kind(def)),
-            ))
-            .or_insert(0u32);
-        ordinals.push(*ordinal);
-        *ordinal += 1;
+impl Keys {
+    fn get(&self, cx: &CodegenCx<'_, '_>, def: DefId) -> u128 {
+        let index = def.0 as usize;
+        if def == cx.tcx.hir.root {
+            return *self.root.get_or_init(|| {
+                let mut hash = Hash128::new();
+                cx.tcx.def_path(def).hash(&mut hash);
+                hash.value()
+            });
+        }
+        match index.checked_sub(self.known.len()) {
+            None => self.known[index],
+            Some(new) => self.new.get_or_init(|| self.make(cx))[new],
+        }
     }
+
+    /// The keys of all definitions beyond the known ones.
+    fn make(&self, cx: &CodegenCx<'_, '_>) -> Vec<u128> {
+        let hir = cx.tcx.hir;
+        let from = self.known.len();
+        let count = hir.def_names.len() - from;
+        // The bundled std map scans its entries. Keep this pass over every
+        // definition on the same hash table as the compiler's other interners.
+        let mut siblings = FxHashMap::with_capacity_and_hasher(count, urc_span::FxBuildHasher);
+        let mut ordinals = Vec::with_capacity(count);
+        for index in from..from + count {
+            let def = DefId(index as u32);
+            let ordinal = siblings
+                .entry((
+                    hir.parent(def),
+                    hir.name(def),
+                    std::mem::discriminant(&hir.def_kind(def)),
+                ))
+                .or_insert(0u32);
+            ordinals.push(*ordinal);
+            *ordinal += 1;
+        }
+        let mut new = vec![None; count];
+        (0..count)
+            .map(|index| self.key(cx, index, &ordinals, &mut new))
+            .collect()
+    }
+
     fn key(
+        &self,
         cx: &CodegenCx<'_, '_>,
-        def: DefId,
+        index: usize,
         ordinals: &[u32],
-        cache: &mut [Option<u128>],
+        new: &mut [Option<u128>],
     ) -> u128 {
-        if let Some(value) = cache[def.0 as usize] {
+        if let Some(value) = new[index] {
             return value;
         }
+        let from = self.known.len();
+        let def = DefId((from + index) as u32);
         let mut hash = Hash128::new();
         if let Some(parent) = cx.tcx.hir.parent(def) {
-            key(cx, parent, ordinals, cache).hash(&mut hash);
+            let key = match (parent.0 as usize).checked_sub(from) {
+                Some(parent_index) if parent != cx.tcx.hir.root => {
+                    self.key(cx, parent_index, ordinals, new)
+                }
+                _ => self.get(cx, parent),
+            };
+            key.hash(&mut hash);
             cx.tcx.hir.name(def).as_str().hash(&mut hash);
             std::mem::discriminant(&cx.tcx.hir.def_kind(def)).hash(&mut hash);
-            ordinals[def.0 as usize].hash(&mut hash);
+            ordinals[index].hash(&mut hash);
         } else {
             cx.tcx.def_path(def).hash(&mut hash);
         }
         let value = hash.value();
-        cache[def.0 as usize] = Some(value);
+        new[index] = Some(value);
         value
     }
-    let mut cache = vec![None; ordinals.len()];
-    (0..ordinals.len())
-        .map(|index| key(cx, DefId(index as u32), &ordinals, &mut cache))
-        .collect()
 }
 
 fn hash_args(
     cx: &CodegenCx<'_, '_>,
-    defs: &[u128],
+    defs: &Keys,
     args: Args,
     hash: &mut Hash128,
 ) -> Result<(), String> {
@@ -118,8 +166,8 @@ fn hash_args(
     Ok(())
 }
 
-fn hash_def(cx: &CodegenCx<'_, '_>, defs: &[u128], def: DefId, hash: &mut Hash128) {
-    defs[def.0 as usize].hash(hash);
+fn hash_def(cx: &CodegenCx<'_, '_>, defs: &Keys, def: DefId, hash: &mut Hash128) {
+    defs.get(cx, def).hash(hash);
     // Different source versions of a crate may have the same module/type names.
     // Source-backed dependencies retain their origins, even when DefIds change.
     let span = cx.tcx.hir.span(def);
@@ -133,12 +181,7 @@ fn hash_def(cx: &CodegenCx<'_, '_>, defs: &[u128], def: DefId, hash: &mut Hash12
     }
 }
 
-fn hash_ty(
-    cx: &CodegenCx<'_, '_>,
-    defs: &[u128],
-    ty: Ty,
-    hash: &mut Hash128,
-) -> Result<(), String> {
+fn hash_ty(cx: &CodegenCx<'_, '_>, defs: &Keys, ty: Ty, hash: &mut Hash128) -> Result<(), String> {
     let ty = urc_mir::normalize_erasing(cx.tcx, ty);
     std::mem::discriminant(ty.kind()).hash(hash);
     match *ty.kind() {

@@ -11,147 +11,120 @@ use urc_resolve::{ItemNode, Ns, PathResult, Resolver};
 use urc_span::{Diag, FxHashMap, Ident, Span, Symbol, SyntaxContext, kw};
 use urc_syntax::ast;
 
-/// Lowers every item of a resolved crate.
-pub fn lower_crate(r: &Resolver<'_>) -> Crate {
+/// Lowers every item of a resolved crate. `base` is what lowering the standard library alone
+/// gave, for a resolver that goes on from there.
+pub fn lower_crate(r: &Resolver<'_>, base: Option<Crate>) -> Crate {
+    use rayon::prelude::*;
+    let mut out = base.unwrap_or_default();
+    let from = out.items.len();
     let n = r.defs.len();
-    let next_body = AtomicU32::new(0);
-    let lowered: Vec<(Option<Item>, Vec<(BodyId, Body)>)> = {
-        use rayon::prelude::*;
-        (0..n)
-            .into_par_iter()
-            // Path/hygiene lookups share read-mostly tables. Tiny parallel
-            // partitions made ten workers slower than four through contention.
-            // Bound this stage to four chunks without creating another pool.
-            .with_min_len(n.div_ceil(4).max(128))
-            .map(|i| {
-                let def = DefId(i as u32);
-                let mut cx = LowerCtx::new(r, def, &next_body);
-                let item = cx.lower_def(def);
-                (item, cx.bodies)
-            })
-            .collect()
-    };
-    let mut items = Vec::with_capacity(n);
-    let mut bodies: Vec<Option<Body>> = (0..next_body.load(Ordering::Relaxed))
-        .map(|_| None)
+    let next_body = AtomicU32::new(out.bodies.len() as u32);
+    let lowered: Vec<(Option<Item>, Vec<(BodyId, Body)>)> = (from..n)
+        .into_par_iter()
+        // Path/hygiene lookups share read-mostly tables. Tiny parallel
+        // partitions made ten workers slower than four through contention.
+        // Bound this stage to four chunks without creating another pool.
+        .with_min_len((n - from).div_ceil(4).max(128))
+        .map(|i| {
+            let def = DefId(i as u32);
+            let mut cx = LowerCtx::new(r, def, &next_body);
+            let item = cx.lower_def(def);
+            (item, cx.bodies)
+        })
         .collect();
+    let first_body = out.bodies.len();
+    let mut bodies: Vec<Option<Body>> = Vec::new();
+    bodies.resize_with(
+        next_body.load(Ordering::Relaxed) as usize - first_body,
+        || None,
+    );
     for (item, bs) in lowered {
-        items.push(item);
+        if let Some(item) = &item {
+            out.special.add(item);
+        }
+        out.items.push(item);
         for (id, b) in bs {
-            bodies[id.index()] = Some(b);
+            bodies[id.index() - first_body] = Some(b);
         }
     }
-    let traits_in_scope = traits_in_scope(r);
-    let entry = r.test_harnesses.get(&r.root).copied().or_else(|| {
-        r.modules[&r.root]
-            .resolutions
-            .get(&(urc_span::sym::main, Ns::Value, SyntaxContext::ROOT))
-            .and_then(|b| match b.res {
+    out.bodies.extend(
+        bodies
+            .into_iter()
+            .map(|b| b.expect("every body id is used")),
+    );
+
+    let defs = &r.defs[from..];
+    out.def_kinds.extend(defs.iter().map(|d| d.kind));
+    out.def_parents.extend(defs.iter().map(|d| d.parent));
+    out.def_names.extend(defs.iter().map(|d| d.name));
+    out.def_spans.extend(defs.iter().map(|d| d.span));
+    out.def_krates.extend(defs.iter().map(|d| d.krate.0));
+    out.def_names[r.root.0 as usize] = r.defs[r.root.0 as usize].name;
+    out.def_spans[r.root.0 as usize] = r.defs[r.root.0 as usize].span;
+    let known = out.impls.len();
+    out.impls.extend_from_slice(&r.impls[known..]);
+    out.lang_items.clone_from(&r.lang_items);
+
+    let krate_of = |root: &DefId| r.defs[root.0 as usize].krate;
+    let entry_of = |root: &DefId| {
+        r.test_harnesses.get(root).copied().or_else(|| {
+            let main = (urc_span::sym::main, Ns::Value, SyntaxContext::ROOT);
+            match r.modules.get(root)?.resolutions.get(&main)?.res {
                 Res::Def(DefKind::Fn, d) => Some(d),
                 _ => None,
-            })
+            }
+        })
+    };
+    fn each<T>(r: &Resolver<'_>, f: impl FnMut(&DefId) -> T) -> Vec<T> {
+        r.crate_roots.iter().map(f).collect()
+    }
+    out.crate_features = each(r, |root| {
+        let features = r.crate_features.get(&krate_of(root));
+        features.cloned().unwrap_or_default()
     });
-    let (crate_dependencies, used_crates) = crate_dependencies(r);
-    let native_libs_by_crate = native_library_tables(r);
-    let mut native_libs = Vec::new();
-    for library in native_libs_by_crate.iter().flatten() {
-        if !native_libs.contains(library) {
-            native_libs.push(library.clone());
+    out.source_crates = r
+        .source_crates()
+        .map(|(path, krate)| (path.to_owned(), krate))
+        .collect();
+    out.crate_entries = each(r, entry_of);
+    out.crate_no_main = each(r, |root| r.crate_no_main.contains(&krate_of(root)));
+    out.crate_editions = each(r, |&root| r.edition_of(root));
+    out.crate_overflow_checks = each(r, |root| {
+        let krate = krate_of(root);
+        let cfgs = r.crate_cfgs.get(&krate)?;
+        (krate != urc_resolve::CrateNum::LOCAL && r.interface_crates.contains(&krate))
+            .then(|| cfgs.contains(&(Symbol::intern("overflow_checks"), None)))
+    });
+    out.checked_crates = each(r, |root| r.checked_crates.contains(&krate_of(root)));
+    out.interface_crates = each(r, |root| r.interface_crates.contains(&krate_of(root)));
+    // The root, and what the base doesn't have.
+    let new_scopes: Vec<DefId> = std::iter::once(r.root)
+        .chain((from..n).map(|index| DefId(index as u32)))
+        .filter(|def| r.modules.contains_key(def))
+        .collect();
+    crate_dependencies(r, &new_scopes, &mut out);
+    traits_in_scope(r, &new_scopes, &mut out.traits_in_scope);
+    native_library_tables(r, from, &mut out.native_libs_by_crate);
+    out.native_libs.clear();
+    for library in out.native_libs_by_crate.iter().flatten() {
+        if !out.native_libs.contains(library) {
+            out.native_libs.push(library.clone());
         }
     }
-    Crate {
-        crate_features: r
-            .crate_roots
-            .iter()
-            .map(|root| {
-                r.crate_features
-                    .get(&r.defs[root.0 as usize].krate)
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .collect(),
-        source_crates: r
-            .source_crates()
-            .map(|(path, krate)| (path.to_owned(), krate))
-            .collect(),
-        crate_entries: r
-            .crate_roots
-            .iter()
-            .map(|root| {
-                if let Some(entry) = r.test_harnesses.get(root) {
-                    return Some(*entry);
-                }
-                r.modules
-                    .get(root)?
-                    .resolutions
-                    .get(&(urc_span::sym::main, Ns::Value, SyntaxContext::ROOT))
-                    .and_then(|b| match b.res {
-                        Res::Def(DefKind::Fn, d) => Some(d),
-                        _ => None,
-                    })
-            })
-            .collect(),
-        crate_no_main: r
-            .crate_roots
-            .iter()
-            .map(|root| r.crate_no_main.contains(&r.defs[root.0 as usize].krate))
-            .collect(),
-        crate_editions: r
-            .crate_roots
-            .iter()
-            .map(|&root| r.edition_of(root))
-            .collect(),
-        crate_overflow_checks: r
-            .crate_roots
-            .iter()
-            .map(|root| {
-                let krate = r.defs[root.0 as usize].krate;
-                let cfgs = r.crate_cfgs.get(&krate)?;
-                (krate != urc_resolve::CrateNum::LOCAL && r.interface_crates.contains(&krate))
-                    .then(|| cfgs.contains(&(Symbol::intern("overflow_checks"), None)))
-            })
-            .collect(),
-        items,
-        bodies: bodies
-            .into_iter()
-            .map(|b| b.expect("every body id is used"))
-            .collect(),
-        root: r.root,
-        crate_name: r.crate_name,
-        lang_items: r.lang_items.clone(),
-        impls: r.impls.clone(),
-        def_kinds: r.defs.iter().map(|d| d.kind).collect(),
-        def_parents: r.defs.iter().map(|d| d.parent).collect(),
-        def_names: r.defs.iter().map(|d| d.name).collect(),
-        def_spans: r.defs.iter().map(|d| d.span).collect(),
-        def_krates: r.defs.iter().map(|d| d.krate.0).collect(),
-        crate_dependencies,
-        used_crates,
-        checked_crates: r
-            .crate_roots
-            .iter()
-            .map(|root| r.checked_crates.contains(&r.defs[root.0 as usize].krate))
-            .collect(),
-        interface_crates: r
-            .crate_roots
-            .iter()
-            .map(|root| r.interface_crates.contains(&r.defs[root.0 as usize].krate))
-            .collect(),
-        traits_in_scope,
-        native_libs,
-        native_libs_by_crate,
-        no_core: r.no_core,
-        no_std: r.no_std,
-        no_main: r.no_main,
-        entry,
-        features: r.features.clone(),
-    }
+    out.root = r.root;
+    out.crate_name = r.crate_name;
+    out.no_core = r.no_core;
+    out.no_std = r.no_std;
+    out.no_main = r.no_main;
+    out.entry = entry_of(&r.root);
+    out.features.clone_from(&r.features);
+    out
 }
 
-fn native_library_tables(r: &Resolver<'_>) -> Vec<Vec<(String, String)>> {
+fn native_library_tables(r: &Resolver<'_>, from: usize, by_crate: &mut Vec<Vec<(String, String)>>) {
     use urc_syntax::token::TokenKind;
-    let mut by_crate = vec![Vec::new(); r.crate_roots.len()];
-    for (index, node) in r.nodes.iter().enumerate() {
+    by_crate.resize(r.crate_roots.len(), Vec::new());
+    for (index, node) in r.nodes.iter().enumerate().skip(from) {
         let ItemNode::Item(item) = node else { continue };
         if !matches!(item.kind, ast::ItemKind::ForeignMod(_)) {
             continue;
@@ -191,12 +164,23 @@ fn native_library_tables(r: &Resolver<'_>) -> Vec<Vec<(String, String)>> {
             }
         }
     }
-    by_crate
 }
 
 /// For each crate, those it depends on; and those the crate being compiled makes use of.
-fn crate_dependencies(r: &Resolver<'_>) -> (Vec<Vec<bool>>, Vec<bool>) {
+fn crate_dependencies(r: &Resolver<'_>, new_scopes: &[DefId], out: &mut Crate) {
     let count = r.crate_roots.len();
+    // Implicit std/core and source-level extern declarations aren't repeated in
+    // --extern metadata. Resolved bindings retain these edges, including ones
+    // declared inside private modules.
+    let edges = &mut out.crate_edges;
+    for scope in new_scopes {
+        let from = r.defs[scope.0 as usize].krate.0;
+        for binding in r.modules[scope].resolutions.values() {
+            if let Res::Def(_, definition) = binding.res {
+                edges.insert((from, r.defs[definition.0 as usize].krate.0));
+            }
+        }
+    }
     let mut reachable = vec![vec![false; count]; count];
     let mut used = vec![false; count];
     used[0] = true;
@@ -234,18 +218,9 @@ fn crate_dependencies(r: &Resolver<'_>) -> (Vec<Vec<bool>>, Vec<bool>) {
             }
         }
     }
-    // Implicit std/core and source-level extern declarations aren't repeated in
-    // --extern metadata. Resolved bindings retain these edges, including ones
-    // declared inside private modules.
-    for module in r.modules.values() {
-        let from = r.defs[module.def.0 as usize].krate.0 as usize;
-        for binding in module.resolutions.values() {
-            if let Res::Def(_, definition) = binding.res {
-                let to = r.defs[definition.0 as usize].krate.0 as usize;
-                reachable[from][to] = true;
-                used[to] |= from == 0;
-            }
-        }
+    for &(from, to) in edges.iter() {
+        reachable[from as usize][to as usize] = true;
+        used[to as usize] |= from == 0;
     }
     for through in 0..count {
         let dependencies = reachable[through].clone();
@@ -264,13 +239,14 @@ fn crate_dependencies(r: &Resolver<'_>) -> (Vec<Vec<bool>>, Vec<bool>) {
             }
         }
     }
-    (reachable, used)
+    out.crate_dependencies = reachable;
+    out.used_crates = used;
 }
 
 /// For each module and block: the traits whose methods can be called there.
-fn traits_in_scope(r: &Resolver<'_>) -> FxHashMap<DefId, Vec<DefId>> {
-    let mut out = FxHashMap::default();
-    for (&id, m) in &r.modules {
+fn traits_in_scope(r: &Resolver<'_>, new_scopes: &[DefId], out: &mut FxHashMap<DefId, Vec<DefId>>) {
+    for &id in new_scopes {
+        let m = &r.modules[&id];
         if !matches!(r.def_kind(id), DefKind::Mod | DefKind::Block) {
             continue;
         }
@@ -297,8 +273,8 @@ fn traits_in_scope(r: &Resolver<'_>) -> FxHashMap<DefId, Vec<DefId>> {
         out.insert(id, traits);
     }
     // A block sees the traits of the blocks and the module around it too.
-    let blocks: Vec<DefId> = out
-        .keys()
+    let blocks: Vec<DefId> = new_scopes
+        .iter()
         .copied()
         .filter(|&id| r.def_kind(id) == DefKind::Block)
         .collect();
@@ -321,7 +297,6 @@ fn traits_in_scope(r: &Resolver<'_>) -> FxHashMap<DefId, Vec<DefId>> {
             list.dedup();
         }
     }
-    out
 }
 
 /// Generic parameters in scope, innermost last.

@@ -5,7 +5,7 @@ use urc_span::{Span, Symbol};
 
 /// A definition: an item, an associated item, a variant, a macro, a block scope. One table
 /// per session; crates loaded from metadata append to it.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DefId(pub u32);
 
 impl fmt::Debug for DefId {

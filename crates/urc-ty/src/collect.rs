@@ -197,6 +197,7 @@ struct InherentImpls {
     unresolved: Vec<DefId>,
 }
 
+#[derive(Default)]
 pub struct Queries {
     generics: Vec<OnceLock<Arc<Generics>>>,
     all_params: Vec<OnceLock<Arc<Vec<GenericParamDef>>>>,
@@ -209,33 +210,97 @@ pub struct Queries {
     item_bounds: Vec<OnceLock<Arc<Vec<Predicate>>>>,
     pub(crate) param_env: Vec<OnceLock<Arc<crate::traits::ParamEnv>>>,
     /// `impl_specializes(a, b)` answers.
-    specializes: std::sync::Mutex<FxHashMap<(DefId, DefId), bool>>,
+    specializes: urc_span::sync::Mutex<FxHashMap<(DefId, DefId), bool>>,
     trait_impls: OnceLock<FxHashMap<DefId, TraitImpls>>,
     inherent_impls: OnceLock<InherentImpls>,
-    /// Impls whose self type is a parameter or otherwise can't be indexed (blanket impls).
-    blanket_impls: OnceLock<FxHashMap<DefId, Vec<DefId>>>,
+    /// How many impls the indexes cover, if they are there.
+    indexed: usize,
 }
 
 impl Queries {
-    pub fn new(n: usize) -> Queries {
-        fn v<T>(n: usize) -> Vec<OnceLock<T>> {
-            (0..n).map(|_| OnceLock::new()).collect()
+    pub(crate) fn reserve_room(&mut self) {
+        self.generics.reserve_exact(urc_span::ROOM);
+        self.all_params.reserve_exact(urc_span::ROOM);
+        self.predicates.reserve_exact(urc_span::ROOM);
+        self.type_of.reserve_exact(urc_span::ROOM);
+        self.fn_sig.reserve_exact(urc_span::ROOM);
+        self.adt.reserve_exact(urc_span::ROOM);
+        self.impl_trait_ref.reserve_exact(urc_span::ROOM);
+        self.assoc_by_name.reserve_exact(urc_span::ROOM);
+        self.item_bounds.reserve_exact(urc_span::ROOM);
+        self.param_env.reserve_exact(urc_span::ROOM);
+    }
+
+    pub(crate) fn indexed(&self) -> usize {
+        self.indexed
+    }
+
+    /// Makes room for the definitions of `hir`, which extends the crate these are about.
+    pub(crate) fn extend(&mut self, hir: &hir::Crate) {
+        fn grow<T>(v: &mut Vec<OnceLock<T>>, n: usize) {
+            v.resize_with(n, OnceLock::new);
         }
-        Queries {
-            generics: v(n),
-            all_params: v(n),
-            predicates: v(n),
-            type_of: v(n),
-            fn_sig: v(n),
-            adt: v(n),
-            impl_trait_ref: v(n),
-            assoc_by_name: v(n),
-            item_bounds: v(n),
-            param_env: v(n),
-            specializes: Default::default(),
-            trait_impls: OnceLock::new(),
-            inherent_impls: OnceLock::new(),
-            blanket_impls: OnceLock::new(),
+        let n = hir.items.len();
+        grow(&mut self.generics, n);
+        grow(&mut self.all_params, n);
+        grow(&mut self.predicates, n);
+        grow(&mut self.type_of, n);
+        grow(&mut self.fn_sig, n);
+        grow(&mut self.adt, n);
+        grow(&mut self.impl_trait_ref, n);
+        grow(&mut self.assoc_by_name, n);
+        grow(&mut self.item_bounds, n);
+        grow(&mut self.param_env, n);
+        let new = &hir.impls[self.indexed..];
+        if let Some(index) = self.trait_impls.get_mut() {
+            index_trait_impls(index, hir, new);
+        }
+        if let Some(index) = self.inherent_impls.get_mut() {
+            index.add(hir, new);
+        }
+        self.indexed = hir.impls.len();
+    }
+}
+
+/// Lowering a header can evaluate const arguments that need trait selection. The index must
+/// be available to that query, so it's made without lowering types or evaluating constants.
+fn index_trait_impls(index: &mut FxHashMap<DefId, TraitImpls>, hir: &hir::Crate, impls: &[DefId]) {
+    for &imp in impls {
+        let Some(hir::ItemKind::Impl(header)) = hir.get_item(imp).map(|item| &item.kind) else {
+            continue;
+        };
+        let Some(trait_ref) = &header.of_trait else {
+            continue;
+        };
+        let Res::Def(DefKind::Trait | DefKind::TraitAlias, trait_def) = trait_ref.path.res else {
+            continue;
+        };
+        let entry = index.entry(trait_def).or_default();
+        entry.all.push(imp);
+        if let Some(shape) = simplify_interface(&header.self_ty) {
+            entry.non_blanket.entry(shape).or_default().push(imp);
+        } else {
+            entry.blanket.push(imp);
+        }
+    }
+}
+
+impl InherentImpls {
+    /// Like [`index_trait_impls`], this doesn't lower headers: a const argument can look up an
+    /// inherent associated const.
+    fn add(&mut self, hir: &hir::Crate, impls: &[DefId]) {
+        for &imp in impls {
+            let Some(hir::ItemKind::Impl(header)) = hir.get_item(imp).map(|item| &item.kind) else {
+                continue;
+            };
+            if header.of_trait.is_some() {
+                continue;
+            }
+            if let Some(shape) = simplify_interface(&header.self_ty) {
+                self.by_shape.entry(shape).or_default().push(imp);
+            } else {
+                self.unresolved.push(imp);
+            }
         }
     }
 }
@@ -979,33 +1044,9 @@ impl<'h> TyCtxt<'h> {
     pub fn trait_impl_table(&self, trait_: DefId) -> Option<&TraitImpls> {
         let map = self.q.trait_impls.get_or_init(|| {
             let _query = crate::QueryScope::enter();
-            let mut m: FxHashMap<DefId, TraitImpls> = FxHashMap::default();
-            for &imp in &self.hir.impls {
-                let Some(hir::ItemKind::Impl(header)) =
-                    self.hir.get_item(imp).map(|item| &item.kind)
-                else {
-                    continue;
-                };
-                let Some(trait_ref) = &header.of_trait else {
-                    continue;
-                };
-                let Res::Def(DefKind::Trait | DefKind::TraitAlias, trait_def) = trait_ref.path.res
-                else {
-                    continue;
-                };
-
-                // Lowering a header can evaluate const arguments that need
-                // trait selection. The index must be available to that query,
-                // so build it without lowering types or evaluating constants.
-                let entry = m.entry(trait_def).or_default();
-                entry.all.push(imp);
-                if let Some(shape) = simplify_interface(&header.self_ty) {
-                    entry.non_blanket.entry(shape).or_default().push(imp);
-                } else {
-                    entry.blanket.push(imp);
-                }
-            }
-            m
+            let mut index = FxHashMap::default();
+            index_trait_impls(&mut index, self.hir, &self.hir.impls);
+            index
         });
         map.get(&trait_)
     }
@@ -1154,27 +1195,7 @@ impl<'h> TyCtxt<'h> {
         let index = self.q.inherent_impls.get_or_init(|| {
             let _query = crate::QueryScope::enter();
             let mut index = InherentImpls::default();
-            for &implementation in &self.hir.impls {
-                let Some(hir::ItemKind::Impl(header)) =
-                    self.hir.get_item(implementation).map(|item| &item.kind)
-                else {
-                    continue;
-                };
-                if header.of_trait.is_some() {
-                    continue;
-                }
-                // Do not lower headers while initializing this index. A
-                // const argument can look up an inherent associated const.
-                if let Some(shape) = simplify_interface(&header.self_ty) {
-                    index
-                        .by_shape
-                        .entry(shape)
-                        .or_default()
-                        .push(implementation);
-                } else {
-                    index.unresolved.push(implementation);
-                }
-            }
+            index.add(self.hir, &self.hir.impls);
             index
         });
         index
@@ -1228,11 +1249,6 @@ impl<'h> TyCtxt<'h> {
         } else {
             None
         }
-    }
-
-    #[allow(dead_code)]
-    fn blanket(&self) -> &FxHashMap<DefId, Vec<DefId>> {
-        self.q.blanket_impls.get_or_init(FxHashMap::default)
     }
 }
 

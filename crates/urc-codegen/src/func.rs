@@ -19,6 +19,7 @@ use urc_mir::layout::{Abi, Layout, TagEncoding, Variants};
 use urc_mir::mir::*;
 use urc_mir::mono::{Instance, InstanceKind};
 use urc_span::Span;
+use urc_span::Symbol as Name;
 use urc_ty::{Abi as FnAbi, Ty, TyKind};
 
 #[derive(Clone, Copy, Debug)]
@@ -81,13 +82,48 @@ const SRC: Regs = Regs {
 
 const GPR_ARGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
 
+#[derive(Clone)]
 pub struct CompiledFn {
-    pub symbol: String,
+    pub symbol: Name,
     pub code: Vec<u8>,
     pub relocs: Vec<Reloc>,
     pub global: bool,
     /// `None` for code without a frame of its own.
     pub unwind: Option<crate::unwind::Unwind>,
+}
+
+/// A [`CompiledFn`], or one from the prebuilt library.
+#[derive(Clone, Copy)]
+pub(crate) struct FnView<'a> {
+    pub symbol: Name,
+    pub code: &'a [u8],
+    pub relocs: &'a [Reloc],
+    pub global: bool,
+    pub unwind: Option<&'a [crate::unwind::CallSite]>,
+}
+
+impl CompiledFn {
+    pub(crate) fn view(&self) -> FnView<'_> {
+        FnView {
+            symbol: self.symbol,
+            code: &self.code,
+            relocs: &self.relocs,
+            global: self.global,
+            unwind: self.unwind.as_deref(),
+        }
+    }
+}
+
+impl FnView<'_> {
+    pub(crate) fn to_owned(self) -> CompiledFn {
+        CompiledFn {
+            symbol: self.symbol,
+            code: self.code.to_vec(),
+            relocs: self.relocs.to_vec(),
+            global: self.global,
+            unwind: self.unwind.map(<[_]>::to_vec),
+        }
+    }
 }
 
 pub(crate) struct FnGen<'c, 'a, 'h> {
@@ -112,8 +148,8 @@ pub(crate) struct FnGen<'c, 'a, 'h> {
     mono_types: RefCell<urc_span::FxHashMap<Ty, Ty>>,
 }
 
-pub(crate) fn tracked_symbol(symbol: &str) -> String {
-    format!(".Lurc.caller.{symbol}")
+pub(crate) fn tracked_symbol(symbol: Name) -> Name {
+    format!(".Lurc.caller.{symbol}").into()
 }
 
 fn align_up(x: i32, a: i32) -> i32 {
@@ -552,12 +588,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         let frame = align_up(self.max_frame + self.max_outgoing as i32, 16);
         self.a.patch_frame(self.frame_patch, frame);
         let (entry, wrapper) = if let Some(span) = tracked {
-            let entry = tracked_symbol(&symbol);
+            let entry = tracked_symbol(symbol);
             let caller = self.cx.caller_location_image(span)?;
             let mut thunk = Asm::new(self.cx.target.arch);
-            thunk.lea_rip(self.caller_register(), &caller.relocs[0].symbol, 0);
+            thunk.lea_rip(self.caller_register(), caller.relocs[0].symbol, 0);
             let target = if self.arm() { Reg::Rbx } else { Reg::R11 };
-            thunk.lea_rip(target, &entry, 0);
+            thunk.lea_rip(target, entry, 0);
             thunk.jmp_r(target);
             let (code, relocs) = thunk.parts();
             (
@@ -650,7 +686,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             self.a.load(Size::B64, reg, mem(Reg::Rbp, slot));
         } else {
             let location = self.cx.caller_location_image(span)?;
-            self.a.lea_rip(reg, &location.relocs[0].symbol, 0);
+            self.a.lea_rip(reg, location.relocs[0].symbol, 0);
         }
         Ok(())
     }
@@ -1070,7 +1106,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             ConstValue::Scalar(v) => self.store_imm(dst, *v, size),
             ConstValue::Bytes(bytes) => {
                 let sym = self.cx.rodata_symbol(bytes);
-                self.a.lea_rip(Reg::Rax, &sym, 0);
+                self.a.lea_rip(Reg::Rax, sym, 0);
                 self.a.store(Size::B64, dst, Reg::Rax);
                 // `&str`, `&[u8]`: the length too. `&[u8; N]` is thin.
                 if size >= 16 {
@@ -1089,9 +1125,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.cx.requested_statics.lock().unwrap().push(*d);
                 let sym = self.cx.static_symbol(*d);
                 if self.cx.is_thread_local(*d) {
-                    self.a.thread_local(&sym, self.cx.target.os == "macos");
+                    self.a.thread_local(sym, self.cx.target.os == "macos");
                 } else {
-                    self.a.lea_rip(Reg::Rax, &sym, 0);
+                    self.a.lea_rip(Reg::Rax, sym, 0);
                 }
                 self.a.store(Size::B64, dst, Reg::Rax);
             }
@@ -1186,7 +1222,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     self.store_imm(dst, bits, size);
                 } else {
                     let symbol = self.cx.const_item_symbol(d, args, ty, image);
-                    self.a.lea_rip(Reg::Rsi, &symbol, 0);
+                    self.a.lea_rip(Reg::Rsi, symbol, 0);
                     self.copy_mem(
                         dst,
                         Mem {
@@ -1213,7 +1249,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     self.store_imm(dst, bits, size);
                 } else {
                     let symbol = self.cx.intern_const_image(image);
-                    self.a.lea_rip(Reg::Rsi, &symbol, 0);
+                    self.a.lea_rip(Reg::Rsi, symbol, 0);
                     self.copy_mem(dst, mem(Reg::Rsi, 0), size);
                 }
             }
@@ -1502,7 +1538,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             .load(Size::B64, self.arg_regs()[1], mem(Reg::Rbp, slots[1]));
         self.a
             .load(Size::B64, self.arg_regs()[2], mem(Reg::Rbp, slots[0] + 8));
-        self.a.call_sym("memcmp");
+        self.a.call_sym(Name::intern("memcmp"));
         self.a.test_rr(Size::B32, Reg::Rax, Reg::Rax);
         self.a.jcc(Cond::E, yes);
         self.a.bind(no);
@@ -2282,7 +2318,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     .ok_or_else(|| format!("can't resolve `{}`", self.cx.tcx.def_path(def)))?;
                 let sym = self.cx.symbol_for(inst);
                 self.cx.request(inst);
-                self.a.lea_rip(Reg::Rax, &sym, 0);
+                self.a.lea_rip(Reg::Rax, sym, 0);
                 self.store_result(p, 8)
             }
             CastKind::ClosureFnPointer => {
@@ -2298,7 +2334,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     args: urc_ty::Args::from_tys(&[from, to]),
                 };
                 self.cx.request(inst);
-                self.a.lea_rip(Reg::Rax, &self.cx.symbol_for(inst), 0);
+                self.a.lea_rip(Reg::Rax, self.cx.symbol_for(inst), 0);
                 self.store_result(p, 8)
             }
             CastKind::Unsize => self.unsize(p, a, from, to),
@@ -2463,7 +2499,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
             (_, TyKind::Dynamic(object)) if !matches!(src_pointee.kind(), TyKind::Dynamic(_)) => {
                 let symbol = self.cx.vtable_symbol(src_pointee, object)?;
-                self.a.lea_rip(Reg::Rax, &symbol, 0);
+                self.a.lea_rip(Reg::Rax, symbol, 0);
             }
             _ => {
                 return Err(format!(
@@ -2760,7 +2796,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         if let Some(metadata) = pr.meta {
                             self.a.mov_rr(Size::B64, self.arg_regs()[1], metadata);
                         }
-                        self.a.call_sym(&symbol);
+                        self.a.call_sym(symbol);
                     }
                 }
                 let l = self.labels[target.index()];
@@ -2823,9 +2859,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
         if self.cx.tracked_definition(inst).is_some() {
             self.load_caller_location(self.caller_register(), span)?;
-            sym = tracked_symbol(&sym);
+            sym = tracked_symbol(sym);
         }
-        self.a.call_sym(&sym);
+        self.a.call_sym(sym);
         self.a.ud2();
         Ok(())
     }
@@ -2876,8 +2912,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     ) -> Result<(), String> {
         let fty = self.operand_ty(func);
         enum Target {
-            Sym(String),
-            Tracked(String),
+            Sym(Name),
+            Tracked(Name),
             Ptr,
             Virtual { index: usize, tracked: bool },
         }
@@ -2889,7 +2925,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 ) && self.cx.tcx.def_path(def).starts_with("alloc::alloc::")
                 {
                     if self.cx.tcx.hir.name(def).as_str() == "__rust_alloc_error_handler" {
-                        self.a.call_sym("abort");
+                        self.a.call_sym(Name::intern("abort"));
                         self.a.ud2();
                     }
                     return Ok(());
@@ -2923,7 +2959,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                             } else {
                                 self.load_scalar(&args[0], self.arg_regs()[0])?;
                             }
-                            self.a.call_sym(&self.cx.drop_glue_symbol(ty));
+                            self.a.call_sym(self.cx.drop_glue_symbol(ty));
                         }
                     }
                     return Ok(());
@@ -2973,7 +3009,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         | "llvm.aarch64.crc32ch"
                         | "llvm.aarch64.crc32cw"
                         | "llvm.aarch64.crc32cx" => {
-                            let bytes = match symbol.as_bytes().last() {
+                            let bytes = match symbol.as_str().as_bytes().last() {
                                 Some(b'b') => 1,
                                 Some(b'h') => 2,
                                 Some(b'w') => 4,
@@ -3004,7 +3040,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                                 Reg::Rax,
                                 Reg::Rdx,
                                 bytes,
-                                symbol.starts_with("llvm.aarch64.crc32c"),
+                                symbol.as_str().starts_with("llvm.aarch64.crc32c"),
                             );
                             return self.store_result(dest, 4);
                         }
@@ -3173,7 +3209,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     self.cx.request(inst);
                     let symbol = self.cx.symbol_for(inst);
                     if self.cx.tracked_definition(inst).is_some() {
-                        Target::Tracked(tracked_symbol(&symbol))
+                        Target::Tracked(tracked_symbol(symbol))
                     } else {
                         Target::Sym(symbol)
                     }
@@ -3374,10 +3410,10 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
         // 4. The call.
         match target {
-            Target::Sym(s) => self.a.call_sym(&s),
+            Target::Sym(s) => self.a.call_sym(s),
             Target::Tracked(s) => {
                 self.load_caller_location(self.caller_register(), span)?;
-                self.a.call_sym(&s);
+                self.a.call_sym(s);
             }
             Target::Ptr | Target::Virtual { .. } => {
                 if matches!(target, Target::Virtual { tracked: true, .. }) {
@@ -3847,7 +3883,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.load_float(operand, Xmm(index as u8))?;
             }
             self.a
-                .call_sym(&format!("{function}{}", if double { "" } else { "f" }));
+                .call_sym(format!("{function}{}", if double { "" } else { "f" }));
             let d = self.place(dest, DEST)?;
             self.a.store_f(double, d.mem(0), Xmm(0));
             return Ok(());
@@ -3923,7 +3959,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let value = self.cx.type_name_image(iargs.ty(0))?;
                 let symbol = self.cx.intern_const_image(value);
                 let d = self.place(dest, DEST)?;
-                self.a.lea_rip(Reg::Rsi, &symbol, 0);
+                self.a.lea_rip(Reg::Rsi, symbol, 0);
                 self.copy_mem(d.mem(0), mem(Reg::Rsi, 0), 16);
                 Ok(())
             }
@@ -4684,7 +4720,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
             "assert_zero_valid" => {
                 if !self.cx.zero_valid(iargs.ty(0))? {
-                    self.a.call_sym("abort");
+                    self.a.call_sym(Name::intern("abort"));
                     self.a.ud2();
                 }
                 Ok(())
@@ -4692,7 +4728,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             "assert_inhabited" => {
                 let l = self.layout(iargs.ty(0))?;
                 if matches!(l.abi, Abi::Uninhabited) {
-                    self.a.call_sym("abort");
+                    self.a.call_sym(Name::intern("abort"));
                     self.a.ud2();
                 }
                 Ok(())
@@ -4901,7 +4937,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     self.a.load(Size::B64, registers[0], mem(Reg::Rbp, left));
                     self.a.load(Size::B64, registers[1], mem(Reg::Rbp, right));
                     self.a.mov_ri(registers[2], size);
-                    self.a.call_sym("memcmp");
+                    self.a.call_sym(Name::intern("memcmp"));
                     self.a.test_rr(Size::B32, Reg::Rax, Reg::Rax);
                     self.a.setcc(Cond::E, Reg::Rax);
                 }
@@ -4918,7 +4954,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     self.a
                         .load(Size::B64, self.arg_regs()[i], mem(Reg::Rbp, slot));
                 }
-                self.a.call_sym("memcmp");
+                self.a.call_sym(Name::intern("memcmp"));
                 self.store_result(dest, 4)
             }
             "slice_get_unchecked" => {
@@ -5077,7 +5113,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     .load(Size::B64, registers[0], mem(Reg::Rbp, slots[0]));
                 self.a
                     .load(Size::B64, registers[1], mem(Reg::Rbp, slots[1]));
-                self.a.call_sym("memset");
+                self.a.call_sym(Name::intern("memset"));
                 Ok(())
             }
             "copy" | "copy_nonoverlapping" => {

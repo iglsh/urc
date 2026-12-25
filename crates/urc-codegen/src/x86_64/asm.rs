@@ -1,6 +1,8 @@
 //! An x86-64 instruction encoder: the instructions code generation uses, labels with
 //! fixups for jumps, and relocations for symbols.
 
+use urc_span::Symbol as Name;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 #[repr(u8)]
 pub enum Reg {
@@ -152,7 +154,7 @@ pub enum RelocKind {
 #[derive(Clone, Debug)]
 pub struct Reloc {
     pub offset: u64,
-    pub symbol: String,
+    pub symbol: Name,
     pub kind: RelocKind,
     pub addend: i64,
 }
@@ -461,7 +463,7 @@ impl Asm {
     }
 
     /// `lea dst, [rip + symbol + addend]`
-    pub fn lea_rip(&mut self, dst: Reg, symbol: &str, addend: i64) {
+    pub fn lea_rip(&mut self, dst: Reg, symbol: impl Into<Name>, addend: i64) {
         self.rex(true, dst.ext(), false, false);
         self.byte(0x8D);
         self.byte(((dst.low()) << 3) | 5);
@@ -469,14 +471,14 @@ impl Asm {
         self.i32(0);
         self.relocs.push(Reloc {
             offset: at as u64,
-            symbol: symbol.to_string(),
+            symbol: symbol.into(),
             kind: RelocKind::Pc32,
             addend: addend - 4,
         });
     }
 
     /// `rax` = the address of a thread-local. Keeps all other registers.
-    pub fn thread_local(&mut self, symbol: &str, apple: bool) {
+    pub fn thread_local(&mut self, symbol: impl Into<Name>, apple: bool) {
         let kind = if apple {
             // push rdi, twice for the alignment; mov rdi, [rip + descriptor]
             self.code.extend([0x57, 0x57, 0x48, 0x8b, 0x3d]);
@@ -489,7 +491,7 @@ impl Asm {
         };
         self.relocs.push(Reloc {
             offset: self.pos() as u64,
-            symbol: symbol.to_string(),
+            symbol: symbol.into(),
             kind,
             addend: -4,
         });
@@ -714,13 +716,13 @@ impl Asm {
         self.fixups.push((at, l));
     }
 
-    pub fn call_sym(&mut self, symbol: &str) {
+    pub fn call_sym(&mut self, symbol: impl Into<Name>) {
         self.byte(0xE8);
         let at = self.pos();
         self.i32(0);
         self.relocs.push(Reloc {
             offset: at as u64,
-            symbol: symbol.to_string(),
+            symbol: symbol.into(),
             kind: RelocKind::Plt32,
             addend: -4,
         });

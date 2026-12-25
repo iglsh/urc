@@ -9,9 +9,11 @@ pub mod cache;
 mod diagnostic;
 mod edition;
 pub mod hygiene;
+pub mod image;
 pub mod session;
 mod source_map;
 mod symbol;
+pub mod sync;
 pub mod target;
 
 pub use diagnostic::{Diag, DiagCtxt, Label, Level, render_human};
@@ -24,3 +26,12 @@ pub use symbol::{Ident, Symbol, kw, sym};
 pub type FxHashMap<K, V> = hashbrown::HashMap<K, V, rustc_hash::FxBuildHasher>;
 pub type FxHashSet<K> = hashbrown::HashSet<K, rustc_hash::FxBuildHasher>;
 pub use rustc_hash::FxBuildHasher;
+
+/// How many definitions a crate can add to the standard library's before their tables have to
+/// move, which takes longer than compiling a small crate.
+pub const ROOM: usize = 1 << 16;
+
+/// This crate's tables of the whole process.
+pub fn image_roots() -> [&'static dyn sync::Root; 3] {
+    [&symbol::INTERNER, &source_map::MAP, &hygiene::DATA]
+}

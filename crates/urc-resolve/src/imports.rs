@@ -518,7 +518,7 @@ impl Resolver<'_> {
     }
 
     pub(crate) fn report_unresolved_imports(&mut self) {
-        for idx in 0..self.imports.len() {
+        for idx in self.base.imports..self.imports.len() {
             if self.imports[idx].resolved {
                 continue;
             }

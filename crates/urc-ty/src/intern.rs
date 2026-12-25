@@ -5,8 +5,8 @@ use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::hash::{BuildHasher, Hash};
 use std::mem::MaybeUninit;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use urc_span::sync::Mutex;
 
 const SHARDS: usize = 64;
 const FIRST_CHUNK_BITS: u32 = 10;

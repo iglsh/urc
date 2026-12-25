@@ -7,9 +7,9 @@
 
 use crate::intern::Interner;
 use std::fmt;
-use std::sync::OnceLock;
 use urc_hir::{DefId, FloatTy, IntTy, Mutability, UintTy};
 use urc_span::Symbol;
+use urc_span::sync::Global;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Ty(u32);
@@ -341,7 +341,7 @@ impl<T> std::borrow::Borrow<[T]> for ListData<T> {
     }
 }
 
-struct Interners {
+pub(crate) struct Interners {
     tys: Interner<TyData>,
     ty_lists: Interner<ListData<Ty>>,
     args: Interner<ListData<GenericArg>>,
@@ -350,8 +350,11 @@ struct Interners {
 }
 
 fn interners() -> &'static Interners {
-    static I: OnceLock<Interners> = OnceLock::new();
-    I.get_or_init(|| {
+    INTERNERS.get()
+}
+
+pub(crate) static INTERNERS: Global<Interners> = Global::new(|| {
+    {
         let i = Interners {
             tys: Interner::new(),
             ty_lists: Interner::new(),
@@ -379,8 +382,8 @@ fn interners() -> &'static Interners {
             flags: 0,
         });
         i
-    })
-}
+    }
+});
 
 const COMMON: [TyKind; 22] = [
     TyKind::Bool,

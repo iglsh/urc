@@ -2,6 +2,7 @@
 
 use crate::x86_64::asm::{Reloc, RelocKind};
 use urc_span::FxHashMap;
+use urc_span::Symbol as Name;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Section {
@@ -30,7 +31,7 @@ pub enum SymKind {
 
 #[derive(Clone, Debug)]
 pub struct Symbol {
-    pub name: String,
+    pub name: Name,
     pub section: Section,
     pub offset: u64,
     pub size: u64,
@@ -61,7 +62,7 @@ pub struct Object {
     /// Their exception tables.
     pub language_data: Vec<u8>,
     /// The symbol of the function that reads those.
-    pub personality: Option<String>,
+    pub personality: Option<Name>,
     pub thread_vars: Vec<u8>,
     pub thread_data: Vec<u8>,
     pub thread_align: u64,
@@ -232,7 +233,7 @@ impl Object {
             .collect();
         let first_global = order.len() + 4;
         order.extend((0..self.symbols.len()).filter(|&i| self.symbols[i].global));
-        let mut sym_index: FxHashMap<&str, u32> = FxHashMap::default();
+        let mut sym_index: FxHashMap<Name, u32> = FxHashMap::default();
         let mut symtab = vec![0u8; 24];
         // Symbols for sections: the unwind info refers to functions by offset.
         for section in [Section::Text, Section::LanguageData, Section::Data] {
@@ -247,8 +248,8 @@ impl Object {
         const DATA: u64 = 3;
         for (n, &i) in order.iter().enumerate() {
             let s = &self.symbols[i];
-            sym_index.insert(&s.name, n as u32 + 4);
-            let name = strtab.add(&s.name);
+            sym_index.insert(s.name, n as u32 + 4);
+            let name = strtab.add(s.name.as_str());
             let bind = if s.global { 1u8 } else { 0u8 };
             let ty = match s.kind {
                 SymKind::Func => 2u8,
@@ -266,7 +267,7 @@ impl Object {
         let mut rela: FxHashMap<Section, Vec<u8>> = FxHashMap::default();
         for (sec, r) in &self.relocs {
             let sym = *sym_index
-                .get(r.symbol.as_str())
+                .get(&r.symbol)
                 .unwrap_or_else(|| panic!("relocation to unknown symbol `{}`", r.symbol));
             let ty: u64 = match r.kind {
                 RelocKind::Abs64 => 1,
@@ -291,7 +292,7 @@ impl Object {
                 push_u64(&mut data, 0);
                 let relocs = rela.entry(Section::Data).or_default();
                 push_u64(relocs, at);
-                push_u64(relocs, u64::from(sym_index[name.as_str()]) << 32 | 1);
+                push_u64(relocs, u64::from(sym_index[name]) << 32 | 1);
                 push_u64(relocs, 0);
                 at
             });

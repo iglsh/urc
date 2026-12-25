@@ -180,7 +180,16 @@ pub struct MacroData {
     pub macro_2_0: bool,
 }
 
+/// How much of a resolver's tables is the standard library, loaded ahead of the crate.
+#[derive(Clone, Copy, Default)]
+pub struct Base {
+    pub defs: usize,
+    pub imports: usize,
+    pub crates: usize,
+}
+
 pub struct Resolver<'s> {
+    pub base: Base,
     /// Physical inputs, kept per producer even when producers share source paths.
     pub source_files: FxHashMap<CrateNum, FxHashSet<std::path::PathBuf>>,
     pub source_env: FxHashMap<CrateNum, FxHashSet<String>>,
@@ -580,6 +589,23 @@ impl<'s> Resolver<'s> {
         self.lang_items.get(&Symbol::intern(name)).copied()
     }
 
+    /// Makes room for the definitions of a crate that goes on from this one.
+    pub fn reserve_room(&mut self) {
+        use urc_span::ROOM;
+        self.defs.reserve_exact(ROOM);
+        self.nodes.reserve_exact(ROOM);
+        self.impls.reserve_exact(ROOM);
+        self.imports.reserve_exact(ROOM);
+        self.invocations.reserve_exact(ROOM);
+        self.scopes.reserve_exact(ROOM);
+        self.modules.reserve(ROOM / 4);
+        self.children.reserve(ROOM / 4);
+        self.macros.reserve(ROOM / 4);
+        self.item_scopes.reserve(ROOM / 4);
+        self.item_expns.reserve(ROOM / 4);
+        self.expn_crates.reserve(ROOM / 4);
+    }
+
     pub fn ident_ns_lookup(&self, module: DefId, ident: Ident, ns: Ns) -> Option<Binding> {
         match self.lookup_in_module_ident(module, ident, ns) {
             Lookup::Found(binding) => Some(binding),
@@ -588,15 +614,22 @@ impl<'s> Resolver<'s> {
     }
 }
 
+/// The standard library alone, for crates to be resolved on top of. `None` if there is none,
+/// or something about it isn't as expected.
+pub fn resolve_sysroot(sess: &Session) -> Option<Resolver<'_>> {
+    collect::sysroot_resolver(sess)
+}
+
 /// Runs phase 1 and phase 2 on a crate: everything expanded, every module-level name
 /// resolved. Errors go to the session's diagnostics.
 pub fn resolve_crate<'s>(
     sess: &'s Session,
     crate_name: &str,
     root_file: &std::path::Path,
+    base: Option<Resolver<'s>>,
 ) -> Resolver<'s> {
     let mut start = std::time::Instant::now();
-    let mut r = collect::new_resolver(sess, Symbol::intern(crate_name), root_file);
+    let mut r = collect::new_resolver(sess, Symbol::intern(crate_name), root_file, base);
     if sess.opts.time_passes {
         eprintln!(
             "resolve: {:.2}ms collect / load",

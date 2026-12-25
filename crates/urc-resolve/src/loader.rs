@@ -11,7 +11,8 @@
 
 use crate::cfg;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use urc_span::sync::Mutex;
 use urc_span::{Diag, DiagCtxt, Edition, FxHashMap, SourceFile, Symbol, source_map};
 use urc_syntax::ast::{self, ItemKind, ModKind, P};
 

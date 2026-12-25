@@ -43,7 +43,7 @@ impl Resolver<'_> {
 
     /// Expands the bodies of one crate, or of every crate not expanded yet.
     pub(crate) fn expand_crate_bodies(&mut self, only: Option<crate::CrateNum>) {
-        let mut i = 0;
+        let mut i = self.base.defs;
         let mut directory_owner = None;
         let mut directory = None;
         // Definitions created while expanding (items in blocks) are walked too.

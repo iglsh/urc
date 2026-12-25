@@ -13,7 +13,7 @@ struct Frame<'c, 'a, 'h, 'b> {
     body: &'b Body,
     args: Args,
     values: Vec<Option<Image>>,
-    addresses: Vec<Option<String>>,
+    addresses: Vec<Option<Name>>,
     fuel: &'b mut u64,
     depth: u32,
     caller: Option<urc_span::Span>,
@@ -344,7 +344,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         let mut dynamic_len = None;
         let mut downcast = None;
         let mut value = match (
-            &self.addresses[place.local.index()],
+            self.addresses[place.local.index()],
             &self.values[place.local.index()],
         ) {
             (Some(symbol), _) => Cow::Owned(self.cx.allocation_image(symbol)?),
@@ -473,7 +473,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         } else {
             // A const intrinsic or a nested frame may have written through a
             // pointer to this local since its last direct assignment.
-            if let Some(symbol) = &self.addresses[place.local.index()] {
+            if let Some(symbol) = self.addresses[place.local.index()] {
                 self.values[place.local.index()] = Some(self.cx.allocation_image(symbol)?);
             }
             let mut ty = self.ty(self.body.local_ty(place.local));
@@ -490,11 +490,11 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 .ok_or("write through an uninitialized constant local")?
                 .write(offset, &value)?;
         }
-        if let Some(symbol) = &self.addresses[place.local.index()] {
+        if let Some(symbol) = self.addresses[place.local.index()] {
             let mut pool = self.cx.constants.lock().unwrap();
             let index = *pool
                 .allocation_indices
-                .get(symbol)
+                .get(&symbol)
                 .ok_or("constant local allocation missing")?;
             pool.entries[index].1 = self.values[place.local.index()].clone().unwrap();
         }
@@ -531,9 +531,9 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
     }
 
     /// The symbol and byte offset a pointer has.
-    fn pointer_parts(pointer: &Image) -> Option<(&str, i64)> {
+    fn pointer_parts(pointer: &Image) -> Option<(Name, i64)> {
         let reloc = pointer.relocs.iter().find(|r| r.offset == 0)?;
-        Some((&reloc.symbol, reloc.addend))
+        Some((reloc.symbol, reloc.addend))
     }
 
     /// Intrinsics that read, write or compare memory, or ask about types.
@@ -675,8 +675,8 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
     fn address(&mut self, place: &Place, output_ty: Ty) -> Result<Image, String> {
         let mut ty = self.ty(self.body.local_ty(place.local));
         let mut downcast = None;
-        let symbol = if let Some(symbol) = &self.addresses[place.local.index()] {
-            symbol.clone()
+        let symbol = if let Some(symbol) = self.addresses[place.local.index()] {
+            symbol
         } else {
             let value = self.read_place(&Place::local(place.local))?;
             let symbol = self.cx.intern_const_image(value);
@@ -686,9 +686,9 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     .lock()
                     .unwrap()
                     .mutable_locals
-                    .insert(symbol.clone());
+                    .insert(symbol);
             }
-            self.addresses[place.local.index()] = Some(symbol.clone());
+            self.addresses[place.local.index()] = Some(symbol);
             symbol
         };
         let mut pointer = Image {
@@ -928,7 +928,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             let addend = delta
                 .checked_add(reloc.addend as i128)
                 .ok_or("constant pointer offset overflow")?;
-            let len = self.cx.allocation_image(&reloc.symbol)?.bytes.len();
+            let len = self.cx.allocation_image(reloc.symbol)?.bytes.len();
             if addend < 0 || addend > len as i128 {
                 return Err("constant pointer offset outside allocation".into());
             }
@@ -1518,7 +1518,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                         let aligned = if let Some(pointer) =
                             inputs[0].relocs.iter().find(|r| r.offset == 0)
                         {
-                            let image = self.cx.allocation_image(&pointer.symbol)?;
+                            let image = self.cx.allocation_image(pointer.symbol)?;
                             image.align >= element.align
                                 && pointer.addend.rem_euclid(element.align as i64) == 0
                         } else {

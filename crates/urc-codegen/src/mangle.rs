@@ -4,6 +4,7 @@
 use std::hash::{BuildHasher, Hash, Hasher};
 use urc_hir::DefId;
 use urc_mir::mono::{Instance, InstanceKind};
+use urc_span::Symbol as Name;
 use urc_ty::TyCtxt;
 
 fn escape(s: &str) -> String {
@@ -28,7 +29,7 @@ fn escape(s: &str) -> String {
     out
 }
 
-fn mangle_path(parts: &[String], hash: u64) -> String {
+fn mangle_path(parts: &[String], hash: u64) -> Name {
     let mut s = String::from("_ZN");
     for p in parts {
         let e = escape(p);
@@ -39,7 +40,7 @@ fn mangle_path(parts: &[String], hash: u64) -> String {
     s.push_str(&h.len().to_string());
     s.push_str(&h);
     s.push('E');
-    s
+    s.into()
 }
 
 fn path_parts(tcx: &TyCtxt<'_>, def: DefId) -> Vec<String> {
@@ -55,19 +56,17 @@ fn hash_of(x: impl Hash) -> u64 {
     h.finish()
 }
 
-pub fn symbol_name(tcx: &TyCtxt<'_>, inst: Instance) -> String {
+pub fn symbol_name(tcx: &TyCtxt<'_>, inst: Instance) -> Name {
     match inst.kind {
         InstanceKind::Foreign(d) => {
             let item = tcx.hir.get_item(d);
-            item.and_then(|i| i.attrs.link_name).map_or_else(
-                || tcx.hir.name(d).as_str().to_string(),
-                |s| s.as_str().to_string(),
-            )
+            item.and_then(|i| i.attrs.link_name)
+                .unwrap_or(tcx.hir.name(d))
         }
         InstanceKind::Item(d) => {
             if let Some(item) = tcx.hir.get_item(d) {
                 if let Some(e) = item.attrs.export_name {
-                    return e.as_str().to_string();
+                    return e;
                 }
                 if item.attrs.no_mangle
                     || item
@@ -76,11 +75,11 @@ pub fn symbol_name(tcx: &TyCtxt<'_>, inst: Instance) -> String {
                         .iter()
                         .any(|attr| attr.as_str() == "rustc_std_internal_symbol")
                 {
-                    return item.name.as_str().to_string();
+                    return item.name;
                 }
             }
             if tcx.lang_item("eh_personality") == Some(d) {
-                return "rust_eh_personality".to_owned();
+                return "rust_eh_personality".into();
             }
             let parts = path_parts(tcx, d);
             // Debug type names omit closure captures/generic arguments. Hash
@@ -98,6 +97,10 @@ pub fn symbol_name(tcx: &TyCtxt<'_>, inst: Instance) -> String {
             let key = (c, inst.args);
             mangle_path(&parts, hash_of(key))
         }
+        // The same for every allocator: the callers can be compiled before it's known.
+        InstanceKind::AllocatorShim { function, .. } => {
+            mangle_path(&["urc_allocator".to_string()], hash_of(function))
+        }
         other => {
             let key = (other, inst.args);
             mangle_path(&["urc_shim".to_string()], hash_of(key))
@@ -105,19 +108,16 @@ pub fn symbol_name(tcx: &TyCtxt<'_>, inst: Instance) -> String {
     }
 }
 
-pub fn static_symbol(tcx: &TyCtxt<'_>, def: DefId) -> String {
+pub fn static_symbol(tcx: &TyCtxt<'_>, def: DefId) -> Name {
     if let Some(item) = tcx.hir.get_item(def) {
         if let Some(e) = item.attrs.export_name {
-            return e.as_str().to_string();
+            return e;
         }
         if item.attrs.no_mangle {
-            return item.name.as_str().to_string();
+            return item.name;
         }
         if let urc_hir::ItemKind::Static { foreign: true, .. } = item.kind {
-            return item.attrs.link_name.map_or_else(
-                || item.name.as_str().to_string(),
-                |s| s.as_str().to_string(),
-            );
+            return item.attrs.link_name.unwrap_or(item.name);
         }
     }
     let parts = path_parts(tcx, def);

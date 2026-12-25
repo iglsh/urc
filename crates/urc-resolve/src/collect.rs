@@ -16,11 +16,8 @@ use urc_syntax::ast::{
     self, AssocItemKind, ForeignItemKind, ItemKind, ModKind, P, UseTreeKind, VariantData,
 };
 
-pub(crate) fn new_resolver<'s>(
-    sess: &'s Session,
-    crate_name: Symbol,
-    root_file: &Path,
-) -> Resolver<'s> {
+/// A resolver with a crate that has no items yet, and the compiler's own macros.
+fn empty_resolver(sess: &Session, crate_name: Symbol) -> Resolver<'_> {
     let edition = sess.edition();
     let mut r = Resolver {
         source_files: Default::default(),
@@ -31,6 +28,7 @@ pub(crate) fn new_resolver<'s>(
         derive_helpers: Default::default(),
         crate_no_main: Default::default(),
         expanded_bodies: Default::default(),
+        base: Default::default(),
         sess,
         edition,
         crate_name,
@@ -173,9 +171,97 @@ pub(crate) fn new_resolver<'s>(
             },
         );
     }
+    r
+}
+
+/// The standard library, resolved and expanded as far as it goes without a crate using it.
+pub(crate) fn sysroot_resolver(sess: &Session) -> Option<Resolver<'_>> {
+    let mut r = empty_resolver(sess, kw::Empty);
+    let root = r.root;
+    let dir = ModDir::owned_by_file(Path::new(""));
+    r.modules.insert(root, new_module(root, None, root, dir));
+    for name in ["std", "test"] {
+        let source = find_sysroot_crate(sess, name)?;
+        r.load_extern_crate(Symbol::intern(name), &source, None)?;
+    }
+    r.resolve_items();
+    r.expand_bodies();
+    if sess.dcx.has_errors() || !r.pending_imports.is_empty() || !r.pending_invocations.is_empty() {
+        return None;
+    }
+    r.base = crate::Base {
+        defs: r.defs.len(),
+        imports: r.imports.len(),
+        crates: r.crate_roots.len(),
+    };
+    Some(r)
+}
+
+impl<'s> Resolver<'s> {
+    /// Makes a resolver of the sysroot one for the crate `sess` is about.
+    fn begin(&mut self, sess: &'s Session, crate_name: Symbol) {
+        self.sess = sess;
+        let edition = self.sess.edition();
+        self.edition = edition;
+        self.crate_name = crate_name;
+        self.defs[self.root.0 as usize].name = crate_name;
+        self.crate_editions.insert(crate::CrateNum::LOCAL, edition);
+        for def in self.macro_use_prelude.values() {
+            if let Some(data) = self.macros.get_mut(def) {
+                data.edition = edition;
+            }
+        }
+        // What the crate can name is up to its own attributes and `--extern`s.
+        self.extern_prelude.clear();
+        self.used_externs = Default::default();
+        self.unavailable_crates.clear();
+        self.source_files.clear();
+        self.source_env.clear();
+        self.prelude = None;
+        self.has_prelude_import = false;
+    }
+}
+
+/// Whether the crate can be compiled on top of [`sysroot_resolver`]'s libraries.
+fn takes_sysroot(sess: &Session, crate_name: Symbol) -> bool {
+    let sysroot = |name: &str| matches!(name, "core" | "alloc" | "std" | "test");
+    let mut externs = sess.opts.externs.iter();
+    !sysroot(crate_name.as_str())
+        && !externs.any(|entry| sysroot(&entry.name) && entry.path.is_some())
+}
+
+pub(crate) fn new_resolver<'s>(
+    sess: &'s Session,
+    crate_name: Symbol,
+    root_file: &Path,
+    base: Option<Resolver<'s>>,
+) -> Resolver<'s> {
+    let edition = sess.edition();
+    let mut base = base.filter(|_| takes_sysroot(sess, crate_name));
+    let mut loader = Loader::default();
+    let mut parsed = loader.take(root_file, edition, false);
+    if let Some(parsed) = &mut parsed {
+        for d in std::mem::take(&mut parsed.diags) {
+            sess.dcx.emit(d);
+        }
+        let attrs = &mut parsed.krate.attrs;
+        if !cfg::process_attrs(sess, edition, attrs) {
+            parsed.krate.items.clear();
+        }
+        base = base.filter(|_| !cfg::has_attr(attrs, "no_core"));
+    }
+    let mut r = match base {
+        Some(mut base) => {
+            base.begin(sess, crate_name);
+            base
+        }
+        None => empty_resolver(sess, crate_name),
+    };
+    let root = r.root;
+    std::mem::swap(&mut r.loader, &mut loader);
     let dir = ModDir::owned_by_file(root_file);
     r.record_source_file(root_file);
-    let Some(parsed) = r.loader.take(root_file, edition, false) else {
+    let Some(parsed) = parsed else {
         sess.dcx.emit(Diag::error(format!(
             "couldn't read `{}`",
             root_file.display()
@@ -183,18 +269,8 @@ pub(crate) fn new_resolver<'s>(
         r.modules.insert(root, new_module(root, None, root, dir));
         return r;
     };
-    for d in parsed.diags {
-        sess.dcx.emit(d);
-    }
-    let ast::Crate {
-        mut attrs,
-        mut items,
-        span,
-    } = parsed.krate;
+    let ast::Crate { attrs, items, span } = parsed.krate;
     r.defs[root.0 as usize].span = span;
-    if !cfg::process_attrs(sess, edition, &mut attrs) {
-        items.clear();
-    }
     r.read_crate_attrs(&attrs);
     r.crate_features
         .insert(crate::CrateNum::LOCAL, r.features.clone());

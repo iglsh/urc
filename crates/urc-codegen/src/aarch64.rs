@@ -2,6 +2,7 @@
 //! extensions. x14..x17 are private scratch registers; x18 is never touched.
 use crate::machine::{Alu, Cond, Label, Mem, Reg, Reloc, Shift, Size, Xmm};
 use crate::x86_64::asm::RelocKind;
+use urc_span::Symbol as Name;
 
 #[cfg(test)]
 mod range_tests {
@@ -76,8 +77,8 @@ mod range_tests {
         }
         caller.bind(distant);
         caller.mov_ri(Reg::Rax, (-42i64) as u64);
-        caller.call_sym("abs");
-        caller.call_sym("helper");
+        caller.call_sym(Name::intern("abs"));
+        caller.call_sym(Name::intern("helper"));
         caller.alu_ri(Alu::Sub, Size::B64, Reg::Rax, 43);
         caller.epilogue();
         caller.finish();
@@ -720,19 +721,20 @@ impl Asm {
     pub fn lea(&mut self, dst: Reg, m: Mem) {
         self.address_into(reg(dst), m);
     }
-    pub fn lea_rip(&mut self, dst: Reg, symbol: &str, addend: i64) {
+    pub fn lea_rip(&mut self, dst: Reg, symbol: impl Into<Name>, addend: i64) {
+        let symbol = symbol.into();
         let at = self.code.len() as u64;
         self.emit(0x90000000 | reg(dst));
         self.emit(0xf9400000 | (reg(dst) << 5) | reg(dst));
         self.relocs.push(Reloc {
             offset: at,
-            symbol: symbol.into(),
+            symbol,
             kind: RelocKind::ArmGotPage21,
             addend: 0,
         });
         self.relocs.push(Reloc {
             offset: at + 4,
-            symbol: symbol.into(),
+            symbol,
             kind: RelocKind::ArmGotPageOff12,
             addend: 0,
         });
@@ -742,14 +744,15 @@ impl Asm {
         }
     }
     /// `x0` = the address of a thread-local. Keeps all other registers but the linker's.
-    pub fn thread_local(&mut self, symbol: &str) {
+    pub fn thread_local(&mut self, symbol: impl Into<Name>) {
+        let symbol = symbol.into();
         for (offset, kind) in [
             (0, RelocKind::ArmThreadPage21),
             (4, RelocKind::ArmThreadPageOff12),
         ] {
             self.relocs.push(Reloc {
                 offset: self.code.len() as u64 + offset,
-                symbol: symbol.into(),
+                symbol,
                 kind,
                 addend: 0,
             });
@@ -983,7 +986,7 @@ impl Asm {
         self.fixups.push((self.code.len(), l, true));
         self.emit(0x54000000 | self.condition(c));
     }
-    pub fn call_sym(&mut self, symbol: &str) {
+    pub fn call_sym(&mut self, symbol: impl Into<Name>) {
         self.relocs.push(Reloc {
             offset: self.code.len() as u64,
             symbol: symbol.into(),

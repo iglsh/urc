@@ -173,9 +173,11 @@ pub struct SourceMap {
 }
 
 pub fn source_map() -> &'static SourceMap {
-    static MAP: OnceLock<SourceMap> = OnceLock::new();
-    MAP.get_or_init(SourceMap::default)
+    MAP.get()
 }
+
+pub(crate) static MAP: crate::sync::Global<SourceMap> =
+    crate::sync::Global::new(SourceMap::default);
 
 impl SourceMap {
     /// Adds a file. Position 0 is never a file's (it is [`Span::DUMMY`]'s), so the first file
