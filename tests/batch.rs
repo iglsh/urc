@@ -264,10 +264,22 @@ fn native_programs_of_a_workspace_share_only_what_they_have_in_common() {
         let text = String::from("allocated");
         assert!(ALLOCATED.load(std::sync::atomic::Ordering::Relaxed) > 0, "{text}");
         println!("own allocator");
+        assert!(1i32 == noisy::Value(1));
+    "#;
+    // Has more to compare an `i32` with, which matters to those who use it only.
+    let noisy = r#"
+        pub struct Value(pub i32);
+        impl PartialEq<Value> for i32 { fn eq(&self, other: &Value) -> bool { *self == other.0 } }
+    "#;
+    let quiet = "assert!(0i32 == Default::default());";
+    // With libtest beside it.
+    let test = r#"
+        #[test] fn passes() { assert!(0i32 == Default::default()); assert_eq!(shared::shapes().len(), 2); }
+        #[test] #[should_panic] fn panics() { let _ = shared::shapes().remove(5); }
     "#;
     let out = root.join("out");
     let programs = [
-        ("first", program(2, "", ""), vec![]),
+        ("first", program(2, "", quiet), vec![]),
         ("second", program(3, allocator, used), vec![]),
         ("third", program(4, "", ""), vec!["-C", "opt-level=3"]),
         (
@@ -294,8 +306,10 @@ fn native_programs_of_a_workspace_share_only_what_they_have_in_common() {
         arguments.extend(["--sysroot".into(), sysroot.clone()]);
         arguments.extend(options.iter().map(|option| option.to_string()));
         if kind == "bin" {
-            let library = out.join("libshared.rmeta");
-            arguments.extend(["--extern".into(), format!("shared={}", library.display())]);
+            for library in ["shared", "noisy"] {
+                let path = out.join(format!("lib{library}.rmeta"));
+                arguments.extend(["--extern".into(), format!("{library}={}", path.display())]);
+            }
         }
         arguments.push(file.display().to_string());
         success(
@@ -306,9 +320,11 @@ fn native_programs_of_a_workspace_share_only_what_they_have_in_common() {
         units.push(serde_json::json!({"cwd":root,"args":arguments,"env":{}}));
     };
     unit("shared", library, "lib", &[]);
+    unit("noisy", noisy, "lib", &[]);
     for (name, source, options) in &programs {
         unit(name, source, "bin", options);
     }
+    unit("test", test, "bin", &["--test"]);
     let manifest = root.join("manifest.json");
     let results = root.join("results.json");
     let staging = root.join("staging");
@@ -338,5 +354,8 @@ fn native_programs_of_a_workspace_share_only_what_they_have_in_common() {
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout), expected, "{name}");
     }
+    let tested = success(&mut Command::new(staging.join("6/test")));
+    let tested = String::from_utf8_lossy(&tested.stdout).into_owned();
+    assert!(tested.contains("2 passed; 0 failed"), "{tested}");
     let _ = std::fs::remove_dir_all(root);
 }

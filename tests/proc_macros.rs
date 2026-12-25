@@ -105,6 +105,39 @@ fn host_macros_generate_items_and_report_panics() {
             input.extend("pub const INCLUDED: &str = include_str!(\"note.txt\");".parse::<TokenStream>().unwrap());
             input
         }
+        /// `name!(name "{name}")`: the name and the string are where they were written, also
+        /// with the position of something else; the macro's own variable isn't seen outside.
+        #[proc_macro]
+        pub fn show(input: TokenStream) -> TokenStream {
+            use proc_macro::{Delimiter, Group, Ident, Literal, Punct, Spacing, Span};
+            let mut input = input.into_iter();
+            let name = input.next().unwrap();
+            let text = input.next().unwrap();
+            let ident = |name: &str, span: Span| TokenTree::from(Ident::new(name, span));
+            let punct = |c, spacing| TokenTree::from(Punct::new(c, spacing));
+            let again = ident(&name.to_string(), Span::call_site().resolved_at(name.span()));
+            let mut format = Literal::string(text.to_string().trim_matches('"'));
+            format.set_span(Span::mixed_site().resolved_at(text.span()));
+            let own = ident("hidden", Span::mixed_site());
+            let arguments: TokenStream =
+                [TokenTree::from(format), punct(',', Spacing::Alone), again, punct(',', Spacing::Alone), own.clone()]
+                    .into_iter().collect();
+            let block: TokenStream = [
+                ident("let", Span::call_site()), own, punct('=', Spacing::Alone),
+                Literal::u8_suffixed(1).into(), punct(';', Spacing::Alone),
+                ident("format", Span::call_site()), punct('!', Spacing::Alone),
+                Group::new(Delimiter::Parenthesis, arguments).into(),
+            ].into_iter().collect();
+            TokenTree::from(Group::new(Delimiter::Brace, block)).into()
+        }
+        /// The kinds of trees a documented item starts with.
+        #[proc_macro]
+        pub fn documented(input: TokenStream) -> TokenStream {
+            let trees: Vec<_> = input.into_iter().take(2).collect();
+            assert!(matches!(&trees[0], TokenTree::Punct(p) if p.as_char() == '#'));
+            assert!(matches!(&trees[1], TokenTree::Group(g) if g.delimiter() == proc_macro::Delimiter::Bracket));
+            TokenStream::new()
+        }
         #[proc_macro_derive(GeneratedTrait)]
         pub fn derive(input: TokenStream) -> TokenStream {
             let source = input.to_string();
@@ -234,6 +267,22 @@ fn host_macros_generate_items_and_report_panics() {
             relay_locals!(forwarded);
             forwarded
         }
+        macro_rules! shown {
+            ($($text:tt)*) => {{
+                let value = 1;
+                let hidden = 2;
+                (host_macros::show!($($text)*), host_macros::show!(value "{value} {} {}"), hidden)
+            }};
+        }
+        pub fn shows() {
+            let value = 7;
+            let (outer, inner, hidden) = shown!(value "{value} {} {}");
+            assert_eq!((&*outer, &*inner, hidden), ("7 7 1", "1 1 1", 2));
+        }
+        host_macros::documented! {
+            /// Text.
+            struct Documented;
+        }
         const GROUPED: [u8; host_macros::grouped!(1 + 2)] = [0; 9];
         pub trait GroupedItem {
             host_macros::grouped_item!(#[doc = "A method."] fn answer(&self) -> u32;);
@@ -325,6 +374,10 @@ fn host_macros_generate_items_and_report_panics() {
         dir.join("harness.rs"),
         r#"
         #[test]
+        fn hygiene() {
+            consumer::shows();
+        }
+        #[test]
         fn builtin() {
             shadow::generated_by_test();
         }
@@ -344,6 +397,11 @@ fn host_macros_generate_items_and_report_panics() {
         .arg(sysroot)
         .arg("--extern")
         .arg(format!("host_macros={}", library.display()))
+        .arg("--extern")
+        .arg(format!(
+            "consumer={}",
+            dir.join("libconsumer.rmeta").display()
+        ))
         .args(["harness.rs", "-o", "harness"])
         .output()
         .unwrap();
@@ -361,7 +419,13 @@ fn host_macros_generate_items_and_report_panics() {
         String::from_utf8_lossy(&listed.stdout)
             .lines()
             .collect::<Vec<_>>(),
-        ["builtin: test", "qualified_builtin: test"],
+        ["builtin: test", "hygiene: test", "qualified_builtin: test"],
+    );
+    let run = Command::new(dir.join("harness")).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
     );
     std::fs::write(
         dir.join("dependent.rs"),

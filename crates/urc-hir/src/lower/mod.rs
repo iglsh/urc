@@ -189,7 +189,8 @@ fn crate_dependencies(r: &Resolver<'_>, new_scopes: &[DefId], out: &mut Crate) {
             used[r.defs[root.0 as usize].krate.0 as usize] = true;
         }
     }
-    for root in r.used_externs.read().unwrap().iter() {
+    let used_externs = r.used_externs.read().unwrap();
+    for (_, root) in used_externs.iter().filter(|(from, _)| from.0 == 0) {
         used[r.defs[root.0 as usize].krate.0 as usize] = true;
     }
     for (index, &root) in r.crate_roots.iter().enumerate() {
@@ -213,7 +214,13 @@ fn crate_dependencies(r: &Resolver<'_>, new_scopes: &[DefId], out: &mut Crate) {
         }
         reachable[index][index] = true;
         if let Some(aliases) = aliases {
+            // A crate has no impls of dependencies it was only passed. What other crates
+            // name was settled when they were compiled.
+            let checked = r.checked_crates.contains(&krate);
             for dependency in aliases.values() {
+                if checked && !used_externs.contains(&(krate, *dependency)) {
+                    continue;
+                }
                 reachable[index][r.defs[dependency.0 as usize].krate.0 as usize] = true;
             }
         }

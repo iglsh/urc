@@ -2,16 +2,17 @@
 //!
 //! Wire format: rust-analyzer `proc-macro-api/src/legacy_protocol/msg`:
 //! <https://github.com/rust-lang/rust-analyzer/tree/master/crates/proc-macro-api/src/legacy_protocol>.
-//! Versions 5 and 6 share the flat token layout in ID mode. Version 6
-//! changes the AST IDs in the optional extended span data, which we do not use.
+//! Versions 5 and 6 share the flat token layout. They differ in the AST IDs of the span
+//! data, which only have to come back as they were sent.
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use urc_span::{Diag, DiagCtxt, Edition, FxHashMap, Span, kw};
-use urc_syntax::token::{Delim, LitKind, Token, TokenKind, token_text};
+use urc_span::hygiene::{ExpnId, Transparency};
+use urc_span::{Diag, DiagCtxt, Edition, FxHashMap, Span, SyntaxContext, kw};
+use urc_syntax::token::{AttrStyle, Delim, LitKind, Token, TokenKind, token_text};
 
 struct Server {
     child: Child,
@@ -47,6 +48,9 @@ impl Server {
                 "unsupported procedural macro server protocol: {version}; expected version 5 or 6"
             ));
         }
+        // Spans with their positions and hygiene rather than numbers, which `resolved_at`,
+        // `join` and the like would lose.
+        server.request(json!({"SetConfig": {"span_mode": "RustAnalyzer"}}))?;
         Ok(server)
     }
 
@@ -146,6 +150,49 @@ pub(crate) fn list(
         .collect()
 }
 
+/// The spans of a macro's input, which the server's tokens name by index.
+struct SpanTable {
+    entries: Vec<[u32; 5]>,
+    indices: FxHashMap<[u32; 5], u32>,
+    file: Option<std::sync::Arc<urc_span::SourceFile>>,
+}
+
+/// Marks nothing special for the server in either protocol version: neither a file's root
+/// nor one of rust-analyzer's own repairs.
+const AST_ID: u32 = 1;
+
+impl SpanTable {
+    fn new() -> SpanTable {
+        SpanTable {
+            entries: Vec::new(),
+            indices: FxHashMap::default(),
+            file: None,
+        }
+    }
+
+    /// The server has each span once, so its index must be that of the first.
+    fn index(&mut self, span: Span) -> u32 {
+        let holds = |file: &urc_span::SourceFile| file.start <= span.lo && span.hi <= file.end();
+        if !self.file.as_deref().is_some_and(holds) {
+            self.file = urc_span::source_map().file_of(span.lo);
+        }
+        let entry = match self.file.as_deref().filter(|file| holds(file)) {
+            Some(file) => [
+                file.id.0,
+                AST_ID,
+                span.lo - file.start,
+                span.hi - file.start,
+                span.ctxt.0,
+            ],
+            None => [0, AST_ID, span.lo, span.hi.max(span.lo), span.ctxt.0],
+        };
+        *self.indices.entry(entry).or_insert_with(|| {
+            self.entries.push(entry);
+            self.entries.len() as u32 - 1
+        })
+    }
+}
+
 #[derive(Default)]
 struct FlatTree {
     subtree: Vec<u32>,
@@ -170,9 +217,9 @@ impl FlatTree {
         (index << 2) | 3
     }
 
-    fn punct(&mut self, character: char, joint: bool) -> u32 {
+    fn punct(&mut self, character: char, joint: bool, span_id: u32) -> u32 {
         let index = self.punct.len() as u32 / 3;
-        self.punct.extend([0, character as u32, joint as u32]);
+        self.punct.extend([span_id, character as u32, joint as u32]);
         (index << 2) | 2
     }
 
@@ -182,13 +229,39 @@ impl FlatTree {
         position: &mut usize,
         kind: u32,
         delimited: bool,
-        input_spans: &mut Vec<Span>,
+        spans: &mut SpanTable,
     ) -> u32 {
         let index = self.subtree.len() as u32 / 5;
-        self.subtree.extend([0, 0, kind, 0, 0]);
+        // The caller is past the opening delimiter.
+        let open = match position.checked_sub(1) {
+            Some(before) if delimited => spans.index(tokens[before].span),
+            _ => 0,
+        };
+        self.subtree.extend([open, open, kind, 0, 0]);
+        let children = self.trees(tokens, position, delimited, spans);
+        let offset = index as usize * 5;
+        if delimited && let Some(close) = tokens.get(*position - 1) {
+            self.subtree[offset + 1] = spans.index(close.span);
+        }
+        let start = self.token_tree.len() as u32;
+        self.token_tree.extend(children);
+        self.subtree[offset + 3] = start;
+        self.subtree[offset + 4] = self.token_tree.len() as u32;
+        index << 2
+    }
+
+    /// The token trees up to the end or, in a group, its closing delimiter.
+    fn trees(
+        &mut self,
+        tokens: &[Token],
+        position: &mut usize,
+        delimited: bool,
+        spans: &mut SpanTable,
+    ) -> Vec<u32> {
         let mut children = Vec::new();
         while let Some(token) = tokens.get(*position) {
             *position += 1;
+            let span_id = spans.index(token.span);
             match token.kind {
                 TokenKind::Eof => break,
                 TokenKind::Close(_) if delimited => break,
@@ -199,11 +272,9 @@ impl FlatTree {
                         Delim::Brace => 2,
                         Delim::Bracket => 3,
                     };
-                    children.push(self.group(tokens, position, kind, true, input_spans));
+                    children.push(self.group(tokens, position, kind, true, spans));
                 }
                 TokenKind::Ident | TokenKind::RawIdent => {
-                    input_spans.push(token.span);
-                    let span_id = input_spans.len() as u32;
                     children.push(self.ident(
                         token.sym.to_string(),
                         token.kind == TokenKind::RawIdent,
@@ -211,12 +282,11 @@ impl FlatTree {
                     ));
                 }
                 TokenKind::Lifetime | TokenKind::RawLifetime => {
-                    children.push(self.punct('\'', true));
-                    input_spans.push(token.span);
+                    children.push(self.punct('\'', true, span_id));
                     children.push(self.ident(
                         token.sym.as_str().trim_start_matches('\'').to_string(),
                         token.kind == TokenKind::RawLifetime,
-                        input_spans.len() as u32,
+                        span_id,
                     ));
                 }
                 TokenKind::Literal(kind) => {
@@ -232,7 +302,7 @@ impl FlatTree {
                         LitKind::CStr => (9, token.sym.to_string()),
                         LitKind::CStrRaw(n) => (10 | ((n as u32) << 8), token.sym.to_string()),
                         LitKind::Bool => {
-                            children.push(self.ident(token.sym.to_string(), false, 0));
+                            children.push(self.ident(token.sym.to_string(), false, span_id));
                             continue;
                         }
                         LitKind::Err => (0, token_text(token)),
@@ -244,37 +314,36 @@ impl FlatTree {
                         self.text(token.suffix.to_string())
                     };
                     let literal = self.literal.len() as u32 / 4;
-                    self.literal.extend([0, text, kind, suffix]);
+                    self.literal.extend([span_id, text, kind, suffix]);
                     children.push((literal << 2) | 1);
                 }
-                TokenKind::DocComment(..) => {
-                    let source = format!("#[doc = {:?}]", token.sym.as_str());
+                TokenKind::DocComment(style, _) => {
+                    let inner = if style == AttrStyle::Inner { "!" } else { "" };
+                    let source = format!("#{inner}[doc = {:?}]", token.sym.as_str());
                     let dcx = DiagCtxt::buffered();
-                    let doc = urc_syntax::tokenize(&source, 0, &dcx);
-                    // A doc attribute is a sequence, not a visible group.
-                    let group = self.group(&doc, &mut 0, 0, false, input_spans);
-                    children.push(group);
+                    let mut doc = urc_syntax::tokenize(&source, 0, &dcx);
+                    doc.iter_mut().for_each(|part| part.span = token.span);
+                    children.extend(self.trees(&doc, &mut 0, false, spans));
                 }
                 _ => {
                     let text = token_text(token);
                     let mut chars = text.chars().peekable();
                     while let Some(c) = chars.next() {
-                        children.push(self.punct(c, chars.peek().is_some() || token.joint));
+                        children.push(self.punct(
+                            c,
+                            chars.peek().is_some() || token.joint,
+                            span_id,
+                        ));
                     }
                 }
             }
         }
-        let start = self.token_tree.len() as u32;
-        self.token_tree.extend(children);
-        let offset = index as usize * 5;
-        self.subtree[offset + 3] = start;
-        self.subtree[offset + 4] = self.token_tree.len() as u32;
-        index << 2
+        children
     }
 
-    fn encode(tokens: &[Token], input_spans: &mut Vec<Span>) -> Value {
+    fn encode(tokens: &[Token], spans: &mut SpanTable) -> Value {
         let mut tree = Self::default();
-        tree.group(tokens, &mut 0, 0, false, input_spans);
+        tree.group(tokens, &mut 0, 0, false, spans);
         json!({"subtree": tree.subtree, "literal": tree.literal,
             "punct": tree.punct, "ident": tree.ident,
             "token_tree": tree.token_tree, "text": tree.text})
@@ -285,7 +354,8 @@ impl FlatTree {
 struct ExpansionSource {
     text: String,
     groups: Vec<(usize, TokenKind)>,
-    identifiers: Vec<(usize, usize, bool)>,
+    /// Where each identifier and literal starts, its span's number, whether it is `$crate`.
+    spans: Vec<(usize, usize, bool)>,
 }
 
 fn output_source(tree: &Value) -> Result<ExpansionSource, String> {
@@ -330,6 +400,9 @@ fn output_source(tree: &Value) -> Result<ExpansionSource, String> {
                 1 => {
                     let literals = &tree["literal"];
                     let text = number(literals, leaf * 4 + 1)?;
+                    // Names inside a format string resolve where the string is from.
+                    let origin = (source.text.len(), number(literals, leaf * 4)?, false);
+                    source.spans.push(origin);
                     let text = tree["text"][text].as_str().ok_or("invalid macro literal")?;
                     let kind = number(literals, leaf * 4 + 2)?;
                     let hashes = "#".repeat(kind >> 8);
@@ -373,7 +446,7 @@ fn output_source(tree: &Value) -> Result<ExpansionSource, String> {
                     let text = tree["text"][number(idents, leaf * 3 + 1)?]
                         .as_str()
                         .ok_or("invalid macro identifier")?;
-                    source.identifiers.push((
+                    source.spans.push((
                         offset,
                         number(idents, leaf * 3)?,
                         text == kw::DollarCrate.as_str(),
@@ -406,6 +479,7 @@ pub(crate) fn expand(
     body: &[Token],
     attributes: Option<&[Token]>,
     span: Span,
+    expn: ExpnId,
 ) -> Result<Vec<Token>, Diag> {
     let run = || -> Result<Vec<Token>, String> {
         let mut env: std::collections::BTreeMap<_, _> = std::env::vars_os()
@@ -413,26 +487,31 @@ pub(crate) fn expand(
             .collect();
         env.extend(source_environment.iter().cloned());
         let env: Vec<_> = env.into_iter().collect();
-        // Span IDs survive host macro expansion. Preserve the context of
-        // forwarded identifiers while keeping their positions in the output
-        // file for diagnostics and source recovery.
-        let mut input_spans = Vec::new();
-        let macro_body = FlatTree::encode(body, &mut input_spans);
-        let attributes = attributes.map(|attrs| FlatTree::encode(attrs, &mut input_spans));
+        // Names of the macro's own resolve where it is used, except for local variables
+        // and labels with `mixed_site`.
+        let mut spans = SpanTable::new();
+        let call_site = spans.index(span);
+        let mixed = span.ctxt.apply_mark(expn, Transparency::SemiTransparent);
+        let mixed_site = spans.index(span.with_ctxt(mixed));
+        let macro_body = FlatTree::encode(body, &mut spans);
+        let attributes = attributes.map(|attrs| FlatTree::encode(attrs, &mut spans));
         let reply = request(
             sysroot,
             json!({"ExpandMacro": {
                 "lib": library, "env": env, "current_dir": std::env::current_dir().ok(),
                 "macro_body": macro_body, "macro_name": name,
                 "attributes": attributes,
-                "has_global_spans": {"def_site": 0, "call_site": 0, "mixed_site": 0}
+                "has_global_spans":
+                    {"def_site": mixed_site, "call_site": call_site, "mixed_site": mixed_site},
+                "span_data_table": spans.entries.as_flattened(),
             }}),
         )?;
-        let result = &reply["ExpandMacro"];
+        let result = &reply["ExpandMacroExtended"];
         if result["Ok"].is_null() {
             return Err(format!("macro `{name}` failed: {}", result["Err"]));
         }
-        let source = output_source(&result["Ok"])?;
+        let source = output_source(&result["Ok"]["tree"])?;
+        let output_spans = &result["Ok"]["span_data_table"];
         let file =
             urc_span::source_map().add_file(format!("<expansion of {name}!>"), None, source.text);
         let _ = file.expansion_origin.set(span);
@@ -444,24 +523,20 @@ pub(crate) fn expand(
         tokens.pop();
         let mut output = Vec::with_capacity(tokens.len() + source.groups.len());
         let mut groups = source.groups.into_iter().peekable();
-        let mut identifiers = source.identifiers.into_iter().peekable();
+        let mut spans = source.spans.into_iter().peekable();
         let mut tokens = tokens.into_iter();
         while let Some(mut token) = tokens.next() {
             let lifetime = matches!(token.kind, TokenKind::Lifetime | TokenKind::RawLifetime);
             let name_offset = (token.span.lo - file.start) as usize + usize::from(lifetime);
             if let Some((_, span_id, dollar_crate)) =
-                identifiers.next_if(|(offset, _, _)| *offset == name_offset)
+                spans.next_if(|(offset, _, _)| *offset == name_offset)
             {
-                let original = span_id
-                    .checked_sub(1)
-                    .and_then(|index| input_spans.get(index));
-                token.span.ctxt = original.map_or(span.ctxt, |original| original.ctxt);
+                // The context a token came with stays; its position is the one in the output
+                // file, for diagnostics and source recovery.
+                token.span.ctxt = output_spans[span_id * 5 + 4]
+                    .as_u64()
+                    .map_or(span.ctxt, |ctxt| SyntaxContext(ctxt as u32));
                 if dollar_crate {
-                    if original.is_none() {
-                        return Err(
-                            "procedural macro returned a $crate without its original span".into(),
-                        );
-                    }
                     let keyword = tokens.next().ok_or("missing keyword after $")?;
                     if token.kind != TokenKind::Dollar || keyword.sym != kw::Crate {
                         return Err("invalid $crate token from procedural macro".into());
@@ -484,8 +559,8 @@ pub(crate) fn expand(
             }
             output.push(token);
         }
-        if identifiers.next().is_some() {
-            return Err("unmatched identifier in procedural macro output".into());
+        if spans.next().is_some() {
+            return Err("unmatched token in procedural macro output".into());
         }
         for (offset, kind) in groups {
             let mut group_span = span;
@@ -707,57 +782,72 @@ pub(crate) fn item_input<K>(
         }
         removed_ranges.push(start..end);
     }
-    let mut configured = String::new();
+    let mut output = Vec::new();
+    let named = |kind, sym, span| Token {
+        sym,
+        ..Token::new(kind, span)
+    };
     for (attr_index, attr) in item.attrs.iter().enumerate() {
         // The resolver already tested cfg on this item. Host macros see
         // the configured item without its consumed outer cfg attributes.
         if skip(attr_index, attr) || attr.name().is_some_and(|name| name.as_str() == "cfg") {
             continue;
         }
-        match &attr.kind {
-            AttrKind::DocComment(_, text) => {
-                configured.push_str(&format!("#[doc = {:?}]\n", text.as_str()))
+        let data = match &attr.kind {
+            AttrKind::DocComment(comment, text) => {
+                let kind = TokenKind::DocComment(AttrStyle::Outer, *comment);
+                output.push(named(kind, *text, attr.span));
+                continue;
             }
-            AttrKind::Normal(data) => {
-                let path = data
-                    .path
-                    .segments
-                    .iter()
-                    .map(|segment| {
-                        if segment.ident.name == kw::PathRoot {
-                            String::new()
-                        } else {
-                            segment.ident.to_string()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("::");
-                let args = match &data.args {
-                    AttrArgs::Empty => String::new(),
-                    AttrArgs::Delimited(args) => format!(
-                        "({})",
-                        crate::macros::builtin::tokens_to_string(args.tokens.tokens())
-                    ),
-                    AttrArgs::Eq(_, expr) => {
-                        let value = match &expr.kind {
-                            ExprKind::Lit(lit) => {
-                                urc_syntax::token::lit_text(lit.kind, lit.symbol, lit.suffix)
-                            }
-                            _ => urc_span::source_map()
-                                .snippet(expr.span)
-                                .unwrap_or("")
-                                .to_string(),
-                        };
-                        format!(" = {value}")
-                    }
+            AttrKind::Normal(data) => data,
+        };
+        let end = attr.span.shrink_to_hi();
+        output.push(Token::new(TokenKind::Pound, attr.span.shrink_to_lo()));
+        output.push(Token::new(TokenKind::Open(Delim::Bracket), attr.span));
+        for (index, segment) in data.path.segments.iter().enumerate() {
+            let ident = segment.ident;
+            if index != 0 {
+                output.push(Token::new(TokenKind::PathSep, ident.span));
+            }
+            if ident.name != kw::PathRoot {
+                let source = urc_span::source_map().snippet(ident.span);
+                let raw = source.is_some_and(|source| source.starts_with("r#"));
+                let kind = if raw {
+                    TokenKind::RawIdent
+                } else {
+                    TokenKind::Ident
                 };
-                configured.push_str(&format!("#[{path}{args}]\n"));
+                output.push(named(kind, ident.name, ident.span));
             }
         }
+        match &data.args {
+            AttrArgs::Empty => {}
+            AttrArgs::Delimited(args) => {
+                output.push(Token::new(TokenKind::Open(args.delim), args.open));
+                output.extend(
+                    args.tokens
+                        .tokens()
+                        .iter()
+                        .filter(|t| t.kind != TokenKind::Eof),
+                );
+                output.push(Token::new(TokenKind::Close(args.delim), args.close));
+            }
+            AttrArgs::Eq(eq, expr) => {
+                output.push(Token::new(TokenKind::Eq, *eq));
+                if let ExprKind::Lit(lit) = &expr.kind {
+                    output.push(Token {
+                        suffix: lit.suffix,
+                        ..named(TokenKind::Literal(lit.kind), lit.symbol, lit.span)
+                    });
+                } else if let Some(source) = urc_span::source_map().snippet(expr.span) {
+                    let mut value = urc_syntax::tokenize(source, expr.span.lo, dcx);
+                    value.pop();
+                    output.extend(value);
+                }
+            }
+        }
+        output.push(Token::new(TokenKind::Close(Delim::Bracket), end));
     }
-    let file = urc_span::source_map().add_file("<procedural macro input>".into(), None, configured);
-    let mut output = urc_syntax::tokenize(file.src, file.start, dcx);
-    output.pop();
     output.extend(
         tokens
             .iter()

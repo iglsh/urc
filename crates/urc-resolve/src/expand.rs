@@ -389,6 +389,7 @@ impl Resolver<'_> {
                 mac.args.tokens.tokens(),
                 None,
                 span,
+                expn,
             ),
         }
     }
@@ -470,6 +471,7 @@ impl Resolver<'_> {
                             &body,
                             Some(&args),
                             call_site,
+                            expn,
                         ),
                         _ => Err(Diag::error("expected a procedural attribute macro")
                             .span(call_site, "")),
@@ -610,6 +612,7 @@ impl Resolver<'_> {
                     &tokens,
                     None,
                     span,
+                    expn,
                 ),
                 MacroImpl::Rules(rules) => {
                     if !self

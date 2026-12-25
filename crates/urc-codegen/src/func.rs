@@ -1108,9 +1108,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let sym = self.cx.rodata_symbol(bytes);
                 self.a.lea_rip(Reg::Rax, sym, 0);
                 self.a.store(Size::B64, dst, Reg::Rax);
-                // `&str`, `&[u8]`: the length too. `&[u8; N]` is thin.
+                // `&str`, `&[u8]`, `&CStr` (with its NUL): the length too. `&[u8; N]` is thin.
                 if size >= 16 {
-                    self.a.mov_ri(Reg::Rax, bytes.len() as u64 - if matches!(ty.kind(), TyKind::Ref(t, _) if matches!(t.kind(), TyKind::Adt(..))) { 1 } else { 0 });
+                    self.a.mov_ri(Reg::Rax, bytes.len() as u64);
                     self.a.store(
                         Size::B64,
                         Mem {

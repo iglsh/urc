@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use urc_span::session::{ExternEntry, Options, Session};
 
 /// Bump when the recipe below changes.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 struct Crate {
     name: &'static str,
@@ -124,7 +124,26 @@ const CRATES: &[Crate] = &[
             ("libc", "libc"),
         ],
     },
+    Crate {
+        name: ESCAPER,
+        vendored: true,
+        features: &["rustc-dep-of-std"],
+        dependencies: &[("core", "core")],
+    },
+    Crate {
+        name: "proc_macro",
+        vendored: false,
+        features: &["rustc-dep-of-std"],
+        dependencies: &[
+            ("core", "core"),
+            ("std", "std"),
+            ("rustc_literal_escaper", "rustc_literal_escaper"),
+        ],
+    },
 ];
+
+/// What `proc_macro` reads literals with. Older toolchains don't have it.
+const ESCAPER: &str = "rustc-literal-escaper";
 
 fn interfaces(sysroot: &Path, opts: &Options) -> PathBuf {
     sysroot
@@ -216,11 +235,15 @@ pub(crate) fn prepare(toolchain: &Path, opts: &Options) -> Option<PathBuf> {
     // Other processes may be at it too: the first to finish wins.
     let mut directories = Vec::new();
     for krate in CRATES {
-        directories.push(if krate.vendored {
-            vendored(&library.join("vendor"), krate.name)?
+        let directory = if krate.vendored {
+            vendored(&library.join("vendor"), krate.name)
         } else {
-            library.join(krate.name)
-        });
+            Some(library.join(krate.name))
+        };
+        if directory.is_none() && krate.name != ESCAPER {
+            return None;
+        }
+        directories.push(directory);
     }
     std::fs::create_dir_all(&cache).ok()?;
     let temporary = cache.join(format!("std.tmp.{}", std::process::id()));
@@ -267,13 +290,14 @@ fn vendored(vendor: &Path, name: &str) -> Option<PathBuf> {
 fn write(
     at: &Path,
     ready: &Path,
-    directories: &[PathBuf],
+    directories: &[Option<PathBuf>],
     consumer: &Options,
 ) -> std::io::Result<()> {
     let out = interfaces(at, consumer);
     let finally = interfaces(ready, consumer);
     std::fs::create_dir_all(&out)?;
     for (krate, directory) in CRATES.iter().zip(directories) {
+        let Some(directory) = directory else { continue };
         let name = krate.name.replace('-', "_");
         let manifest = std::fs::read_to_string(directory.join("Cargo.toml"))?;
         let value = |key: &str| {
@@ -298,6 +322,12 @@ fn write(
             externs: krate
                 .dependencies
                 .iter()
+                .filter(|(_, name)| {
+                    let position = CRATES
+                        .iter()
+                        .position(|c| c.name.replace('-', "_") == *name);
+                    position.is_some_and(|position| directories[position].is_some())
+                })
                 .map(|(alias, name)| ExternEntry {
                     name: (*alias).to_owned(),
                     path: Some(finally.join(format!("lib{name}.rmeta"))),
@@ -328,7 +358,9 @@ fn write(
         std::fs::write(out.join(format!("lib{name}.rmeta")), content)?;
     }
     // The other libraries of the toolchain are found next to its sources.
-    let sources = directories[0].ancestors().nth(2);
+    let sources = directories[0]
+        .as_ref()
+        .and_then(|core| core.ancestors().nth(2));
     #[cfg(unix)]
     if let Some(sources) = sources {
         std::os::unix::fs::symlink(sources, at.join("lib/rustlib/src"))?;
