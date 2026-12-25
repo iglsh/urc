@@ -6,6 +6,7 @@ mod constant;
 mod dynamic;
 pub mod elf;
 pub mod func;
+mod homes;
 mod inline;
 mod inline_asm;
 mod intrinsics;
@@ -14,6 +15,7 @@ mod machine;
 pub mod macho;
 mod mangle;
 mod prebuilt;
+mod scalar;
 mod type_id;
 mod unwind;
 pub mod x86_64;
@@ -862,6 +864,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             relocs,
             global: false,
             unwind,
+            saved: (0, 0),
         })
     }
 
@@ -1605,6 +1608,7 @@ pub fn codegen(
                 offset: off,
                 size: f.code.len() as u64,
                 data,
+                saved: f.saved,
             });
         }
         for r in f.relocs {
@@ -1692,6 +1696,7 @@ pub fn codegen(
                 relocs,
                 global: true,
                 unwind: cx.unwinding().then(Vec::new),
+                saved: (0, 0),
             }
             .view(),
             &mut text_relocs,

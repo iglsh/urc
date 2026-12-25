@@ -182,6 +182,7 @@ impl CodegenCx<'_, '_> {
             relocs,
             global: false,
             unwind: Some(unwind),
+            saved: (0, 0),
         }
     }
 

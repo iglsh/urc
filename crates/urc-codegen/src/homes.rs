@@ -1,0 +1,511 @@
+//! Which locals live in registers instead of the frame.
+//!
+//! Candidates are scalars and pairs of them whose address nothing takes. Each has one interval,
+//! from the first to the last place in the code where its value matters. The ones used most,
+//! by loop depth, choose first. Values that have to outlive a call get registers that calls
+//! preserve; a landing pad finds those as they were, too.
+
+use crate::machine::{Reg, Xmm};
+use std::sync::Arc;
+use urc_mir::layout::{Abi, Layout, Primitive};
+use urc_mir::mir::*;
+use urc_mir::visit::{self, PlaceUse};
+use urc_ty::Ty;
+
+/// Preserved by calls, in the order compact unwind info has them.
+pub(crate) const SAVED: [Reg; 10] = [
+    Reg::S0,
+    Reg::S1,
+    Reg::S2,
+    Reg::S3,
+    Reg::S4,
+    Reg::S5,
+    Reg::S6,
+    Reg::S7,
+    Reg::S8,
+    Reg::S9,
+];
+/// Lost in calls, and not used by the emitter.
+const SCRATCH: [Reg; 3] = [Reg::R13, Reg::R14, Reg::R15];
+const FIRST_SAVED_FLOAT: u8 = 8;
+const SAVED_FLOATS: usize = 8;
+/// Floats that calls lose, and the emitter doesn't use.
+const FIRST_SCRATCH_FLOAT: u8 = 16;
+const SCRATCH_FLOATS: usize = 8;
+
+/// A register with (a part of) a value: extended to all of the register by its signedness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Part {
+    pub reg: Reg,
+    pub offset: i32,
+    pub size: u64,
+    pub signed: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Home {
+    One(Part),
+    Two(Part, Part),
+    /// Whether it is an `f64`.
+    Float(Xmm, bool),
+}
+
+#[derive(Default)]
+pub(crate) struct Homes {
+    pub of: Vec<Option<Home>>,
+    /// How many pairs of [`SAVED`], and of the floats, are in use.
+    pub saved: usize,
+    pub saved_floats: usize,
+}
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Ints([Option<(i32, u64, bool)>; 2]),
+    Float(bool),
+}
+
+/// How a value fits in registers.
+fn shape(ty: Ty, layout: &Layout) -> Option<Shape> {
+    let int = |prim: &Primitive, offset: u64, signed: bool| {
+        let size = prim.size(8);
+        (!prim.is_float() && matches!(size, 1 | 2 | 4 | 8)).then_some((offset as i32, size, signed))
+    };
+    match &layout.abi {
+        Abi::Scalar(scalar) if layout.size == scalar.prim.size(8) => {
+            if scalar.prim.is_float() {
+                return matches!(layout.size, 4 | 8).then_some(Shape::Float(layout.size == 8));
+            }
+            Some(Shape::Ints([
+                Some(int(&scalar.prim, 0, ty.is_signed())?),
+                None,
+            ]))
+        }
+        Abi::ScalarPair(a, b) => Some(Shape::Ints([
+            Some(int(&a.prim, 0, false)?),
+            Some(int(&b.prim, layout.pair_b_offset(8), false)?),
+        ])),
+        _ => None,
+    }
+}
+
+struct Interval {
+    local: u32,
+    shape: Shape,
+    start: u32,
+    end: u32,
+    weight: u32,
+    /// Whether a call happens in between.
+    crosses: bool,
+}
+
+/// Bits for each local of each block.
+struct Sets {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl Sets {
+    fn new(blocks: usize, locals: usize) -> Sets {
+        let words = locals.div_ceil(64);
+        let bits = vec![0; blocks * words];
+        Sets { words, bits }
+    }
+
+    fn row(&self, block: usize) -> &[u64] {
+        &self.bits[block * self.words..][..self.words]
+    }
+
+    fn row_mut(&mut self, block: usize) -> &mut [u64] {
+        &mut self.bits[block * self.words..][..self.words]
+    }
+}
+
+fn has(row: &[u64], local: usize) -> bool {
+    row[local / 64] >> (local % 64) & 1 != 0
+}
+
+fn each(row: &[u64], mut f: impl FnMut(usize)) {
+    for (i, &word) in row.iter().enumerate() {
+        let mut word = word;
+        while word != 0 {
+            f(i * 64 + word.trailing_zeros() as usize);
+            word &= word - 1;
+        }
+    }
+}
+
+/// Whether a statement can turn into a call.
+fn hidden_call(statement: &Statement, tys: &[Ty], layouts: &[Arc<Layout>]) -> bool {
+    let StatementKind::Assign(_, value) = &statement.kind else {
+        return false;
+    };
+    let wide = |operand: &Operand| {
+        let ty = match operand {
+            Operand::Constant(constant) => constant.ty,
+            Operand::Copy(place) | Operand::Move(place) => match place.projection.last() {
+                None => {
+                    let local = place.local.index();
+                    return layouts[local].size > 8 || tys[local].is_float();
+                }
+                Some(PlaceElem::Field(_, ty)) => *ty,
+                Some(_) => return true,
+            },
+        };
+        ty.is_float() || matches!(ty, Ty::I128 | Ty::U128)
+    };
+    // The address of a thread-local comes from a function.
+    let address = |operand: &Operand| {
+        matches!(operand, Operand::Constant(constant)
+            if !matches!(constant.kind, ConstValue::Scalar(_) | ConstValue::ZeroSized))
+    };
+    match value {
+        Rvalue::BinaryOp(op, a, b) | Rvalue::CheckedBinaryOp(op, a, b) => {
+            matches!(op, BinOp::Div | BinOp::Rem | BinOp::Mul) && wide(a)
+                || address(a)
+                || address(b)
+        }
+        Rvalue::BytesEq(..) => true,
+        Rvalue::Cast(CastKind::FloatToInt | CastKind::IntToFloat | CastKind::FloatToFloat, ..) => {
+            true
+        }
+        Rvalue::Use(a) | Rvalue::Repeat(a, _) | Rvalue::Cast(_, a, _) | Rvalue::UnaryOp(_, a) => {
+            address(a)
+        }
+        Rvalue::Aggregate(_, operands) => operands.iter().any(address),
+        _ => false,
+    }
+}
+
+pub(crate) fn assign(body: &Body, tys: &[Ty], layouts: &[Arc<Layout>]) -> Homes {
+    let count = body.locals.len();
+    let mut homes = Homes {
+        of: vec![None; count],
+        ..Homes::default()
+    };
+    let asm = |block: &BasicBlockData| {
+        let terminator = block.terminator.as_ref().map(|terminator| &terminator.kind);
+        matches!(terminator, Some(TerminatorKind::InlineAsm { .. }))
+    };
+    // Assembly can ask for any register.
+    if body.blocks.iter().any(asm) || count > 20_000 {
+        return homes;
+    }
+    let mut shapes: Vec<Option<Shape>> = tys
+        .iter()
+        .zip(layouts)
+        .map(|(&ty, layout)| shape(ty, layout))
+        .collect();
+    let blocks = body.blocks.len();
+    // Positions: two for each statement, its reads and its writes.
+    let mut starts = Vec::with_capacity(blocks + 1);
+    let mut position = 2u32;
+    for block in &body.blocks {
+        starts.push(position);
+        position += 2 * (block.stmts.len() as u32 + 1);
+    }
+    starts.push(position);
+    let mut depth = vec![0u32; blocks];
+    for (from, block) in body.blocks.iter().enumerate() {
+        for target in block
+            .terminator
+            .iter()
+            .flat_map(|terminator| terminator.kind.successors())
+        {
+            if target.index() <= from && from - target.index() < 1000 {
+                depth[target.index()..=from]
+                    .iter_mut()
+                    .for_each(|depth| *depth = (*depth + 1).min(4));
+            }
+        }
+    }
+    let mut facts = Facts {
+        used: Sets::new(blocks, count),
+        defined: Sets::new(blocks, count),
+        range: vec![(u32::MAX, 0); count],
+        weight: vec![0; count],
+        addressed: vec![false; count],
+    };
+    // Arguments arrive before the first block.
+    for arg in body.args() {
+        facts.range[arg.index()] = (0, 0);
+    }
+    let mut calls = Vec::new();
+    for (index, block) in body.blocks.iter().enumerate() {
+        let factor = if block.scope.unwind == Unwind::Terminate {
+            0
+        } else {
+            10u32.pow(depth[index])
+        };
+        for (i, statement) in block.stmts.iter().enumerate() {
+            let at = starts[index] + 2 * i as u32;
+            // These read everything before they write, so a register can change hands.
+            let last = matches!(
+                &statement.kind,
+                StatementKind::Assign(
+                    _,
+                    Rvalue::Use(_) | Rvalue::BinaryOp(..) | Rvalue::UnaryOp(..)
+                )
+            );
+            visit::statement_places(statement, &mut |place, usage| {
+                facts.place(index, factor, place, usage, at, at + u32::from(last))
+            });
+            if hidden_call(statement, tys, layouts) {
+                calls.push(at);
+            }
+        }
+        let at = starts[index] + 2 * block.stmts.len() as u32;
+        if let Some(terminator) = &block.terminator {
+            // A call that panics has not written its result: cleanup sees the old value.
+            let panics = matches!(block.scope.unwind, Unwind::Cleanup(_));
+            visit::terminator_places(&terminator.kind, &mut |place, usage| {
+                if panics && usage == PlaceUse::Write && place.is_local() {
+                    facts.mention(factor, place.local.index(), at);
+                } else {
+                    facts.place(index, factor, place, usage, at, at);
+                }
+            });
+            match &terminator.kind {
+                TerminatorKind::Return => {
+                    facts.place(index, factor, &Place::ret(), PlaceUse::Read, at, at)
+                }
+                TerminatorKind::Call { .. } | TerminatorKind::Drop { .. } => calls.push(at),
+                _ => {}
+            }
+        }
+    }
+    let Facts {
+        used,
+        defined,
+        mut range,
+        weight,
+        addressed,
+    } = facts;
+    for (shape, addressed) in shapes.iter_mut().zip(&addressed) {
+        if *addressed {
+            *shape = None;
+        }
+    }
+    // What is live at the start of each block. Blocks mostly come after those that lead to
+    // them, so going backwards takes few rounds.
+    let next: Vec<Vec<usize>> = body.blocks.iter().map(successors).collect();
+    let mut live = Sets::new(blocks, count);
+    let mut row = vec![0u64; live.words];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for block in (0..blocks).rev() {
+            row.fill(0);
+            for &target in &next[block] {
+                row.iter_mut()
+                    .zip(live.row(target))
+                    .for_each(|(out, bits)| *out |= bits);
+            }
+            let (defined, used) = (defined.row(block), used.row(block));
+            for (i, out) in row.iter_mut().enumerate() {
+                *out = *out & !defined[i] | used[i];
+            }
+            if live.row(block) != row {
+                live.row_mut(block).copy_from_slice(&row);
+                changed = true;
+            }
+        }
+    }
+    let mut crosses = vec![false; count];
+    for (index, block) in body.blocks.iter().enumerate() {
+        let (start, end) = (starts[index], starts[index + 1] - 1);
+        each(live.row(index), |local| {
+            range[local].0 = range[local].0.min(start);
+            range[local].1 = range[local].1.max(start);
+        });
+        for &target in &next[index] {
+            each(live.row(target), |local| {
+                range[local].0 = range[local].0.min(end);
+                range[local].1 = range[local].1.max(end);
+            });
+        }
+        // A panic arrives with the registers that calls preserve.
+        if let Unwind::Cleanup(entry) = block.scope.unwind {
+            each(live.row(entry.index()), |local| crosses[local] = true);
+        }
+    }
+    let mut intervals: Vec<Interval> = Vec::new();
+    for (local, shape) in shapes.iter().enumerate() {
+        let (start, end) = range[local];
+        if let Some(shape) = *shape
+            && start != u32::MAX
+            && weight[local] >= 2
+        {
+            let call = calls.partition_point(|&call| call <= start);
+            intervals.push(Interval {
+                local: local as u32,
+                shape,
+                start,
+                end,
+                weight: weight[local],
+                crosses: crosses[local] || calls.get(call).is_some_and(|&call| call < end),
+            });
+        }
+    }
+    // The most used first, and of those the shorter ones.
+    intervals.sort_by_key(|interval| {
+        let length = interval.end - interval.start;
+        (std::cmp::Reverse(interval.weight), length, interval.local)
+    });
+    let mut ints = Pool::new(SCRATCH.len(), SAVED.len());
+    let mut floats = Pool::new(SCRATCH_FLOATS, SAVED_FLOATS);
+    let int = |index: usize| match index.checked_sub(SCRATCH.len()) {
+        Some(saved) => SAVED[saved],
+        None => SCRATCH[index],
+    };
+    for interval in &intervals {
+        let home = match interval.shape {
+            Shape::Float(double) => floats.take(interval, 1).map(|index| {
+                let index = index[0];
+                let number = match index.checked_sub(SCRATCH_FLOATS) {
+                    Some(saved) => FIRST_SAVED_FLOAT + saved as u8,
+                    None => FIRST_SCRATCH_FLOAT + index as u8,
+                };
+                Home::Float(Xmm(number), double)
+            }),
+            Shape::Ints(parts) => {
+                let part = |part: (i32, u64, bool), index: usize| Part {
+                    reg: int(index),
+                    offset: part.0,
+                    size: part.1,
+                    signed: part.2,
+                };
+                match parts {
+                    [Some(a), Some(b)] => ints
+                        .take(interval, 2)
+                        .map(|index| Home::Two(part(a, index[0]), part(b, index[1]))),
+                    [Some(a), None] => ints
+                        .take(interval, 1)
+                        .map(|index| Home::One(part(a, index[0]))),
+                    _ => None,
+                }
+            }
+        };
+        homes.of[interval.local as usize] = home;
+    }
+    homes.saved = ints.saved_pairs();
+    homes.saved_floats = floats.saved_pairs();
+    homes
+}
+
+fn successors(block: &BasicBlockData) -> Vec<usize> {
+    let Some(terminator) = &block.terminator else {
+        return Vec::new();
+    };
+    let targets = terminator.kind.successors();
+    let mut out: Vec<usize> = targets.iter().map(|target| target.index()).collect();
+    if let Unwind::Cleanup(entry) = block.scope.unwind
+        && terminator.kind.may_unwind()
+    {
+        out.push(entry.index());
+    }
+    out
+}
+
+/// What a walk over the body finds out about its locals.
+struct Facts {
+    /// Those a block reads before it writes them, and those it writes first.
+    used: Sets,
+    defined: Sets,
+    range: Vec<(u32, u32)>,
+    weight: Vec<u32>,
+    addressed: Vec<bool>,
+}
+
+impl Facts {
+    fn place(
+        &mut self,
+        block: usize,
+        factor: u32,
+        place: &Place,
+        usage: PlaceUse,
+        read: u32,
+        write: u32,
+    ) {
+        for element in &place.projection {
+            if let PlaceElem::Index(local) = element {
+                self.touch(block, factor, local.index(), read, false);
+            }
+        }
+        let local = place.local.index();
+        if place.projection.contains(&PlaceElem::Deref) {
+            return self.touch(block, factor, local, read, false);
+        }
+        match usage {
+            PlaceUse::Address => self.addressed[local] = true,
+            PlaceUse::Write if place.is_local() => self.touch(block, factor, local, write, true),
+            PlaceUse::Write | PlaceUse::WriteTag => {
+                // The rest of it stays as it was.
+                self.touch(block, factor, local, read, false);
+                self.touch(block, factor, local, write, false);
+            }
+            PlaceUse::Read | PlaceUse::Inspect => self.touch(block, factor, local, read, false),
+        }
+    }
+
+    fn mention(&mut self, factor: u32, local: usize, at: u32) {
+        let range = &mut self.range[local];
+        *range = (range.0.min(at), range.1.max(at));
+        self.weight[local] = self.weight[local].saturating_add(factor);
+    }
+
+    fn touch(&mut self, block: usize, factor: u32, local: usize, at: u32, define: bool) {
+        self.mention(factor, local, at);
+        let bit = 1 << (local % 64);
+        if define {
+            self.defined.row_mut(block)[local / 64] |= bit;
+        } else if !has(self.defined.row(block), local) {
+            self.used.row_mut(block)[local / 64] |= bit;
+        }
+    }
+}
+
+/// The registers of one kind, with those that calls don't preserve first.
+struct Pool {
+    scratch: usize,
+    taken: Vec<Vec<(u32, u32)>>,
+}
+
+impl Pool {
+    fn new(scratch: usize, saved: usize) -> Pool {
+        let taken = vec![Vec::new(); scratch + saved];
+        Pool { scratch, taken }
+    }
+
+    fn take(&mut self, interval: &Interval, count: usize) -> Option<Vec<usize>> {
+        let first = if interval.crosses { self.scratch } else { 0 };
+        let free = |taken: &Vec<(u32, u32)>| {
+            let mut taken = taken.iter();
+            !taken.any(|&(start, end)| start <= interval.end && interval.start <= end)
+        };
+        let mut found = Vec::with_capacity(count);
+        for index in first..self.taken.len() {
+            // Saving another register has to pay off.
+            let new = index >= self.scratch && self.taken[index].is_empty();
+            if new && interval.weight < 4 {
+                break;
+            }
+            if free(&self.taken[index]) {
+                found.push(index);
+                if found.len() == count {
+                    for &index in &found {
+                        self.taken[index].push((interval.start, interval.end));
+                    }
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    fn saved_pairs(&self) -> usize {
+        let used = self.taken[self.scratch..]
+            .iter()
+            .rposition(|taken| !taken.is_empty());
+        used.map_or(0, |last| last / 2 + 1)
+    }
+}

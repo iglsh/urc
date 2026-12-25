@@ -10,7 +10,9 @@
 //! frame temporaries, then loaded into the argument registers all at once.
 
 use crate::CodegenCx;
+use crate::homes::{self, Home};
 use crate::machine::*;
+use crate::scalar::{ArgReg, Held};
 use crate::x86_64::abi::{PassMode, RegClass, classify_c, classify_rust};
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -18,12 +20,15 @@ use urc_hir::DefKind;
 use urc_mir::layout::{Abi, Layout, TagEncoding, Variants};
 use urc_mir::mir::*;
 use urc_mir::mono::{Instance, InstanceKind};
+use urc_mir::visit::{self, PlaceUse};
 use urc_span::Span;
 use urc_span::Symbol as Name;
 use urc_ty::{Abi as FnAbi, Ty, TyKind};
 
 #[derive(Clone, Copy, Debug)]
-enum Loc {
+pub(crate) enum Loc {
+    /// In registers. [`FnGen::shadow`] has room for it in the frame.
+    Home(Home),
     Stack(i32),
     /// The return place when it's the caller's memory: the pointer is in this slot.
     Indirect(i32),
@@ -48,6 +53,11 @@ pub(crate) struct PlaceRef {
 }
 
 impl PlaceRef {
+    /// The offset of a field of a tuple.
+    pub(crate) fn layout_field(&self, field: usize) -> i32 {
+        self.layout.field_offset(field) as i32
+    }
+
     pub(crate) fn layout_size(&self) -> u64 {
         self.layout.size
     }
@@ -67,17 +77,21 @@ pub(crate) struct Regs {
     addr: Reg,
     meta: Reg,
     scratch: Reg,
+    /// Whether the place is going to be written.
+    write: bool,
 }
 
 pub(crate) const DEST: Regs = Regs {
     addr: Reg::R11,
     meta: Reg::R10,
     scratch: Reg::R9,
+    write: true,
 };
-const SRC: Regs = Regs {
+pub(crate) const SRC: Regs = Regs {
     addr: Reg::Rsi,
     meta: Reg::Rdi,
     scratch: Reg::R8,
+    write: false,
 };
 
 const GPR_ARGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
@@ -90,6 +104,8 @@ pub struct CompiledFn {
     pub global: bool,
     /// `None` for code without a frame of its own.
     pub unwind: Option<crate::unwind::Unwind>,
+    /// How many pairs of registers it saves, and of floating-point registers.
+    pub saved: (u8, u8),
 }
 
 /// A [`CompiledFn`], or one from the prebuilt library.
@@ -100,6 +116,7 @@ pub(crate) struct FnView<'a> {
     pub relocs: &'a [Reloc],
     pub global: bool,
     pub unwind: Option<&'a [crate::unwind::CallSite]>,
+    pub saved: (u8, u8),
 }
 
 impl CompiledFn {
@@ -110,6 +127,7 @@ impl CompiledFn {
             relocs: &self.relocs,
             global: self.global,
             unwind: self.unwind.as_deref(),
+            saved: self.saved,
         }
     }
 }
@@ -122,6 +140,7 @@ impl FnView<'_> {
             relocs: self.relocs.to_vec(),
             global: self.global,
             unwind: self.unwind.map(<[_]>::to_vec),
+            saved: self.saved,
         }
     }
 }
@@ -131,10 +150,10 @@ pub(crate) struct FnGen<'c, 'a, 'h> {
     inst: Instance,
     pub(crate) body: Arc<Body>,
     pub(crate) a: Asm,
-    loc: Vec<Loc>,
-    tys: Vec<Ty>,
+    pub(crate) loc: Vec<Loc>,
+    pub(crate) tys: Vec<Ty>,
     labels: Vec<Label>,
-    frame: i32,
+    pub(crate) frame: i32,
     max_frame: i32,
     frame_patch: usize,
     max_outgoing: u32,
@@ -145,10 +164,21 @@ pub(crate) struct FnGen<'c, 'a, 'h> {
     exception_slot: i32,
     /// Where the calls from a place on unwind to. `None` lets a panic pass.
     regions: Vec<(Label, Option<Unwind>)>,
-    /// The caller's location in the current block.
-    caller: Caller,
+    /// That of the current block.
+    scope: Scope,
     /// The block whose code follows.
-    next_block: usize,
+    pub(crate) next_block: usize,
+    /// The part of the frame that statements can't reuse.
+    pub(crate) locals_frame: i32,
+    /// Where locals that live in registers go when something needs them in memory.
+    pub(crate) shadows: Vec<Option<i32>>,
+    /// Those whose shadow has the newer value.
+    pub(crate) dirty: Vec<Local>,
+    /// How often each local is read as a whole, and its second field.
+    pub(crate) reads: Vec<[u32; 2]>,
+    /// Failed assertions, to be emitted after everything else.
+    pub(crate) cold: Vec<(Label, Terminator, Scope)>,
+    saved: (u8, u8),
     mono_types: RefCell<urc_span::FxHashMap<Ty, Ty>>,
 }
 
@@ -179,8 +209,14 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             caller_slot: None,
             exception_slot: 0,
             regions: Vec::new(),
-            caller: Caller::Own,
+            scope: Scope::default(),
             next_block: 0,
+            locals_frame: 0,
+            shadows: Vec::new(),
+            dirty: Vec::new(),
+            reads: Vec::new(),
+            cold: Vec::new(),
+            saved: (0, 0),
             mono_types: RefCell::new(urc_span::FxHashMap::default()),
         }
     }
@@ -385,8 +421,29 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             let t = self.mono(l.ty);
             self.tys.push(t);
         }
+        self.count_reads(&body);
+        let layouts = self
+            .tys
+            .iter()
+            .enumerate()
+            .map(|(i, &ty)| {
+                self.layout(ty)
+                    .map_err(|error| format!("local _{i}: {error}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let homes = if self.arm() {
+            homes::assign(&body, &self.tys, &layouts)
+        } else {
+            homes::Homes::default()
+        };
+        self.shadows = vec![None; self.tys.len()];
+        self.saved = (homes.saved as u8, homes.saved_floats as u8);
         // Prologue; the frame size is patched in at the end.
-        self.frame_patch = self.a.prologue();
+        let size = layouts.iter().map(|layout| layout.size).sum();
+        self.frame_patch = self.a.prologue_for(size);
+        self.frame = 16 * (homes.saved + homes.saved_floats) as i32;
+        self.max_frame = self.frame;
+        self.a.save_registers(self.saved);
         let tracked = self.cx.tracked_definition(self.inst);
         if tracked.is_some() {
             let slot = self.alloc(8, 8);
@@ -408,133 +465,56 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             if i == 0 && self.ret_mode == PassMode::Indirect {
                 let slot = self.alloc(8, 8);
                 self.loc.push(Loc::Indirect(slot));
+            } else if let Some(&Some(home)) = homes.of.get(i) {
+                self.loc.push(Loc::Home(home));
             } else {
-                self.add_slot(t)
-                    .map_err(|error| format!("local _{i}: {error}"))?;
+                self.add_slot(t)?;
             }
         }
-        let locals_frame = self.frame;
-        // Snapshot incoming registers before materializing any aggregate. Copying
-        // an indirect argument may otherwise overwrite a later argument register.
-        // No value consumes more than two integer or four FP registers. Avoid
-        // emitting saves and reserving stack slots that this signature cannot use.
-        let hidden_return = usize::from(!self.arm() && self.ret_mode == PassMode::Indirect);
-        let gp_bound = (body.arg_count * 2 + hidden_return).min(self.arg_regs().len());
-        let mut homes = Vec::new();
-        for &reg in self.arg_regs().iter().take(gp_bound) {
-            let slot = self.alloc(8, 8);
-            self.a.store(Size::B64, mem(Reg::Rbp, slot), reg);
-            homes.push(slot);
-        }
-        let mut float_homes = Vec::new();
-        for index in 0..(body.arg_count * 4).min(8) {
-            let slot = self.alloc(8, 8);
-            self.a.store_f(true, mem(Reg::Rbp, slot), Xmm(index as u8));
-            float_homes.push(slot);
-        }
-        let mut gpr = 0usize;
-        let mut xmm = 0usize;
-        let mut stack_off = 16i32;
-        if let Loc::Indirect(slot) = self.loc[0] {
-            if self.arm() {
-                self.a.store(Size::B64, mem(Reg::Rbp, slot), Reg::R12);
-            } else {
-                self.a.load(Size::B64, Reg::Rax, mem(Reg::Rbp, homes[0]));
-                self.a.store(Size::B64, mem(Reg::Rbp, slot), Reg::Rax);
-                gpr = 1;
-            }
-        }
-        for i in 1..=body.arg_count {
-            let t = self.tys[i];
-            let l = self.layout(t)?;
-            let mode = self.classify(t, &l);
-            let Loc::Stack(off) = self.loc[i] else {
-                continue;
-            };
-            match mode {
-                PassMode::Ignore => {}
-                PassMode::Direct(classes) => {
-                    let ng = classes.iter().filter(|c| **c == RegClass::Int).count();
-                    let nx = classes.len() - ng;
-                    if gpr + ng > homes.len() || xmm + nx > 8 {
-                        stack_off = align_up(stack_off, self.stack_align(&l, self.c_abi, false));
-                        self.copy_mem(mem(Reg::Rbp, off), mem(Reg::Rbp, stack_off), l.size);
-                        stack_off += self.stack_size(l.size, self.c_abi, false);
-                        if self.arm() {
-                            if gpr + ng > homes.len() {
-                                gpr = homes.len();
-                            }
-                            if xmm + nx > 8 {
-                                xmm = 8;
-                            }
-                        }
-                        continue;
-                    }
-                    for (k, c) in classes.iter().enumerate() {
-                        let (piece_off, size) = self.piece(t, &l, k, classes.len(), self.c_abi);
-                        match c {
-                            RegClass::Int => {
-                                self.load_sized(Reg::Rax, mem(Reg::Rbp, homes[gpr]), size);
-                                self.store_sized(mem(Reg::Rbp, off + piece_off), Reg::Rax, size);
-                                gpr += 1;
-                            }
-                            RegClass::Sse => {
-                                self.a
-                                    .load_f(size == 8, Xmm(0), mem(Reg::Rbp, float_homes[xmm]));
-                                self.a
-                                    .store_f(size == 8, mem(Reg::Rbp, off + piece_off), Xmm(0));
-                                xmm += 1;
-                            }
-                        }
-                    }
-                }
-                PassMode::Indirect => {
-                    if gpr < homes.len() {
-                        self.a.load(Size::B64, Reg::Rsi, mem(Reg::Rbp, homes[gpr]));
-                        gpr += 1;
-                    } else {
-                        stack_off = align_up(stack_off, 8);
-                        self.a.load(Size::B64, Reg::Rsi, mem(Reg::Rbp, stack_off));
-                        stack_off += 8;
-                    }
-                    self.copy_mem(mem(Reg::Rbp, off), mem(Reg::Rsi, 0), l.size);
-                }
-                PassMode::Stack => {
-                    stack_off = align_up(stack_off, self.stack_align(&l, self.c_abi, false));
-                    self.copy_mem(mem(Reg::Rbp, off), mem(Reg::Rbp, stack_off), l.size);
-                    stack_off += self.stack_size(l.size, self.c_abi, false);
-                }
-            }
-        }
+        self.locals_frame = self.frame;
+        self.receive_arguments(&body)?;
         // Blocks.
         self.labels = (0..body.blocks.len()).map(|_| self.a.new_label()).collect();
         for (i, bb) in body.blocks.iter().enumerate() {
             let label = self.labels[i];
             self.a.bind(label);
             self.next_block = i + 1;
-            self.caller = bb.scope.caller;
+            self.scope = bb.scope;
             let may_unwind = bb.terminator.as_ref().is_some_and(|t| t.kind.may_unwind());
-            if may_unwind
-                && self
-                    .regions
-                    .last()
-                    .is_none_or(|(_, last)| *last != Some(bb.scope.unwind))
-            {
-                self.regions.push((label, Some(bb.scope.unwind)));
+            if may_unwind {
+                self.enter_region(label, bb.scope.unwind);
             }
-            for s in &bb.stmts {
+            let last = bb.stmts.len().wrapping_sub(1);
+            let mut fused = false;
+            for (at, s) in bb.stmts.iter().enumerate() {
                 // MIR locals own all values that survive a statement. Emitter
                 // spills, aggregate copies and call snapshots can reuse space.
-                self.frame = locals_frame;
+                self.frame = self.locals_frame;
+                if at == last && self.arm() && self.fused_end(bb)? {
+                    fused = true;
+                    break;
+                }
                 self.statement(s)
                     .map_err(|error| format!("bb{i}, {:?}: {error}", s.kind))?;
             }
-            self.frame = locals_frame;
+            self.frame = self.locals_frame;
+            if fused {
+                continue;
+            }
             if let Some(t) = &bb.terminator {
                 self.terminator(t)
                     .map_err(|error| format!("bb{i}, {:?}: {error}", t.kind))?;
             } else {
                 self.a.ud2();
+            }
+        }
+        for (label, terminator, scope) in std::mem::take(&mut self.cold) {
+            self.a.bind(label);
+            self.scope = scope;
+            self.enter_region(label, scope.unwind);
+            self.frame = self.locals_frame;
+            if let TerminatorKind::Assert { msg, .. } = &terminator.kind {
+                self.panic_for(msg, terminator.span)?;
             }
         }
         let sites = self.landing_pads(nounwind);
@@ -559,11 +539,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     relocs,
                     global,
                     unwind: None,
+                    saved: (0, 0),
                 }),
             )
         } else {
             (symbol, None)
         };
+        let saved = self.saved;
         let (code, relocs) = self.a.parts();
         Ok((
             CompiledFn {
@@ -572,9 +554,176 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 relocs,
                 global: global && wrapper.is_none(),
                 unwind,
+                saved,
             },
             wrapper,
         ))
+    }
+
+    /// Has panics of the calls from here on go somewhere else.
+    fn enter_region(&mut self, from: Label, unwind: Unwind) {
+        let last = self.regions.last().map(|(_, last)| *last);
+        if last != Some(Some(unwind)) {
+            self.regions.push((from, Some(unwind)));
+        }
+    }
+
+    fn count_reads(&mut self, body: &Body) {
+        let mut reads = vec![[0; 2]; body.locals.len()];
+        let mut count = |place: &Place, usage: PlaceUse| {
+            if usage != PlaceUse::Write || place.projection.contains(&PlaceElem::Deref) {
+                let second = matches!(place.projection.as_slice(), [PlaceElem::Field(1, _)]);
+                let first = matches!(place.projection.as_slice(), [PlaceElem::Field(0, _), ..]);
+                let reads = &mut reads[place.local.index()];
+                reads[usize::from(second)] += u32::from(!first);
+            }
+            for element in &place.projection {
+                if let PlaceElem::Index(local) = element {
+                    reads[local.index()][0] += 1;
+                }
+            }
+        };
+        for block in &body.blocks {
+            for statement in &block.stmts {
+                visit::statement_places(statement, &mut count);
+            }
+            if let Some(terminator) = &block.terminator {
+                visit::terminator_places(&terminator.kind, &mut count);
+            }
+        }
+        reads[0][0] += 1;
+        self.reads = reads;
+    }
+
+    /// Puts the arguments where their locals are.
+    fn receive_arguments(&mut self, body: &Body) -> Result<(), String> {
+        let registers = self.arg_regs().len();
+        let mut gpr = 0usize;
+        let mut xmm = 0usize;
+        let mut stack_off = 16i32;
+        if let Loc::Indirect(slot) = self.loc[0] {
+            let pointer = if self.arm() {
+                Reg::R12
+            } else {
+                gpr = 1;
+                self.arg_regs()[0]
+            };
+            self.a.store(Size::B64, mem(Reg::Rbp, slot), pointer);
+        }
+        // Copying memory needs registers that can have arguments: that comes last.
+        enum Source {
+            Stack(i32),
+            Pointer(i32),
+            StackPointer(i32),
+        }
+        let mut copies = Vec::new();
+        for i in 1..=body.arg_count {
+            let t = self.tys[i];
+            let l = self.layout(t)?;
+            let mode = self.classify(t, &l);
+            if matches!(self.loc[i], Loc::Zst | Loc::Indirect(_)) {
+                continue;
+            }
+            match mode {
+                PassMode::Ignore => {}
+                PassMode::Direct(classes) => {
+                    let ng = classes.iter().filter(|c| **c == RegClass::Int).count();
+                    let nx = classes.len() - ng;
+                    if gpr + ng > registers || xmm + nx > 8 {
+                        stack_off = align_up(stack_off, self.stack_align(&l, self.c_abi, false));
+                        copies.push((i, Source::Stack(stack_off), l.size));
+                        stack_off += self.stack_size(l.size, self.c_abi, false);
+                        if self.arm() {
+                            if gpr + ng > registers {
+                                gpr = registers;
+                            }
+                            if xmm + nx > 8 {
+                                xmm = 8;
+                            }
+                        }
+                        continue;
+                    }
+                    let mut pieces = Vec::with_capacity(classes.len());
+                    for (k, c) in classes.iter().enumerate() {
+                        let (offset, size) = self.piece(t, &l, k, classes.len(), self.c_abi);
+                        let from = match c {
+                            RegClass::Int => {
+                                gpr += 1;
+                                ArgReg::Int(self.arg_regs()[gpr - 1])
+                            }
+                            RegClass::Sse => {
+                                xmm += 1;
+                                ArgReg::Float(Xmm(xmm as u8 - 1))
+                            }
+                        };
+                        pieces.push((offset, size, from));
+                    }
+                    self.receive_pieces(Local(i as u32), &pieces);
+                }
+                PassMode::Indirect => {
+                    if gpr < registers {
+                        let slot = self.alloc(8, 8);
+                        let pointer = self.arg_regs()[gpr];
+                        self.a.store(Size::B64, mem(Reg::Rbp, slot), pointer);
+                        gpr += 1;
+                        copies.push((i, Source::Pointer(slot), l.size));
+                    } else {
+                        stack_off = align_up(stack_off, 8);
+                        copies.push((i, Source::StackPointer(stack_off), l.size));
+                        stack_off += 8;
+                    }
+                }
+                PassMode::Stack => {
+                    stack_off = align_up(stack_off, self.stack_align(&l, self.c_abi, false));
+                    copies.push((i, Source::Stack(stack_off), l.size));
+                    stack_off += self.stack_size(l.size, self.c_abi, false);
+                }
+            }
+        }
+        for (local, source, size) in copies {
+            let from = match source {
+                Source::Stack(offset) => mem(Reg::Rbp, offset),
+                Source::Pointer(slot) | Source::StackPointer(slot) => {
+                    self.a.load(Size::B64, Reg::Rsi, mem(Reg::Rbp, slot));
+                    mem(Reg::Rsi, 0)
+                }
+            };
+            let local = Local(local as u32);
+            let to = match self.loc[local.index()] {
+                Loc::Home(home) => self.shadow(local, home, true),
+                Loc::Stack(to) => to,
+                _ => continue,
+            };
+            self.copy_mem(mem(Reg::Rbp, to), from, size);
+            self.settle();
+        }
+        Ok(())
+    }
+
+    /// Stores a value that is in registers piece by piece.
+    fn receive_pieces(&mut self, local: Local, pieces: &[(i32, u64, ArgReg)]) {
+        let slot = match self.loc[local.index()] {
+            Loc::Home(home) => {
+                let mut held = true;
+                for &(offset, size, from) in pieces {
+                    held &= self.receive(home, offset, size, from);
+                }
+                if held {
+                    return;
+                }
+                self.shadow(local, home, true)
+            }
+            Loc::Stack(slot) => slot,
+            _ => return,
+        };
+        for &(offset, size, from) in pieces {
+            let to = mem(Reg::Rbp, slot + offset);
+            match from {
+                ArgReg::Int(reg) => self.store_sized(to, reg, size),
+                ArgReg::Float(x) => self.a.store_f(size == 8, to, x),
+            }
+        }
+        self.settle();
     }
 
     /// The landing pads of the calls: cleanup blocks, or for a function that can't unwind the
@@ -638,7 +787,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     }
 
     fn load_caller_location(&mut self, reg: Reg, span: Span) -> Result<(), String> {
-        let span = match self.caller {
+        let span = match self.scope.caller {
             Caller::Own => span,
             Caller::Call(span) => span,
             Caller::Function => {
@@ -787,7 +936,40 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     pub(crate) fn place(&mut self, p: &Place, regs: Regs) -> Result<PlaceRef, String> {
         let ty = self.tys[p.local.index()];
         let layout = self.layout(ty)?;
+        let mut projection = p.projection.as_slice();
         let mut pr = match self.loc[p.local.index()] {
+            Loc::Home(home) => {
+                let deref = projection.iter().position(|e| *e == PlaceElem::Deref);
+                let pointer = deref.and_then(|at| self.held_pointer(p.local, &projection[..at]));
+                if let (Some(at), Some((base, meta))) = (deref, pointer) {
+                    let ty = match projection[..at].last() {
+                        None => ty,
+                        Some(PlaceElem::Field(_, ty)) => self.mono(*ty),
+                        Some(_) => return Err("dereference of a variant".into()),
+                    };
+                    let pointee = self.pointee(ty)?;
+                    projection = &projection[at + 1..];
+                    if let Some(meta) = meta {
+                        // Taking a subslice changes it.
+                        self.a.mov_rr(Size::B64, regs.meta, meta);
+                    }
+                    PlaceRef {
+                        base: Base::Reg(base),
+                        disp: 0,
+                        ty: pointee,
+                        layout: self.layout(pointee)?,
+                        meta: meta.map(|_| regs.meta),
+                    }
+                } else {
+                    PlaceRef {
+                        base: Base::Rbp,
+                        disp: self.shadow(p.local, home, regs.write && deref.is_none()),
+                        ty,
+                        layout,
+                        meta: None,
+                    }
+                }
+            }
             Loc::Stack(off) => PlaceRef {
                 base: Base::Rbp,
                 disp: off,
@@ -814,14 +996,10 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
         };
         let mut downcast: Option<u32> = None;
-        for e in &p.projection {
+        for e in projection {
             match e {
                 PlaceElem::Deref => {
-                    let pointee = match *pr.ty.kind() {
-                        TyKind::Ref(t, _) | TyKind::RawPtr(t, _) => t,
-                        TyKind::Adt(_, args) => args.ty(0),
-                        _ => return Err(format!("deref of `{}`", pr.ty)),
-                    };
+                    let pointee = self.pointee(pr.ty)?;
                     let pl = self.layout(pointee)?;
                     let fat = self.cx.lcx.pointee_metadata(pointee).is_some();
                     if fat {
@@ -891,18 +1069,37 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         .builtin_index()
                         .ok_or_else(|| format!("index into `{}`", pr.ty))?;
                     let el = self.layout(elem)?;
-                    self.make_reg_based(&mut pr, regs);
-                    let Loc::Stack(ioff) = self.loc[idx.index()] else {
-                        return Err("index local without a slot".into());
-                    };
-                    self.a.load(Size::B64, regs.scratch, mem(Reg::Rbp, ioff));
                     let stride = el.size.next_multiple_of(el.align) as i32;
-                    if stride != 1 {
-                        self.mul_imm(regs.scratch, stride);
+                    let index = match self.loc[idx.index()] {
+                        Loc::Home(Home::One(part)) => part.reg,
+                        Loc::Stack(slot) => {
+                            self.a.load(Size::B64, regs.scratch, mem(Reg::Rbp, slot));
+                            regs.scratch
+                        }
+                        _ => return Err("index local without a slot".into()),
+                    };
+                    if self.arm() && stride.count_ones() == 1 {
+                        let base = match pr.base {
+                            Base::Reg(base) => base,
+                            Base::Rbp => {
+                                self.make_reg_based(&mut pr, regs);
+                                regs.addr
+                            }
+                        };
+                        let shift = stride.trailing_zeros();
+                        self.arm_asm().add_shifted(regs.addr, base, index, shift);
+                    } else {
+                        self.make_reg_based(&mut pr, regs);
+                        if index != regs.scratch {
+                            self.a.mov_rr(Size::B64, regs.scratch, index);
+                        }
+                        if stride != 1 {
+                            self.mul_imm(regs.scratch, stride);
+                        }
+                        self.a.alu_rr(Alu::Add, Size::B64, regs.addr, regs.scratch);
                     }
-                    self.a.alu_rr(Alu::Add, Size::B64, regs.addr, regs.scratch);
                     pr = PlaceRef {
-                        base: pr.base,
+                        base: Base::Reg(regs.addr),
                         disp: pr.disp,
                         ty: elem,
                         layout: el,
@@ -980,6 +1177,14 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         Ok(pr)
     }
 
+    fn pointee(&self, ty: Ty) -> Result<Ty, String> {
+        match *ty.kind() {
+            TyKind::Ref(t, _) | TyKind::RawPtr(t, _) => Ok(t),
+            TyKind::Adt(_, args) => Ok(args.ty(0)),
+            _ => Err(format!("deref of `{ty}`")),
+        }
+    }
+
     fn make_reg_based(&mut self, pr: &mut PlaceRef, regs: Regs) {
         match pr.base {
             Base::Rbp => {
@@ -1050,7 +1255,23 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
         match op {
             Operand::Copy(p) | Operand::Move(p) => {
-                // Save the destination base across the source computation if needed.
+                if let Loc::Home(home) = self.loc[p.local.index()] {
+                    match self.held(p) {
+                        Some(Held::Int(part)) => {
+                            self.a.store(Size::from_bytes(part.size), dst, part.reg);
+                            return Ok(());
+                        }
+                        Some(Held::Float(x, double)) => {
+                            self.a.store_f(double, dst, x);
+                            return Ok(());
+                        }
+                        None if p.is_local() => {
+                            self.store_home(dst, home);
+                            return Ok(());
+                        }
+                        None => {}
+                    }
+                }
                 let src = self.place(p, SRC)?;
                 let size = size.min(src.layout.size.max(size));
                 self.copy_mem(dst, src.mem(0), size);
@@ -1257,7 +1478,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
 
     /// Loads a scalar operand (≤ 8 bytes) into a register, extended to 64 bits by the
     /// type's signedness.
-    fn load_scalar(&mut self, op: &Operand, r: Reg) -> Result<Ty, String> {
+    pub(crate) fn load_scalar(&mut self, op: &Operand, r: Reg) -> Result<Ty, String> {
         let ty = self.operand_ty(op);
         let size = self.layout(ty)?.size;
         let signed = ty.is_signed();
@@ -1279,6 +1500,10 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 }
             },
             Operand::Copy(p) | Operand::Move(p) => {
+                if let Some(held) = self.held(p) {
+                    self.load_held(r, held, signed);
+                    return Ok(ty);
+                }
                 let src = self.place(p, SRC)?;
                 self.load_ext(r, src.mem(0), size, signed);
             }
@@ -1299,7 +1524,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
     }
 
-    fn load_float(&mut self, op: &Operand, x: Xmm) -> Result<bool, String> {
+    pub(crate) fn load_float(&mut self, op: &Operand, x: Xmm) -> Result<bool, String> {
         let ty = self.operand_ty(op);
         if !matches!(ty, Ty::F32 | Ty::F64) {
             return Err(format!("unsupported floating-point operand `{ty}`"));
@@ -1312,6 +1537,14 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.a.movq_to_xmm(double, x, Reg::Rax);
             }
             Operand::Copy(p) | Operand::Move(p) => {
+                if let Some(held) = self.held(p) {
+                    match held {
+                        Held::Float(from, _) if from == x => {}
+                        Held::Float(from, _) => self.arm_asm().mov_f(double, x, from),
+                        Held::Int(part) => self.a.movq_to_xmm(double, x, part.reg),
+                    }
+                    return Ok(double);
+                }
                 let src = self.place(p, SRC)?;
                 self.a.load_f(double, x, src.mem(0));
             }
@@ -1324,20 +1557,24 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
 
     fn statement(&mut self, s: &Statement) -> Result<(), String> {
         match &s.kind {
-            StatementKind::Assign(p, rv) => self.assign(p, rv),
+            StatementKind::Assign(p, rv) => self.assign(p, rv)?,
             StatementKind::SetDiscriminant(p, v) => {
                 let d = self.place(p, DEST)?;
-                self.write_tag(&d, *v)
+                self.write_tag(&d, *v)?;
             }
-            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {
-                Ok(())
-            }
+            StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
         }
+        self.settle();
+        Ok(())
     }
 
     /// Stores a scalar result to its destination.
-    fn store_result(&mut self, p: &Place, size: u64) -> Result<(), String> {
+    pub(crate) fn store_result(&mut self, p: &Place, size: u64) -> Result<(), String> {
         if size == 0 {
+            return Ok(());
+        }
+        if let Some(held) = self.held(p) {
+            self.store_held(held, Reg::Rax);
             return Ok(());
         }
         let d = self.place(p, DEST)?;
@@ -1353,6 +1590,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
         match rv {
             Rvalue::Use(op) => {
+                if self.arm() && self.copy_held(p, op)? {
+                    return Ok(());
+                }
                 // Source first (rsi), then the destination (r11): both stay live for the copy.
                 match op {
                     Operand::Copy(sp) | Operand::Move(sp) => {
@@ -1374,6 +1614,21 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             Rvalue::Cast(kind, a, to) => self.cast(p, *kind, a, self.mono(*to)),
             Rvalue::Ref(_, sp) | Rvalue::RawPtr(_, sp) => {
                 let src = self.place(sp, SRC)?;
+                if let (Loc::Home(home), true) = (self.loc[p.local.index()], p.is_local()) {
+                    match (home, src.meta) {
+                        (Home::One(part), None) => {
+                            self.a.lea(part.reg, src.mem(0));
+                            return Ok(());
+                        }
+                        // The source's base is not in the way: writes come after all reads.
+                        (Home::Two(a, b), Some(meta)) => {
+                            self.a.lea(a.reg, src.mem(0));
+                            self.a.mov_rr(Size::B64, b.reg, meta);
+                            return Ok(());
+                        }
+                        _ => {}
+                    }
+                }
                 self.a.lea(Reg::Rax, src.mem(0));
                 if let Some(meta) = src.meta {
                     self.a.mov_rr(Size::B64, Reg::Rdx, meta);
@@ -1402,7 +1657,21 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.read_discriminant(&src)?;
                 self.store_discriminant(p, dl.size)
             }
-            Rvalue::Aggregate(kind, ops) => self.aggregate(p, kind, ops, &dl),
+            Rvalue::Aggregate(kind, ops) => {
+                let plain = match kind {
+                    AggregateKind::Tuple
+                    | AggregateKind::Closure(..)
+                    | AggregateKind::RawPtr(..) => true,
+                    AggregateKind::Adt(def, .., active) => {
+                        active.is_none() && self.cx.tcx.adt_def(*def).is_struct()
+                    }
+                    _ => false,
+                };
+                if plain && self.arm() && self.aggregate_held(p, ops, &dl)? {
+                    return Ok(());
+                }
+                self.aggregate(p, kind, ops, &dl)
+            }
             Rvalue::Repeat(op, n) => {
                 let n = self.cx.eval_const(n.subst(self.inst.args))? as u64;
                 let elem_ty = self.operand_ty(op);
@@ -1522,6 +1791,16 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         checked: bool,
     ) -> Result<(), String> {
         let ty = self.operand_ty(a);
+        if self.arm() {
+            let done = if checked {
+                self.scalar_checked(p, op, a, b)?
+            } else {
+                self.scalar_binary(p, op, a, b)?
+            };
+            if done {
+                return Ok(());
+            }
+        }
         if ty.is_float() {
             if !matches!(ty, Ty::F32 | Ty::F64) {
                 return Err(format!("unsupported floating-point operation on `{ty}`"));
@@ -2034,6 +2313,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             let (Operand::Copy(sp) | Operand::Move(sp)) = a else {
                 return Err("metadata of a constant".into());
             };
+            if let (Loc::Home(Home::Two(_, metadata)), true) =
+                (self.loc[sp.local.index()], sp.is_local())
+            {
+                self.a.mov_rr(Size::B64, Reg::Rax, metadata.reg);
+                return self.store_result(p, 8);
+            }
             let src = self.place(sp, SRC)?;
             self.a.load(Size::B64, Reg::Rax, src.mem(8));
             return self.store_result(p, 8);
@@ -2699,7 +2984,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     // ---------------------------------------------------------------------------------------
     // Terminators
 
-    fn jump(&mut self, target: BasicBlock) {
+    pub(crate) fn jump(&mut self, target: BasicBlock) {
         if target.index() != self.next_block {
             self.a.jmp(self.labels[target.index()]);
         }
@@ -2776,6 +3061,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 target,
             } => {
                 self.call(func, args, destination, t.span)?;
+                self.settle();
                 match target {
                     Some(b) => self.jump(*b),
                     None => self.a.ud2(),
@@ -2818,6 +3104,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             } => {
                 self.load_scalar(cond, Reg::Rax)?;
                 self.a.test_rr(Size::B8, Reg::Rax, Reg::Rax);
+                if self.arm() {
+                    let fail = self.a.new_label();
+                    self.a.jcc(if *expected { Cond::E } else { Cond::Ne }, fail);
+                    self.cold.push((fail, t.clone(), self.scope));
+                    self.jump(*target);
+                    return Ok(());
+                }
                 let l = self.labels[target.index()];
                 self.a.jcc(if *expected { Cond::Ne } else { Cond::E }, l);
                 self.panic_for(msg, t.span)?;
@@ -2830,6 +3123,26 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             } => self.inline_asm(asm, operands, *destination, labels)?,
         }
         Ok(())
+    }
+
+    /// Where an argument that can't go to registers is in the frame.
+    fn argument_memory(
+        &mut self,
+        slot: Option<i32>,
+        operand: &Operand,
+        layout: &Layout,
+    ) -> Result<i32, String> {
+        match slot {
+            Some(slot) => Ok(slot),
+            None => self.argument_slot(operand, layout),
+        }
+    }
+
+    /// A copy of an argument in the frame.
+    fn argument_slot(&mut self, operand: &Operand, layout: &Layout) -> Result<i32, String> {
+        let slot = self.alloc(layout.size.max(8), layout.align.max(8));
+        self.store_operand(mem(Reg::Rbp, slot), operand, layout.size)?;
+        Ok(slot)
     }
 
     /// A failed assertion: the core panic function for it if there is one, else a trap.
@@ -2879,8 +3192,41 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             PassMode::Ignore => {}
             PassMode::Direct(classes) => {
                 let l = self.layout(self.tys[0])?;
-                let Loc::Stack(off) = self.loc[0] else {
-                    return Err("return slot".into());
+                if let Loc::Home(_) = self.loc[0] {
+                    let mut gpr = [Reg::Rax, Reg::Rdx].into_iter();
+                    let mut xmm = 0;
+                    let value = Operand::Copy(Place::ret());
+                    let pieces: Vec<_> = (0..classes.len())
+                        .map(|k| self.piece(self.tys[0], &l, k, classes.len(), self.c_abi))
+                        .collect();
+                    if pieces
+                        .iter()
+                        .all(|&(offset, size)| self.has_piece(offset, size))
+                    {
+                        for (&(offset, size), class) in pieces.iter().zip(&classes) {
+                            match class {
+                                RegClass::Int => {
+                                    let r = gpr.next().unwrap();
+                                    self.load_direct(&value, offset, size, ArgReg::Int(r))?;
+                                    if self.c_abi && self.tys[0].is_signed() && size < 4 {
+                                        self.a.sx_rr(Size::from_bytes(size), r, r);
+                                    }
+                                }
+                                RegClass::Sse => {
+                                    let x = ArgReg::Float(Xmm(xmm));
+                                    self.load_direct(&value, offset, size, x)?;
+                                    xmm += 1;
+                                }
+                            }
+                        }
+                        self.leave();
+                        return Ok(());
+                    }
+                }
+                let off = match self.loc[0] {
+                    Loc::Stack(off) => off,
+                    Loc::Home(home) => self.shadow(Local::RETURN, home, false),
+                    _ => return Err("return slot".into()),
                 };
                 let mut gpr = [Reg::Rax, Reg::Rdx].into_iter();
                 let mut xmm = 0u8;
@@ -2907,8 +3253,24 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 }
             }
         }
-        self.a.epilogue();
+        self.leave();
         Ok(())
+    }
+
+    /// Whether the return value has a register with just this piece.
+    fn has_piece(&self, offset: i32, size: u64) -> bool {
+        let fits = |part: homes::Part| (part.offset, part.size) == (offset, size);
+        match self.loc[0] {
+            Loc::Home(Home::One(a)) => fits(a),
+            Loc::Home(Home::Two(a, b)) => fits(a) || fits(b),
+            Loc::Home(Home::Float(_, double)) => (offset, size) == (0, if double { 8 } else { 4 }),
+            _ => false,
+        }
+    }
+
+    fn leave(&mut self) {
+        self.a.restore_registers(self.saved);
+        self.a.epilogue();
     }
 
     fn call(
@@ -3279,7 +3641,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         } else {
             None
         };
-        let mut temps = Vec::with_capacity(args.len());
+        // Those that are at hand already go to their registers directly.
+        let mut temps: Vec<(Option<i32>, Arc<Layout>, Ty)> = Vec::with_capacity(args.len());
         for (index, a) in args.iter().enumerate() {
             // The implementation takes &Concrete; the vtable pointer stays at
             // the call site, and only the receiver's data pointer is passed.
@@ -3292,13 +3655,16 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             if index == 0
                 && let Some(slot) = receiver_slot
             {
-                temps.push((slot, l, t));
+                temps.push((Some(slot), l, t));
                 continue;
             }
-            let source_size = l.size;
-            let slot = self.alloc(source_size.max(8), l.align.max(8));
-            self.store_operand(mem(Reg::Rbp, slot), a, source_size)?;
-            temps.push((slot, l, t));
+            let direct = matches!(self.classify_abi(t, &l, c_abi), PassMode::Direct(_));
+            if direct && self.arm() && self.is_direct(a) {
+                temps.push((None, l, t));
+                continue;
+            }
+            let slot = self.argument_slot(a, &l)?;
+            temps.push((Some(slot), l, t));
         }
         // 2. The return place's address, for indirect returns.
         let ret_ptr_slot = if ret_mode == PassMode::Indirect {
@@ -3315,6 +3681,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         let mut xmm = 0u8;
         let mut stack: Vec<(i32, u64, i32, bool)> = Vec::new();
         let mut loads: Vec<(RegClass, u8, i32, u64, bool)> = Vec::new();
+        let mut direct: Vec<(ArgReg, &Operand, i32, u64, bool)> = Vec::new();
         if let Some(s) = ret_ptr_slot {
             if !self.arm() {
                 loads.push((RegClass::Int, 0, s, 8, false));
@@ -3326,16 +3693,27 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             let variadic = self.arm() && c_abi && c_variadic && i >= fixed_count;
             let alignment = self.stack_align(l, c_abi, variadic);
             if variadic {
-                stack.push((*slot, l.size, alignment, true));
+                stack.push((
+                    self.argument_memory(*slot, &args[i], l)?,
+                    l.size,
+                    alignment,
+                    true,
+                ));
                 continue;
             }
-            match self.classify_abi(*t, l, c_abi) {
+            let mode = self.classify_abi(*t, l, c_abi);
+            match mode {
                 PassMode::Ignore => {}
                 PassMode::Direct(classes) => {
                     let ng = classes.iter().filter(|c| **c == RegClass::Int).count();
                     let nx = classes.len() - ng;
                     if gpr + ng > self.arg_regs().len() || xmm as usize + nx > 8 {
-                        stack.push((*slot, l.size, alignment, false));
+                        stack.push((
+                            self.argument_memory(*slot, &args[i], l)?,
+                            l.size,
+                            alignment,
+                            false,
+                        ));
                         if self.arm() {
                             if gpr + ng > self.arg_regs().len() {
                                 gpr = self.arg_regs().len();
@@ -3348,6 +3726,21 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     }
                     for (k, c) in classes.iter().enumerate() {
                         let (o, size) = self.piece(*t, l, k, classes.len(), c_abi);
+                        let Some(slot) = slot else {
+                            let signed = self.arm() && c_abi && t.is_signed() && size < 4;
+                            let to = match c {
+                                RegClass::Int => {
+                                    gpr += 1;
+                                    ArgReg::Int(self.arg_regs()[gpr - 1])
+                                }
+                                RegClass::Sse => {
+                                    xmm += 1;
+                                    ArgReg::Float(Xmm(xmm - 1))
+                                }
+                            };
+                            direct.push((to, &args[i], o, size, signed));
+                            continue;
+                        };
                         match c {
                             RegClass::Int => {
                                 loads.push((
@@ -3367,14 +3760,20 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     }
                 }
                 PassMode::Indirect => {
+                    let slot = self.argument_memory(*slot, &args[i], l)?;
                     if gpr < self.arg_regs().len() {
-                        indirect_ptrs.push((gpr as u8, *slot));
+                        indirect_ptrs.push((gpr as u8, slot));
                         gpr += 1;
                     } else {
-                        stack.push((-(*slot), 0, 8, false));
+                        stack.push((-slot, 0, 8, false));
                     }
                 }
-                PassMode::Stack => stack.push((*slot, l.size, alignment, false)),
+                PassMode::Stack => stack.push((
+                    self.argument_memory(*slot, &args[i], l)?,
+                    l.size,
+                    alignment,
+                    false,
+                )),
             }
         }
         // Stack arguments go at [rsp], [rsp + 8], … in order.
@@ -3402,6 +3801,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     }
                 }
                 RegClass::Sse => self.a.load_f(size == 8, Xmm(idx), mem(Reg::Rbp, off)),
+            }
+        }
+        for (to, operand, offset, size, signed) in direct {
+            self.load_direct(operand, offset, size, to)?;
+            if signed && let ArgReg::Int(reg) = to {
+                self.a.sx_rr(Size::from_bytes(size), reg, reg);
             }
         }
         for (idx, slot) in indirect_ptrs {
@@ -3434,6 +3839,27 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
         }
         // 5. The result.
+        if let PassMode::Direct(classes) = &ret_mode
+            && dest.is_local()
+            && matches!(self.loc[dest.local.index()], Loc::Stack(_) | Loc::Home(_))
+        {
+            let mut g = [Reg::Rax, Reg::Rdx].into_iter();
+            let mut x = 0u8;
+            let mut pieces = Vec::with_capacity(classes.len());
+            for (k, c) in classes.iter().enumerate() {
+                let (offset, size) = self.piece(dty, &dl, k, classes.len(), c_abi);
+                let from = match c {
+                    RegClass::Int => ArgReg::Int(g.next().unwrap()),
+                    RegClass::Sse => {
+                        x += 1;
+                        ArgReg::Float(Xmm(x - 1))
+                    }
+                };
+                pieces.push((offset, size, from));
+            }
+            self.receive_pieces(dest.local, &pieces);
+            return Ok(());
+        }
         if let PassMode::Direct(classes) = ret_mode {
             // Save the return registers while the destination is addressed.
             let tmp = self.alloc(classes.len() as u64 * 8, 16);

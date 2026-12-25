@@ -62,6 +62,7 @@ pub(crate) enum NodeKind {
         code: Part,
         relocs: Part,
         sites: Option<Part>,
+        saved: (u8, u8),
     },
     Static(DefId, Image),
     VTable(VTable),
@@ -84,12 +85,14 @@ impl Prebuilt {
                 code,
                 relocs,
                 sites,
+                saved,
             } => Some(FnView {
                 symbol,
                 global,
                 code: code.of(&self.code),
                 relocs: relocs.of(&self.relocs),
                 unwind: sites.map(|sites| sites.of(&self.sites)),
+                saved,
             }),
             _ => None,
         }
@@ -132,6 +135,7 @@ impl Prebuilt {
                 code: Part::append(&mut self.code, &function.code),
                 relocs: Part::append(&mut self.relocs, &function.relocs),
                 sites: (function.unwind).map(|sites| Part::append(&mut self.sites, &sites)),
+                saved: function.saved,
             },
             Made::Rodata(name, bytes) => {
                 NodeKind::Rodata(name, Part::append(&mut self.rodata, &bytes))

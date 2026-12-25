@@ -36,7 +36,8 @@ const SECTIONS: usize = 8;
 const STORED: usize = SECTIONS - 1;
 
 /// Every function starts with `push rbp; mov rbp, rsp` or `stp fp, lr, [sp, #-16]!;
-/// mov fp, sp` and keeps no other register, which compact unwind info has a word for.
+/// mov fp, sp`, which compact unwind info has a word for. On AArch64 bits in it say which pairs
+/// of registers are saved below.
 const RBP_FRAME: u32 = 0x0100_0000;
 const FP_FRAME: u32 = 0x0400_0000;
 const HAS_LANGUAGE_DATA: u32 = 0x4000_0000;
@@ -190,6 +191,8 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
         }
         put(8, &(frame.size as u32).to_le_bytes());
         let mut encoding = if arm { FP_FRAME } else { RBP_FRAME };
+        let (pairs, float_pairs) = frame.saved;
+        encoding |= ((1 << pairs) - 1) | (((1 << float_pairs) - 1) << 8);
         if frame.data.is_some() {
             encoding |= HAS_LANGUAGE_DATA;
             let symbol = personality.expect("a personality for the exception tables");

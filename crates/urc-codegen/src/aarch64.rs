@@ -248,8 +248,29 @@ fn reg(r: Reg) -> u32 {
         Reg::R15 => 13,
         Reg::Rbp => 29,
         Reg::Rsp => 31,
+        Reg::S0 => 19,
+        Reg::S1 => 20,
+        Reg::S2 => 21,
+        Reg::S3 => 22,
+        Reg::S4 => 23,
+        Reg::S5 => 24,
+        Reg::S6 => 25,
+        Reg::S7 => 26,
+        Reg::S8 => 27,
+        Reg::S9 => 28,
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+pub enum BinaryFloat {
+    Add,
+    Mul,
+    Sub,
+    Div,
+}
+
+/// The largest frame that a prologue without wide immediates can make.
+pub const NARROW_FRAME: i32 = 0x00ff_ffff;
 
 #[derive(Clone, Copy, Default)]
 enum Flags {
@@ -462,18 +483,153 @@ impl Asm {
         // ADD extended-register accepts SP as the base.
         self.emit(0x8b206000 | (17 << 16) | (reg(m.base) << 5) | dst);
     }
-    pub fn prologue(&mut self) -> usize {
+    /// Room for the frame's size comes last. It takes more of it for frames past `NARROW`.
+    pub fn prologue(&mut self, wide: bool) -> usize {
         self.emit(0xa9bf7bfd); // stp fp, lr, [sp, #-16]!
         self.emit(0x910003fd); // mov fp, sp
         let at = self.code.len();
-        self.imm_fixed(16, 0);
-        self.emit(0xcb2063ff | (16 << 16)); // sub sp, sp, x16
+        if wide {
+            self.imm_fixed(16, 0);
+            self.emit(0xcb2063ff | (16 << 16)); // sub sp, sp, x16
+        } else {
+            self.emit(0x5100_0000);
+            self.emit(0x5100_0000);
+        }
         at
     }
     pub fn patch_frame(&mut self, at: usize, frame: i32) {
-        let mut value = Asm::default();
-        value.imm_fixed(16, frame as u64);
-        self.code[at..at + 16].copy_from_slice(&value.code);
+        const PLACEHOLDER: [u8; 4] = 0x5100_0000u32.to_le_bytes();
+        if self.code[at..at + 4] != PLACEHOLDER {
+            let mut value = Asm::default();
+            value.imm_fixed(16, frame as u64);
+            self.code[at..at + 16].copy_from_slice(&value.code);
+            return;
+        }
+        assert!(frame <= NARROW_FRAME, "the frame outgrew its prologue");
+        let (high, low) = (frame as u32 >> 12, frame as u32 & 0xfff);
+        const NOP: u32 = 0xd503_201f;
+        let sub = |imm: u32, shifted: u32| match imm {
+            0 => NOP,
+            _ => 0xd100_03ff | (shifted << 22) | (imm << 10),
+        };
+        self.patch(at, sub(low, 0));
+        self.patch(at + 4, sub(high, 1));
+    }
+    /// Saves pairs of the registers that calls preserve: from `[fp]` down, as compact unwind
+    /// info has them.
+    pub fn save_registers(&mut self, pairs: usize, float_pairs: usize) {
+        self.saved_registers(pairs, float_pairs, 0);
+    }
+    pub fn restore_registers(&mut self, pairs: usize, float_pairs: usize) {
+        self.saved_registers(pairs, float_pairs, 1 << 22);
+    }
+    fn saved_registers(&mut self, pairs: usize, float_pairs: usize, load: u32) {
+        let ints = (0..pairs as u32).map(|i| (0xa900_0000, 19 + 2 * i));
+        let floats = (0..float_pairs as u32).map(|i| (0x6d00_0000, 8 + 2 * i));
+        for (i, (opcode, first)) in ints.chain(floats).enumerate() {
+            // The first of the pair is at the higher address.
+            let offset = (-2 * (i as i32 + 1)) as u32 & 0x7f;
+            self.emit(opcode | load | (offset << 15) | (first << 10) | (29 << 5) | (first + 1));
+        }
+    }
+
+    // Forms with a destination of their own.
+
+    /// Add, subtract and compare set the flags.
+    pub fn op3(&mut self, op: Alu, wide: bool, dst: Reg, a: Reg, b: Reg) {
+        let sf = u32::from(wide) << 31;
+        let (code, dst) = match op {
+            Alu::Add => (0x2b000000, reg(dst)),
+            Alu::Sub => (0x6b000000, reg(dst)),
+            Alu::Cmp => (0x6b000000, 31),
+            Alu::And => (0x0a000000, reg(dst)),
+            Alu::Or => (0x2a000000, reg(dst)),
+            Alu::Xor => (0x4a000000, reg(dst)),
+            Alu::Adc | Alu::Sbb => unreachable!("two operands"),
+        };
+        self.emit(sf | code | (reg(b) << 16) | (reg(a) << 5) | dst);
+        self.flags = if op == Alu::Add {
+            Flags::Add
+        } else {
+            Flags::Sub
+        };
+    }
+    /// The same with a constant below 4096, for add, subtract and compare.
+    pub fn op3_imm(&mut self, op: Alu, wide: bool, dst: Reg, a: Reg, imm: u32) {
+        let sf = u32::from(wide) << 31;
+        let (code, dst) = match op {
+            Alu::Add => (0x31000000, reg(dst)),
+            Alu::Sub => (0x71000000, reg(dst)),
+            Alu::Cmp => (0x71000000, 31),
+            _ => unreachable!("no such immediate form"),
+        };
+        debug_assert!(imm < 4096);
+        self.emit(sf | code | (imm << 10) | (reg(a) << 5) | dst);
+        self.flags = if op == Alu::Add {
+            Flags::Add
+        } else {
+            Flags::Sub
+        };
+    }
+    /// `dst = a + (b << shift)`
+    pub fn add_shifted(&mut self, dst: Reg, a: Reg, b: Reg, shift: u32) {
+        self.emit(0x8b000000 | (reg(b) << 16) | (shift << 10) | (reg(a) << 5) | reg(dst));
+    }
+    pub fn mul3(&mut self, dst: Reg, a: Reg, b: Reg) {
+        self.emit(0x9b007c00 | (reg(b) << 16) | (reg(a) << 5) | reg(dst));
+    }
+    pub fn div3(&mut self, signed: bool, remainder: bool, dst: Reg, a: Reg, b: Reg) {
+        let code = if signed { 0x9ac00c00 } else { 0x9ac00800 };
+        self.emit(code | (reg(b) << 16) | (reg(a) << 5) | 16);
+        if remainder {
+            // msub dst, x16, b, a
+            self.emit(0x9b008000 | (reg(b) << 16) | (reg(a) << 10) | (16 << 5) | reg(dst));
+        } else {
+            self.mov(reg(dst), 16);
+        }
+    }
+    /// The count is taken modulo the width.
+    pub fn shift3(&mut self, op: Shift, wide: bool, dst: Reg, a: Reg, count: Reg) {
+        let op = match op {
+            Shift::Shl => 0,
+            Shift::Shr => 1,
+            Shift::Sar => 2,
+        };
+        let sf = u32::from(wide) << 31;
+        self.emit(sf | 0x1ac02000 | (op << 10) | (reg(count) << 16) | (reg(a) << 5) | reg(dst));
+    }
+    pub fn shift3_imm(&mut self, op: Shift, wide: bool, dst: Reg, a: Reg, imm: u32) {
+        let bits = if wide { 64 } else { 32 };
+        let imm = imm % bits;
+        let (rotate, end) = if op == Shift::Shl {
+            ((bits - imm) % bits, bits - imm - 1)
+        } else {
+            (imm, bits - 1)
+        };
+        let code = match (wide, op == Shift::Sar) {
+            (true, true) => 0x93400000,
+            (true, false) => 0xd3400000,
+            (false, true) => 0x13000000,
+            (false, false) => 0x53000000,
+        };
+        self.emit(code | (rotate << 16) | (end << 10) | (reg(a) << 5) | reg(dst));
+    }
+    pub fn fp3(&mut self, op: BinaryFloat, double: bool, dst: Xmm, a: Xmm, b: Xmm) {
+        let code = match op {
+            BinaryFloat::Add => 0x1e202800,
+            BinaryFloat::Mul => 0x1e200800,
+            BinaryFloat::Sub => 0x1e203800,
+            BinaryFloat::Div => 0x1e201800,
+        };
+        self.emit(
+            code | (u32::from(double) << 22)
+                | ((b.0 as u32) << 16)
+                | ((a.0 as u32) << 5)
+                | dst.0 as u32,
+        );
+    }
+    pub fn mov_f(&mut self, double: bool, dst: Xmm, src: Xmm) {
+        self.emit(0x1e204000 | (u32::from(double) << 22) | ((src.0 as u32) << 5) | dst.0 as u32);
     }
     pub fn epilogue(&mut self) {
         self.emit(0x910003bf); // mov sp, fp
@@ -801,6 +957,13 @@ impl Asm {
         }
     }
     pub fn alu_ri(&mut self, op: Alu, s: Size, dst: Reg, imm: i32) {
+        if matches!(op, Alu::Add | Alu::Sub | Alu::Cmp)
+            && matches!(s, Size::B32 | Size::B64)
+            && (0..4096).contains(&imm)
+            && dst != Reg::Rsp
+        {
+            return self.op3_imm(op, s == Size::B64, dst, dst, imm as u32);
+        }
         self.imm(17, imm as i64 as u64);
         if matches!(s, Size::B8 | Size::B16) {
             let shift = 32 - s.bytes() as u32 * 8;

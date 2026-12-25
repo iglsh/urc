@@ -22,6 +22,17 @@ pub enum Reg {
     R13 = 13,
     R14 = 14,
     R15 = 15,
+    /// Registers that calls preserve, for locals: AArch64 only.
+    S0,
+    S1,
+    S2,
+    S3,
+    S4,
+    S5,
+    S6,
+    S7,
+    S8,
+    S9,
 }
 
 impl Reg {
@@ -106,6 +117,29 @@ pub enum Cond {
     Ge = 13,
     Le = 14,
     G = 15,
+}
+
+impl Cond {
+    pub fn negate(self) -> Cond {
+        match self {
+            Cond::O => Cond::No,
+            Cond::No => Cond::O,
+            Cond::B => Cond::Ae,
+            Cond::Ae => Cond::B,
+            Cond::E => Cond::Ne,
+            Cond::Ne => Cond::E,
+            Cond::Be => Cond::A,
+            Cond::A => Cond::Be,
+            Cond::S => Cond::Ns,
+            Cond::Ns => Cond::S,
+            Cond::P => Cond::Np,
+            Cond::Np => Cond::P,
+            Cond::L => Cond::Ge,
+            Cond::Ge => Cond::L,
+            Cond::Le => Cond::G,
+            Cond::G => Cond::Le,
+        }
+    }
 }
 
 /// The ALU group-1 operations (`/digit` in the encoding).

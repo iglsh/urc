@@ -46,6 +46,8 @@ pub struct Frame {
     pub size: u64,
     /// Where its exception table is, if a panic does more than pass through.
     pub data: Option<u64>,
+    /// How many pairs of registers it saves, and of floating-point registers.
+    pub saved: (u8, u8),
 }
 
 #[derive(Default)]

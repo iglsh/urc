@@ -37,14 +37,29 @@ impl Asm {
         }
     }
     pub fn prologue(&mut self) -> usize {
+        self.prologue_for(0)
+    }
+    /// The prologue of a function that needs a frame of about `size`.
+    pub fn prologue_for(&mut self, size: u64) -> usize {
         match self {
-            Self::Arm(a) => a.prologue(),
+            Self::Arm(a) => a.prologue(size > aarch64::NARROW_FRAME as u64 / 4),
             Self::X86(a) => {
                 a.push(Reg::Rbp);
                 a.mov_rr(Size::B64, Reg::Rbp, Reg::Rsp);
                 a.alu_ri(Alu::Sub, Size::B64, Reg::Rsp, 0x7fff_fff0);
                 a.code.len() - 4
             }
+        }
+    }
+    /// Pairs of registers and of floating-point registers.
+    pub fn save_registers(&mut self, saved: (u8, u8)) {
+        if let Self::Arm(a) = self {
+            a.save_registers(saved.0 as usize, saved.1 as usize);
+        }
+    }
+    pub fn restore_registers(&mut self, saved: (u8, u8)) {
+        if let Self::Arm(a) = self {
+            a.restore_registers(saved.0 as usize, saved.1 as usize);
         }
     }
     pub fn patch_frame(&mut self, offset: usize, frame: i32) {
