@@ -27,6 +27,8 @@ fn empty_resolver(sess: &Session, crate_name: Symbol) -> Resolver<'_> {
         attribute_macro_names: Default::default(),
         derive_helpers: Default::default(),
         crate_no_main: Default::default(),
+        libtest: None,
+        loads_libtest: false,
         expanded_bodies: Default::default(),
         base: Default::default(),
         sess,
@@ -182,7 +184,10 @@ pub(crate) fn sysroot_resolver(sess: &Session) -> Option<Resolver<'_>> {
     r.modules.insert(root, new_module(root, None, root, dir));
     for name in ["std", "test"] {
         let source = find_sysroot_crate(sess, name)?;
-        r.load_extern_crate(Symbol::intern(name), &source, None)?;
+        let root = r.load_extern_crate(Symbol::intern(name), &source, None)?;
+        if name == "test" {
+            r.libtest = Some(root);
+        }
     }
     r.resolve_items();
     r.expand_bodies();
@@ -227,7 +232,7 @@ impl<'s> Resolver<'s> {
 
 /// Whether the crate can be compiled on top of [`sysroot_resolver`]'s libraries.
 fn takes_sysroot(sess: &Session, crate_name: Symbol) -> bool {
-    let sysroot = |name: &str| matches!(name, "core" | "alloc" | "std" | "test");
+    let sysroot = |name: &str| matches!(name, "core" | "alloc" | "std");
     let mut externs = sess.opts.externs.iter();
     !sysroot(crate_name.as_str())
         && !externs.any(|entry| sysroot(&entry.name) && entry.path.is_some())
@@ -386,6 +391,21 @@ fn lang_attr(attrs: &[ast::Attribute]) -> Option<Symbol> {
 }
 
 impl<'s> Resolver<'s> {
+    pub(crate) fn libtest(&mut self) -> Option<DefId> {
+        if self.libtest.is_none() {
+            let source = find_sysroot_crate(self.sess, "test")?;
+            let name = Symbol::intern("test");
+            let other = self.extern_prelude.remove(&name);
+            self.loads_libtest = true;
+            self.libtest = self.load_extern_crate(name, &source, None);
+            self.loads_libtest = false;
+            if let Some(other) = other {
+                self.extern_prelude.insert(name, other);
+            }
+        }
+        self.libtest
+    }
+
     fn read_crate_attrs(&mut self, attrs: &[ast::Attribute]) {
         for attr in attrs {
             let Some(name) = attr.name() else { continue };
@@ -1762,7 +1782,7 @@ impl<'s> Resolver<'s> {
                 .opts
                 .externs
                 .iter()
-                .find(|e| e.name == name.as_str())
+                .find(|e| e.name == name.as_str() && !self.loads_libtest)
                 .and_then(|e| e.path.as_deref())
         });
         // Bundled/sysroot libraries are compiler inputs with established

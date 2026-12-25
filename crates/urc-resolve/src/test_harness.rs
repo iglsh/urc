@@ -176,7 +176,18 @@ impl Resolver<'_> {
     /// What rustc generates: a description of each test, next to it, and an entry point that
     /// hands them to the toolchain's libtest.
     fn libtest_harness(&mut self, root: DefId, tests: Vec<(DefId, Box<ast::Item>)>) {
-        self.generated(root, "extern crate test as __urc_test;", Span::DUMMY);
+        let Some(libtest) = self.libtest() else {
+            let error = Diag::error("can't find crate for `test`").code("E0463");
+            self.sess.dcx.emit(error);
+            return;
+        };
+        self.define_def(
+            root,
+            Ident::new(Symbol::intern("__urc_test"), Span::DUMMY),
+            Ns::Type,
+            Res::Def(DefKind::Mod, libtest),
+            Vis::Restricted(root),
+        );
         // libtest searches them by name.
         let mut tests: Vec<_> = tests
             .into_iter()

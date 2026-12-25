@@ -198,6 +198,9 @@ pub struct Resolver<'s> {
     attribute_macro_names: FxHashSet<Symbol>,
     derive_helpers: FxHashMap<DefId, FxHashSet<Symbol>>,
     pub crate_no_main: FxHashSet<CrateNum>,
+    /// The toolchain's `test`, whatever other crates have that name.
+    libtest: Option<DefId>,
+    loads_libtest: bool,
     /// Crates whose bodies had to be expanded before every item was resolved.
     pub(crate) expanded_bodies: FxHashSet<CrateNum>,
     pub interface_crates: FxHashSet<CrateNum>,
