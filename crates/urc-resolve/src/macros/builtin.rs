@@ -6,7 +6,7 @@
 //! dedicated expression nodes, lowered later.
 
 use urc_span::{Diag, Span, Symbol, kw, source_map};
-use urc_syntax::token::{Delim, LitKind, Token, TokenKind};
+use urc_syntax::token::{LitKind, Token, TokenKind};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BuiltinMacro {
@@ -173,42 +173,6 @@ pub(crate) fn escape_str(s: &str) -> String {
             '\0' => out.push_str("\\0"),
             c => out.push(c),
         }
-    }
-    out
-}
-
-/// The text of tokens as `stringify!` prints it: tokens separated by spaces except where
-/// they were written joined.
-pub fn tokens_to_string(tokens: &[Token]) -> String {
-    let mut out = String::new();
-    for (i, t) in tokens.iter().enumerate() {
-        if matches!(
-            t.kind,
-            TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)
-        ) {
-            continue;
-        }
-        let text = urc_syntax::token::token_text(t);
-        if i > 0 && !out.is_empty() {
-            let prev = &tokens[i - 1];
-            let no_space = prev.joint
-                || matches!(prev.kind, TokenKind::Open(Delim::Paren | Delim::Bracket))
-                || matches!(
-                    t.kind,
-                    TokenKind::Close(Delim::Paren | Delim::Bracket)
-                        | TokenKind::Comma
-                        | TokenKind::Semi
-                        | TokenKind::Dot
-                )
-                || prev.kind == TokenKind::Dot
-                || (t.kind == TokenKind::Open(Delim::Paren)
-                    && prev.is_ident()
-                    && !prev.sym.is_reserved(true));
-            if !no_space {
-                out.push(' ');
-            }
-        }
-        out.push_str(&text);
     }
     out
 }

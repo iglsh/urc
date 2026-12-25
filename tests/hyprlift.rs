@@ -181,12 +181,20 @@ fn metadata_only_does_not_emit_an_unrequested_library_archive() {
 }
 
 #[test]
-fn native_proc_macros_do_not_succeed_with_metadata_archives() {
-    let f = Fixture::new("unsupported-library", "fn main() {}", false);
-    let output = f.compile("2", &["--crate-type=proc-macro"], "library");
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
-    assert!(!f.0.join("library").exists());
+fn dependency_files_go_where_they_are_asked_for() {
+    let f = Fixture::new("dep-info", "fn main() {}", false);
+    let explicit = f.0.join("explicit.d");
+    let emit = format!("--emit=dep-info={},link", explicit.display());
+    success(f.compile("0", &[&emit], "program"));
+    assert!(explicit.is_file() && f.0.join("program").is_file());
+    success(f.compile("0", &["--emit=dep-info,link"], "other"));
+    assert!(f.0.join("other.d").is_file());
+    success(f.compile("0", &["--emit=dep-info"], "only"));
+    let only = std::fs::read_to_string(f.0.join("only")).unwrap();
+    assert!(
+        only.contains("example.rs") || only.contains(".rs:"),
+        "{only}"
+    );
 }
 
 #[test]

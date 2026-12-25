@@ -273,6 +273,7 @@ dependencies = [
 name = "urc-resolve"
 version = "0.1.1"
 dependencies = [
+ "memchr",
  "rayon",
  "serde_json",
  "urc-span",

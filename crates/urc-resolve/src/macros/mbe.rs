@@ -1190,7 +1190,9 @@ impl Transcriber<'_> {
         for tree in trees {
             match tree {
                 TTree::Token(t) => {
-                    let t = self.mark(*t);
+                    let mut t = self.mark(*t);
+                    // Only delimiters remember what stood beside them.
+                    t.joint = false;
                     self.out.push(t);
                 }
                 TTree::Delimited {
@@ -1199,7 +1201,8 @@ impl Transcriber<'_> {
                     let o = self.mark(*open);
                     self.out.push(o);
                     self.transcribe(inner)?;
-                    let c = self.mark(*close);
+                    let mut c = self.mark(*close);
+                    c.joint &= c.kind != TokenKind::Close(Delim::Bracket);
                     self.out.push(c);
                 }
                 TTree::Var { name, span, .. } => match self.var_index(*name) {
@@ -1227,6 +1230,11 @@ impl Transcriber<'_> {
                                 ));
                             } else {
                                 self.out.extend_from_slice(&frag.tokens);
+                                if frag.kind != FragKind::Tt
+                                    && let Some(token) = self.out.last_mut()
+                                {
+                                    token.joint = false;
+                                }
                             }
                         }
                         NamedMatch::Seq(_) => {
@@ -1254,7 +1262,8 @@ impl Transcriber<'_> {
                         if i + 1 < n
                             && let Some(sep) = sep
                         {
-                            let s = self.mark(*sep);
+                            let mut s = self.mark(*sep);
+                            s.joint = false;
                             self.out.push(s);
                         }
                     }

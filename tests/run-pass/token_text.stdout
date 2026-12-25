@@ -1,0 +1,37 @@
+a+b
+a + b
+a :: b < c > (d, e) [f] { g }
+a::b<c>(d,e)[f]{g}
+#[attr] #[attr] #![x] struct S { a : u8, } struct T;
+println! ("x") if ! x let (a, b) fn(x) Self(1) pub(crate)
+x.y.0 .. 1 ..= 2 1. 0 'a 'b: 'static r#type r"raw" b'x' c"x" 1u8
+{} {} {a} { a } {a} () (a) []
+& mut x, &mut x, * x, - 1, a = b, a == b; a => b
+a+b c + d $x
+1+2 a.b(c, d) [0] Vec<Vec<u8>>
+x y x.y < 'a, 3 > x
+pub(crate) struct X; | pub struct X;
+fn f(x.b, x.c) -> a { let x = 1; x+1 }
+fn long_function_name(first: usize, second: usize, third: usize) -> usize
+{ first + second + third }
+some_function(first_argument, second_argument,
+another_function(third_argument, fourth_argument), fifth_argument)
+struct Point { x: f64, y: f64 } impl Point
+{
+    fn new(x: f64, y: f64) -> Self { Self { x, y } } fn len(&self) -> f64
+    { (self.x * self.x + self.y * self.y).sqrt() }
+}
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+"ccccccccccccccccccccccccccc cccccccccccccccccccc ccccccccccccccccccccccccccccccccccccccccc"
+d
+#[doc = r" A comment."] struct A
+{
+    #[doc = r" Another."] b: u8, #[doc = r" Block. "] c: u8,
+    #[doc = r" Last."]
+}
+match x
+{
+    Some(value) if value > 10 => { call(value); other(value) } None => return
+    Err("a long message here".into()),
+}

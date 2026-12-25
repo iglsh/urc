@@ -943,8 +943,8 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             Rvalue::Use(op) => self.operand(op),
             Rvalue::BytesEq(left, right) => {
                 let pointee = |ty: Ty| match *ty.kind() {
-                    TyKind::Ref(t, _) => Ok(t),
-                    _ => Err("constant byte comparison requires references".to_string()),
+                    TyKind::Ref(t, _) | TyKind::RawPtr(t, _) => Ok(t),
+                    _ => Err("constant byte comparison requires pointers".to_string()),
                 };
                 let lty = pointee(self.operand_ty(left))?;
                 let rty = pointee(self.operand_ty(right))?;

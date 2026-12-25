@@ -24,6 +24,7 @@ mod loader;
 pub mod macros;
 mod paths;
 mod proc_macro;
+pub use proc_macro::supported as supported_proc_macro_bridge;
 mod test_harness;
 
 pub use defs::*;
@@ -680,7 +681,7 @@ pub fn resolve_crate<'s>(
         start = std::time::Instant::now();
     }
     if !sess.dcx.has_errors() {
-        if r.inject_test_harnesses() {
+        if r.export_proc_macros() | r.inject_test_harnesses() {
             r.resolve_items();
         }
     }

@@ -183,7 +183,7 @@ impl BodyExpander<'_, '_> {
                             .map(|segment| segment.ident.as_str())
                             .collect::<Vec<_>>()
                             .join("::"),
-                        crate::macros::builtin::tokens_to_string(&tokens)
+                        crate::macros::print::tokens_to_string(&tokens)
                     );
                 }
                 Some((tokens, edition, expn))

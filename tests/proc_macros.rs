@@ -1,17 +1,35 @@
-//! Exercises the host macro bridge using a real rustc-built dynamic library.
+//! Procedural macros in libraries of rustc's and of URC's own.
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-#[test]
-fn host_macros_generate_items_and_report_panics() {
+fn sysroot() -> PathBuf {
     let toolchain = Command::new("rustc")
         .args(["--print", "sysroot"])
         .output()
         .unwrap();
     assert!(toolchain.status.success());
-    let sysroot = String::from_utf8(toolchain.stdout).unwrap();
-    let sysroot = Path::new(sysroot.trim());
+    String::from_utf8(toolchain.stdout).unwrap().trim().into()
+}
+
+/// Whether URC can run macros it compiled for this toolchain.
+fn runs_own_macros(sysroot: &Path) -> bool {
+    let capabilities = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .arg("--sysroot")
+        .arg(sysroot)
+        .args(["--print", "urc-capabilities"])
+        .output()
+        .unwrap();
+    let runs = String::from_utf8_lossy(&capabilities.stdout).contains("proc-macro-v1");
+    if !runs {
+        eprintln!("skipping: the toolchain's macro bridge isn't supported");
+    }
+    runs
+}
+
+#[test]
+fn host_macros_generate_items_and_report_panics() {
+    let sysroot = &*sysroot();
     let server = sysroot.join("libexec").join(format!(
         "rust-analyzer-proc-macro-srv{}",
         std::env::consts::EXE_SUFFIX
@@ -41,7 +59,135 @@ fn host_macros_generate_items_and_report_panics() {
         eprintln!("skipping host macro test: toolchain does not implement protocol 5 or 6");
         return;
     }
-    let dir = std::env::temp_dir().join(format!("urc-host-macros-{}", std::process::id()));
+    generate_items_and_report_panics("rustc", sysroot);
+}
+
+#[test]
+fn own_macros_generate_items_and_report_panics() {
+    let sysroot = &*sysroot();
+    if runs_own_macros(sysroot) {
+        generate_items_and_report_panics(env!("CARGO_BIN_EXE_urc"), sysroot);
+    }
+}
+
+#[test]
+fn own_macros_see_text_positions_and_what_they_track() {
+    let sysroot = &*sysroot();
+    if !runs_own_macros(sysroot) {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("urc-macro-server-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("macros.rs"), MACROS).unwrap();
+    std::fs::write(dir.join("program.rs"), PROGRAM).unwrap();
+    let library = dir.join(format!(
+        "{}macros{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    ));
+    let run = |command: &mut Command| {
+        let output = command.current_dir(&dir).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let mut results = Vec::new();
+    for compiler in ["rustc", env!("CARGO_BIN_EXE_urc")] {
+        let compiler = || {
+            let mut command = Command::new(compiler);
+            command.arg("--sysroot").arg(sysroot).arg("--edition=2021");
+            command
+        };
+        run(compiler()
+            .args(["--crate-type=proc-macro", "macros.rs", "-o"])
+            .arg(&library));
+        run(compiler()
+            .args(["program.rs", "--emit=link=program,dep-info=program.d"])
+            .arg("--extern")
+            .arg(format!("macros={}", library.display())));
+        results.push(run(&mut Command::new(dir.join("program"))));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(results[1], results[0]);
+}
+
+const MACROS: &str = r#"
+    extern crate proc_macro;
+    use proc_macro::*;
+    #[proc_macro_derive(Text, attributes(helper))]
+    pub fn text(input: TokenStream) -> TokenStream {
+        let parsed: TokenStream = input.to_string().parse().unwrap();
+        let rebuilt: TokenStream = input.clone().into_iter().collect();
+        format!(
+            "pub const TEXT: &str = {:?}; pub const PARSED: usize = {}; pub const REBUILT: &str = {:?};",
+            input.to_string(), parsed.into_iter().count(), rebuilt.to_string(),
+        ).parse().unwrap()
+    }
+    #[proc_macro_attribute]
+    pub fn position(arguments: TokenStream, item: TokenStream) -> TokenStream {
+        let call = Span::call_site();
+        let first = item.clone().into_iter().next().unwrap().span();
+        let text = format!(
+            "{arguments} {}:{}:{} {}:{} {:?}",
+            call.file(), call.line(), call.column(), first.line(), first.column(), first.source_text(),
+        );
+        let mut output = item;
+        output.extend(format!("pub const POSITION: &str = {text:?};").parse::<TokenStream>().unwrap());
+        output
+    }
+    #[proc_macro]
+    pub fn sum(input: TokenStream) -> TokenStream {
+        let mut output = TokenStream::new();
+        for (index, tree) in input.into_iter().enumerate() {
+            if index > 0 { output.extend([TokenTree::Punct(Punct::new('+', Spacing::Alone))]); }
+            output.extend([tree]);
+        }
+        TokenTree::Group(Group::new(Delimiter::Parenthesis, output)).into()
+    }
+    #[proc_macro]
+    pub fn literals(_: TokenStream) -> TokenStream {
+        let all = [
+            Literal::string("a\"b\\\n"), Literal::character('\''), Literal::byte_string(b"x\0\xff"),
+            Literal::f64_suffixed(1.5), Literal::i32_unsuffixed(-3), Literal::u8_suffixed(7),
+        ];
+        let errors = ["1 2", " 1", "x", "-x", ""].map(|text| text.parse::<Literal>().is_err());
+        let text = format!("{} {errors:?}", all.map(|literal| literal.to_string()).join(" "));
+        TokenTree::Literal(Literal::string(&text)).into()
+    }
+    #[proc_macro]
+    pub fn spacing(input: TokenStream) -> TokenStream {
+        let text: String = input.into_iter().map(|tree| match tree {
+            TokenTree::Punct(punct) => format!("{}{}", punct.as_char(), (punct.spacing() == Spacing::Joint) as u8),
+            tree => tree.to_string(),
+        }).collect();
+        TokenTree::Literal(Literal::string(&text)).into()
+    }
+"#;
+
+const PROGRAM: &str = r#"
+    /// Documentation.
+    #[derive(macros::Text)]
+    #[helper(a="b",c)]
+    pub(crate) struct Generic<'a, T: Clone + 'a> where T: Copy {
+        /// Of a field.
+        #[helper] pub a: Vec<Vec<u8>>,
+        r#type: &'a mut T, f: fn(&u8)->u32, g: [u8; 1+2],
+    }
+    #[macros::position(a, b = 3, x::y(1..2), c=-1)]
+    pub fn item() {}
+    fn main() {
+        println!("{TEXT}\n{PARSED}\n{REBUILT}\n{POSITION}");
+        println!("{} {}", macros::sum!(1 2 (3 * 4)), macros::literals!());
+        println!("{}", macros::spacing!(a+=b & 'c :: <-d> .. -1 &(x) #[y] $ z));
+    }
+"#;
+
+fn generate_items_and_report_panics(compiler: &str, sysroot: &Path) {
+    let name = Path::new(compiler).file_stem().unwrap().to_str().unwrap();
+    let dir = std::env::temp_dir().join(format!("urc-{name}-macros-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("macros.rs"), r##"
         extern crate proc_macro;
@@ -173,7 +319,9 @@ fn host_macros_generate_items_and_report_panics() {
         std::env::consts::DLL_PREFIX,
         std::env::consts::DLL_SUFFIX
     ));
-    let output = Command::new("rustc")
+    let output = Command::new(compiler)
+        .arg("--sysroot")
+        .arg(sysroot)
         .args([
             "--edition=2021",
             "--crate-type=proc-macro",

@@ -159,7 +159,23 @@ pub fn print_info(what: &[String], opts: &Options) -> i32 {
                 }
             }
             "urc-capabilities" => {
-                println!("batch-check-v1\nbatch-native-v1\ncomplete-dep-info-v1")
+                println!("batch-check-v1\nbatch-native-v1\ncomplete-dep-info-v1");
+                // Whether macros of this toolchain's `proc_macro` can run in the compiler.
+                let bridge = opts
+                    .sysroot
+                    .clone()
+                    .or_else(sysroot::active)
+                    .map(|sysroot| {
+                        sysroot.join("lib/rustlib/src/rust/library/proc_macro/src/bridge/mod.rs")
+                    });
+                if bridge
+                    .and_then(|bridge| std::fs::read_to_string(bridge).ok())
+                    .is_some_and(|bridge| {
+                        urc_resolve::supported_proc_macro_bridge(&bridge).is_some()
+                    })
+                {
+                    println!("proc-macro-v1");
+                }
             }
             "urc-library-roots" => {
                 if let Some(sysroot) = &opts.sysroot {
@@ -270,21 +286,6 @@ pub(crate) fn compile_jobs(
     timer.stage("image");
     let has_image = base.is_some();
     let sess = Session::new(opts);
-    if sess
-        .opts
-        .emit
-        .iter()
-        .any(|(kind, _)| *kind == urc_span::session::EmitKind::Link)
-        && sess
-            .opts
-            .crate_types
-            .contains(&urc_span::session::CrateType::ProcMacro)
-    {
-        eprintln!(
-            "error: native proc-macro artifacts are not implemented; host procedural macros must use the host toolchain"
-        );
-        return 1;
-    }
     if dev.interface_only {
         // This is a preparation phase, not a successful check. Igel must run
         // the workspace checker before committing any resulting artifacts.
@@ -632,6 +633,7 @@ fn finish_compile(
             urc_span::session::CrateType::Bin
                 | urc_span::session::CrateType::Cdylib
                 | urc_span::session::CrateType::Dylib
+                | urc_span::session::CrateType::ProcMacro
         )
     });
     // Rust consumers of a `dylib` compile what they use from its interface, like that of an
@@ -641,10 +643,12 @@ fn finish_compile(
         .crate_types
         .contains(&urc_span::session::CrateType::Dylib);
     let shared = rust_shared
-        || sess
-            .opts
-            .crate_types
-            .contains(&urc_span::session::CrateType::Cdylib);
+        || sess.opts.crate_types.iter().any(|kind| {
+            matches!(
+                kind,
+                urc_span::session::CrateType::Cdylib | urc_span::session::CrateType::ProcMacro
+            )
+        });
     let staticlib = sess
         .opts
         .crate_types
@@ -752,23 +756,29 @@ fn finish_compile(
         .clone()
         .unwrap_or_else(|| std::path::PathBuf::from("."));
     let _ = std::fs::create_dir_all(&out_dir);
-    let exe = sess.opts.output.clone().unwrap_or_else(|| {
-        let name = format!("{crate_name}{}", sess.opts.extra_filename);
-        out_dir.join(if shared {
-            format!(
-                "lib{name}.{}",
-                if sess.target().os == "macos" {
-                    "dylib"
-                } else {
-                    "so"
-                }
-            )
-        } else if staticlib {
-            format!("lib{name}.a")
-        } else {
-            name
-        })
-    });
+    // `--emit=link=PATH` goes before `-o`.
+    let link_path = source_metadata::link_path(sess);
+    let exe = link_path
+        .clone()
+        .filter(|_| !rlib)
+        .or(sess.opts.output.clone())
+        .unwrap_or_else(|| {
+            let name = format!("{crate_name}{}", sess.opts.extra_filename);
+            out_dir.join(if shared {
+                format!(
+                    "lib{name}.{}",
+                    if sess.target().os == "macos" {
+                        "dylib"
+                    } else {
+                        "so"
+                    }
+                )
+            } else if staticlib {
+                format!("lib{name}.a")
+            } else {
+                name
+            })
+        });
     let obj_path = if wants_obj && !wants_link {
         exe.clone()
     } else {
@@ -926,10 +936,8 @@ fn finish_compile(
     }
     // The batch interface phase already staged the rlib for Rust consumers.
     if wants_link && rlib && owner.is_none() {
-        let lib_path = sess
-            .opts
-            .output
-            .clone()
+        let lib_path = link_path
+            .or(sess.opts.output.clone())
             .filter(|_| !is_bin && !staticlib)
             .unwrap_or_else(|| {
                 out_dir.join(format!("lib{crate_name}{}.rlib", sess.opts.extra_filename))

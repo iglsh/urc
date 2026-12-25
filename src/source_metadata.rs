@@ -47,6 +47,12 @@ pub(crate) fn path(session: &Session, name: &str) -> PathBuf {
         .join(format!("lib{name}{}.rmeta", session.opts.extra_filename))
 }
 
+/// The path of `--emit=link=PATH`.
+pub(crate) fn link_path(session: &Session) -> Option<PathBuf> {
+    let mut link = session.opts.emit.iter().rev();
+    link.find(|(kind, _)| *kind == EmitKind::Link)?.1.clone()
+}
+
 fn absolute(path: &Path) -> PathBuf {
     // The spelling must be identical before/after a dependency finishes writing
     // its archive. Canonicalization of a not-yet-existing .rlib is not stable.
@@ -93,7 +99,12 @@ pub(crate) fn write(
         })
         .collect();
     environment.sort();
-    let content = interface(session, name, input, &directory, &environment)?;
+    let content = if session.opts.crate_types.contains(&CrateType::ProcMacro) {
+        // The library is what others use.
+        "URC_PROC_MACRO\n".into()
+    } else {
+        interface(session, name, input, &directory, &environment)?
+    };
     let temporary = path.with_extension(format!("rmeta.tmp.{}", std::process::id()));
     std::fs::write(&temporary, content)?;
     if let Err(error) = std::fs::rename(&temporary, &path) {
@@ -171,6 +182,21 @@ pub(crate) struct Published {
 
 /// rustc-compatible dependency information. Early interfaces deliberately do
 /// not claim a read set: only expansion knows the selected modules/includes.
+fn dep_info_path(session: &Session, name: &str) -> PathBuf {
+    let opts = &session.opts;
+    let mut requests = opts.emit.iter().rev();
+    let explicit = requests.find(|(kind, _)| *kind == EmitKind::DepInfo);
+    match (explicit, &opts.output) {
+        (Some((_, Some(path))), _) => path.clone(),
+        (_, Some(output)) if opts.emit.len() == 1 => output.clone(),
+        (_, Some(output)) => output.with_extension("d"),
+        _ => {
+            let directory = opts.out_dir.as_deref().unwrap_or(Path::new("."));
+            directory.join(format!("{name}{}.d", opts.extra_filename))
+        }
+    }
+}
+
 pub(crate) fn write_dep_info(
     session: &Session,
     name: &str,
@@ -179,8 +205,10 @@ pub(crate) fn write_dep_info(
 ) -> std::io::Result<()> {
     use std::fmt::Write;
     let out = session.opts.out_dir.as_deref().unwrap_or(Path::new("."));
-    std::fs::create_dir_all(out)?;
-    let file = out.join(format!("{name}{}.d", session.opts.extra_filename));
+    let file = dep_info_path(session, name);
+    if let Some(directory) = file.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
     let mut content = String::new();
     let output = session
         .opts
@@ -230,7 +258,7 @@ impl Published {
         std::fs::create_dir_all(out)?;
         // Expansion has already emitted a complete read set. It is still a
         // provisional artifact and must disappear with a failed interface.
-        let dependency_file = out.join(format!("{name}{}.d", session.opts.extra_filename));
+        let dependency_file = dep_info_path(session, name);
         if session
             .opts
             .emit
@@ -254,10 +282,8 @@ impl Published {
                 .iter()
                 .any(|kind| matches!(kind, CrateType::Lib | CrateType::Rlib))
         {
-            let archive = session
-                .opts
-                .output
-                .clone()
+            let archive = link_path(session)
+                .or(session.opts.output.clone())
                 .filter(|_| session.opts.crate_types.len() == 1)
                 .unwrap_or_else(|| {
                     out.join(format!("lib{name}{}.rlib", session.opts.extra_filename))

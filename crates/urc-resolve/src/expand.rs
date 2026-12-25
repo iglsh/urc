@@ -2,6 +2,7 @@
 
 use crate::cfg;
 use crate::macros::builtin::{self, BuiltinMacro, err, str_lit};
+use crate::macros::print;
 use crate::macros::{MacroImpl, mbe};
 use crate::paths::{Lookup, PathResult};
 use crate::{
@@ -381,16 +382,9 @@ impl Resolver<'_> {
                 self.expand_builtin(b, mac, span, expn, module, scope, fragment)
             }
             MacroImpl::Broken => Ok(Vec::new()),
-            MacroImpl::Procedural { library, name } => crate::proc_macro::expand(
-                self.sess.opts.sysroot.as_deref(),
-                self.source_environment(),
-                &library,
-                &name,
-                mac.args.tokens.tokens(),
-                None,
-                span,
-                expn,
-            ),
+            MacroImpl::Procedural { library, name } => {
+                self.expand_procedural(&library, &name, mac.args.tokens.tokens(), None, span, expn)
+            }
         }
     }
 
@@ -461,21 +455,15 @@ impl Resolver<'_> {
             InvocKind::Attr {
                 path, body, args, ..
             } => {
-                let result =
-                    match self.macro_impl(def).0 {
-                        MacroImpl::Procedural { library, name } => crate::proc_macro::expand(
-                            self.sess.opts.sysroot.as_deref(),
-                            self.source_environment(),
-                            &library,
-                            &name,
-                            &body,
-                            Some(&args),
-                            call_site,
-                            expn,
-                        ),
-                        _ => Err(Diag::error("expected a procedural attribute macro")
-                            .span(call_site, "")),
-                    };
+                let result = match self.macro_impl(def).0 {
+                    MacroImpl::Procedural { library, name } => {
+                        self.expand_procedural(&library, &name, &body, Some(&args), call_site, expn)
+                    }
+                    _ => {
+                        Err(Diag::error("expected a procedural attribute macro")
+                            .span(call_site, ""))
+                    }
+                };
                 self.invocations[i].kind = InvocKind::Attr {
                     path,
                     body,
@@ -577,6 +565,36 @@ impl Resolver<'_> {
         }
     }
 
+    fn expand_procedural(
+        &mut self,
+        library: &std::path::Path,
+        name: &str,
+        body: &[Token],
+        arguments: Option<&[Token]>,
+        span: Span,
+        expn: ExpnId,
+    ) -> Expansion {
+        let mut reads = crate::proc_macro::Reads::default();
+        let expansion = crate::proc_macro::expand(
+            self.sess,
+            self.source_environment(),
+            library,
+            name,
+            body,
+            arguments,
+            span,
+            expn,
+            &mut reads,
+        );
+        for name in reads.variables {
+            self.record_source_env(self.current_krate, &name);
+        }
+        for path in reads.files {
+            self.record_source_file(&path);
+        }
+        expansion
+    }
+
     fn expand_derive(
         &mut self,
         def: DefId,
@@ -604,16 +622,9 @@ impl Resolver<'_> {
                 &self.sess.dcx,
             )?;
             return match kind {
-                MacroImpl::Procedural { library, name } => crate::proc_macro::expand(
-                    self.sess.opts.sysroot.as_deref(),
-                    self.source_environment(),
-                    &library,
-                    &name,
-                    &tokens,
-                    None,
-                    span,
-                    expn,
-                ),
+                MacroImpl::Procedural { library, name } => {
+                    self.expand_procedural(&library, &name, &tokens, None, span, expn)
+                }
                 MacroImpl::Rules(rules) => {
                     if !self
                         .crate_features
@@ -658,7 +669,7 @@ impl Resolver<'_> {
         let span = span.with_ctxt(span.ctxt.apply_mark(expn, Transparency::Transparent));
         let _ = fragment;
         match b {
-            BuiltinMacro::Stringify => Ok(vec![str_lit(&builtin::tokens_to_string(args), span)]),
+            BuiltinMacro::Stringify => Ok(vec![str_lit(&print::tokens_to_string(args), span)]),
             BuiltinMacro::Line | BuiltinMacro::Column | BuiltinMacro::File => {
                 let site = self.outermost_call_site(mac.path.span);
                 let (file, line, col) = builtin::call_site_loc(site);
@@ -867,7 +878,7 @@ impl Resolver<'_> {
                     out.push(Token::new(TokenKind::Close(Delim::Paren), span));
                     out.push(Token::new(TokenKind::Semi, span));
                 } else {
-                    let msg = format!("assertion failed: {}", builtin::tokens_to_string(cond));
+                    let msg = format!("assertion failed: {}", print::tokens_to_string(cond));
                     out.extend(tokens_of("$crate::panicking::panic", crate_span));
                     out.push(Token::new(TokenKind::Open(Delim::Paren), span));
                     out.push(str_lit(&msg, span));

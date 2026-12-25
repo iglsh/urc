@@ -1356,7 +1356,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     && let Some(bytes) = self.cx.tcx.const_byte_data(*body)
                 {
                     match ty.kind() {
-                        TyKind::Ref(..) => {
+                        TyKind::Ref(pointee, _) if self.cx.holds_bytes(*pointee, &bytes) => {
                             return self.store_constant(
                                 dst,
                                 &Constant {
@@ -1738,8 +1738,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         let mut slots = Vec::new();
         for op in [a, b] {
             let ty = self.operand_ty(op);
-            let TyKind::Ref(inner, _) = *ty.kind() else {
-                return Err("byte comparison requires references".into());
+            // Simplified MIR may name the raw pointer a reference was made from.
+            let (TyKind::Ref(inner, _) | TyKind::RawPtr(inner, _)) = *ty.kind() else {
+                return Err("byte comparison requires pointers".into());
             };
             let slot = self.alloc(16, 8);
             let size = self.layout(ty)?.size;

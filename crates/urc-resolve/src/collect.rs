@@ -189,6 +189,9 @@ pub(crate) fn sysroot_resolver(sess: &Session) -> Option<Resolver<'_>> {
             r.libtest = Some(root);
         }
     }
+    if let Some(source) = find_sysroot_crate(sess, "proc_macro") {
+        r.load_extern_crate(Symbol::intern("proc_macro"), &source, None)?;
+    }
     r.resolve_items();
     r.expand_bodies();
     if sess.dcx.has_errors() || !r.pending_imports.is_empty() || !r.pending_invocations.is_empty() {
@@ -2066,7 +2069,14 @@ impl<'s> Resolver<'s> {
                 in_block: false,
             },
         );
-        let edition = crate::proc_macro::edition(library);
+        let (loaded, error) =
+            match crate::proc_macro::load(self.sess.opts.sysroot.as_deref(), library) {
+                Ok(loaded) => (Some(loaded), None),
+                Err(error) => (None, Some(error)),
+            };
+        let edition = loaded
+            .as_ref()
+            .map_or(urc_span::Edition::E2021, |macros| macros.edition);
         self.crate_editions.insert(krate, edition);
         let default_macro = DefId(self.defs.len() as u32);
         self.defs.push(crate::DefData {
@@ -2090,9 +2100,10 @@ impl<'s> Resolver<'s> {
         );
         self.proc_macro_crates.insert(krate, default_macro);
 
-        let helpers = crate::proc_macro::derive_helpers(library);
-        match crate::proc_macro::list(self.sess.opts.sysroot.as_deref(), library) {
-            Ok(macros) => {
+        match loaded {
+            Some(crate::proc_macro::Macros {
+                macros, helpers, ..
+            }) => {
                 for (name, kind) in macros {
                     let kind = match kind.as_str() {
                         "Attr" => MacroKind::Attr,
@@ -2145,7 +2156,7 @@ impl<'s> Resolver<'s> {
                     );
                 }
             }
-            Err(error) => self.sess.dcx.emit(Diag::error(error)),
+            None => self.sess.dcx.emit(Diag::error(error.unwrap_or_default())),
         }
         self.modules.insert(root, md);
         root
@@ -2371,6 +2382,10 @@ impl<'s> Resolver<'s> {
 /// relocate by full hashed filename, never by a crate-name/version guess.
 /// Like rustc, go by the `-L` directories before a path another build left behind.
 fn source_artifact(path: &Path, session: &Session) -> PathBuf {
+    // The standard library stays the toolchain's, also next to a crate named `test`.
+    if (session.opts.sysroot.as_ref()).is_some_and(|sysroot| path.starts_with(sysroot)) {
+        return path.to_owned();
+    }
     if session.opts.batch_check
         && path.extension().is_some_and(|extension| {
             matches!(

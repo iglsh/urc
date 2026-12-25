@@ -331,11 +331,15 @@ fn native_programs_of_a_workspace_share_only_what_they_have_in_common() {
     let content =
         serde_json::json!({"units":units,"threads":4,"staging":staging,"results":results});
     std::fs::write(&manifest, serde_json::to_vec(&content).unwrap()).unwrap();
-    success(
-        Command::new(env!("CARGO_BIN_EXE_urc"))
-            .arg("--urc-build-batch")
-            .arg(&manifest),
-    );
+    let build = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+        command.arg("--urc-build-batch").arg(&manifest);
+        command
+    };
+    // Without an image, libtest is still to be found, and it isn't the crate named `test`.
+    success(build().env("URC_IMAGE", "0"));
+    std::fs::remove_dir_all(&staging).unwrap();
+    success(&mut build());
     for (index, (name, source, _)) in programs.iter().enumerate() {
         let output = success(&mut Command::new(
             staging.join(index.to_string()).join(name),

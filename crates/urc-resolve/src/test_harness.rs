@@ -349,7 +349,7 @@ impl Resolver<'_> {
             self.test_harnesses.insert(root, entry);
         }
     }
-    fn generated(&mut self, module: DefId, source: &str, span: Span) {
+    pub(crate) fn generated(&mut self, module: DefId, source: &str, span: Span) {
         self.collect_fragment(
             crate::expand::tokens_of(source, span),
             FragmentKind::Items,

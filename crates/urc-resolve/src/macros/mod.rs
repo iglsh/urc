@@ -2,6 +2,7 @@
 
 pub mod builtin;
 pub mod mbe;
+pub mod print;
 
 use std::sync::Arc;
 

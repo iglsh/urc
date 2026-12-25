@@ -361,6 +361,17 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
         self.type_ids.get(self, ty)
     }
 
+    /// Whether `bytes` are the contents a reference to `pointee` leads to.
+    pub(crate) fn holds_bytes(&self, pointee: Ty, bytes: &[u8]) -> bool {
+        match *pointee.kind() {
+            TyKind::Str => true,
+            TyKind::Slice(element) | TyKind::Array(element, _) => {
+                self.byte_array_compatible(element, bytes)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn byte_array_compatible(&self, element: Ty, bytes: &[u8]) -> bool {
         if element == Ty::U8 {
             return true;
