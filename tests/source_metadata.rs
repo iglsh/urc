@@ -82,3 +82,49 @@ fn interfaces_keep_the_environment_their_source_reads() {
     run(&mut Command::new(root.join("app")));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Another build of a crate, or the `libc` std has for itself, doesn't stand in for a missing one.
+#[test]
+fn a_missing_artifact_is_an_error() {
+    let root = std::env::temp_dir().join(format!("urc-missing-crate-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let write = |name: &str, content: &str| std::fs::write(root.join(name), content).unwrap();
+    write("libc.rs", "pub fn value() -> u32 { 1 }\n");
+    write("middle.rs", "pub fn value() -> u32 { libc::value() }\n");
+    write("app.rs", "fn main() { middle::value(); }\n");
+    let urc = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+            .current_dir(&root)
+            .args(["-L", "."])
+            .args(args)
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let lib = "--crate-type=lib";
+    for extra in ["-Cextra-filename=-1", "-Cextra-filename=-2"] {
+        let (built, errors) = urc(&[lib, "libc.rs", extra]);
+        assert!(built, "{errors}");
+    }
+    let (built, errors) = urc(&[lib, "middle.rs", "--extern", "libc=liblibc-1.rlib"]);
+    assert!(built, "{errors}");
+    let app = ["app.rs", "--extern", "middle=libmiddle.rlib"];
+    let (built, errors) = urc(&app);
+    assert!(built, "{errors}");
+
+    std::fs::remove_file(root.join("liblibc-1.rlib")).unwrap();
+    std::fs::remove_file(root.join("liblibc-1.rmeta")).unwrap();
+    let (built, errors) = urc(&app);
+    assert!(!built);
+    assert!(
+        errors.contains("can't find crate for `libc` which `middle` depends on"),
+        "{errors}"
+    );
+    let (built, errors) = urc(&["app.rs", "--extern", "middle=libmiddle-0.rlib"]);
+    assert!(!built);
+    assert!(errors.contains("can't find crate for `middle`"), "{errors}");
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -12,7 +12,7 @@ impl FnCtxt<'_, '_> {
         let mut returns = !asm.diverges();
         for operand in &asm.operands {
             match operand.kind {
-                AsmOperandKind::In { reg, value } => self.check_asm_value(value, reg),
+                AsmOperandKind::In { reg, value } => self.check_asm_input(value, reg),
                 AsmOperandKind::Out { reg, place, .. } => {
                     if let Some(place) = place {
                         self.check_asm_value(place, reg);
@@ -38,7 +38,7 @@ impl FnCtxt<'_, '_> {
                 AsmOperandKind::SplitInOut {
                     reg, value, place, ..
                 } => {
-                    self.check_asm_value(value, reg);
+                    self.check_asm_input(value, reg);
                     if let Some(place) = place {
                         self.check_asm_value(place, reg);
                     }
@@ -80,10 +80,29 @@ impl FnCtxt<'_, '_> {
         matches!(ty.kind(), TyKind::Infer(InferTy::IntVar(_)))
     }
 
+    /// References and functions go into registers as pointers.
+    fn check_asm_input(&self, e: ExprId, reg: AsmReg) {
+        let ty = self.check_expr(e);
+        let ty = self.structurally_resolve(ty);
+        let pointer = match *ty.kind() {
+            TyKind::Ref(inner, mutability) => Some(Ty::ptr(inner, mutability)),
+            TyKind::FnDef(..) => self.fn_item_pointer(ty),
+            _ => None,
+        };
+        let Some(pointer) = pointer else {
+            return self.check_asm_type(e, ty, reg);
+        };
+        self.demand_coerce(e, ty, pointer);
+        self.check_asm_type(e, pointer, reg);
+    }
+
     /// A value a register of this class can hold.
     fn check_asm_value(&self, e: ExprId, reg: AsmReg) {
         let ty = self.check_expr(e);
-        let ty = self.structurally_resolve(ty);
+        self.check_asm_type(e, self.structurally_resolve(ty), reg);
+    }
+
+    fn check_asm_type(&self, e: ExprId, ty: Ty, reg: AsmReg) {
         if ty.has_errors() || matches!(ty.kind(), TyKind::Infer(_)) {
             return;
         }

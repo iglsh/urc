@@ -513,7 +513,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         target
     }
 
-    fn fn_item_pointer(&self, ty: Ty) -> Option<Ty> {
+    pub(crate) fn fn_item_pointer(&self, ty: Ty) -> Option<Ty> {
         match *self.shallow(ty).kind() {
             TyKind::FnDef(def, args) => Some(Ty::fn_ptr(
                 self.normalize_sig(self.tcx.fn_sig(def).subst(args)),

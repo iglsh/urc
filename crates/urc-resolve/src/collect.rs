@@ -1756,8 +1756,11 @@ impl<'s> Resolver<'s> {
                     if let Some(&root) = self
                         .extern_artifacts
                         .get(&extern_artifact_key(&path))
-                        .or_else(|| self.extern_prelude.get(&Symbol::intern(actual)))
-                        .or_else(|| self.extern_prelude.get(&Symbol::intern(alias)))
+                        .or_else(|| {
+                            // Macro libraries go by their name.
+                            is_proc_macro_dylib(&path)
+                                .then(|| self.extern_prelude.get(&Symbol::intern(actual)))?
+                        })
                     {
                         aliases.insert(Symbol::intern(alias), root);
                     }
@@ -2064,19 +2067,25 @@ impl<'s> Resolver<'s> {
 
     fn load_named_crate_uncached(&mut self, name: Symbol) -> Option<DefId> {
         let name_str = name.as_str();
+        for e in &self.sess.opts.externs {
+            if e.name == name_str
+                && let Some(p) = &e.path
+            {
+                if let Some(f) = resolve_extern_source(&e.name, p, self.sess) {
+                    return self.load_extern_crate(name, &f, Some(p));
+                } else if is_proc_macro_dylib(p) {
+                    return Some(self.load_proc_macro_crate(name, p));
+                }
+                let mut error = Diag::error(format!("can't find crate for `{name}`")).code("E0463");
+                if !p.exists() {
+                    error = error.help(format!("`{}` does not exist", p.display()));
+                }
+                self.sess.dcx.emit(error);
+                return None;
+            }
+        }
         if let Some(path) = find_sysroot_crate(self.sess, name_str) {
             return self.load_extern_crate(name, &path, None);
-        }
-        for e in &self.sess.opts.externs {
-            if e.name == name_str {
-                if let Some(p) = &e.path {
-                    if let Some(f) = resolve_extern_source(&e.name, p, self.sess) {
-                        return self.load_extern_crate(name, &f, Some(p));
-                    } else if is_proc_macro_dylib(p) {
-                        return Some(self.load_proc_macro_crate(name, p));
-                    }
-                }
-            }
         }
         if let Some(src) = resolve_extern_source(name_str, Path::new(""), self.sess) {
             return self.load_extern_crate(name, &src, None);
@@ -2231,6 +2240,18 @@ impl<'s> Resolver<'s> {
                 self.load_extern_crate(name_sym, &source, Some(&path));
             } else if is_proc_macro_dylib(&path) {
                 self.load_proc_macro_crate(name_sym, &path);
+            } else {
+                let dependent = content
+                    .lines()
+                    .find_map(|line| line.strip_prefix("crate-name="))
+                    .unwrap_or("?");
+                self.sess.dcx.emit(
+                    Diag::error(format!(
+                        "can't find crate for `{actual_name}` which `{dependent}` depends on"
+                    ))
+                    .code("E0463")
+                    .help(format!("it was compiled with `{}`", path.display())),
+                );
             }
         }
     }
@@ -2382,6 +2403,13 @@ fn resolve_extern_source_inner(name: &str, p: &Path, sess: &Session) -> Option<P
                 }
             }
         }
+    }
+
+    // That artifact or none: another build of the crate, or the one std has for itself, isn't it.
+    if p.extension()
+        .is_some_and(|extension| extension == "rmeta" || extension == "rlib")
+    {
+        return None;
     }
 
     // A dependency reached through another crate's source is not repeated in this rustc

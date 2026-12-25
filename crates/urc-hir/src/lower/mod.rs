@@ -1728,16 +1728,27 @@ impl<'a, 's> LowerCtx<'a, 's> {
                             Ns::Value => ("E0425", "value"),
                             Ns::Macro => ("E0433", "macro"),
                         };
-                        let msg = if segs.len() == 1 {
-                            format!("cannot find {what} `{}` in this scope", path_str(path))
+                        let first = segs[0].ident.name;
+                        let missing_crate =
+                            segs.len() > 1
+                                && !self.r.extern_prelude.contains_key(&first)
+                                && self.r.sess.opts.externs.iter().any(|entry| {
+                                    entry.name == first.as_str() && entry.path.is_some()
+                                });
+                        let (code, msg) = if missing_crate {
+                            ("E0463", format!("can't find crate for `{first}`"))
+                        } else if segs.len() == 1 {
+                            (
+                                code,
+                                format!("cannot find {what} `{}` in this scope", path_str(path)),
+                            )
                         } else {
-                            format!("failed to resolve: cannot find `{}`", path_str(path))
+                            (
+                                "E0433",
+                                format!("failed to resolve: cannot find `{}`", path_str(path)),
+                            )
                         };
-                        self.emit(err(path.span, msg).code(if segs.len() == 1 {
-                            code
-                        } else {
-                            "E0433"
-                        }));
+                        self.emit(err(path.span, msg).code(code));
                         (Res::Err, segs.len())
                     }
                 }
