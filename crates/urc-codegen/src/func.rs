@@ -17,7 +17,7 @@ use crate::x86_64::abi::{PassMode, RegClass, classify_c, classify_rust};
 use std::cell::RefCell;
 use std::sync::Arc;
 use urc_hir::DefKind;
-use urc_mir::layout::{Abi, Layout, TagEncoding, Variants};
+use urc_mir::layout::{Abi, Layout, LayoutError, TagEncoding, Variants};
 use urc_mir::mir::*;
 use urc_mir::mono::{Instance, InstanceKind};
 use urc_mir::visit::{self, PlaceUse};
@@ -32,6 +32,8 @@ pub(crate) enum Loc {
     Stack(i32),
     /// The return place when it's the caller's memory: the pointer is in this slot.
     Indirect(i32),
+    /// Somewhere in an area of the frame, for alignments the frame itself doesn't have.
+    Aligned(i32, u64),
     Zst,
 }
 
@@ -93,6 +95,9 @@ pub(crate) const SRC: Regs = Regs {
     scratch: Reg::R8,
     write: false,
 };
+
+/// How far the stack is aligned in every function.
+const STACK_ALIGN: u64 = 16;
 
 const GPR_ARGS: [Reg; 6] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx, Reg::R8, Reg::R9];
 
@@ -237,14 +242,16 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     }
 
     pub(crate) fn layout(&self, t: Ty) -> Result<Arc<Layout>, String> {
-        self.cx
-            .lcx
-            .layout_of(t)
-            .map_err(|e| format!("can't lay out `{t}`: {e:?}"))
+        self.cx.lcx.layout_of(t).map_err(|error| match error {
+            LayoutError::Endless(ty) => {
+                format!("cycle detected when computing layout of `{ty}`")
+            }
+            _ => format!("can't lay out `{t}`: {error:?}"),
+        })
     }
 
     pub(crate) fn alloc(&mut self, size: u64, align: u64) -> i32 {
-        let align = align.clamp(1, 16) as i32;
+        let align = align.clamp(1, STACK_ALIGN) as i32;
         self.frame = align_up(self.frame + size.max(1) as i32, align);
         self.max_frame = self.max_frame.max(self.frame);
         -self.frame
@@ -254,11 +261,21 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         let layout = self.layout(ty)?;
         let loc = if layout.size == 0 {
             Loc::Zst
+        } else if layout.align > STACK_ALIGN {
+            let size = layout.size + layout.align - STACK_ALIGN;
+            Loc::Aligned(self.alloc(size, STACK_ALIGN), layout.align)
         } else {
             Loc::Stack(self.alloc(layout.size, layout.align))
         };
         self.loc.push(loc);
         Ok(())
+    }
+
+    /// The first address in a [`Loc::Aligned`] area with its alignment.
+    fn aligned_address(&mut self, to: Reg, area: i32, align: u64) {
+        let past = (align - STACK_ALIGN) as i32;
+        self.a.lea(to, mem(Reg::Rbp, area + past));
+        self.a.alu_ri(Alu::And, Size::B64, to, -(align as i32));
     }
 
     /// Gives the body's newest local its type and place.
@@ -692,6 +709,11 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             let to = match self.loc[local.index()] {
                 Loc::Home(home) => self.shadow(local, home, true),
                 Loc::Stack(to) => to,
+                Loc::Aligned(area, align) => {
+                    self.aligned_address(Reg::Rdi, area, align);
+                    self.copy_mem(mem(Reg::Rdi, 0), from, size);
+                    continue;
+                }
                 _ => continue,
             };
             self.copy_mem(mem(Reg::Rbp, to), from, size);
@@ -937,7 +959,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         let ty = self.tys[p.local.index()];
         let layout = self.layout(ty)?;
         let mut projection = p.projection.as_slice();
-        let mut pr = match self.loc[p.local.index()] {
+        let loc = self.loc[p.local.index()];
+        let mut pr = match loc {
             Loc::Home(home) => {
                 let deref = projection.iter().position(|e| *e == PlaceElem::Deref);
                 let pointer = deref.and_then(|at| self.held_pointer(p.local, &projection[..at]));
@@ -984,8 +1007,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 layout,
                 meta: None,
             },
-            Loc::Indirect(slot) => {
-                self.a.load(Size::B64, regs.addr, mem(Reg::Rbp, slot));
+            Loc::Indirect(_) | Loc::Aligned(..) => {
+                match loc {
+                    Loc::Aligned(area, align) => self.aligned_address(regs.addr, area, align),
+                    Loc::Indirect(slot) => self.a.load(Size::B64, regs.addr, mem(Reg::Rbp, slot)),
+                    _ => unreachable!(),
+                }
                 PlaceRef {
                     base: Base::Reg(regs.addr),
                     disp: 0,
@@ -2697,12 +2724,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 .iter()
                 .filter(|p| !matches!(p, urc_ty::ExistentialPredicate::AutoTrait(_)))
                 .collect();
-            let removes_only_auto_traits = original == target
+            // Without a principal trait only the head of the table is used, which all have.
+            let removes_only_auto_traits = (original == target || target.is_empty())
                 && dst_object
                     .as_slice()
                     .iter()
                     .filter(|p| matches!(p, urc_ty::ExistentialPredicate::AutoTrait(_)))
-                    .all(|p| src_object.as_slice().contains(p));
+                    .all(|p| target.is_empty() || src_object.as_slice().contains(p));
             if removes_only_auto_traits {
                 self.copy_mem(dst, src, 16);
                 return Ok(());
@@ -3193,6 +3221,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             AssertKind::InvalidEnumConstruction(_) => "panic_invalid_enum_construction",
             AssertKind::Overflow(_) => "",
         };
+        let name = match self.cx.tcx.lang_item(name) {
+            // Before Rust 1.100 these were the same.
+            None if matches!(msg, AssertKind::NullReferenceConstructed) => {
+                "panic_null_pointer_dereference"
+            }
+            _ => name,
+        };
         let Some(def) = self.cx.tcx.lang_item(name).filter(|&d| {
             self.cx.tcx.hir.def_kind(d) == DefKind::Fn && self.cx.tcx.generics_of(d).count() == 0
         }) else {
@@ -3615,9 +3650,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     let TyKind::Dynamic(object) = *self_ty.kind() else {
                         return Err("virtual method without a trait object".into());
                     };
-                    let slot = urc_mir::vtable::methods(self.cx.tcx, self_ty, object)
-                        .iter()
-                        .position(|(def, _)| *def == method)
+                    let slot = urc_mir::vtable::slot(self.cx.tcx, object, method, inst.args)
                         .ok_or_else(|| {
                             format!(
                                 "method `{}` is not callable through `{self_ty}`",
@@ -3714,8 +3747,17 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 temps.push((Some(slot), l, t));
                 continue;
             }
-            let direct = matches!(self.classify_abi(t, &l, c_abi), PassMode::Direct(_));
-            if direct && self.arm() && self.is_direct(a) {
+            let direct = match self.classify_abi(t, &l, c_abi) {
+                PassMode::Direct(classes) if self.arm() && self.is_direct(a) => {
+                    let n = classes.len();
+                    (0..n).all(|k| {
+                        let (offset, size) = self.piece(t, &l, k, n, c_abi);
+                        self.holds_piece(a, offset, size)
+                    })
+                }
+                _ => false,
+            };
+            if direct {
                 temps.push((None, l, t));
                 continue;
             }

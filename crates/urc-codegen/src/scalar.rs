@@ -1097,6 +1097,22 @@ impl FnGen<'_, '_, '_> {
         }
     }
 
+    /// Whether one register or memory has all of a piece of a direct argument. C passes both
+    /// fields of `struct { int a, b; }` in one register, and they can have one each here.
+    pub(crate) fn holds_piece(&self, operand: &Operand, offset: i32, size: u64) -> bool {
+        let (Operand::Copy(place) | Operand::Move(place)) = operand else {
+            return true;
+        };
+        let parts = match self.loc[place.local.index()] {
+            Loc::Home(Home::One(a)) if place.is_local() => [Some(a), None],
+            Loc::Home(Home::Two(a, b)) if place.is_local() => [Some(a), Some(b)],
+            _ => return true,
+        };
+        let inside = |part: &Part| (offset..offset + size as i32).contains(&part.offset);
+        let mut found = parts.into_iter().flatten().filter(inside);
+        found.next().is_some_and(|part| part.offset == offset) && found.next().is_none()
+    }
+
     /// Loads `size` bytes at an offset of a direct argument.
     pub(crate) fn load_direct(
         &mut self,
