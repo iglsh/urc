@@ -80,6 +80,7 @@ fn check(urc: &str, src: &Path, out_dir: &Path, opt_level: &str) -> Result<(), S
     let exe = out_dir.join(&name);
     let c = support::output(
         Command::new(urc)
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition", edition, "-C", "overflow-checks=off"])
             .arg(format!("-Copt-level={opt_level}"))
             .arg(src)

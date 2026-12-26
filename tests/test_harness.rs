@@ -7,6 +7,7 @@ fn run(exe: &Path, args: &[&str]) -> Output {
 }
 fn compile(source: &Path, exe: &Path, opt: &str, extra: &[&str]) {
     let out = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args([
             "--test",
             "--edition=2021",
@@ -102,6 +103,7 @@ fn dependency_tests_are_not_enabled_by_a_test_consumer() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args([
             "--edition=2021",
             "--crate-type=lib",

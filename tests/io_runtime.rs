@@ -25,6 +25,7 @@ fn io_error_payloads_os_messages_and_streams_match_rustc() {
                     let executable = directory.join(format!("{fixture}-{name}-{edition}-{opt}"));
                     let output = support::output(
                         Command::new(compiler)
+                            .env("RUSTC_BOOTSTRAP", "1")
                             .arg(format!("--edition={edition}"))
                             .arg(format!("-Copt-level={opt}"))
                             .args(["-Cpanic=abort", "-Coverflow-checks=off"])
@@ -108,6 +109,7 @@ fn error_constructors_reject_invalid_and_non_send_payloads() {
             let object = directory.join(format!("{case}-{name}.o"));
             let output = support::output(
                 Command::new(compiler)
+                    .env("RUSTC_BOOTSTRAP", "1")
                     .args(["--edition=2021", "--emit=obj"])
                     .arg(&input)
                     .arg("-o")

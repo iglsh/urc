@@ -74,6 +74,8 @@ pub struct Crate {
     /// are validated by their producer, so discovery can index HIR shapes.
     pub interface_crates: Vec<bool>,
     pub checked_crates: Vec<bool>,
+    /// What the checked crates' paths name of the standard library: where, what, and the path.
+    pub library_uses: Vec<(DefId, DefId, Span)>,
     /// Active `#[link]` declarations, including empty foreign blocks.
     pub native_libs: Vec<(String, String)>,
     pub native_libs_by_crate: Vec<Vec<(String, String)>>,
@@ -191,6 +193,38 @@ impl Crate {
 
     pub fn has_feature(&self, name: &str) -> bool {
         self.features.contains(&Symbol::intern(name))
+    }
+
+    /// The feature that a definition of the standard library takes, which can be the one of
+    /// what it's in.
+    pub fn unstable_feature(&self, def: DefId) -> Option<&ItemAttrs> {
+        let mut at = Some(def);
+        while let Some(def) = at {
+            if let Some(item) = &self.items[def.0 as usize] {
+                if item.attrs.unstable_feature.is_some() {
+                    return Some(&item.attrs);
+                }
+                if item.attrs.stable {
+                    return None;
+                }
+            }
+            at = self.def_parents[def.0 as usize];
+        }
+        None
+    }
+
+    /// The feature that `owner`'s crate lacks for using another crate's `def`.
+    pub fn missing_feature(&self, owner: DefId, def: DefId) -> Option<Symbol> {
+        if self.def_krates[owner.0 as usize] == self.def_krates[def.0 as usize] {
+            return None;
+        }
+        let attrs = self.unstable_feature(def)?;
+        let enabled = &self.crate_features[self.def_krates[owner.0 as usize] as usize];
+        [attrs.unstable_feature, attrs.unstable_implied_by]
+            .iter()
+            .flatten()
+            .all(|feature| !enabled.contains(feature))
+            .then_some(attrs.unstable_feature?)
     }
 
     pub fn has_feature_for(&self, owner: DefId, name: &str) -> bool {
@@ -378,6 +412,10 @@ pub struct ItemAttrs {
     pub rustc: Vec<Symbol>,
     pub target_features: Vec<Symbol>,
     pub unstable_feature: Option<Symbol>,
+    /// A feature that enables that one too.
+    pub unstable_implied_by: Option<Symbol>,
+    /// Whether it says about its stability that it's stable.
+    pub stable: bool,
     pub doc_hidden: bool,
     pub legacy_const_generics: Option<Vec<usize>>,
 }

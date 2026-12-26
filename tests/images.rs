@@ -67,6 +67,7 @@ impl Place {
         let mut path = self.0.join("tools:").into_os_string();
         path.push(std::env::var_os("PATH").unwrap());
         Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .env("URC_CACHE_DIR", self.0.join("cache"))
             .env("URC_IMAGE", mode)
             .env("PATH", path)

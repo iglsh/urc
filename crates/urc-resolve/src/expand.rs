@@ -344,8 +344,9 @@ impl Resolver<'_> {
 
     /// Starts an expansion of the macro `def` called at `call_site`.
     pub(crate) fn new_expansion(&mut self, def: DefId, parent: ExpnId, call_site: Span) -> ExpnId {
-        let (_, _, edition, krate) = self.macro_impl(def);
-        let allow_internal_unstable = matches!(&self.nodes[def.0 as usize], ItemNode::Item(i) if cfg::has_attr(&i.attrs, "allow_internal_unstable"));
+        let (kind, _, edition, krate) = self.macro_impl(def);
+        let allow_internal_unstable = matches!(kind, MacroImpl::Builtin(_))
+            || matches!(&self.nodes[def.0 as usize], ItemNode::Item(i) if cfg::has_attr(&i.attrs, "allow_internal_unstable"));
         let expn = ExpnId::fresh(ExpnData {
             kind: ExpnKind::Macro,
             name: self.def(def).name,

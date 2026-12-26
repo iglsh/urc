@@ -91,6 +91,7 @@ fn workspace_check_preserves_source_contexts_and_checks_dependency_bodies() {
             arguments.extend(["--cfg".into(), "producer_alpha".into()]);
         }
         let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+        command.env("RUSTC_BOOTSTRAP", "1");
         command.current_dir(&directory).args(&arguments);
         for (key, value) in environment.as_object().unwrap() {
             command.env(key, value.as_str().unwrap());
@@ -107,6 +108,7 @@ fn workspace_check_preserves_source_contexts_and_checks_dependency_bodies() {
     .unwrap();
     let check = || {
         Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--sysroot", &sysroot, "--urc-check-batch"])
             .arg(&manifest)
             .output()
@@ -316,6 +318,7 @@ fn native_programs_of_a_workspace_share_only_what_they_have_in_common() {
         arguments.push(file.display().to_string());
         success(
             Command::new(env!("CARGO_BIN_EXE_urc"))
+                .env("RUSTC_BOOTSTRAP", "1")
                 .arg("--urc-interface-only")
                 .args(&arguments),
         );
@@ -335,6 +338,7 @@ fn native_programs_of_a_workspace_share_only_what_they_have_in_common() {
     std::fs::write(&manifest, serde_json::to_vec(&content).unwrap()).unwrap();
     let build = || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+        command.env("RUSTC_BOOTSTRAP", "1");
         command.arg("--urc-build-batch").arg(&manifest);
         command
     };

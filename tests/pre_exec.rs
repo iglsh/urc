@@ -21,6 +21,7 @@ fn callbacks_run_in_child_and_report_errors_without_leaking_descriptors() {
             let exe = root.join("pre-exec");
             let compile = support::output(
                 Command::new(compiler)
+                    .env("RUSTC_BOOTSTRAP", "1")
                     .args(["--edition=2021", &format!("-Copt-level={opt}")])
                     .arg(&source)
                     .arg("-o")

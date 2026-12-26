@@ -193,6 +193,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
             return Ty::ERROR;
         };
+        self.tcx
+            .check_stability(self.owner, pick.method, segment.ident.span);
         // Receiver adjustments.
         let mut adj = self.autoderef_adjustments(&steps[..=pick.step]);
         let mut self_ty = steps[pick.step].0;
@@ -672,10 +674,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
 
     /// Whether using another crate's item takes a feature this crate didn't enable.
     pub(super) fn is_unstable(&self, item: DefId) -> bool {
-        let hir = self.tcx.hir;
-        let feature = hir.item(item).attrs.unstable_feature;
-        hir.def_krates[item.0 as usize] != hir.def_krates[self.owner.0 as usize]
-            && feature.is_some_and(|feature| !hir.has_feature_for(self.owner, feature.as_str()))
+        self.tcx.hir.missing_feature(self.owner, item).is_some()
     }
 
     fn probe_traits(

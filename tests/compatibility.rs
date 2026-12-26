@@ -139,6 +139,7 @@ fn main(){let _=a();}
             let output = support::output(
                 Command::new(compiler)
                     .env("RUSTC_BOOTSTRAP", "1")
+                    .env("RUSTC_BOOTSTRAP", "1")
                     .args(["--edition=2021", "--emit=metadata", "--out-dir"])
                     .arg(&root)
                     .arg(&input),

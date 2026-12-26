@@ -35,6 +35,7 @@ fn main(){
     for opt in ["0", "2"] {
         let exe = root.join(format!("process-{opt}"));
         let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition=2021", "-C", &format!("opt-level={opt}")])
             .arg(&source)
             .arg("-o")

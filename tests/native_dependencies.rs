@@ -74,6 +74,7 @@ fn native_archives_and_frameworks_survive_transitive_source_metadata() {
         ok(Command::new("ar").arg("rcs").arg(&archive).arg(&object));
         let compiler = env!("CARGO_BIN_EXE_urc");
         ok(Command::new(compiler)
+            .env("RUSTC_BOOTSTRAP", "1")
             .args([
                 "--edition=2021",
                 "--target",
@@ -91,6 +92,7 @@ fn native_archives_and_frameworks_survive_transitive_source_metadata() {
             .arg("--out-dir")
             .arg(&out));
         ok(Command::new(compiler)
+            .env("RUSTC_BOOTSTRAP", "1")
             .args([
                 "--edition=2021",
                 "--target",
@@ -106,6 +108,7 @@ fn native_archives_and_frameworks_survive_transitive_source_metadata() {
             .arg(&out));
         let exe = out.join("app");
         ok(Command::new(compiler)
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition=2021", "--target", target, "--extern"])
             .arg(format!("middle={}", out.join("libmiddle.rmeta").display()))
             .arg(&main)
@@ -167,6 +170,7 @@ fn downstream_impls_do_not_change_dependency_inference_or_native_dispatch() {
     .unwrap();
     let compiler = env!("CARGO_BIN_EXE_urc");
     ok(Command::new(compiler)
+        .env("RUSTC_BOOTSTRAP", "1")
         .args([
             "--edition=2021",
             "--crate-name=producer",
@@ -178,6 +182,7 @@ fn downstream_impls_do_not_change_dependency_inference_or_native_dispatch() {
         .arg(&producer));
     let executable = dir.join("app");
     ok(Command::new(compiler)
+        .env("RUSTC_BOOTSTRAP", "1")
         .args(["--edition=2021", "--extern"])
         .arg(format!(
             "producer={}",
@@ -218,6 +223,7 @@ fn unix_working_directory_round_trip_preserves_relative_paths_and_errors() {
     .unwrap();
     let executable = dir.join("app");
     ok(Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .arg("--edition=2021")
         .arg(source)
         .arg("-o")

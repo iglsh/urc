@@ -734,6 +734,61 @@ impl Resolver<'_> {
         }
         guard
     }
+    /// Whether `def` is one of the standard library that something in `owner` mustn't name
+    /// unless it's stable.
+    pub fn checks_use(&self, owner: DefId, def: DefId) -> bool {
+        let (owner, krate) = (self.def(owner).krate, self.def(def).krate);
+        let staged = |krate: CrateNum| {
+            (self.crate_features.get(&krate))
+                .is_some_and(|features| features.contains(&Symbol::intern("staged_api")))
+        };
+        // What the library's own crates pass on says itself that it's unstable.
+        owner != krate && self.checked_crates.contains(&owner) && staged(krate) && !staged(owner)
+    }
+
+    /// What the checked crates import of the standard library: where, what, and the path.
+    pub fn library_imports(&self) -> Vec<(DefId, DefId, Span)> {
+        let mut found = Vec::new();
+        for import in &self.imports[self.base.imports..] {
+            let (path, defs) = match &import.kind {
+                imports::ImportKind::Single {
+                    source, results, ..
+                } => (
+                    source.span,
+                    results.map(|res| match res {
+                        Some(Res::Def(_, def)) => Some(def),
+                        _ => None,
+                    }),
+                ),
+                imports::ImportKind::Glob {
+                    is_prelude: false,
+                    target,
+                    ..
+                } => (
+                    import.path.last().map_or(import.span, |name| name.span),
+                    [*target, None, None],
+                ),
+                _ => continue,
+            };
+            let defs = defs.into_iter().flatten();
+            found.extend(
+                defs.filter(|&def| self.checks_use(import.module, def))
+                    .map(|def| (import.module, def, path)),
+            );
+        }
+        found
+    }
+
+    /// The environment that a crate is compiled in, as far as it isn't this process's.
+    pub fn environment_of(&self, krate: CrateNum, name: &str) -> Option<String> {
+        let own = self.source_contexts.get(&krate);
+        let own = own.map_or(&[][..], |context| context.environment.as_slice());
+        match own.iter().find(|(key, _)| key == name) {
+            Some((_, value)) => Some(value.clone()),
+            None => std::env::var(name).ok(),
+        }
+    }
+
     pub(crate) fn source_environment(&self) -> &[(String, String)] {
         self.source_contexts
             .get(&self.current_krate)

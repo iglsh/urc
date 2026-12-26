@@ -86,3 +86,64 @@ fn the_version_is_that_of_the_toolchain() {
             .starts_with(rustc.lines().next().unwrap())
     );
 }
+
+/// Unstable library items take a feature, and features a nightly toolchain.
+#[test]
+fn unstable_library_items_take_a_feature() {
+    let root = std::env::temp_dir().join(format!("urc-unstable-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let arguments = [
+        "--edition=2021",
+        "--crate-type=lib",
+        "--emit=metadata",
+        "--out-dir",
+        root.to_str().unwrap(),
+        "-",
+    ];
+    // Each with the codes of its errors.
+    let programs = [
+        ("use std::intrinsics::size_of;", "E0658"),
+        ("use std::simd::*;", "E0658"),
+        ("pub type Probe = core::sync::atomic::AtomicU128;", "E0658"),
+        (
+            "pub fn probe() { let _ = std::mem::variant_count::<Option<u8>>(); }",
+            "E0658",
+        ),
+        (
+            "pub fn probe() { let _ = 5i32.carrying_add(1, false); }",
+            "E0658",
+        ),
+        (
+            "pub fn probe() { let _ = i32::carrying_add(5, 1, false); }",
+            "E0658",
+        ),
+        ("#![feature(portable_simd)] use std::simd::*;", "E0554"),
+        // The library's macros and derives may use what others may not.
+        (
+            "#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+             pub struct Probe { a: u8, b: String }
+             pub fn probe() { println!(\"{:?}\", vec![Probe::default()]); assert!(true); }
+             thread_local!(static PROBE: u8 = const { 1 });",
+            "",
+        ),
+    ];
+    let stable = String::from_utf8(Command::new("rustc").arg("-vV").output().unwrap().stdout);
+    let stable = !(stable.unwrap().lines())
+        .any(|line| line.starts_with("release: ") && line[9..].contains('-'));
+    for compiler in [env!("CARGO_BIN_EXE_urc"), "rustc"] {
+        for (source, code) in programs {
+            if code == "E0554" && !stable {
+                continue;
+            }
+            let output = compile(compiler, &arguments, source);
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                code.is_empty(),
+                "{compiler}: {source}: {errors}"
+            );
+            assert!(errors.contains(code), "{compiler}: {source}: {errors}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

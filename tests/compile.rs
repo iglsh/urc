@@ -49,6 +49,7 @@ fn custom_receiver_calls_do_not_require_the_feature_in_the_consumer() {
     let build = |args: &[&str]| {
         support::output(
             Command::new(env!("CARGO_BIN_EXE_urc"))
+                .env("RUSTC_BOOTSTRAP", "1")
                 .current_dir(&dir)
                 .args(["--edition=2021", "--crate-type=lib", "--emit=metadata"])
                 .args(args),
@@ -165,6 +166,7 @@ fn compile_dependent(producer: &str, consumer: &str) -> String {
     let build = |args: &[&str]| {
         support::output(
             Command::new(env!("CARGO_BIN_EXE_urc"))
+                .env("RUSTC_BOOTSTRAP", "1")
                 .current_dir(&dir)
                 .args(["--edition=2021", "--crate-type=lib", "--emit=metadata"])
                 .args(args),
@@ -208,6 +210,7 @@ fn compile_with_edition(source: &str, edition: &str) -> std::process::Output {
     std::fs::create_dir_all(&out_dir).unwrap();
     let output = support::output(
         Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition", edition, "--emit", "metadata"])
             .arg("--out-dir")
             .arg(&out_dir)
@@ -243,6 +246,7 @@ fn producer_sysroot_aliases_are_scoped_to_their_crate() {
     .unwrap();
     let build = |name: &str, dependency: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+        command.env("RUSTC_BOOTSTRAP", "1");
         command
             .current_dir(&dir)
             .args(["--edition=2021", "--crate-type=lib", "--emit=metadata"]);
@@ -331,6 +335,7 @@ fn pending_dependency_aliases_do_not_discover_namesake_crates() {
         ("consumer", Some("wrapper")),
     ] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+        command.env("RUSTC_BOOTSTRAP", "1");
         command.current_dir(&dir).args([
             "--edition=2021",
             "--crate-type=lib",
@@ -363,6 +368,7 @@ fn dependency_macros_require_imports_and_qualified_paths_do_not_fall_back() {
     "#).unwrap();
     let build = |name: &str, dependency: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+        command.env("RUSTC_BOOTSTRAP", "1");
         command
             .current_dir(&dir)
             .args(["--edition=2021", "--crate-type=lib", "--emit=metadata"]);
@@ -436,6 +442,7 @@ fn explicit_sysroot_does_not_fall_back_to_another_installed_toolchain() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args([
             "--edition=2021",
             "--crate-type=lib",
@@ -545,6 +552,7 @@ fn formatting_checks_trait_bounds_and_dynamic_counts() {
         let file = dir.join(format!("{name}.rs"));
         std::fs::write(&file, source).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition=2021", "--emit=metadata", "--out-dir"])
             .arg(&dir)
             .arg(file)
@@ -633,6 +641,7 @@ fn inline_assembly_checks_safety_and_operands() {
         let file = dir.join(format!("{name}.rs"));
         std::fs::write(&file, source).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition=2021", "--emit=metadata", "--out-dir"])
             .arg(&dir)
             .arg(file)
@@ -654,6 +663,7 @@ fn disjoint_impl_headers_do_not_pick_an_unknown_trait_argument() {
     let source = dir.join("main.rs");
     std::fs::write(&source,"trait Pick<T>{fn choose(&self);}\nstruct S;\nimpl Pick<u8> for S{fn choose(&self){}}\nimpl Pick<u16> for S{fn choose(&self){}}\nfn main(){S.choose();}\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args(["--edition=2021", "--emit=metadata", "--out-dir"])
         .arg(&dir)
         .arg(source)
@@ -691,6 +701,7 @@ fn source_metadata_carries_transitive_dependencies() {
     let urc = env!("CARGO_BIN_EXE_urc");
     let build = |name: &str, source: &Path, dependency: Option<(&str, &Path)>| {
         let mut command = Command::new(urc);
+        command.env("RUSTC_BOOTSTRAP", "1");
         command
             .args([
                 "--edition",
@@ -772,6 +783,7 @@ fn named_crate_discovery_does_not_use_the_working_directory_as_a_source_root() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .current_dir(&dir)
         .args([
             "--edition=2021",
@@ -820,6 +832,7 @@ fn local_macro_and_value_imports_do_not_load_namesake_registry_crates() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .current_dir(&dir)
         .env("CARGO_HOME", &dir)
         .args([
@@ -857,6 +870,7 @@ fn source_metadata_is_independent_of_the_consumers_working_directory() {
     .unwrap();
     let build = |package: &str, dependency: Option<&str>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+        command.env("RUSTC_BOOTSTRAP", "1");
         command.current_dir(dir.join(package)).args([
             "--edition=2021",
             "--crate-type=lib",
@@ -986,6 +1000,7 @@ fn late_no_std_dependencies_do_not_change_the_consumers_prelude() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .current_dir(&dir)
         .args([
             "--edition=2024",
@@ -1038,6 +1053,7 @@ fn macro_imports_do_not_expose_private_modules_with_the_same_name() {
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .current_dir(&dir)
         .args([
             "--edition=2021",
@@ -1078,6 +1094,7 @@ fn transitive_metadata_preserves_dependency_renames() {
     .unwrap();
     let build = |name: &str, dependency: Option<(&str, &str)>| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+        command.env("RUSTC_BOOTSTRAP", "1");
         command.current_dir(&dir).args([
             "--edition=2021",
             "--crate-type=lib",
@@ -1266,6 +1283,7 @@ fn forwarded_tokens_keep_their_source_edition() {
     )
     .unwrap();
     let producer = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .current_dir(&dir)
         .args([
             "--edition=2021",
@@ -1281,6 +1299,7 @@ fn forwarded_tokens_keep_their_source_edition() {
         String::from_utf8_lossy(&producer.stderr)
     );
     let consumer = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .current_dir(&dir)
         .args([
             "--edition=2015",
@@ -1343,6 +1362,7 @@ fn native_targets_are_validated_without_restricting_metadata_checks() {
     std::fs::write(&source, "fn main() {}\n").unwrap();
     let build = |target: &str, emit: &str| {
         Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--target", target, "--emit", emit, "--out-dir"])
             .arg(&dir)
             .arg(&source)
@@ -1401,6 +1421,7 @@ fn iterator_monomorphization_does_not_leak_inference_variables() {
     let dir = std::env::temp_dir().join(format!("urc-native-iterator-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args([
             "--target",
             "x86_64-unknown-linux-gnu",
@@ -1468,6 +1489,7 @@ fn dependency_body_pruning_preserves_opaque_and_async_semantics() {
     .unwrap();
     let build = |name: &str, dependency: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+        command.env("RUSTC_BOOTSTRAP", "1");
         command
             .current_dir(&dir)
             .args(["--edition=2021", "--crate-type=lib", "--emit=metadata"]);
@@ -1523,6 +1545,7 @@ fn unsupported_requested_panic_bodies_stop_before_codegen() {
     );
     std::fs::write(&source, text).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args([
             "--crate-type=lib",
             "--emit=obj",
@@ -1562,6 +1585,7 @@ fn backend_errors_cancel_remaining_codegen_and_emit_no_object() {
     let source = dir.join("fail.rs");
     std::fs::write(&source, text).unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args(["--crate-type=lib", "--emit=obj", "--out-dir"])
         .arg(&dir)
         .arg(source)
@@ -1589,6 +1613,7 @@ fn pipelined_interfaces_are_provisional_until_validation_succeeds() {
     let dep_info = dir.join("producer.d");
     let build = |pipeline: bool| {
         Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .env("URC_PIPELINED_INTERFACE", if pipeline { "1" } else { "0" })
             .args([
                 "--crate-type=lib",
@@ -1670,6 +1695,7 @@ fn exact_companion_metadata_works_before_its_archive_exists() {
     let consumer = dir.join("consumer.rs");
     std::fs::write(&consumer, "pub fn answer() -> u32 { renamed::value() }").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args([
             "--crate-type=lib",
             "--edition=2021",
@@ -1719,6 +1745,7 @@ fn dependency_signature_parsing_retains_api_affecting_bodies() {
     .unwrap();
     let build = |source: &Path, name: &str, dependency: bool| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+        command.env("RUSTC_BOOTSTRAP", "1");
         command
             .args([
                 "--edition=2021",
@@ -1801,6 +1828,7 @@ fn async_futures_reject_unpin_and_non_send_captures() {
         let file = dir.join(format!("{name}.rs"));
         std::fs::write(&file, source).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition=2021", "--emit=metadata", "--out-dir"])
             .arg(&dir)
             .arg(&file)
@@ -1844,6 +1872,7 @@ fn transparent_macros_resolve_dollar_crate_in_the_crate_they_expand_in() {
     .unwrap();
     let urc = |args: &[&str]| {
         let output = std::process::Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .current_dir(&root)
             .arg("--edition=2024")
             .args(args)

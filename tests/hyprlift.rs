@@ -28,6 +28,7 @@ impl Fixture {
 
     fn compile(&self, opt: &str, extra: &[&str], filename: &str) -> Output {
         Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args([
                 "--edition=2021",
                 "--crate-name=example",
@@ -221,6 +222,7 @@ fn rust_dylibs_export_symbols_and_serve_rust_consumers() {
     .unwrap();
     let program = f.0.join("user");
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .arg("--extern")
         .arg(format!("an_example={}", library.display()))
         .arg(&user)

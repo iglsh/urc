@@ -29,6 +29,7 @@ fn trait_object_tables_link_for_both_apple_architectures() {
     ] {
         let exe = dir.join(arch);
         ok(Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args([
                 "--edition=2021",
                 "--target",
@@ -122,6 +123,7 @@ fn memory_intrinsics_link_for_both_apple_architectures() {
     ] {
         let exe = dir.join(arch);
         ok(Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args([
                 "--edition=2021",
                 "--target",
@@ -154,6 +156,7 @@ fn atomic_load_links_for_both_apple_architectures() {
     ] {
         let exe = dir.join(arch);
         ok(Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args([
                 "--edition=2021",
                 "--target",
@@ -282,6 +285,7 @@ fn inline_constants_and_shuffle_indices_fail_before_object_emission() {
         for target in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
             let object = dir.join(format!("{name}-{target}.o"));
             let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+                .env("RUSTC_BOOTSTRAP", "1")
                 .args([
                     "--edition=2021",
                     "--emit=obj",
@@ -327,6 +331,7 @@ fn aggregate_constant_assertions_fail_without_emitting_objects() {
     for target in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
         let object = dir.join(format!("{target}.o"));
         let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition=2021", "--emit=obj", "--target", target])
             .arg(&source)
             .arg("-o")
@@ -435,6 +440,7 @@ fn allocation_drop_and_closure_shims_link_for_both_apple_architectures() {
         ] {
             let exe = dir.join(format!("{name}-{arch}"));
             ok(Command::new(env!("CARGO_BIN_EXE_urc"))
+                .env("RUSTC_BOOTSTRAP", "1")
                 .args([
                     "--edition=2021",
                     "--target",
@@ -504,6 +510,7 @@ fn zero_validity_aborts_for_invalid_fields_and_discriminants() {
     "#).unwrap();
     let exe = dir.join("invalid");
     ok(Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args(["--edition=2021", "-Coverflow-checks=off"])
         .arg(&source)
         .arg("-o")
@@ -551,6 +558,7 @@ fn wide_integer_checks_panic_before_invalid_operations() {
     .unwrap();
     let exe = dir.join("checked");
     ok(Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args(["--edition=2021", "-Coverflow-checks=on"])
         .arg(&source)
         .arg("-o")
@@ -638,6 +646,7 @@ fn atomic_updates_survive_thread_contention() {
             .arg(&object));
         let exe = dir.join(arch);
         ok(Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args([
                 "--edition=2021",
                 "--target",
@@ -781,6 +790,7 @@ exec /usr/bin/ld "$@"
             .arg("-o")
             .arg(&peer));
         let mut compiler = Command::new(env!("CARGO_BIN_EXE_urc"));
+        compiler.env("RUSTC_BOOTSTRAP", "1");
         if arch == "arm64" {
             compiler
                 .env("IGEL_URC", "1")
@@ -851,6 +861,7 @@ fn apple_dynamic_library_exports_and_static_library_selection() {
             .arg("-o")
             .arg(output.join("libpeer.dylib")));
         ok(Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args([
                 "--crate-type=cdylib",
                 "--crate-name=answer",
@@ -896,6 +907,7 @@ fn aggregate_main_termination_links_for_both_apple_architectures() {
         let exe = root.join(target);
         let compiled = bounded::output(
             Command::new(env!("CARGO_BIN_EXE_urc"))
+                .env("RUSTC_BOOTSTRAP", "1")
                 .args(["--edition=2021", "--target", target])
                 .arg(&source)
                 .arg("-o")

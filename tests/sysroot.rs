@@ -37,6 +37,7 @@ fn check_source(name: &str, source: &Path, sysroot: &Path, threads: usize) {
     std::fs::create_dir_all(&out).unwrap();
     let log = out.join("compile.log");
     let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+    command.env("RUSTC_BOOTSTRAP", "1");
     command
         .args([
             "--edition=2024",
@@ -84,6 +85,7 @@ fn inaccessible_loaded_crates_do_not_keep_import_resolution_running() {
     )
     .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+    command.env("RUSTC_BOOTSTRAP", "1");
     command.current_dir(&root).args([
         "--edition=2021",
         "--crate-type=lib",
@@ -147,6 +149,7 @@ fn installed_core_ignores_metadata_for_a_crate_with_a_shared_prefix() {
     )
     .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+    command.env("RUSTC_BOOTSTRAP", "1");
     command
         .current_dir(&root)
         .args(["--edition=2024", "--crate-type=lib", "--emit=metadata"])
@@ -181,6 +184,7 @@ fn default_sysroot_uses_active_rustc_with_multiple_toolchains() {
     )
     .unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+    command.env("RUSTC_BOOTSTRAP", "1");
     command
         .current_dir(&root)
         .env("HOME", &root)
@@ -253,6 +257,7 @@ fn main() {
     .unwrap();
     let executable = root.join("main");
     let mut command = Command::new(env!("CARGO_BIN_EXE_urc"));
+    command.env("RUSTC_BOOTSTRAP", "1");
     command
         .arg("--sysroot")
         .arg(sysroot)
@@ -304,6 +309,7 @@ fn prepared_sysroot_discovers_std_and_preserves_renamed_core_identity() {
     std::fs::create_dir_all(&interfaces).unwrap();
     let compiler = env!("CARGO_BIN_EXE_urc");
     let mut core = Command::new(compiler);
+    core.env("RUSTC_BOOTSTRAP", "1");
     core.args([
         "--crate-name=core",
         "--crate-type=lib",
@@ -330,6 +336,7 @@ unsafe extern "C" { fn abort() -> !; }
     )
     .unwrap();
     let mut std = Command::new(compiler);
+    std.env("RUSTC_BOOTSTRAP", "1");
     std.args([
         "--crate-name=std",
         "--crate-type=lib",
@@ -361,6 +368,7 @@ unsafe extern "C" { fn abort() -> !; }
     .unwrap();
     let executable = root.join("program");
     let mut main = Command::new(compiler);
+    main.env("RUSTC_BOOTSTRAP", "1");
     main.arg("--sysroot")
         .arg(prepared)
         .arg("--edition=2021")

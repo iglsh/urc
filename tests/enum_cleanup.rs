@@ -22,6 +22,7 @@ fn partial_enum_cleanup_matches_rustc() {
                 let executable = directory.join(format!("{name}-{edition}-{opt}"));
                 let output = support::output(
                     Command::new(compiler)
+                        .env("RUSTC_BOOTSTRAP", "1")
                         .arg(format!("--edition={edition}"))
                         .arg(format!("-Copt-level={opt}"))
                         .arg("-Coverflow-checks=off")

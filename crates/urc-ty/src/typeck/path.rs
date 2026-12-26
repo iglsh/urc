@@ -362,6 +362,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         seg: &hir::PathSegment,
         span: Span,
     ) -> Option<(DefKind, DefId, Args)> {
+        let found = self.find_type_relative(base, seg, span);
+        if let Some((_, def, _)) = found {
+            self.tcx.check_stability(self.owner, def, seg.ident.span);
+        }
+        found
+    }
+
+    fn find_type_relative(
+        &self,
+        base: Ty,
+        seg: &hir::PathSegment,
+        span: Span,
+    ) -> Option<(DefKind, DefId, Args)> {
         let base = self.structurally_resolve(base);
         if base.is_error() {
             return None;

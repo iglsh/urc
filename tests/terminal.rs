@@ -26,6 +26,7 @@ fn terminal_detection_matches_rustc_for_each_descriptor() {
             let exe = root.join("terminal");
             let compiled = support::output(
                 Command::new(compiler)
+                    .env("RUSTC_BOOTSTRAP", "1")
                     .args(["--edition=2021", &format!("-Copt-level={opt}")])
                     .arg(&source)
                     .arg("-o")

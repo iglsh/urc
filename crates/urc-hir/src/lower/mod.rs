@@ -19,7 +19,8 @@ pub fn lower_crate(r: &Resolver<'_>, base: Option<Crate>) -> Crate {
     let from = out.items.len();
     let n = r.defs.len();
     let next_body = AtomicU32::new(out.bodies.len() as u32);
-    let lowered: Vec<(Option<Item>, Vec<(BodyId, Body)>)> = (from..n)
+    type Lowered = (Option<Item>, Vec<(BodyId, Body)>, Vec<(DefId, Span)>);
+    let lowered: Vec<Lowered> = (from..n)
         .into_par_iter()
         // Path/hygiene lookups share read-mostly tables. Tiny parallel
         // partitions made ten workers slower than four through contention.
@@ -29,16 +30,20 @@ pub fn lower_crate(r: &Resolver<'_>, base: Option<Crate>) -> Crate {
             let def = DefId(i as u32);
             let mut cx = LowerCtx::new(r, def, &next_body);
             let item = cx.lower_def(def);
-            (item, cx.bodies)
+            (item, cx.bodies, cx.library_uses)
         })
         .collect();
+    out.library_uses = r.library_imports();
     let first_body = out.bodies.len();
     let mut bodies: Vec<Option<Body>> = Vec::new();
     bodies.resize_with(
         next_body.load(Ordering::Relaxed) as usize - first_body,
         || None,
     );
-    for (item, bs) in lowered {
+    for (index, (item, bs, uses)) in lowered.into_iter().enumerate() {
+        let owner = DefId((from + index) as u32);
+        let uses = uses.into_iter().map(|(def, span)| (owner, def, span));
+        out.library_uses.extend(uses);
         if let Some(item) = &item {
             out.special.add(item);
         }
@@ -330,6 +335,7 @@ pub(crate) struct LowerCtx<'a, 's> {
     synthetic_base: u32,
     /// Bodies being lowered (an array length inside a function body nests).
     pub(crate) body_stack: Vec<body::BodyBuilder>,
+    library_uses: Vec<(DefId, Span)>,
 }
 
 pub(crate) fn err(span: Span, msg: impl Into<String>) -> Diag {
@@ -348,6 +354,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
             synthetic: None,
             synthetic_base: 0,
             body_stack: Vec::new(),
+            library_uses: Vec::new(),
         }
     }
 
@@ -1042,12 +1049,17 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     }
                 }
                 "unstable" => {
-                    out.unstable_feature = list.iter().find_map(|arg| {
-                        arg.strip_prefix("feature=\"")
-                            .and_then(|feature| feature.strip_suffix('"'))
-                            .map(Symbol::intern)
-                    });
+                    let value = |name: &str| {
+                        list.iter().find_map(|arg| {
+                            let value = arg.strip_prefix(name)?.trim_start().strip_prefix('=')?;
+                            let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+                            Some(Symbol::intern(value))
+                        })
+                    };
+                    out.unstable_feature = value("feature");
+                    out.unstable_implied_by = value("implied_by");
                 }
+                "stable" => out.stable = true,
                 "no_mangle" => out.no_mangle = true,
                 "global_allocator" => out.global_allocator = true,
                 "panic_handler" => {
@@ -1736,6 +1748,12 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 }
             }
         };
+        if let Res::Def(_, def) = res
+            && self.r.checks_use(self.owner, def)
+        {
+            self.library_uses
+                .push((def, segs[resolved_len - 1].ident.span));
+        }
         let mut lowered: Vec<PathSegment> = Vec::with_capacity(resolved_len);
         for (i, s) in segs[..resolved_len].iter().enumerate() {
             let r = if i + 1 == resolved_len { res } else { Res::Err };

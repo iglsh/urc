@@ -8,6 +8,7 @@ fn equivalent_cfg_sets_produce_identical_interfaces_and_archives() {
     std::fs::write(&source, "pub fn value()->u32 {42}\n").unwrap();
     let compile = |cfgs: &[&str], provisional: bool| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_urc"));
+        cmd.env("RUSTC_BOOTSTRAP", "1");
         cmd.args([
             "--crate-type=lib",
             "--crate-name=stable",
@@ -68,11 +69,13 @@ fn interfaces_keep_the_environment_their_source_reads() {
         );
     };
     run(Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .args(["--crate-type=lib", "--crate-name=table", "--out-dir"])
         .arg(&root)
         .arg(root.join("table.rs"))
         .env("TABLE_PATH", root.join("table.in")));
     run(Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .arg(root.join("app.rs"))
         .arg("--extern")
         .arg(format!("table={}", root.join("libtable.rlib").display()))
@@ -94,6 +97,7 @@ fn a_missing_artifact_is_an_error() {
     write("app.rs", "fn main() { middle::value(); }\n");
     let urc = |args: &[&str]| {
         let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .current_dir(&root)
             .args(["-L", "."])
             .args(args)

@@ -34,6 +34,7 @@ fn process_arguments_are_exact_double_ended_and_lazily_unicode() {
     .unwrap();
     for opt in ["0", "2"] {
         let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .args(["--edition=2021", "-C", &format!("opt-level={opt}")])
             .arg(&input)
             .arg("-o")

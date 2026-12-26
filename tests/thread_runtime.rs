@@ -23,6 +23,7 @@ fn named_thread_parking_and_builder_options_match_rustc() {
                 let executable = directory.join(format!("{name}-{edition}-O{opt}"));
                 let output = support::output(
                     Command::new(compiler)
+                        .env("RUSTC_BOOTSTRAP", "1")
                         .arg(format!("--edition={edition}"))
                         .arg(format!("-Copt-level={opt}"))
                         .args(["-Cpanic=abort", "-Coverflow-checks=off"])

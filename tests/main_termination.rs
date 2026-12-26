@@ -74,6 +74,7 @@ fn main_reports_results_and_cleans_up_thread_locals() {
                 let exe = root.join(format!("{name}-O{opt}"));
                 let compile = support::output(
                     Command::new(compiler)
+                        .env("RUSTC_BOOTSTRAP", "1")
                         .args(["--edition=2021", &format!("-Copt-level={opt}")])
                         .arg(&source_file)
                         .arg("-o")
@@ -131,6 +132,7 @@ fn invalid_main_signatures_do_not_emit_objects() {
             let object = root.join(format!("invalid_{index}_{number}.o"));
             let output = support::output(
                 Command::new(compiler)
+                    .env("RUSTC_BOOTSTRAP", "1")
                     .args(["--edition=2021", "--emit=obj"])
                     .arg(&source_file)
                     .arg("-o")

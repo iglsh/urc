@@ -24,6 +24,7 @@ fn unix_networking_matches_rustc_and_exchanges_data_with_a_host_peer() {
             for opt in ["0", "2"] {
                 let executable = directory.join(format!("{name}-{edition}-O{opt}"));
                 let mut command = Command::new(compiler);
+                command.env("RUSTC_BOOTSTRAP", "1");
                 if name == "urc" {
                     command.args(["--cfg", "urc_network_test"]);
                 }

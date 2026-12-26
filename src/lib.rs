@@ -360,6 +360,7 @@ pub(crate) fn compile_jobs(
     if dev.dump.iter().any(|d| d == "defs") {
         dump_defs(&resolver);
     }
+    sysroot::check_features(&resolver);
     if sess.dcx.has_errors() {
         return abort(&sess);
     }

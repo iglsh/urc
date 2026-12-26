@@ -15,6 +15,7 @@ fn sysroot() -> PathBuf {
 /// Whether URC can run macros it compiled for this toolchain.
 fn runs_own_macros(sysroot: &Path) -> bool {
     let capabilities = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .arg("--sysroot")
         .arg(sysroot)
         .args(["--print", "urc-capabilities"])
@@ -98,6 +99,7 @@ fn own_macros_see_text_positions_and_what_they_track() {
     for compiler in ["rustc", env!("CARGO_BIN_EXE_urc")] {
         let compiler = || {
             let mut command = Command::new(compiler);
+            command.env("RUSTC_BOOTSTRAP", "1");
             command.arg("--sysroot").arg(sysroot).arg("--edition=2021");
             command
         };
@@ -320,6 +322,7 @@ fn generate_items_and_report_panics(compiler: &str, sysroot: &Path) {
         std::env::consts::DLL_SUFFIX
     ));
     let output = Command::new(compiler)
+        .env("RUSTC_BOOTSTRAP", "1")
         .arg("--sysroot")
         .arg(sysroot)
         .args([
@@ -485,6 +488,7 @@ fn generate_items_and_report_panics(compiler: &str, sysroot: &Path) {
     .unwrap();
     let compile = |file: &str| {
         Command::new(env!("CARGO_BIN_EXE_urc"))
+            .env("RUSTC_BOOTSTRAP", "1")
             .current_dir(&dir)
             .args([
                 "--edition=2021",
@@ -540,6 +544,7 @@ fn generate_items_and_report_panics(compiler: &str, sysroot: &Path) {
     )
     .unwrap();
     let harness = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .current_dir(&dir)
         .args(["--edition=2021", "--test", "--sysroot"])
         .arg(sysroot)
@@ -587,6 +592,7 @@ fn generate_items_and_report_panics(compiler: &str, sysroot: &Path) {
     )
     .unwrap();
     let dependent = Command::new(env!("CARGO_BIN_EXE_urc"))
+        .env("RUSTC_BOOTSTRAP", "1")
         .current_dir(&dir)
         .args([
             "--edition=2021",

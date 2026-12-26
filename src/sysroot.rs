@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use urc_span::session::{ExternEntry, Options, Session};
 
 /// Bump when the recipe below changes.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 struct Crate {
     name: &'static str,
@@ -163,6 +163,52 @@ pub(crate) fn version() -> Option<String> {
     ask("version", &["-vV"], |text| text.starts_with("rustc "))
 }
 
+/// Reports the features that crates enable, which takes a nightly toolchain or
+/// `RUSTC_BOOTSTRAP`.
+pub(crate) fn check_features(resolver: &urc_resolve::Resolver<'_>) {
+    let mut channel = None;
+    for &krate in &resolver.checked_crates {
+        let root = resolver.crate_roots[krate.0 as usize];
+        let features = resolver.crate_features.get(&krate);
+        if features.is_none_or(|features| features.is_empty()) {
+            continue;
+        }
+        let allowed = match resolver.environment_of(krate, "RUSTC_BOOTSTRAP").as_deref() {
+            Some("1") => true,
+            Some("-1") => false,
+            names => {
+                let name = resolver.def(root).name;
+                let named = names.is_some_and(|names| names.split(',').any(|n| n == name.as_str()));
+                let channel = *channel.get_or_insert_with(channel_of_version);
+                named || channel == "nightly"
+            }
+        };
+        if !allowed {
+            let channel = channel.unwrap_or("stable");
+            resolver.sess.dcx.emit(
+                urc_span::Diag::error(format!(
+                    "`#![feature]` may not be used on the {channel} release channel"
+                ))
+                .code("E0554")
+                .span(resolver.def(root).span, ""),
+            );
+        }
+    }
+}
+
+/// The release channel of the toolchain. All goes with the bundled standard library.
+fn channel_of_version() -> &'static str {
+    let version = version().unwrap_or_default();
+    let release = version
+        .lines()
+        .find_map(|line| line.strip_prefix("release: "));
+    match release {
+        Some(release) if release.contains("-beta") => "beta",
+        Some(release) if !release.contains('-') => "stable",
+        _ => "nightly",
+    }
+}
+
 /// The answer of the `rustc` in the path, if it's `usable`.
 fn ask(what: &str, arguments: &[&str], usable: impl Fn(&str) -> bool) -> Option<String> {
     // Asking takes longer than most compilations.
@@ -239,6 +285,7 @@ pub(crate) fn prepare(toolchain: &Path, opts: &Options) -> Option<PathBuf> {
     let cache = cache_directory()?;
     let mut hasher = std::hash::DefaultHasher::new();
     (VERSION, &library, modified, &opts.target.triple).hash(&mut hasher);
+    opts.target.atomic_widths.hash(&mut hasher);
     let ready = cache.join(format!("std-{:016x}", hasher.finish()));
     if ready.is_dir() {
         return Some(ready);

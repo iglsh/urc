@@ -32,7 +32,7 @@ pub struct Target {
     pub endian: Endian,
     /// `target_feature`s enabled by default.
     pub features: Vec<String>,
-    /// Widths with atomic operations (`target_has_atomic`): "8", "16", "32", "64", "ptr".
+    /// Widths with atomic operations (`target_has_atomic`): "8", "16", "32", "64", "128", "ptr".
     pub atomic_widths: Vec<String>,
     pub executables: bool,
 }
@@ -112,7 +112,7 @@ impl Target {
             Arch::Aarch64 => ["neon"].iter().map(|s| s.to_string()).collect(),
             _ => Vec::new(),
         };
-        let atomic_widths: Vec<String> = if pointer_width == 64 {
+        let mut atomic_widths: Vec<String> = if pointer_width == 64 {
             ["8", "16", "32", "64", "ptr"]
                 .iter()
                 .map(|s| s.to_string())
@@ -123,6 +123,10 @@ impl Target {
                 .map(|s| s.to_string())
                 .collect()
         };
+        // Older x86-64 processors don't have `cmpxchg16b`.
+        if arch == Arch::Aarch64 || arch == Arch::X86_64 && matches!(os, "macos" | "windows") {
+            atomic_widths.push("128".into());
+        }
         Some(Target {
             triple: triple.to_string(),
             arch,

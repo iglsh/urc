@@ -26,6 +26,7 @@ fn replacement_cleanup_and_coroutine_initialization_match_rustc() {
                     let executable = directory.join(format!("{fixture}-{name}-{edition}-{opt}"));
                     let output = support::output(
                         Command::new(compiler)
+                            .env("RUSTC_BOOTSTRAP", "1")
                             .arg(format!("--edition={edition}"))
                             .arg(format!("-Copt-level={opt}"))
                             .arg("-Coverflow-checks=off")

@@ -498,6 +498,9 @@ impl<'h> TyCtxt<'h> {
     pub fn typeck_all(&self) {
         use rayon::prelude::*;
         self.validate_coerce_pointee();
+        for &(owner, def, span) in &self.hir.library_uses {
+            self.check_stability(owner, def, span);
+        }
         (self.first_body..self.hir.bodies.len())
             .into_par_iter()
             .for_each(|i| {
@@ -507,6 +510,35 @@ impl<'h> TyCtxt<'h> {
                 }
             });
         self.validate_named_opaques();
+    }
+
+    /// Reports the use of an item of the standard library that takes a feature.
+    pub(crate) fn check_stability(&self, owner: DefId, def: DefId, span: urc_span::Span) {
+        let Some(feature) = self.hir.missing_feature(owner, def) else {
+            return;
+        };
+        // The compiler's own code and the library's macros may.
+        if span.is_dummy() {
+            return;
+        }
+        let expansion = span.ctxt.outer_expn();
+        if expansion != urc_span::hygiene::ExpnId::ROOT {
+            let staged = Symbol::intern("staged_api");
+            let expansion = expansion.data();
+            let from = expansion.def_crate as usize;
+            if expansion.allow_internal_unstable {
+                return;
+            }
+            if (self.hir.crate_features.get(from)).is_some_and(|enabled| enabled.contains(&staged))
+            {
+                return;
+            }
+        }
+        self.emit(
+            urc_span::Diag::error(format!("use of unstable library feature `{feature}`"))
+                .code("E0658")
+                .span(span, ""),
+        );
     }
 
     /// Every defining use of a named opaque alias must agree on one hidden type.
@@ -595,6 +627,9 @@ impl<'h> TyCtxt<'h> {
         use rayon::prelude::*;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         self.validate_coerce_pointee();
+        for &(owner, def, span) in &self.hir.library_uses {
+            self.check_stability(owner, def, span);
+        }
         let mut counts = vec![0; self.hir.checked_crates.len()];
         for body in &self.hir.bodies[self.first_body..] {
             if self.hir.is_checked(body.owner) {

@@ -20,6 +20,7 @@ fn lazy_initialization_contention_and_cleanup_match_rustc() {
             let executable = directory.join(format!("{name}-O{opt}"));
             let output = support::output(
                 Command::new(compiler)
+                    .env("RUSTC_BOOTSTRAP", "1")
                     .args(["--edition=2024", "-Cpanic=abort"])
                     .arg(format!("-Copt-level={opt}"))
                     .arg(&source)
@@ -69,6 +70,7 @@ fn main() {
     for compiler in ["rustc", env!("CARGO_BIN_EXE_urc")] {
         let output = support::output(
             Command::new(compiler)
+                .env("RUSTC_BOOTSTRAP", "1")
                 .args(["--edition=2024", "--emit=metadata"])
                 .arg(&source)
                 .arg("--out-dir")

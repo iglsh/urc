@@ -3,6 +3,7 @@
 //! Clean, fast, and self-contained standard library layer for urc.
 //! Re-exports core and alloc, and provides standard OS, I/O, path, and sync abstractions.
 
+#![feature(allocator_api)]
 #![no_std]
 #![allow(unused_imports, dead_code, non_camel_case_types)]
 

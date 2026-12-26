@@ -47,8 +47,25 @@ pub(crate) fn take(opts: &mut Options) -> std::io::Result<Source> {
     } else {
         own
     };
+    #[cfg(unix)]
+    read_again(&path)?;
     urc_span::set_stdin(&path);
     opts.input = Some(path.clone());
     opts.crate_name.get_or_insert_with(|| "rust_out".into());
     Ok(Source((!kept).then_some(path)))
+}
+
+/// Makes standard input this file: loading an image can start the process over.
+#[cfg(unix)]
+fn read_again(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn dup2(from: i32, to: i32) -> i32;
+    }
+    let file = std::fs::File::open(path)?;
+    // SAFETY: both are open. Nothing else reads from standard input.
+    match unsafe { dup2(file.as_raw_fd(), 0) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    }
 }

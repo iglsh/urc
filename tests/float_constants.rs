@@ -22,6 +22,7 @@ fn unsupported_literal_precisions_fail_without_an_object() {
         )).unwrap();
         let output = support::output(
             Command::new(env!("CARGO_BIN_EXE_urc"))
+                .env("RUSTC_BOOTSTRAP", "1")
                 .args(["--edition=2021", "--emit=obj"])
                 .arg(&source)
                 .arg("-o")

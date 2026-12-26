@@ -96,6 +96,7 @@ fn main() {
                 let exe = dir.join(format!("{name}-{edition}-{opt}"));
                 let built = support::output(
                     Command::new(compiler)
+                        .env("RUSTC_BOOTSTRAP", "1")
                         .args([
                             &format!("--edition={edition}"),
                             &format!("-Copt-level={opt}"),

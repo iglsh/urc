@@ -37,6 +37,7 @@ fn main(){assert_eq!(invoke(producer::make(41)),42);println!("opaque dependency 
     let compiler = env!("CARGO_BIN_EXE_urc");
     for (name, dependency) in [("producer", false), ("consumer", true)] {
         let mut command = Command::new(compiler);
+        command.env("RUSTC_BOOTSTRAP", "1");
         command
             .current_dir(&root)
             .args(["--edition=2021", "--out-dir", "."]);
@@ -50,6 +51,7 @@ fn main(){assert_eq!(invoke(producer::make(41)),42);println!("opaque dependency 
             // Checking a consumer loads signatures only; auto-trait leakage
             // still needs the defining function's body to prove Send.
             let mut metadata = Command::new(compiler);
+            metadata.env("RUSTC_BOOTSTRAP", "1");
             metadata.current_dir(&root).args([
                 "--edition=2021",
                 "--emit=metadata",

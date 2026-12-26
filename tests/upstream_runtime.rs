@@ -40,6 +40,7 @@ fn main() {
             let compile = support::output(
                 Command::new(compiler)
                     .env("RUSTC_BOOTSTRAP", "1")
+                    .env("RUSTC_BOOTSTRAP", "1")
                     .args(["--edition=2024", "-Cpanic=abort"])
                     .arg(format!("-Copt-level={opt}"))
                     .arg(&source)
@@ -106,6 +107,7 @@ fn main() {
         let program = root.join(format!("native-tls-{opt}"));
         let result = support::output(
             Command::new(env!("CARGO_BIN_EXE_urc"))
+                .env("RUSTC_BOOTSTRAP", "1")
                 .args(["--edition=2021", &format!("-Copt-level={opt}")])
                 .arg(&source)
                 .arg("-o")
@@ -172,6 +174,7 @@ fn main() {
                 let executable = root.join("program");
                 let compile = support::output(
                     Command::new(compiler)
+                        .env("RUSTC_BOOTSTRAP", "1")
                         .env("RUSTC_BOOTSTRAP", "1")
                         .arg(format!("--edition={edition}"))
                         .arg(format!("-Copt-level={opt}"))
