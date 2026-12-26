@@ -301,6 +301,8 @@ pub(crate) struct FnCtxt<'a, 'h> {
     raw_borrow_place: Cell<Option<ExprId>>,
     /// Closure signatures and kinds while checking (indexed like `body.closures`).
     closure_info: RefCell<Vec<Option<(FnSig, Option<ClosureKind>, Ty)>>>,
+    /// The elements of `[x; N]` expressions, to check that they are `Copy` where that matters.
+    repeats: RefCell<Vec<(ExprId, Ty, Const)>>,
     /// Variables constrained by a never coercion.
     diverging_vars: RefCell<Vec<Ty>>,
     /// Blocks with items (`use` in a function body) around the expression being checked,
@@ -317,7 +319,19 @@ pub(crate) struct FnCtxt<'a, 'h> {
 pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
     let body = tcx.hir.body(body_id);
     let owner = body.owner;
-    let env = ParamEnv::for_item(tcx, owner);
+    let generic_consts = || {
+        ["generic_const_exprs", "min_generic_const_args"]
+            .iter()
+            .any(|feature| tcx.hir.has_feature_for(owner, feature))
+    };
+    // An array length can't use the parameters around it, so what is asked of them says nothing.
+    let env = match body.kind {
+        hir::BodyKind::AnonConst if !generic_consts() => std::sync::Arc::new(ParamEnv {
+            def: Some(owner),
+            preds: Vec::new(),
+        }),
+        _ => ParamEnv::for_item(tcx, owner),
+    };
     let mut traits_in_scope = tcx
         .hir
         .traits_in_scope
@@ -368,6 +382,7 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
         union_place: Cell::new(None),
         raw_borrow_place: Cell::new(None),
         closure_info: RefCell::new(vec![None; body.closures.len()]),
+        repeats: RefCell::new(Vec::new()),
         diverging_vars: RefCell::new(Vec::new()),
         block_scopes: RefCell::new(Vec::new()),
         traits_in_scope,
@@ -877,6 +892,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         }
         self.select_where_possible();
         self.analyze_closures(false);
+        self.check_repeats();
         self.select_where_possible();
         self.fallback();
         self.select_where_possible();
@@ -887,6 +903,30 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         self.check_casts();
         self.select_where_possible();
         self.report_ambiguities();
+    }
+
+    /// `[x; N]` copies `x` unless `x` is a constant or needed once at most.
+    fn check_repeats(&self) {
+        let Some(copy) = self.tcx.lang_item("copy") else {
+            return;
+        };
+        for (x, ty, len) in self.repeats.take() {
+            let constant = match &self.body.expr(x).kind {
+                hir::ExprKind::ConstBlock(_) => true,
+                hir::ExprKind::Path(hir::QPath::Resolved(_, path)) => matches!(
+                    path.res,
+                    hir::Res::Def(hir::DefKind::Const | hir::DefKind::AssocConst, _)
+                ),
+                hir::ExprKind::Path(_) => (self.r.borrow().type_dependent.get(&x))
+                    .is_some_and(|item| self.tcx.hir.def_kind(item.def) == hir::DefKind::AssocConst),
+                _ => false,
+            };
+            let len = self.infcx.resolve_const(len);
+            if !constant && !matches!(len.kind(), ConstKind::Infer(..)) && len.try_to_usize().is_none_or(|n| n > 1) {
+                let tr = TraitRef::new(copy, Args::from_tys(&[ty]));
+                self.register(Predicate::Trait(tr), self.span(x));
+            }
+        }
     }
 
     /// Closures were taken to implement what was asked of them before their kind was known.

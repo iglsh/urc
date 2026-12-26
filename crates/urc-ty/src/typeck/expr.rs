@@ -40,8 +40,26 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     pub(crate) fn lower_ty(&self, t: &hir::Ty) -> Ty {
         let infer = |span: Span| self.next_ty_var(span);
         let infer_const = |ty: Ty| self.infcx.new_const_var(ty);
-        let t = TyLowerer::with_infer(self.tcx, self.owner, &infer, &infer_const).lower(t);
-        self.normalize(t)
+        let lowered = TyLowerer::with_infer(self.tcx, self.owner, &infer, &infer_const).lower(t);
+        // In `<_ as Trait<u8>>::Out` what `Trait` asks of its parameters can tell the `_`.
+        if lowered.has_aliases() && lowered.has_infer() {
+            let mut projections = super::method::Projections(Vec::new());
+            crate::fold::TypeFolder::fold_ty(&mut projections, lowered);
+            for alias in projections.0 {
+                if alias.args.has_infer()
+                    && let Some(trait_) = self.tcx.assoc_container(alias.def)
+                    && self.tcx.is_trait(trait_)
+                {
+                    let count = self.tcx.generics_of(trait_).count() as usize;
+                    let args = alias.args.truncate(count);
+                    self.register_trait(trait_, args, t.span);
+                    for p in self.tcx.predicates_of(trait_).iter() {
+                        self.register(p.subst(args), t.span);
+                    }
+                }
+            }
+        }
+        self.normalize(lowered)
     }
 
     /// The type in front of `::item` in an expression (`Vec::new`, `ControlFlow::from_try`):
@@ -325,6 +343,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 let infer_const = |ty: Ty| self.infcx.new_const_var(ty);
                 let len = TyLowerer::with_infer(self.tcx, self.owner, &infer, &infer_const)
                     .lower_const_arg(count, Ty::USIZE);
+                self.repeats.borrow_mut().push((*x, elem, len));
                 Ty::array(elem, len)
             }
             ExprKind::Struct { path, fields, tail } => {
@@ -927,8 +946,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         }
         let formal: Vec<Ty> = inputs.iter().map(|&t| self.resolve(t)).collect();
         self.infcx.probe(|| {
-            if self.infcx.unify(output, h).is_err()
-                || inputs.iter().any(|&t| self.has_unsized_parts(self.resolve(t)))
+            if self.infcx.unify(output, h).is_err() {
+                return vec![None; inputs.len()];
+            }
+            // `fn(X) -> <?Y as Tr>::Out` is a pointer to a function returning a variable that
+            // waits for `?Y`: a closure should know what it is to return.
+            let waits = |t: &Ty| matches!(t.kind(), TyKind::FnPtr(sig) if sig.output().has_infer());
+            if formal.iter().any(waits) {
+                let pending = self.obligations.borrow();
+                let projections = pending.iter().map(|o| o.predicate);
+                let projections = projections.filter(|p| matches!(p, Predicate::Projection(..)));
+                self.solver().solve_now(projections.collect());
+            }
+            if inputs.iter().any(|&t| self.has_unsized_parts(self.resolve(t)))
             {
                 return vec![None; inputs.len()];
             }
@@ -1064,7 +1094,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 match inputs.get(i) {
                     Some(&t) => match expected_inputs.get(i).copied().flatten() {
                         Some(want) if matches!(want.kind(), TyKind::Dynamic(_)) => {
-                            let actual = if is_closure {
+                            let actual = if is_closure
+                                || matches!(self.body.expr(a).kind, ExprKind::Closure(_))
+                            {
                                 self.check_expr_with(a, Expectation::HasType(want))
                             } else {
                                 self.check_expr_with(a, Expectation::HasType(t))
@@ -1107,7 +1139,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         while let ExprKind::AddrOf(_, _, inner) = self.body.expr(e).kind {
             e = inner;
         }
-        matches!(self.body.expr(e).kind, ExprKind::Closure(_))
+        // An `async` block is a value like others.
+        matches!(self.body.expr(e).kind, ExprKind::Closure(id)
+            if self.body.closures[id.index()].kind != hir::ClosureKind::Async)
     }
 
     /// `offset_of!(T, a.b)`: each field of the path (`Enum, Variant.field` for enums).

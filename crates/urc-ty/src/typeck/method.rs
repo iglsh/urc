@@ -293,7 +293,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         self.add_adjustments(receiver, adj);
         let (method_args, sig) = self.instantiate_method(pick, adjusted, segment, span);
         if let Some(&first) = sig.inputs().first() {
-            if self.infcx.unify(first, adjusted).is_err() {
+            if self.infcx.unify(first, adjusted).is_err()
+                && self.infcx.unify(first, self.normalize(adjusted)).is_err()
+            {
                 self.report_mismatch(
                     self.span(receiver),
                     first,
@@ -607,8 +609,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 let p = p.subst(container_args);
                 match self.evaluate(p) {
                     Eval::Fails => return None,
-                    Eval::Ambiguous => open.push(p),
-                    Eval::Holds => {}
+                    Eval::Holds if !matches!(p, Predicate::Projection(..)) => {}
+                    _ => open.push(p),
                 }
             }
             // What one clause infers can refute another (`A: Tr<Out = B>, B: Other`).
@@ -889,7 +891,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
 }
 
 /// The projections in a type.
-struct Projections(Vec<AliasTy>);
+pub(super) struct Projections(pub Vec<AliasTy>);
 
 impl crate::fold::TypeFolder for Projections {
     fn fold_ty(&mut self, t: Ty) -> Ty {
