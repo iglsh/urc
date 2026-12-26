@@ -88,7 +88,7 @@ pub fn poll_method(tcx: &TyCtxt<'_>) -> Option<hir::DefId> {
 }
 pub(super) fn future_ty(tcx: &TyCtxt<'_>, c: ClosureRef) -> Ty {
     if c.index == u32::MAX {
-        tcx.fn_sig(c.owner).output()
+        tcx.own_output(c.owner)
     } else {
         let ty = tcx.typeck(BodyId(c.body)).closures[c.index as usize]
             .as_ref()
@@ -130,11 +130,12 @@ pub(super) fn env(tcx: &TyCtxt<'_>, ty: Ty) -> Place {
 pub fn constructor(tcx: &TyCtxt<'_>, body_id: BodyId) -> Body {
     let hb = tcx.hir.body(body_id);
     let sig = tcx.fn_sig(hb.owner);
-    let TyKind::Coroutine(c, args) = *sig.output().kind() else {
+    let future = tcx.own_output(hb.owner);
+    let TyKind::Coroutine(c, args) = *future.kind() else {
         unreachable!()
     };
     let mut locals = vec![LocalDecl {
-        ty: sig.output(),
+        ty: future,
         mutable: true,
         name: None,
         span: hb.span,

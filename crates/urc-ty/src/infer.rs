@@ -147,7 +147,7 @@ impl<'a> InferCtxt<'a> {
         let TyKind::Alias(AliasKind::Opaque, alias) = *ty.kind() else {
             return None;
         };
-        if self.defining.get() != Some(alias.def) {
+        if self.defining.get() != Some(alias.def) || alias.index == crate::ty::ASYNC_FUTURE {
             return None;
         }
         let key = (alias.def, alias.index);

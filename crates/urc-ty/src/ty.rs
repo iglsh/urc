@@ -66,6 +66,9 @@ pub struct AliasTy {
     pub index: u32,
 }
 
+/// The [`AliasTy::index`] of the future of a trait's `async fn`.
+pub const ASYNC_FUTURE: u32 = u32::MAX;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Abi {
     Rust,
@@ -254,6 +257,56 @@ pub mod flags {
 pub struct TyData {
     pub kind: TyKind,
     pub flags: u8,
+    extent: Extent,
+}
+
+/// How much a type is when written out, which shows those that would go on forever.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Extent {
+    /// How many types it consists of.
+    pub size: u32,
+    /// How many of them are around each other.
+    pub depth: u32,
+}
+
+impl Extent {
+    fn and(self, other: Extent) -> Extent {
+        Extent {
+            size: self.size.saturating_add(other.size),
+            depth: self.depth.max(other.depth),
+        }
+    }
+
+    fn of(kind: &TyKind) -> Extent {
+        let inside = match *kind {
+            TyKind::Adt(_, args)
+            | TyKind::FnDef(_, args)
+            | TyKind::Closure(_, args)
+            | TyKind::Coroutine(_, args) => args.extent(),
+            TyKind::Alias(_, alias) => alias.args.extent(),
+            TyKind::Array(ty, _)
+            | TyKind::Slice(ty)
+            | TyKind::RawPtr(ty, _)
+            | TyKind::Ref(ty, _)
+            | TyKind::Pat(ty, _) => ty.extent(),
+            TyKind::FnPtr(sig) => sig.inputs_and_output.extent(),
+            TyKind::Tuple(types) => types.extent(),
+            TyKind::Dynamic(predicates) => (predicates.as_slice().iter())
+                .map(|predicate| match *predicate {
+                    ExistentialPredicate::Trait { args, .. } => args.extent(),
+                    ExistentialPredicate::Projection { args, term, .. } => {
+                        args.extent().and(term.extent())
+                    }
+                    ExistentialPredicate::AutoTrait(_) => Extent::default(),
+                })
+                .fold(Extent::default(), Extent::and),
+            _ => Extent::default(),
+        };
+        Extent {
+            size: inside.size.saturating_add(1),
+            depth: inside.depth + 1,
+        }
+    }
 }
 
 impl PartialEq for TyData {
@@ -322,6 +375,7 @@ fn compute_flags(kind: &TyKind) -> u8 {
 struct ListData<T> {
     items: Box<[T]>,
     flags: u8,
+    extent: Extent,
 }
 
 impl<T: PartialEq> PartialEq for ListData<T> {
@@ -371,15 +425,18 @@ pub(crate) static INTERNERS: Global<Interners> = Global::new(|| {
                 } else {
                     0
                 },
+                extent: Extent { size: 1, depth: 1 },
             });
         }
         i.ty_lists.intern(ListData {
             items: Box::new([]),
             flags: 0,
+            extent: Extent::default(),
         });
         i.args.intern(ListData {
             items: Box::new([]),
             flags: 0,
+            extent: Extent::default(),
         });
         i
     }
@@ -436,7 +493,16 @@ impl Ty {
 
     pub fn new(kind: TyKind) -> Ty {
         let flags = compute_flags(&kind);
-        Ty(interners().tys.intern(TyData { kind, flags }))
+        let extent = Extent::of(&kind);
+        Ty(interners().tys.intern(TyData {
+            kind,
+            flags,
+            extent,
+        }))
+    }
+
+    pub fn extent(self) -> Extent {
+        interners().tys.get(self.0).extent
     }
 
     #[inline]
@@ -698,6 +764,7 @@ impl TyList {
         TyList(interners().ty_lists.intern_borrowed(tys, || ListData {
             items: tys.into(),
             flags: tys.iter().fold(0, |flags, ty| flags | ty.flags()),
+            extent: (tys.iter().map(|ty| ty.extent())).fold(Extent::default(), Extent::and),
         }))
     }
 
@@ -710,6 +777,10 @@ impl TyList {
     pub fn flags(self) -> u8 {
         interners().ty_lists.get(self.0).flags
     }
+
+    fn extent(self) -> Extent {
+        interners().ty_lists.get(self.0).extent
+    }
 }
 
 impl Args {
@@ -719,15 +790,24 @@ impl Args {
         if args.is_empty() {
             return Args::EMPTY;
         }
-        Args(interners().args.intern_borrowed(args, || ListData {
-            items: args.into(),
-            flags: args.iter().fold(0, |flags, argument| {
-                flags
-                    | match *argument {
-                        GenericArg::Ty(ty) => ty.flags(),
-                        GenericArg::Const(value) => value.flags(),
-                    }
-            }),
+        Args(interners().args.intern_borrowed(args, || {
+            ListData {
+                items: args.into(),
+                flags: args.iter().fold(0, |flags, argument| {
+                    flags
+                        | match *argument {
+                            GenericArg::Ty(ty) => ty.flags(),
+                            GenericArg::Const(value) => value.flags(),
+                        }
+                }),
+                extent: args
+                    .iter()
+                    .map(|argument| match *argument {
+                        GenericArg::Ty(ty) => ty.extent(),
+                        GenericArg::Const(_) => Extent::default(),
+                    })
+                    .fold(Extent::default(), Extent::and),
+            }
         }))
     }
 
@@ -788,6 +868,10 @@ impl Args {
 
     pub fn flags(self) -> u8 {
         interners().args.get(self.0).flags
+    }
+
+    pub fn extent(self) -> Extent {
+        interners().args.get(self.0).extent
     }
 
     /// Whether normalizing can change one of these arguments.

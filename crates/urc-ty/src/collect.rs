@@ -434,7 +434,7 @@ impl<'h> TyCtxt<'h> {
                     if p.index == index
                         && let hir::GenericParamKind::Const { ty, .. } = &p.kind
                     {
-                        return TyLowerer::new(self, d).lower(ty);
+                        return TyLowerer::of_const_param(self, d, index).lower(ty);
                     }
                 }
                 cur = hg.parent;
@@ -655,6 +655,9 @@ impl<'h> TyCtxt<'h> {
                 _ => None,
             }
         }
+        if index == ASYNC_FUTURE {
+            return self.async_future_bounds(owner);
+        }
         let Some(item) = self.hir.get_item(owner) else {
             return Vec::new();
         };
@@ -692,10 +695,35 @@ impl<'h> TyCtxt<'h> {
         out
     }
 
+    /// `Sized + Future<Output = T>` for the future of a trait's `async fn f() -> T`.
+    fn async_future_bounds(&self, owner: DefId) -> Vec<Predicate> {
+        let future = self.fn_sig(owner).output();
+        let args = Args::from_tys(&[future]);
+        let mut out = Vec::new();
+        if let Some(sized) = self.lang_item("sized") {
+            out.push(Predicate::Trait(TraitRef::new(sized, args)));
+        }
+        if let Some(trait_) = self.lang_item("future_trait") {
+            out.push(Predicate::Trait(TraitRef::new(trait_, args)));
+            if let Some(def) = self.assoc_item(trait_, Symbol::intern("Output"), false) {
+                let alias = AliasTy {
+                    def,
+                    args,
+                    index: 0,
+                };
+                out.push(Predicate::Projection(alias, self.async_output(owner)));
+            }
+        }
+        out
+    }
+
     /// What an `impl Trait` return type of `owner` is: the type its body returns (in
     /// `owner`'s generic parameters). For code generation; type checking keeps it opaque.
     pub fn opaque_hidden_type(&self, owner: DefId, index: u32) -> Ty {
         let body = match self.hir.get_item(owner).map(|i| &i.kind) {
+            Some(hir::ItemKind::Fn(f)) if index == ASYNC_FUTURE && f.body.is_some() => {
+                return self.own_output(owner);
+            }
             Some(hir::ItemKind::Fn(f)) => f.body,
             Some(hir::ItemKind::TyAlias { .. }) => {
                 return self
@@ -875,28 +903,20 @@ impl<'h> TyCtxt<'h> {
         let lowerer = TyLowerer::new(self, def);
         let inputs: Vec<Ty> = f.sig.inputs.iter().map(|t| lowerer.lower(t)).collect();
         let output = f.sig.output.as_ref().map_or(Ty::UNIT, |t| lowerer.lower(t));
-        let output = if f.sig.is_async {
-            let mut args = self.identity_args(def).as_slice().to_vec();
-            args.push(crate::ty::GenericArg::Ty(Ty::I32));
-            args.push(crate::ty::GenericArg::Ty(Ty::fn_ptr(FnSig::new(
-                &[],
-                output,
-                false,
-                false,
-                Abi::Rust,
-            ))));
-            args.push(crate::ty::GenericArg::Ty(Ty::tuple(&inputs)));
-            Ty::new(TyKind::Coroutine(
-                crate::ty::ClosureRef {
-                    owner: def,
-                    body: f.body.map_or(u32::MAX, |body| body.0),
-                    index: u32::MAX,
-                    by_move: false,
+        let output = if !f.sig.is_async {
+            output
+        } else if self.assoc_container(def).is_some_and(|c| self.is_trait(c)) {
+            // Each implementation has a future of its own.
+            Ty::new(TyKind::Alias(
+                AliasKind::Opaque,
+                AliasTy {
+                    def,
+                    args: self.identity_args(def),
+                    index: ASYNC_FUTURE,
                 },
-                crate::ty::Args::new(&args),
             ))
         } else {
-            output
+            self.async_future(def, &inputs, output)
         };
         let abi = if item.attrs.rustc_intrinsic {
             Abi::RustIntrinsic
@@ -904,6 +924,51 @@ impl<'h> TyCtxt<'h> {
             Abi::from(f.sig.abi)
         };
         FnSig::new(&inputs, output, f.sig.c_variadic, f.sig.safety_unsafe, abi)
+    }
+
+    /// The future of an `async fn` with a body of its own.
+    fn async_future(&self, def: DefId, inputs: &[Ty], output: Ty) -> Ty {
+        let body = match self.hir.get_item(def).map(|item| &item.kind) {
+            Some(hir::ItemKind::Fn(f)) => f.body,
+            _ => None,
+        };
+        let mut args = self.identity_args(def).as_slice().to_vec();
+        let sig = FnSig::new(&[], output, false, false, Abi::Rust);
+        args.push(GenericArg::Ty(Ty::I32));
+        args.push(GenericArg::Ty(Ty::fn_ptr(sig)));
+        args.push(GenericArg::Ty(Ty::tuple(inputs)));
+        Ty::new(TyKind::Coroutine(
+            crate::ty::ClosureRef {
+                owner: def,
+                body: body.map_or(u32::MAX, |body| body.0),
+                index: u32::MAX,
+                by_move: false,
+            },
+            Args::new(&args),
+        ))
+    }
+
+    /// What a function returns, seen from its own body: for a trait's `async fn`, the future of
+    /// the default body.
+    pub fn own_output(&self, def: DefId) -> Ty {
+        let sig = self.fn_sig(def);
+        match *sig.output().kind() {
+            TyKind::Alias(AliasKind::Opaque, alias) if alias.index == ASYNC_FUTURE => {
+                self.async_future(alias.def, sig.inputs(), self.async_output(alias.def))
+            }
+            _ => sig.output(),
+        }
+    }
+
+    /// The type an `async fn` declares to return.
+    fn async_output(&self, def: DefId) -> Ty {
+        match self.hir.get_item(def).map(|item| &item.kind) {
+            Some(hir::ItemKind::Fn(f)) => {
+                let lowerer = TyLowerer::new(self, def);
+                (f.sig.output.as_ref()).map_or(Ty::UNIT, |t| lowerer.lower(t))
+            }
+            _ => Ty::ERROR,
+        }
     }
 
     /// A struct's, enum's or union's definition.

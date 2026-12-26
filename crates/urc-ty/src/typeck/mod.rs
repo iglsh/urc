@@ -840,7 +840,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 let sig = self.normalize_sig(self.tcx.fn_sig(self.owner));
                 // The function defines its `impl Trait` return types: inferred here.
                 self.infcx.define_opaques_of(self.owner);
-                let mut ret = self.instantiate_opaques(sig.output(), body.span);
+                let ret = self.normalize(self.tcx.own_output(self.owner));
+                let mut ret = self.instantiate_opaques(ret, body.span);
                 if let TyKind::Coroutine(_, args) = *ret.kind() {
                     if let Some(s) = crate::traits::closure_sig_from_args(args) {
                         ret = self.instantiate_opaques(s.output(), body.span);
