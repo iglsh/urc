@@ -1232,7 +1232,8 @@ impl LowerCtx<'_, '_> {
     fn lower_assign(&mut self, lhs: &ast::Expr, rhs: &ast::Expr, span: Span) -> ExprId {
         let destructuring = matches!(
             strip_parens(lhs).kind,
-            ast::ExprKind::Tup(_)
+            ast::ExprKind::Range(None, None, ast::RangeLimits::HalfOpen)
+                | ast::ExprKind::Tup(_)
                 | ast::ExprKind::Array(_)
                 | ast::ExprKind::Underscore
                 | ast::ExprKind::Struct(_)
@@ -1283,6 +1284,11 @@ impl LowerCtx<'_, '_> {
         let e = strip_parens(e);
         let kind = match &e.kind {
             ast::ExprKind::Underscore => PatKind::Wild,
+            // `(..)`, a tuple pattern: a bare `..` is read where a sequence is.
+            ast::ExprKind::Range(None, None, ast::RangeLimits::HalfOpen) => PatKind::Tuple {
+                pats: Vec::new(),
+                rest: Some(0),
+            },
             ast::ExprKind::Tup(es) => {
                 let mut pats = Vec::new();
                 let mut rest = None;
