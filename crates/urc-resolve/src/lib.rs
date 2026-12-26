@@ -19,6 +19,7 @@ pub mod cfg;
 mod collect;
 pub mod defs;
 mod derive;
+mod directory;
 mod expand;
 mod imports;
 mod loader;
@@ -29,6 +30,7 @@ pub use proc_macro::supported as supported_proc_macro_bridge;
 mod test_harness;
 
 pub use defs::*;
+pub use directory::forget_current_directory;
 pub use paths::{Lookup, PathResult, PathSegmentRes};
 
 use urc_span::hygiene::ExpnId;
@@ -201,6 +203,8 @@ pub struct Resolver<'s> {
     pub crate_features: FxHashMap<CrateNum, FxHashSet<Symbol>>,
     attribute_macro_names: FxHashSet<Symbol>,
     derive_helpers: FxHashMap<DefId, FxHashSet<Symbol>>,
+    /// Procedural macros with `#[allow_internal_unstable]`.
+    unstable_macros: FxHashSet<DefId>,
     pub crate_no_main: FxHashSet<CrateNum>,
     /// The toolchain's `test`, whatever other crates have that name.
     libtest: Option<DefId>,
@@ -262,6 +266,8 @@ pub struct Resolver<'s> {
     pub(crate) loader: loader::Loader,
     /// Each expansion's crate (for `$crate`).
     pub expn_crates: FxHashMap<ExpnId, CrateNum>,
+    /// The module an `include!` is in, and where that file's `mod x;` look for files.
+    pub include_dirs: FxHashMap<ExpnId, (DefId, loader::ModDir)>,
     /// Roots of crates: crate 0 is the local crate.
     pub crate_roots: Vec<DefId>,
     pub proc_macro_crates: FxHashMap<CrateNum, DefId>,
@@ -666,6 +672,8 @@ pub fn resolve_crate<'s>(
     root_file: &std::path::Path,
     base: Option<Resolver<'s>>,
 ) -> Resolver<'s> {
+    // An image of the process can have been made elsewhere.
+    forget_current_directory();
     let mut start = std::time::Instant::now();
     let mut r = collect::new_resolver(sess, Symbol::intern(crate_name), root_file, base);
     if sess.opts.time_passes {
@@ -701,42 +709,7 @@ pub fn resolve_crate<'s>(
     r
 }
 
-/// Resolution and expansion are sequential between joined module-prefetch
-/// scopes. A workspace pass preserves each producer's original cwd for relative
-/// modules, file!(), includes and procedural macro requests; HIR checking starts
-/// only after all these guards have been dropped.
-pub(crate) struct SourceDirectory {
-    previous: Option<std::path::PathBuf>,
-}
-impl Drop for SourceDirectory {
-    fn drop(&mut self) {
-        if let Some(previous) = &self.previous {
-            let _ = std::env::set_current_dir(previous);
-        }
-    }
-}
 impl Resolver<'_> {
-    pub(crate) fn enter_source_directory(&self, krate: CrateNum) -> SourceDirectory {
-        let mut guard = SourceDirectory { previous: None };
-        if let Some(context) = self.source_contexts.get(&krate) {
-            match std::env::current_dir() {
-                Ok(previous) if previous != context.directory => {
-                    match std::env::set_current_dir(&context.directory) {
-                        Ok(()) => guard.previous = Some(previous),
-                        Err(error) => self.sess.dcx.emit(urc_span::Diag::error(format!(
-                            "cannot enter source directory `{}`: {error}",
-                            context.directory.display()
-                        ))),
-                    }
-                }
-                Err(error) => self.sess.dcx.emit(urc_span::Diag::error(format!(
-                    "cannot read source directory: {error}"
-                ))),
-                _ => {}
-            }
-        }
-        guard
-    }
     /// Whether `def` is one of the standard library that something in `owner` mustn't name
     /// unless it's stable.
     pub fn checks_use(&self, owner: DefId, def: DefId) -> bool {

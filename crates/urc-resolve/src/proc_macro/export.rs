@@ -133,6 +133,11 @@ impl Resolver<'_> {
                      `#[proc_macro_attribute]` must currently reside in the root of the crate"
                 }
                 (ItemKind::Fn(_), Ok(exported)) => {
+                    let unstable = crate::cfg::has_attr(&item.attrs, "allow_internal_unstable");
+                    let exported_name = match &exported {
+                        Exported::Derive(name, _) => Some(*name),
+                        _ => None,
+                    };
                     let parameters = match exported {
                         Exported::Derive(name, helpers) => {
                             let _ = write!(list, "CustomDerive {name}");
@@ -151,6 +156,13 @@ impl Resolver<'_> {
                             1
                         }
                     };
+                    if unstable {
+                        let macro_name = match &exported_name {
+                            Some(derive) => derive.as_str(),
+                            None => name,
+                        };
+                        let _ = writeln!(list, "unstable {macro_name}");
+                    }
                     let _ = write!(
                         entries,
                         "{count} => Client::expand{parameters}(crate::r#{name}),"

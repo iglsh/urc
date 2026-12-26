@@ -25,12 +25,14 @@ impl Directory {
     pub fn enter(path: &Path) -> std::io::Result<Self> {
         let previous = std::env::current_dir()?;
         std::env::set_current_dir(path)?;
+        urc_resolve::forget_current_directory();
         Ok(Self(previous))
     }
 }
 impl Drop for Directory {
     fn drop(&mut self) {
         let _ = std::env::set_current_dir(&self.0);
+        urc_resolve::forget_current_directory();
     }
 }
 

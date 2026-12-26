@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
 use std::time::SystemTime;
 use urc_span::hygiene::ExpnId;
-use urc_span::{Diag, DiagCtxt, Edition, FxHashMap, Level, Span, Symbol, source_map};
+use urc_span::{Diag, DiagCtxt, Edition, FxHashMap, FxHashSet, Level, Span, Symbol, source_map};
 use urc_syntax::token::{Delim, LitKind, Token, TokenKind};
 
 /// Like the client's `Buffer`: whoever made it also grows and frees it.
@@ -98,6 +98,8 @@ pub(super) struct Library {
     /// Name, kind and helper attributes.
     macros: Vec<(String, String, Vec<Symbol>)>,
     edition: Edition,
+    /// The macros that may use what's unstable.
+    unstable: FxHashSet<Symbol>,
     methods: Vec<Method>,
     entry: extern "C" fn(usize) -> Client,
 }
@@ -159,6 +161,7 @@ fn load(path: &Path) -> Result<Option<Library>, String> {
     let mut library = Library {
         macros: Vec::new(),
         edition: Edition::E2021,
+        unstable: FxHashSet::default(),
         methods: Vec::new(),
         entry: unsafe { std::mem::transmute::<*mut c_void, _>(entry) },
     };
@@ -167,6 +170,9 @@ fn load(path: &Path) -> Result<Option<Library>, String> {
         let (kind, name) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
         match kind {
             "edition" => library.edition = Edition::parse(name).unwrap_or(Edition::E2021),
+            "unstable" => {
+                library.unstable.insert(Symbol::intern(name));
+            }
             "methods" => {
                 let methods = std::iter::once(name).chain(words).map(Method::named);
                 library.methods = methods
@@ -197,6 +203,7 @@ impl Library {
                 .collect(),
             helpers,
             edition: self.edition,
+            unstable: self.unstable.clone(),
         }
     }
 

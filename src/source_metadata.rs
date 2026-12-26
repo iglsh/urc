@@ -105,6 +105,11 @@ pub(crate) fn write(
     } else {
         interface(session, name, input, &directory, &environment)?
     };
+    // As in rustc, `-` is the standard output.
+    if path == Path::new("-") {
+        std::io::Write::write_all(&mut std::io::stdout(), content.as_ref())?;
+        return Ok(path);
+    }
     let temporary = path.with_extension(format!("rmeta.tmp.{}", std::process::id()));
     std::fs::write(&temporary, content)?;
     if let Err(error) = std::fs::rename(&temporary, &path) {
@@ -235,6 +240,9 @@ pub(crate) fn write_dep_info(
             .unwrap();
         }
         content.push('\n');
+    }
+    if file == Path::new("-") {
+        return std::io::Write::write_all(&mut std::io::stdout(), content.as_bytes());
     }
     std::fs::write(&file, content)?;
     if session.opts.json_artifacts {

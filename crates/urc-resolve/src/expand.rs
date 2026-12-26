@@ -343,6 +343,7 @@ impl Resolver<'_> {
     pub(crate) fn new_expansion(&mut self, def: DefId, parent: ExpnId, call_site: Span) -> ExpnId {
         let (kind, _, edition, krate) = self.macro_impl(def);
         let allow_internal_unstable = matches!(kind, MacroImpl::Builtin(_))
+            || self.unstable_macros.contains(&def)
             || matches!(&self.nodes[def.0 as usize], ItemNode::Item(i) if cfg::has_attr(&i.attrs, "allow_internal_unstable"));
         let expn = ExpnId::fresh(ExpnData {
             kind: ExpnKind::Macro,
@@ -399,8 +400,10 @@ impl Resolver<'_> {
         };
         let prev_krate = self.current_krate;
         self.current_krate = self.def(module).krate;
-        let _directory = self.enter_source_directory(self.current_krate);
         let kind_is_macro = matches!(self.def_kind(def), DefKind::Macro(_));
+        // Paths only matter to `macro_rules!` when there are modules in what they make.
+        let rules = kind_is_macro && matches!(self.macro_impl(def).0, MacroImpl::Rules(_));
+        let _directory = (!rules).then(|| self.enter_source_directory(self.current_krate));
         if !kind_is_macro {
             self.sess.dcx.emit(
                 Diag::error(format!(
@@ -493,6 +496,8 @@ impl Resolver<'_> {
             }
         };
         let (_, _, edition, _) = self.macro_impl(def);
+        let _modules = (rules && tokens.iter().any(|token| token.sym == kw::Mod))
+            .then(|| self.enter_source_directory(self.current_krate));
         let out_scope = self.collect_fragment(
             tokens, fragment, module, scope, expn, edition, call_site, derive_of,
         );
@@ -595,6 +600,7 @@ impl Resolver<'_> {
             expn,
             &mut reads,
         );
+        crate::forget_current_directory();
         for name in reads.variables {
             self.record_source_env(self.current_krate, &name);
         }
@@ -828,6 +834,11 @@ impl Resolver<'_> {
                         let file = urc_span::source_map().load_file(&path).map_err(|e| {
                             err(span, format!("couldn't read `{}`: {e}", path.display()))
                         })?;
+                        let dir = crate::loader::ModDir {
+                            in_block: self.modules[&module].dir.in_block,
+                            ..crate::loader::ModDir::owned_by_file(&path)
+                        };
+                        self.include_dirs.insert(expn, (module, dir));
                         let dcx = &self.sess.dcx;
                         let mut toks = urc_syntax::tokenize(file.src, file.start, dcx);
                         toks.pop();

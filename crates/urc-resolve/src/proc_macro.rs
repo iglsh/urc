@@ -34,6 +34,8 @@ pub(crate) struct Macros {
     pub macros: Vec<(String, String)>,
     pub helpers: FxHashMap<urc_span::Symbol, FxHashSet<urc_span::Symbol>>,
     pub edition: Edition,
+    /// The macros with `#[allow_internal_unstable]`.
+    pub unstable: FxHashSet<urc_span::Symbol>,
 }
 
 /// What macros said their output depends on (`proc_macro::tracked`).
@@ -47,9 +49,11 @@ pub(crate) fn load(sysroot: Option<&Path>, library: &Path) -> Result<Macros, Str
     if let Some(native) = bridge::library(library)? {
         return Ok(native.macros());
     }
+    let (helpers, unstable) = declarations(library);
     Ok(Macros {
         macros: legacy::list(sysroot, library)?,
-        helpers: derive_helpers(library),
+        helpers,
+        unstable,
         edition: edition(library),
     })
 }
@@ -67,15 +71,15 @@ pub(crate) fn expand(
     reads: &mut Reads,
 ) -> Result<Vec<Token>, Diag> {
     let mut run = || -> Result<Vec<Token>, String> {
-        let mixed = span.ctxt.apply_mark(expn, Transparency::SemiTransparent);
+        let marked = |transparency| span.with_ctxt(span.ctxt.apply_mark(expn, transparency));
         let call = Call {
             library,
             name,
             input: tree::from_tokens(body),
             arguments: attributes.map(tree::from_tokens),
             environment,
-            call_site: span,
-            mixed_site: span.with_ctxt(mixed),
+            call_site: marked(Transparency::Transparent),
+            mixed_site: marked(Transparency::SemiTransparent),
         };
         let trees = match bridge::library(library)? {
             Some(native) => native.expand(&call, &sess.dcx, reads)?,
@@ -199,19 +203,32 @@ fn edition(library: &Path) -> Edition {
     from_manifest().unwrap_or(Edition::E2021)
 }
 
-/// Helper attributes are absent from the host server's macro list. Recover
-/// declarations from the producer source named by rustc's dep-info.
-fn derive_helpers(
-    library: &Path,
-) -> urc_span::FxHashMap<urc_span::Symbol, urc_span::FxHashSet<urc_span::Symbol>> {
+type Names = FxHashSet<urc_span::Symbol>;
+
+/// Helper attributes, and which macros may use what's unstable, are absent from the host
+/// server's macro list. Recover the declarations from the producer source named by rustc's
+/// dep-info.
+fn declarations(library: &Path) -> (FxHashMap<urc_span::Symbol, Names>, Names) {
     let Some(source) = source_of(library).and_then(|path| std::fs::read_to_string(path).ok())
     else {
-        return FxHashMap::default();
+        return Default::default();
     };
     let dcx = DiagCtxt::buffered();
     let tokens = urc_syntax::tokenize(&source, 0, &dcx);
     let mut helpers = FxHashMap::<_, FxHashSet<_>>::default();
+    let mut unstable = Names::default();
+    // The name of a derive isn't that of its function.
+    let (mut allows, mut derive) = (false, None);
     for (i, token) in tokens.iter().enumerate() {
+        if token.is_ident() && token.sym.as_str() == "allow_internal_unstable" {
+            allows = true;
+        }
+        if token.is_ident() && token.sym.as_str() == "fn" {
+            if std::mem::take(&mut allows) {
+                unstable.extend(derive.or(tokens.get(i + 1).map(|name| name.sym)));
+            }
+            derive = None;
+        }
         if !token.is_ident() || token.sym.as_str() != "proc_macro_derive" {
             continue;
         }
@@ -221,6 +238,7 @@ fn derive_helpers(
         if open.kind != TokenKind::Open(Delim::Paren) || !name.is_ident() {
             continue;
         }
+        derive = Some(name.sym);
         let names = match tail {
             [comma, attributes, open, rest @ ..]
                 if comma.kind == TokenKind::Comma
@@ -242,7 +260,7 @@ fn derive_helpers(
             .and_modify(|previous| previous.retain(|name| names.contains(name)))
             .or_insert(names);
     }
-    helpers
+    (helpers, unstable)
 }
 
 /// Serialize the configured attributes rather than passing the original

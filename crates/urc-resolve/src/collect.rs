@@ -26,6 +26,7 @@ fn empty_resolver(sess: &Session, crate_name: Symbol) -> Resolver<'_> {
         crate_features: Default::default(),
         attribute_macro_names: Default::default(),
         derive_helpers: Default::default(),
+        unstable_macros: Default::default(),
         crate_no_main: Default::default(),
         libtest: None,
         loads_libtest: false,
@@ -71,6 +72,7 @@ fn empty_resolver(sess: &Session, crate_name: Symbol) -> Resolver<'_> {
         item_expns: Default::default(),
         loader: Loader::default(),
         expn_crates: Default::default(),
+        include_dirs: Default::default(),
         crate_roots: Vec::new(),
         proc_macro_crates: Default::default(),
         current_krate: crate::CrateNum::LOCAL,
@@ -965,6 +967,18 @@ impl<'s> Resolver<'s> {
         }
     }
 
+    /// Where `mod x;` in `module`, from the expansion `expn`, looks for files: next to the
+    /// innermost file `include!`d into that module, or in the module's own directory.
+    pub(crate) fn mod_dir(&self, module: DefId, mut expn: ExpnId) -> crate::loader::ModDir {
+        while !self.include_dirs.is_empty() && expn != ExpnId::ROOT {
+            if let Some((_, dir)) = self.include_dirs.get(&expn).filter(|(m, _)| *m == module) {
+                return dir.clone();
+            }
+            expn = expn.data().parent;
+        }
+        self.modules[&module].dir.clone()
+    }
+
     fn collect_mod(
         &mut self,
         module: DefId,
@@ -974,7 +988,7 @@ impl<'s> Resolver<'s> {
         expn: ExpnId,
     ) -> ScopeId {
         let ident = item.ident;
-        let parent_dir = self.modules[&module].dir.clone();
+        let parent_dir = self.mod_dir(module, expn);
         let ItemKind::Mod(_, kind) = &mut item.kind else {
             unreachable!()
         };
@@ -2039,7 +2053,10 @@ impl<'s> Resolver<'s> {
 
         match loaded {
             Some(crate::proc_macro::Macros {
-                macros, helpers, ..
+                macros,
+                helpers,
+                unstable,
+                ..
             }) => {
                 for (name, kind) in macros {
                     let kind = match kind.as_str() {
@@ -2062,6 +2079,9 @@ impl<'s> Resolver<'s> {
                         vis: Vis::Public,
                     });
                     self.nodes.push(ItemNode::None);
+                    if unstable.contains(&symbol) {
+                        self.unstable_macros.insert(def);
+                    }
                     if kind == MacroKind::Derive
                         && let Some(names) = helpers.get(&symbol)
                     {
@@ -2180,6 +2200,9 @@ impl<'s> Resolver<'s> {
                 } else if is_proc_macro_dylib(p) {
                     self.load_proc_macro_crate(name_sym, p);
                 }
+            } else {
+                // `--extern proc_macro`: a crate of the sysroot.
+                self.try_load_named_crate(name_sym);
             }
         }
 

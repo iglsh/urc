@@ -274,3 +274,58 @@ fn futures_are_send_by_what_they_keep() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// What build scripts and generated code ask of the driver: metadata on the standard output,
+/// a crate of the sysroot by name only, and modules next to an included file.
+#[test]
+fn output_sysroot_crates_and_included_modules() {
+    let root = std::env::temp_dir().join(format!("urc-driver-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("data/parts")).unwrap();
+    let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+    write(
+        "src/main.rs",
+        "include!(\"../data/all.rs\"); fn main() { assert_eq!(part::X + next::Y, 3); }",
+    );
+    write(
+        "data/all.rs",
+        "#[path = \"parts/one.data\"] mod part; mod next;",
+    );
+    write("data/parts/one.data", "pub const X: u8 = 1;");
+    write("data/next.rs", "pub const Y: u8 = 2;");
+    write(
+        "macros.rs",
+        "use ::proc_macro::*; #[proc_macro] pub fn m(t: TokenStream) -> TokenStream { t }",
+    );
+    write("empty.rs", "pub fn f() {}");
+    for compiler in [env!("CARGO_BIN_EXE_urc"), "rustc"] {
+        let run = |arguments: &[&str]| {
+            let mut command = Command::new(compiler);
+            command.current_dir(&root).arg("--edition=2021");
+            let output = command.args(arguments).output().unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "{compiler}: {arguments:?}: {errors}"
+            );
+            output.stdout
+        };
+        run(&["src/main.rs", "-o", "main"]);
+        assert!(Command::new(root.join("main")).status().unwrap().success());
+        run(&[
+            "macros.rs",
+            "--crate-type=proc-macro",
+            "--extern=proc_macro",
+        ]);
+        let metadata = run(&[
+            "empty.rs",
+            "--crate-type=rlib",
+            "--emit=metadata",
+            "-o",
+            "-",
+        ]);
+        assert!(!metadata.is_empty(), "{compiler}");
+        assert!(!root.join("-").exists(), "{compiler}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

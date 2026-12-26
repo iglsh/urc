@@ -117,6 +117,7 @@ fn own_macros_see_text_positions_and_what_they_track() {
 }
 
 const MACROS: &str = r#"
+    #![feature(allow_internal_unstable)]
     extern crate proc_macro;
     use proc_macro::*;
     #[proc_macro_derive(Text, attributes(helper))]
@@ -160,6 +161,11 @@ const MACROS: &str = r#"
         TokenTree::Literal(Literal::string(&text)).into()
     }
     #[proc_macro]
+    #[allow_internal_unstable(variant_count)]
+    pub fn variants(_: TokenStream) -> TokenStream {
+        "::std::mem::variant_count::<Option<u8>>()".parse().unwrap()
+    }
+    #[proc_macro]
     pub fn spacing(input: TokenStream) -> TokenStream {
         let text: String = input.into_iter().map(|tree| match tree {
             TokenTree::Punct(punct) => format!("{}{}", punct.as_char(), (punct.spacing() == Spacing::Joint) as u8),
@@ -183,6 +189,7 @@ const PROGRAM: &str = r#"
     fn main() {
         println!("{TEXT}\n{PARSED}\n{REBUILT}\n{POSITION}");
         println!("{} {}", macros::sum!(1 2 (3 * 4)), macros::literals!());
+        println!("{}", macros::variants!());
         println!("{}", macros::spacing!(a+=b & 'c :: <-d> .. -1 &(x) #[y] $ z));
     }
 "#;
