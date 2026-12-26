@@ -221,12 +221,14 @@ impl Resolver<'_> {
                             span,
                             kind: BindingKind::Def,
                         }),
-                        None => match self.resolve_ident_lexical_ext(source, ns, module, weak) {
-                            Lookup::Found(b) if matches!(b.kind, BindingKind::Import(i) if i == idx) => {
-                                Lookup::NotFound
+                        None => {
+                            match self.resolve_ident_lexical_ext(source, ns, module, weak, None) {
+                                Lookup::Found(b) if matches!(b.kind, BindingKind::Import(i) if i == idx) => {
+                                    Lookup::NotFound
+                                }
+                                other => other,
                             }
-                            other => other,
-                        },
+                        }
                     }
                 }
             };

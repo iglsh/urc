@@ -315,7 +315,7 @@ fn generate_items_and_report_panics(compiler: &str, sysroot: &Path) {
             };
             format!("impl {name} {{ pub fn derived() -> u32 {{ 7 }} }}").parse().unwrap()
         }
-        #[proc_macro_derive(Helper, attributes(configured))]
+        #[proc_macro_derive(Helper, attributes(configured, vec))]
         pub fn helper(_: TokenStream) -> TokenStream {
             "macro_rules! helper { () => { $crate::Origin }; }".parse().unwrap()
         }
@@ -371,7 +371,8 @@ fn generate_items_and_report_panics(compiler: &str, sysroot: &Path) {
             () => {{
                 #[derive($crate::Helper)]
                 #[configured]
-                struct Marker;
+                #[vec]
+                struct Marker(#[vec] u8);
                 helper!()
             }};
         }

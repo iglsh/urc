@@ -173,7 +173,7 @@ impl Resolver<'_> {
                     found => return found,
                 }
             }
-            match self.resolve_ident_lexical_ext(ident, Ns::Macro, module, weak) {
+            match self.resolve_ident_lexical_ext(ident, Ns::Macro, module, weak, Some(bang)) {
                 Lookup::Found(b) => match b.res {
                     Res::Def(_, d) => MacroLookup::Found(d),
                     _ => MacroLookup::NotFound,
@@ -195,7 +195,9 @@ impl Resolver<'_> {
         // makes `missing::panic!` invoke an unrelated exported panic macro.
         if segs.len() == 1 && matches!(res, MacroLookup::NotFound) {
             if let Some(last) = segs.last() {
-                if let Some(d) = self.macro_use_for(last.name, module) {
+                if let Some(d) = self.macro_use_for(last.name, module)
+                    && self.is_called_like(&Res::Def(self.def_kind(d), d), Some(bang))
+                {
                     return MacroLookup::Found(d);
                 }
             }

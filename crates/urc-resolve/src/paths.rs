@@ -1,7 +1,10 @@
 //! Resolving names and paths in module scopes.
 
-use crate::{Binding, BindingKind, DefId, DefKind, Ns, PrimTy, Res, Resolver, Vis};
+use crate::{
+    Binding, BindingKind, DefId, DefKind, ItemNode, MacroKind, Ns, PrimTy, Res, Resolver, Vis,
+};
 use urc_span::{Ident, Span, Symbol, SyntaxContext, kw};
+use urc_syntax::token::TokenKind;
 
 #[derive(Clone, Copy, Debug)]
 pub enum PathResult {
@@ -164,17 +167,18 @@ impl Resolver<'_> {
     /// Like rustc during expansion, scopes that may still get the name from a macro or a
     /// glob don't stop the search: the first name found further out is used.
     pub fn resolve_ident_lexical(&self, ident: Ident, ns: Ns, scope: DefId) -> Lookup {
-        self.resolve_ident_lexical_ext(ident, ns, scope, false)
+        self.resolve_ident_lexical_ext(ident, ns, scope, false, None)
     }
 
     /// `weak_before`: a scope searched before this one (the `macro_rules!` scope) may still
-    /// get the name.
+    /// get the name. `bang`: only a macro called like that, `name!()` or as an attribute.
     pub(crate) fn resolve_ident_lexical_ext(
         &self,
         ident: Ident,
         ns: Ns,
         scope: DefId,
         weak_before: bool,
+        bang: Option<bool>,
     ) -> Lookup {
         let mut cur = scope;
         let mut no_prelude = false;
@@ -184,8 +188,8 @@ impl Resolver<'_> {
         let mut ctxt = ident.span.ctxt.normalize_to_macros_2_0();
         loop {
             match self.lookup_in_module_ext(cur, ident.name, ns, ctxt) {
-                Ok(Some(b)) => return Lookup::Found(b),
-                Ok(None) => {}
+                Ok(Some(b)) if self.is_called_like(&b.res, bang) => return Lookup::Found(b),
+                Ok(_) => {}
                 Err(Undetermined::Weak) => weak = true,
                 Err(Undetermined::Strong) => return Lookup::Indeterminate,
             }
@@ -214,9 +218,26 @@ impl Resolver<'_> {
             }
             break;
         }
-        match self.resolve_in_preludes(ident.name, ns, no_prelude, cur) {
+        match self.resolve_in_preludes(ident.name, ns, no_prelude, cur, bang) {
             Lookup::NotFound if weak => Lookup::Indeterminate,
             other => other,
+        }
+    }
+
+    /// Whether a macro is called as `name!()`, or else as `#[name]`. An attribute `#[vec]` of a
+    /// derive isn't the macro `vec!`: lookups go on past it.
+    pub(crate) fn is_called_like(&self, res: &Res, bang: Option<bool>) -> bool {
+        let (Some(bang), Res::Def(DefKind::Macro(kind), def)) = (bang, res) else {
+            return true;
+        };
+        match kind {
+            MacroKind::Attr | MacroKind::Derive => !bang,
+            // The library declares its built-in attributes and derives as `macro` items.
+            MacroKind::Bang => {
+                bang || matches!(&self.nodes[def.0 as usize], ItemNode::Item(item)
+                    if crate::cfg::has_attr(&item.attrs, "rustc_builtin_macro")
+                        || has_attribute_rules(item))
+            }
         }
     }
 
@@ -226,6 +247,7 @@ impl Resolver<'_> {
         ns: Ns,
         no_implicit_prelude: bool,
         scope: DefId,
+        bang: Option<bool>,
     ) -> Lookup {
         let allow_prelude = !no_implicit_prelude || self.has_prelude_import_for(scope);
         match ns {
@@ -235,7 +257,10 @@ impl Resolver<'_> {
                 }
             }
             Ns::Macro => {
-                if allow_prelude && let Some(m) = self.macro_use_for(name, scope) {
+                if allow_prelude
+                    && let Some(m) = self.macro_use_for(name, scope)
+                    && self.is_called_like(&Res::Def(self.def_kind(m), m), bang)
+                {
                     return Self::found(Res::Def(self.def_kind(m), m));
                 }
             }
@@ -243,7 +268,8 @@ impl Resolver<'_> {
         }
         if allow_prelude && let Some(prelude) = self.prelude_of(scope) {
             match self.lookup_in_module(prelude, name, ns) {
-                Lookup::Found(b) => return Lookup::Found(b),
+                Lookup::Found(b) if self.is_called_like(&b.res, bang) => return Lookup::Found(b),
+                Lookup::Found(_) => {}
                 Lookup::Indeterminate => return Lookup::Indeterminate,
                 Lookup::NotFound => {}
             }
@@ -464,4 +490,34 @@ impl Resolver<'_> {
 fn next_path_segment_is_from_expansion(path: &[Ident]) -> bool {
     path.get(1)
         .is_some_and(|segment| segment.span.ctxt != SyntaxContext::ROOT)
+}
+
+/// Whether a `macro_rules!` has rules like `derive() (…) => {…}`.
+fn has_attribute_rules(item: &urc_syntax::ast::Item) -> bool {
+    let urc_syntax::ast::ItemKind::MacroDef(definition) = &item.kind else {
+        return false;
+    };
+    let mut depth = 0;
+    let mut starts = true;
+    let mut tokens = definition.body.tokens.tokens().iter().peekable();
+    while let Some(token) = tokens.next() {
+        match token.kind {
+            TokenKind::Open(_) => depth += 1,
+            TokenKind::Close(_) => depth -= 1,
+            TokenKind::Semi if depth == 0 => {
+                starts = true;
+                continue;
+            }
+            _ if starts
+                && token.is_ident()
+                && matches!(token.sym.as_str(), "attr" | "derive")
+                && matches!(tokens.peek(), Some(next) if matches!(next.kind, TokenKind::Open(_))) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+        starts = false;
+    }
+    false
 }

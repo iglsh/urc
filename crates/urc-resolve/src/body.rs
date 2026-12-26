@@ -1010,47 +1010,63 @@ impl BodyExpander<'_, '_> {
     }
 
     /// Expands item-level macro calls collected into a block scope (`thread_local! {}` in
-    /// a function body), and those their expansions produce.
+    /// a function body), and those their expansions produce. In a module inside the block, the
+    /// macro's name can come from an import, so imports take turns with calls.
     fn expand_block_invocations(&mut self, from: usize) {
-        let mut i = from;
-        while i < self.r.invocations.len() {
-            let inv = &self.r.invocations[i];
-            if inv.done || inv.failed {
-                i += 1;
-                continue;
-            }
-            let (path, bang) = match &inv.kind {
-                crate::InvocKind::Bang(m) => (m.path.clone(), true),
-                crate::InvocKind::Derive { path, .. } => (path.clone(), false),
-                crate::InvocKind::Attr { path, .. } => (path.clone(), false),
-            };
-            let module = inv.module;
-            let scope = inv.scope;
-            match self.r.resolve_macro_path(&path, module, scope, bang) {
-                MacroLookup::Found(def) => self.r.expand_invocation(i, def),
-                _ if self.r.pass_over_attribute(i, true) => {}
-                _ => {
-                    let name = path
-                        .segments
-                        .iter()
-                        .map(|s| s.ident.as_str())
-                        .collect::<Vec<_>>()
-                        .join("::");
-                    let what = self.r.invocations[i].kind.describe();
-                    self.r.sess.dcx.emit(
-                        Diag::error(format!("cannot find {what} `{name}` in this scope"))
-                            .span(path.span, ""),
-                    );
-                    self.r.invocations[i].failed = true;
-                    // Later items in the block see the scope as if the call weren't there.
+        let mut forced = false;
+        loop {
+            let mut progress = false;
+            let mut waiting = false;
+            let mut i = from;
+            while i < self.r.invocations.len() {
+                let inv = &self.r.invocations[i];
+                if !inv.done && !inv.failed {
+                    if self.expand_block_invocation(i, forced) {
+                        progress = true;
+                    } else {
+                        waiting = true;
+                    }
                 }
+                i += 1;
             }
-            i += 1;
+            if !waiting || forced && !progress {
+                break;
+            }
+            progress |= self.r.resolve_imports_round();
+            forced = !progress;
         }
         // The textual scope continues after the last invocation's output.
         if let TextualScope::Invocation { invoc, parent } = self.r.scopes[self.scope.0 as usize] {
             self.scope = self.r.invocations[invoc].output_scope.unwrap_or(parent);
         }
+    }
+
+    /// Whether the call is dealt with. `forced`: nothing else can make its macro known.
+    fn expand_block_invocation(&mut self, i: usize, forced: bool) -> bool {
+        let inv = &self.r.invocations[i];
+        let (path, bang) = match &inv.kind {
+            crate::InvocKind::Bang(m) => (m.path.clone(), true),
+            crate::InvocKind::Derive { path, .. } | crate::InvocKind::Attr { path, .. } => {
+                (path.clone(), false)
+            }
+        };
+        let (module, scope) = (inv.module, inv.scope);
+        match self.r.resolve_macro_path(&path, module, scope, bang) {
+            MacroLookup::Found(def) => self.r.expand_invocation(i, def),
+            _ if self.r.pass_over_attribute(i, forced) => {}
+            _ if forced => {
+                let name = crate::expand::path_to_string(&path);
+                let what = self.r.invocations[i].kind.describe();
+                self.r.sess.dcx.emit(
+                    Diag::error(format!("cannot find {what} `{name}` in this scope"))
+                        .span(path.span, ""),
+                );
+                // Later items in the block see the scope as if the call weren't there.
+                self.r.invocations[i].failed = true;
+            }
+            _ => return false,
+        }
+        true
     }
 }
 
