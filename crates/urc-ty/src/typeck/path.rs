@@ -522,6 +522,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             let Some(item) = self.tcx.assoc_item(imp, name, true) else {
                 continue;
             };
+            // A trait's item goes before one of the library that isn't stable yet.
+            if bounds_hold && self.is_unstable(item) {
+                continue;
+            }
             let matched = self.infcx.commit_if_ok(|| {
                 let solver = self.solver();
                 let args = solver.fresh_args(imp);

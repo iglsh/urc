@@ -879,6 +879,7 @@ impl TyCtxt<'_> {
     // need the ordinary type checker to resolve their obligations.
     fn closed_inherent_member(
         &self,
+        owner: DefId,
         base: Ty,
         name: urc_span::Symbol,
         kind: DefKind,
@@ -889,7 +890,10 @@ impl TyCtxt<'_> {
             (self.hir.def_kind(item) == kind && self.type_of(imp) == base).then_some(item)
         });
         let member = members.next()?;
-        (self.identity_args(member).is_empty() && members.next().is_none()).then_some(member)
+        (self.identity_args(member).is_empty()
+            && members.next().is_none()
+            && self.hir.missing_feature(owner, member).is_none())
+        .then_some(member)
     }
 
     /// The inherent associated constant `base::name` as `owner` sees it, and the arguments
@@ -909,6 +913,10 @@ impl TyCtxt<'_> {
             };
             if self.hir.def_kind(item) != DefKind::AssocConst {
                 continue;
+            }
+            // A trait's constant goes before it, if there is one.
+            if self.hir.missing_feature(owner, item).is_some() {
+                return None;
             }
             if self.identity_args(imp).is_empty() && self.type_of(imp) == base {
                 return Some(Some((item, Args::EMPTY)));
@@ -2040,6 +2048,7 @@ impl TyCtxt<'_> {
                         let receiver = lower.lower(base).subst(args);
                         if !receiver.has_errors()
                             && let Some(def) = self.closed_inherent_member(
+                                b.owner,
                                 receiver,
                                 seg.ident.name,
                                 DefKind::AssocFn,
@@ -2267,8 +2276,12 @@ impl TyCtxt<'_> {
                     return None;
                 }
                 if matches!(expected.kind(), TyKind::Adt(..))
-                    && let Some(def) =
-                        self.closed_inherent_member(base_ty, seg.ident.name, DefKind::AssocConst)
+                    && let Some(def) = self.closed_inherent_member(
+                        b.owner,
+                        base_ty,
+                        seg.ident.name,
+                        DefKind::AssocConst,
+                    )
                     && self.type_of(def) == expected
                     && let hir::ItemKind::Const {
                         body: Some(init), ..
