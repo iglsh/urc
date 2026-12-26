@@ -147,35 +147,41 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
             return if op.is_comparison() { Ty::BOOL } else { lt_s };
         }
-        if matches!(op, BinOpKind::Shl | BinOpKind::Shr) {
-            let integral =
-                |ty: Ty| ty.is_integral() || matches!(ty.kind(), TyKind::Infer(InferTy::IntVar(_)));
-            if integral(lt_s) && integral(rt_s) {
-                return lt_s;
-            }
-            // The shift count and result have independent types. An unknown
-            // left operand still needs its own trait obligation.
-            let result = self.check_overloaded_binop(e, op, l, r, lt, rt, span);
-            let primitive = |ty: Ty| match *ty.kind() {
-                TyKind::Ref(inner, _) => inner,
-                _ => ty,
-            };
-            let left = primitive(lt_s);
-            // A crate that brings its own `Shl` gives it a meaning of its own.
-            let from_core = (self.tcx.lang_item(op_lang(op).0))
-                .is_some_and(|trait_| !self.tcx.hir.is_local(trait_));
-            if from_core
-                && integral(left)
-                && integral(primitive(rt_s))
-                && self.shallow(result).is_ty_var()
-            {
-                // Core's borrowed integer shift returns the left integer type,
-                // even while the count's integer type is still being inferred.
-                self.demand_eq(span, left, result);
-            }
-            return result;
+        let result = self.check_overloaded_binop(e, op, l, r, lt, rt, span);
+        // A crate that brings its own operators gives them a meaning of their own.
+        let from_core = (self.tcx.lang_item(op_lang(op).0))
+            .is_some_and(|trait_| !self.tcx.hir.is_local(trait_));
+        if from_core
+            && !result.is_error()
+            && let Some(left) = self.demand_operands_behind_refs(op, r, lt_s, rt_s)
+            && !op.is_comparison()
+        {
+            self.demand_eq(span, left, result);
         }
-        self.check_overloaded_binop(e, op, l, r, lt, rt, span)
+        result
+    }
+
+    /// `5.0 + &6.0f32` goes through an impl, but its operands' types are as tied to each other
+    /// as those of the built-in operator, so inference can use that. The left one's, if so.
+    fn demand_operands_behind_refs(
+        &self,
+        op: BinOpKind,
+        r: ExprId,
+        lt: Ty,
+        rt: Ty,
+    ) -> Option<Ty> {
+        let behind = |ty: Ty| match *ty.kind() {
+            TyKind::Ref(inner, Mutability::Not) => self.structurally_resolve(inner),
+            _ => ty,
+        };
+        let (left, right) = (behind(lt), behind(rt));
+        if (left, right) == (lt, rt) || !builtin_binop(op, left, right) {
+            return None;
+        }
+        if !matches!(op, BinOpKind::Shl | BinOpKind::Shr) {
+            self.demand_eq(self.span(r), left, right);
+        }
+        Some(left)
     }
 
     fn check_overloaded_binop(
@@ -364,6 +370,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 .borrow_mut()
                 .overloaded
                 .insert(e, Callee { def: m, args });
+        }
+        if !self.tcx.hir.is_local(trait_) {
+            self.demand_operands_behind_refs(op, r, lt_s, rt_s);
         }
         Ty::UNIT
     }
