@@ -158,7 +158,7 @@ impl Resolver<'_> {
         };
         let helper = match path.segments.as_slice() {
             // The library itself has no such macros while it is being compiled.
-            [name] if matches!(name.ident.as_str(), "test" | "bench") => Helper::Yes,
+            [name] if matches!(name.ident.as_str(), "test" | "bench") => Helper::Unknown,
             [name] => self.derive_helper(&item.attrs, name.ident.name, call.module, call.scope),
             _ => Helper::No,
         };

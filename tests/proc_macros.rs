@@ -540,6 +540,14 @@ fn generate_items_and_report_panics(compiler: &str, sysroot: &Path) {
             #[test]
             fn attribute_macro() {}
         }
+        mod passed_on {
+            use super::first::test;
+            #[test]
+            fn attribute_macro_too() {}
+        }
+        mod first { pub use super::second::test; }
+        mod second { pub use super::third::test; }
+        mod third { pub use host_macros::test; }
     "#,
     )
     .unwrap();
