@@ -115,7 +115,8 @@ impl Resolver<'_> {
                 return false;
             }
         };
-        let mut list = format!("edition {:?}\nmethods {methods}\n", self.edition_of(root));
+        let edition = self.edition_of(root).as_str();
+        let mut list = format!("edition {edition}\nmethods {methods}\n");
         let mut entries = String::new();
         let mut count = 0;
         for index in self.base.defs..self.defs.len() {
