@@ -174,7 +174,10 @@ pub fn saved_locals(
                         match rv {
                             Rvalue::Ref(_, p) | Rvalue::RawPtr(_, p) => {
                                 e.read(p);
-                                borrowed.insert(p.local);
+                                // What a local points to isn't in the local.
+                                if !p.projection.contains(&PlaceElem::Deref) {
+                                    borrowed.insert(p.local);
+                                }
                             }
                             Rvalue::Len(p) | Rvalue::Discriminant(p) | Rvalue::CopyForDeref(p) => {
                                 e.read(p)

@@ -1,6 +1,7 @@
 // edition: 2024
 // What's not needed after an `.await` isn't part of the future.
 use std::future::{Ready, poll_fn, ready};
+use std::pin::Pin;
 use std::task::Poll;
 
 #[repr(C)]
@@ -30,6 +31,19 @@ fn main() {
         let value = 5u64;
         poll_fn(|_| Poll::Ready(value.to_string())).await
     };
+    // The closure points past `futures`, which is then done with.
+    let reborrowed = async {
+        let mut disabled = 0u8;
+        let mut futures = (ready(0i32),);
+        let futures = &mut futures;
+        poll_fn(|cx| {
+            disabled |= 1;
+            let (future, ..) = &mut *futures;
+            Pin::new(future).poll(cx)
+        })
+        .await
+    };
+    println!("{}", size_of_val(&reborrowed));
     println!("{} {} {}", size_of_val(&empty), size_of_val(&joined), size_of_val(&text));
     println!("{}", size_of_val(&buffer) < 64);
 }
