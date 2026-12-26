@@ -4,7 +4,7 @@ use super::{Adjust, Adjustment, Expectation, FnCtxt, LoopCtxt};
 use crate::lower_ty::TyLowerer;
 use crate::ty::*;
 use urc_hir as hir;
-use urc_hir::{BorrowKind, DefId, ExprId, ExprKind, Mutability};
+use urc_hir::{BorrowKind, DefId, ExprId, ExprKind, Mutability, PatId, PatKind};
 use urc_span::{Diag, Span};
 use urc_syntax::token::LitKind;
 
@@ -85,6 +85,65 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         }
         self.demand_eq(self.span(e), ty, t);
         ty
+    }
+
+    /// `e`'s type `t`, except that a `!` becomes whatever its use asks for.
+    pub(crate) fn never_to_any(&self, e: ExprId, t: Ty) -> Ty {
+        if !self.shallow(t).is_never() {
+            return t;
+        }
+        let target = self.next_ty_var(self.span(e));
+        self.demand_coerce(e, t, target);
+        target
+    }
+
+    /// Checks what `pats` match on. A `!` matches patterns of any type, unless they bind a
+    /// reference to it or it is a place none of them reads.
+    fn check_scrutinee(&self, e: ExprId, mut pats: impl Iterator<Item = PatId> + Clone) -> Ty {
+        let t = self.check_expr(e);
+        if self.shallow(t).is_never()
+            && pats.clone().next().is_some()
+            && !pats.clone().any(|p| self.binds_by_ref(p))
+            && (!self.is_place(e) || pats.all(|p| self.pat_reads(p)))
+        {
+            return self.never_to_any(e, t);
+        }
+        t
+    }
+
+    /// Whether a pattern has a `ref` binding.
+    fn binds_by_ref(&self, p: PatId) -> bool {
+        matches!(
+            self.body.pat(p).kind,
+            PatKind::Binding {
+                mode: hir::BindingMode::Ref { .. },
+                ..
+            }
+        ) || (self.body.pat_children(p).into_iter()).any(|p| self.binds_by_ref(p))
+    }
+
+    /// Whether matching a place against a pattern surely reads it.
+    fn pat_reads(&self, p: PatId) -> bool {
+        match &self.body.pat(p).kind {
+            PatKind::Wild => false,
+            PatKind::Or(pats) => pats.iter().all(|&p| self.pat_reads(p)),
+            _ => true,
+        }
+    }
+
+    /// Whether `e` names a place rather than making a value.
+    fn is_place(&self, e: ExprId) -> bool {
+        match &self.body.expr(e).kind {
+            ExprKind::Path(hir::QPath::Resolved(_, path)) => matches!(
+                path.res,
+                hir::Res::Local(..) | hir::Res::Def(hir::DefKind::Static { .. }, _)
+            ),
+            ExprKind::Type(x, _) => self.is_place(*x),
+            ExprKind::Unary(hir::UnOp::Deref, _) | ExprKind::Field(..) | ExprKind::Index(..) => {
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Checks `e` and coerces it to `ty`.
@@ -192,7 +251,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     .zip(hints)
                     .map(|(&x, h)| match h {
                         Some(h) => self.check_expr_coercible_to(x, h),
-                        None => self.check_expr(x),
+                        None => {
+                            let t = self.check_expr(x);
+                            self.never_to_any(x, t)
+                        }
                     })
                     .collect();
                 Ty::tuple(&tys)
@@ -265,7 +327,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
             ExprKind::If { cond, then, els } => self.check_if(*cond, *then, *els, expected, span),
             ExprKind::Let { pat, init } => {
-                let t = self.check_expr(*init);
+                let t = self.check_scrutinee(*init, std::iter::once(*pat));
                 self.check_pat_top(*pat, t, false);
                 Ty::BOOL
             }
@@ -287,7 +349,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     return Ty::NEVER;
                 }
                 self.diverges.set(false);
-                ctx.break_ty.unwrap_or(Ty::UNIT)
+                ctx.break_ty.unwrap_or(Ty::NEVER)
             }
             ExprKind::Match {
                 scrutinee, arms, ..
@@ -303,7 +365,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 if let Some(id) = label {
                     let ctx = self.loops.borrow_mut()[id.index()].take().unwrap();
                     if ctx.may_break {
-                        let bt = ctx.break_ty.unwrap_or(Ty::UNIT);
+                        let bt = ctx.break_ty.unwrap_or(t);
                         if let Some(tail) = b.tail {
                             self.demand_coerce(tail, t, bt);
                         } else if !self.shallow(t).is_never() {
@@ -346,7 +408,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 };
                 if let Some(ctx) = self.loops.borrow_mut()[target.index()].as_mut() {
                     ctx.may_break = true;
-                    if ctx.break_ty.is_none() {
+                    // `break loop {}` leaves the type to the others.
+                    if ctx.break_ty.is_none() && !self.shallow(ty).is_never() {
                         ctx.break_ty = Some(ty);
                     }
                 }
@@ -544,8 +607,21 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             match b.tail {
                 Some(t) => {
                     let ty = self.check_expr_with(t, expected);
-                    if self.diverges.get() && !self.shallow(ty).is_never() {
-                        // Code after a diverging statement: the block has the tail's type.
+                    // `&{ panic!() }` where a `&u8` is expected: the block is a `u8`.
+                    if self.shallow(ty).is_never()
+                        && let Some(want) = expected.only_has_type()
+                        && let want = self.shallow(want)
+                        && !matches!(
+                            want.kind(),
+                            TyKind::Never
+                                | TyKind::Infer(_)
+                                | TyKind::Str
+                                | TyKind::Slice(_)
+                                | TyKind::Dynamic(_)
+                        )
+                    {
+                        self.demand_coerce(t, ty, want);
+                        return want;
                     }
                     ty
                 }
@@ -673,7 +749,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         span: Span,
     ) -> Ty {
         let expected = self.expected_of_branches(expected);
-        let st = self.check_expr(scrutinee);
+        let st = self.check_scrutinee(scrutinee, arms.iter().map(|arm| arm.pat));
         let scrut_diverges = self.diverges.replace(false);
         let mut branch_tys = Vec::new();
         let mut all_diverge = !arms.is_empty();

@@ -906,16 +906,44 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
 
     /// Default numeric variables and unresolved never-coercion targets.
     fn fallback(&self) {
+        self.default_to_f32();
         self.infcx.default_numeric_vars();
         let krate = self.tcx.hir.def_krates[self.owner.0 as usize];
-        let fallback = if self.tcx.hir.crate_editions[krate as usize] >= urc_span::Edition::E2024 {
-            Ty::NEVER
-        } else {
-            Ty::UNIT
-        };
+        let edition = self.tcx.hir.crate_editions[krate as usize];
         for &v in self.diverging_vars.borrow().iter() {
             if let TyKind::Infer(InferTy::TyVar(n)) = *self.shallow(v).kind() {
+                // Before `!` was a type of its own this was `()`, and older code relies on it
+                // (`parse()?;` with `T: FromStr`).
+                let unit = edition < urc_span::Edition::E2024
+                    && !self.fallback_works(n, Ty::NEVER)
+                    && self.fallback_works(n, Ty::UNIT);
+                let fallback = if unit { Ty::UNIT } else { Ty::NEVER };
                 self.infcx.force_ty_var(n, fallback);
+            }
+        }
+    }
+
+    /// Whether nothing asked of a type variable fails if it is `ty`.
+    fn fallback_works(&self, var: u32, ty: Ty) -> bool {
+        self.infcx.probe(|| {
+            self.infcx.force_ty_var(var, ty);
+            (self.obligations.borrow().iter()).all(|o| self.evaluate(o.predicate) != Eval::Fails)
+        })
+    }
+
+    /// A float literal that must convert into an `f32` is one, as `f64` never does.
+    fn default_to_f32(&self) {
+        let Some(from) = self.tcx.lang_item("From") else {
+            return;
+        };
+        for o in self.obligations.borrow().iter() {
+            if let Predicate::Trait(tr) = o.predicate
+                && tr.def == from
+                && self.shallow(tr.self_ty()) == Ty::F32
+                && let source = self.shallow(tr.args.ty(1))
+                && matches!(source.kind(), TyKind::Infer(InferTy::FloatVar(_)))
+            {
+                let _ = self.infcx.unify(source, Ty::F32);
             }
         }
     }

@@ -161,6 +161,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             let rcvr_ty = self.resolve(rcvr_ty);
             steps = self.autoderef_steps(rcvr_ty, span);
             pick = self.probe_method(&steps, name, Some(args.len()), span);
+            // A method of something that is only known to come from a `!` is one of `!`.
+            if pick.is_none()
+                && let Some(&(last, _)) = steps.last()
+                && let last = self.shallow(last)
+                && last.is_ty_var()
+                && (self.diverging_vars.borrow().iter()).any(|&v| self.shallow(v) == last)
+            {
+                let _ = self.infcx.unify(last, Ty::NEVER);
+                steps = self.autoderef_steps(rcvr_ty, span);
+                pick = self.probe_method(&steps, name, Some(args.len()), span);
+            }
         }
         let Some(pick) = pick else {
             for &a in args {
