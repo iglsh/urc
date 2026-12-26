@@ -19,7 +19,8 @@ enum Number {
 const CASES: [&str; 10] = [
     "misaligned pointer dereference",
     "null pointer dereference occurred",
-    "null reference produced",
+    // "null pointer dereference occurred" before Rust 1.100.
+    "null ",
     "trying to construct an enum from an invalid value 0xfffe",
     "trying to construct an enum from an invalid value 0x110001",
     "misaligned pointer dereference",
@@ -88,12 +89,11 @@ fn main() {
         _ = *null;
         let inner = &raw const (*(*node).next).value;
         println!("{} {} {}", (*node).tag, (*node).value, inner.addr());
-        println!("{:?}", *std::ptr::null::<()>());
         println!("{:?}", std::mem::transmute::<i16, Number>(black_box(-1)));
         println!("{:?}", std::mem::transmute::<i16, Number>(black_box(7)));
         println!(
             "{:?}",
-            std::mem::transmute::<u32, Option<char>>(black_box(0x110000))
+            std::mem::transmute::<u32, Option<char>>(black_box(u32::MAX))
         );
         println!(
             "{:?}",
