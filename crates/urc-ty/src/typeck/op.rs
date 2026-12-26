@@ -527,8 +527,15 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 // An explicit pointer cast may strengthen mutability, so it is
                 // not always a coercion. Still relate inferred pointee types,
                 // including placeholders nested in slices (`*const [_]`).
-                if f.has_infer() || t.has_infer() {
-                    let _ = self.infcx.commit_if_ok(|| self.infcx.unify(f, *t));
+                if (f.has_infer() || t.has_infer())
+                    && self.infcx.commit_if_ok(|| self.infcx.unify(f, *t)).is_err()
+                    && let (TyKind::Ref(array, from_mut), TyKind::RawPtr(_, to_mut)) =
+                        (from_s.kind(), to_s.kind())
+                    && (*from_mut == Mutability::Mut || *to_mut == Mutability::Not)
+                    && let TyKind::Array(elem, _) = *self.structurally_resolve(*array).kind()
+                {
+                    // `&[T; N] as *const T`: the pointee is the array's element type.
+                    let _ = self.infcx.commit_if_ok(|| self.infcx.unify(elem, *t));
                 }
             }
             let from = self.resolve(from);
