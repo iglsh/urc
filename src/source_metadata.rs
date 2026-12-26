@@ -39,6 +39,12 @@ pub(crate) fn path(session: &Session, name: &str) -> PathBuf {
     {
         return path.clone();
     }
+    // Users of the library look for it there.
+    if let Some(library) = link_path(session).or(session.opts.output.clone())
+        && library != Path::new("-")
+    {
+        return library.with_extension("rmeta");
+    }
     session
         .opts
         .out_dir
