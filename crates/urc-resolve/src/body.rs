@@ -213,7 +213,11 @@ impl BodyExpander<'_, '_> {
         let out = match frag {
             Frag::Stmts => Some(FragOut::Stmts(p.parse_stmts_fragment())),
             Frag::Expr => match p.parse_expr() {
-                Ok(e) => Some(FragOut::Expr(e)),
+                Ok(e) => {
+                    // As in rustc, one trailing `;` is ignored: `($e:expr) => { $e; }`.
+                    p.eat(TokenKind::Semi);
+                    Some(FragOut::Expr(e))
+                }
                 Err(e) => {
                     p.emit(e);
                     None
@@ -858,6 +862,34 @@ impl BodyExpander<'_, '_> {
                     }
                 }
                 block.stmts.splice(i..=i, stmts);
+                continue;
+            }
+            // A macro call that ends the block is an expression. As in rustc, its expansion
+            // can still be configured out: `trace!(…)` for `#[cfg(…)] { … }`.
+            if let StmtKind::Expr(call) = &mut block.stmts[i].kind
+                && let ExprKind::MacCall(mac) = &call.kind
+            {
+                let mac = mac.clone();
+                let mut attrs = std::mem::take(&mut call.attrs);
+                let span = call.span;
+                let new = match self.expand_call(&mac) {
+                    Some((tokens, edition, _)) => {
+                        let new = self.parse_frag(tokens, edition, span, Frag::Expr);
+                        self.depth -= 1;
+                        new
+                    }
+                    None => None,
+                };
+                let StmtKind::Expr(call) = &mut block.stmts[i].kind else {
+                    unreachable!()
+                };
+                if let Some(FragOut::Expr(mut new)) = new {
+                    attrs.append(&mut new.attrs);
+                    new.attrs = attrs;
+                    *call = new;
+                } else {
+                    call.kind = ExprKind::Err;
+                }
                 continue;
             }
             // A marker left for a `macro_rules!` (below) stays.

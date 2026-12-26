@@ -1492,7 +1492,6 @@ impl Parser<'_> {
             if (brace && !matches!(self.token.kind, TokenKind::Dot | TokenKind::Question))
                 || self.check(TokenKind::Semi)
                 || self.check(TokenKind::Eof)
-                || (self.check(TokenKind::Close(Delim::Brace)) && !brace)
             {
                 let style = if !self.stmt_fragment && self.eat(TokenKind::Semi) {
                     MacStmtStyle::Semicolon
