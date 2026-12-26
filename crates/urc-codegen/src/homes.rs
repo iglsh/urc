@@ -247,10 +247,14 @@ pub(crate) fn assign(body: &Body, tys: &[Ty], layouts: &[Arc<Layout>]) -> Homes 
                 }
                 _ => false,
             };
+            let calls_library = hidden_call(statement, tys, layouts);
             visit::statement_places(statement, &mut |place, usage| {
-                facts.place(index, factor, place, usage, at, at + u32::from(last))
+                // `*p = a / b`: where the result goes is worked out after the call.
+                let written = matches!(usage, PlaceUse::Write | PlaceUse::WriteTag);
+                let read = at + u32::from(calls_library && written);
+                facts.place(index, factor, place, usage, read, at + u32::from(last))
             });
-            if hidden_call(statement, tys, layouts) {
+            if calls_library {
                 calls.push(at);
             }
         }
