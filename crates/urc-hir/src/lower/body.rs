@@ -15,6 +15,30 @@ pub(crate) struct Rib {
     macro_def: Option<u32>,
 }
 
+impl Rib {
+    /// The context of a name looked up from inside, further out. Leaving the part of the
+    /// body after a local `macro_rules!`, a name that macro wrote means the name as written
+    /// in its definition.
+    fn leave(&self, ctxt: SyntaxContext) -> SyntaxContext {
+        match self.macro_def {
+            Some(m) if ctxt != SyntaxContext::ROOT && ctxt.outer_expn().data().macro_def == m => {
+                ctxt.parent()
+            }
+            _ => ctxt,
+        }
+    }
+}
+
+/// A loop or labeled block around the code being lowered.
+#[derive(Clone, Copy)]
+pub(crate) struct LabelScope {
+    label: Option<(Symbol, SyntaxContext)>,
+    id: LoopId,
+    is_block: bool,
+    /// How many local scopes were open around it.
+    ribs: usize,
+}
+
 /// A body under construction.
 #[derive(Default)]
 pub(crate) struct BodyBuilder {
@@ -26,7 +50,7 @@ pub(crate) struct BodyBuilder {
     /// Local scopes, innermost last: (name, hygiene context, local).
     ribs: Vec<Rib>,
     /// Enclosing loops and labeled blocks, innermost last.
-    labels: Vec<(Option<(Symbol, SyntaxContext)>, LoopId, bool)>,
+    labels: Vec<LabelScope>,
     /// Block item scopes, innermost last.
     scopes: Vec<DefId>,
     /// `try` blocks: `?` breaks to the innermost one.
@@ -50,6 +74,17 @@ impl LowerCtx<'_, '_> {
         let b = self.b();
         b.pats.push(Pat { kind, span });
         PatId(b.pats.len() as u32 - 1)
+    }
+
+    fn push_label(&mut self, label: Option<Ident>, id: LoopId, is_block: bool) {
+        let label = label.map(|l| (l.name, l.span.ctxt.normalize_to_macro_rules()));
+        let b = self.b();
+        b.labels.push(LabelScope {
+            label,
+            id,
+            is_block,
+            ribs: b.ribs.len(),
+        });
     }
 
     fn new_loop(&mut self, label: Option<Ident>, is_block: bool) -> LoopId {
@@ -151,14 +186,7 @@ impl LowerCtx<'_, '_> {
         let b = self.body_stack.last()?;
         let mut ctxt = ident.span.ctxt.normalize_to_macro_rules();
         for rib in b.ribs.iter().rev() {
-            // Leaving the part of the body after a local `macro_rules!`: a name that macro
-            // wrote means the name as written in its definition.
-            if let Some(m) = rib.macro_def {
-                if ctxt != SyntaxContext::ROOT && ctxt.outer_expn().data().macro_def == m {
-                    ctxt = ctxt.parent();
-                }
-                continue;
-            }
+            ctxt = rib.leave(ctxt);
             for &(name, c, local) in rib.bindings.iter().rev() {
                 if name == ident.name && c == ctxt {
                     return Some(local);
@@ -630,9 +658,7 @@ impl LowerCtx<'_, '_> {
             }
             K::While(cond, body, label) => {
                 let id = self.new_loop(label.as_ref().map(|l| l.ident), false);
-                self.b()
-                    .labels
-                    .push((label.as_ref().map(|l| label_key(l.ident)), id, false));
+                self.push_label(label.as_ref().map(|l| l.ident), id, false);
                 self.push_rib();
                 let cond = self.lower_expr(cond);
                 let then = self.lower_block_expr(body, None);
@@ -668,9 +694,7 @@ impl LowerCtx<'_, '_> {
             }
             K::Loop(body, label) => {
                 let id = self.new_loop(label.as_ref().map(|l| l.ident), false);
-                self.b()
-                    .labels
-                    .push((label.as_ref().map(|l| label_key(l.ident)), id, false));
+                self.push_label(label.as_ref().map(|l| l.ident), id, false);
                 let body = self.lower_block(body);
                 self.b().labels.pop();
                 ExprKind::Loop {
@@ -698,7 +722,7 @@ impl LowerCtx<'_, '_> {
             K::Block(b, label) => {
                 let id = label.as_ref().map(|l| {
                     let id = self.new_loop(Some(l.ident), true);
-                    self.b().labels.push((Some(label_key(l.ident)), id, true));
+                    self.push_label(Some(l.ident), id, true);
                     id
                 });
                 let blk = self.lower_block(b);
@@ -749,6 +773,7 @@ impl LowerCtx<'_, '_> {
                     of_closure: false,
                     lent: false,
                     kind,
+                    inherits_overflow_checks: false,
                     span,
                 });
                 ExprKind::Closure(id)
@@ -773,7 +798,6 @@ impl LowerCtx<'_, '_> {
                     ast::FnRetTy::Default(_) => None,
                     ast::FnRetTy::Ty(t) => Some(self.lower_ty(t)),
                 };
-                    inherits_overflow_checks: false,
                 let body_start = self.b().locals.len() as u32;
                 let mut body = self.lower_expr(&c.body);
                 self.b().labels = saved_labels;
@@ -805,6 +829,7 @@ impl LowerCtx<'_, '_> {
                         of_closure: true,
                         lent: matches!(c.capture_clause, ast::CaptureBy::Value { .. }),
                         kind,
+                        inherits_overflow_checks: false,
                         span,
                     });
                     body = self.alloc_expr(ExprKind::Closure(id), span);
@@ -819,6 +844,10 @@ impl LowerCtx<'_, '_> {
                     of_closure: false,
                     lent: false,
                     kind: ClosureKind::Closure,
+                    inherits_overflow_checks: e
+                        .attrs
+                        .iter()
+                        .any(|attr| attr.has_name(Symbol::intern("rustc_inherit_overflow_checks"))),
                     span,
                 });
                 ExprKind::Closure(id)
@@ -829,7 +858,6 @@ impl LowerCtx<'_, '_> {
             K::AssignOp(op, a, b) => {
                 let a = self.lower_expr(a);
                 let b = self.lower_expr(b);
-                        inherits_overflow_checks: false,
                 ExprKind::AssignOp(op.kind, a, b)
             }
             K::Field(e, name) => ExprKind::Field(self.lower_expr(e), *name),
@@ -844,10 +872,6 @@ impl LowerCtx<'_, '_> {
                 self.emit(err(
                     span,
                     "in expressions, `_` can only be used on the left-hand side of an assignment",
-                    inherits_overflow_checks: e
-                        .attrs
-                        .iter()
-                        .any(|attr| attr.has_name(Symbol::intern("rustc_inherit_overflow_checks"))),
                 ));
                 ExprKind::Err
             }
@@ -937,19 +961,25 @@ impl LowerCtx<'_, '_> {
         span: Span,
         is_continue: bool,
     ) -> Option<LoopId> {
-        let labels = &self.body_stack.last().unwrap().labels;
+        let body = self.body_stack.last().unwrap();
+        let labels = &body.labels;
         match label {
             Some(l) => {
-                let key = label_key(l.ident);
-                for &(name, id, is_block) in labels.iter().rev() {
-                    if name == Some(key) || name.is_some_and(|(s, _)| s == key.0) {
-                        if is_continue && is_block {
+                let mut ctxt = l.ident.span.ctxt.normalize_to_macro_rules();
+                let mut open = body.ribs.len();
+                for scope in labels.iter().rev() {
+                    for rib in body.ribs[scope.ribs..open].iter().rev() {
+                        ctxt = rib.leave(ctxt);
+                    }
+                    open = scope.ribs;
+                    if scope.label == Some((l.ident.name, ctxt)) {
+                        if is_continue && scope.is_block {
                             self.emit(
                                 err(span, "`continue` pointing to a labeled block").code("E0696"),
                             );
                             return None;
                         }
-                        return Some(id);
+                        return Some(scope.id);
                     }
                 }
                 self.emit(
@@ -962,10 +992,8 @@ impl LowerCtx<'_, '_> {
                 None
             }
             None => {
-                for &(_, id, is_block) in labels.iter().rev() {
-                    if !is_block {
-                        return Some(id);
-                    }
+                if let Some(scope) = labels.iter().rev().find(|scope| !scope.is_block) {
+                    return Some(scope.id);
                 }
                 let what = if is_continue { "continue" } else { "break" };
                 self.emit(err(span, format!("`{what}` outside of a loop")).code("E0268"));
@@ -990,9 +1018,7 @@ impl LowerCtx<'_, '_> {
         let head = self.alloc_expr(ExprKind::Call(into_iter, vec![head]), iter.span);
         let (it_local, it_pat) = self.fresh_local("iter", true, iter.span);
         let id = self.new_loop(label.map(|l| l.ident), false);
-        self.b()
-            .labels
-            .push((label.map(|l| label_key(l.ident)), id, false));
+        self.push_label(label.map(|l| l.ident), id, false);
 
         let it_ref_inner = self.local_expr(it_local, iter.span);
         let it_ref = self.alloc_expr(
@@ -1453,10 +1479,6 @@ fn strip_parens(e: &ast::Expr) -> &ast::Expr {
         ast::ExprKind::Paren(inner) => strip_parens(inner),
         _ => e,
     }
-}
-
-fn label_key(ident: Ident) -> (Symbol, SyntaxContext) {
-    (ident.name, ident.span.ctxt.normalize_to_macro_rules())
 }
 
 type P<T> = Box<T>;
