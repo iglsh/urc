@@ -794,6 +794,57 @@ impl CodegenCx<'_, '_> {
         Ok(())
     }
 
+    /// What a borrow of the place `expr` points into, and where: `&K[2]` and `&P.b` borrow a
+    /// part of the whole constant, as in rustc, not a copy of that part.
+    fn borrowed_allocation(
+        &self,
+        body: BodyId,
+        mut expr: ExprId,
+        args: Args,
+    ) -> Result<(ExprId, u64), String> {
+        let source = self.tcx.hir.body(body);
+        let results = self.tcx.typeck(body);
+        let mut offset = 0;
+        loop {
+            let base = match &source.expr(expr).kind {
+                ExprKind::Field(base, _) | ExprKind::Index(base, _) => *base,
+                _ => return Ok((expr, offset)),
+            };
+            if (results.adjustments.get(&base)).is_some_and(|adjustments| !adjustments.is_empty())
+                || results.overloaded.contains_key(&expr)
+            {
+                return Ok((expr, offset));
+            }
+            let base_ty = self.mono_const_ty(results.expr_ty(base), args);
+            let part = match (&source.expr(expr).kind, *base_ty.kind()) {
+                (ExprKind::Field(..), TyKind::Adt(..) | TyKind::Tuple(_)) => {
+                    let layout = (self.lcx.layout_of(base_ty))
+                        .map_err(|e| format!("constant field: {e:?}"))?;
+                    (results.field_indices.get(&expr)).map(|&field| layout.field_offset(field))
+                }
+                (ExprKind::Index(_, index), TyKind::Array(element, len)) => {
+                    let index = match &source.expr(*index).kind {
+                        ExprKind::Lit(literal) => {
+                            urc_ty::consteval::parse_int_lit(literal.symbol.as_str())
+                        }
+                        _ => None,
+                    };
+                    let stride = (self.lcx.layout_of(element))
+                        .map_err(|e| format!("constant element: {e:?}"))?
+                        .size;
+                    (index.filter(|&index| len.try_to_bits().is_some_and(|len| index < len)))
+                        .map(|index| index as u64 * stride)
+                }
+                _ => None,
+            };
+            let Some(part) = part else {
+                return Ok((expr, offset));
+            };
+            offset += part;
+            expr = base;
+        }
+    }
+
     fn image_expr(
         &self,
         body: BodyId,
@@ -1121,12 +1172,13 @@ impl CodegenCx<'_, '_> {
                     return Ok(out);
                 }
                 let actual_ty = expr_ty(*inner);
+                let (base, offset) = self.borrowed_allocation(body, *inner, args)?;
                 let value = self
-                    .image_expr(body, *inner, actual_ty, args, locals, depth + 1)
+                    .image_expr(body, base, expr_ty(base), args, locals, depth + 1)
                     .or_else(|error| {
                         // The interpreter can't see values bound by this walk.
                         if locals.is_empty() {
-                            self.interpret_const_expr(body, *inner, true, args, depth + 1)
+                            self.interpret_const_expr(body, base, true, args, depth + 1)
                         } else {
                             Err(error)
                         }
@@ -1136,7 +1188,7 @@ impl CodegenCx<'_, '_> {
                     offset: 0,
                     symbol,
                     kind: RelocKind::Abs64,
-                    addend: 0,
+                    addend: offset as i64,
                 });
                 if matches!(pointee.kind(), TyKind::Slice(_)) {
                     let TyKind::Array(_, len) = *actual_ty.kind() else {
