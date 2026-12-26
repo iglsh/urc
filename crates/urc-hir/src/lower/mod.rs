@@ -861,10 +861,14 @@ impl<'a, 's> LowerCtx<'a, 's> {
         } else {
             0
         };
-        let mut generics = self.lower_generics(&f.generics, false, container, parent_count);
-        // `impl Trait` arguments become extra parameters after the declared ones.
+        // `impl Trait` in arguments and in the declared parameters' bounds
+        // (`I: Iterator<Item = impl AsRef<str>>`) becomes an extra parameter after those.
+        let declared = (f.generics.params.iter())
+            .filter(|p| !matches!(p.kind, ast::GenericParamKind::Lifetime))
+            .count();
         self.synthetic = Some(Vec::new());
-        self.synthetic_base = generics.count();
+        self.synthetic_base = parent_count + declared as u32;
+        let mut generics = self.lower_generics(&f.generics, false, container, parent_count);
         self.opaque_count = 0;
         let mut inputs = Vec::with_capacity(f.sig.decl.inputs.len());
         let mut names = Vec::new();
