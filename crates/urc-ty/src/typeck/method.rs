@@ -7,7 +7,7 @@ use crate::traits::Eval;
 use crate::ty::*;
 use urc_hir as hir;
 use urc_hir::{DefId, DefKind, ExprId, Mutability};
-use urc_span::{Diag, Span, Symbol, sym};
+use urc_span::{Diag, Edition, Span, Symbol, sym};
 
 pub(super) struct TraitMethodCandidate {
     method: DefId,
@@ -638,25 +638,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 simps.push(st);
             }
         }
-        if let TyKind::Adt(d, args) = *step_ty.kind() {
-            let item_name = self.tcx.hir.name(d).as_str();
-            if (item_name == "Arc" || item_name == "Rc")
-                && let Some(p) = args.get(0).and_then(|a| a.as_ty())
-            {
-                if let Some(st) = simplify(p) {
-                    simps.push(st);
-                }
-            }
-        }
         let mut custom_targets = false;
         for &(target, _) in receiver_targets {
-            if let Some(key @ (SimplifiedType::Adt(def) | SimplifiedType::Dyn(Some(def)))) =
+            if let Some(key @ (SimplifiedType::Adt(_) | SimplifiedType::Dyn(Some(_)))) =
                 simplify(self.structurally_resolve(target))
                 && !simps.contains(&key)
-                // This gate belongs to the method's defining crate. A
-                // downstream caller can use the method without a feature.
-                && (self.tcx.hir.has_feature_for(def, "arbitrary_self_types")
-                    || self.tcx.hir.has_feature_for(def, "arbitrary_self_types_pointers"))
             {
                 simps.push(key);
                 custom_targets = true;
@@ -743,7 +729,27 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 candidate.requires_bound,
             )
         });
+        // `into_iter` on an array or boxed slice borrows it in the editions from before they
+        // were iterable by value.
+        let edition = span.expn_edition().unwrap_or(Edition::E2024);
+        let skipped = |container: DefId| {
+            let old = match *adjusted.kind() {
+                TyKind::Array(..) => edition < Edition::E2021,
+                TyKind::Adt(def, args) if self.tcx.adt_def(def).is_box => {
+                    edition < Edition::E2024
+                        && matches!(self.shallow(args.ty(0)).kind(), TyKind::Slice(_))
+                }
+                _ => false,
+            };
+            old && self.tcx.hir.get_item(container).is_some_and(|item| {
+                (item.attrs.rustc.iter())
+                    .any(|name| name.as_str() == "rustc_skip_during_method_dispatch")
+            })
+        };
         for (m, container, object, requires_bound) in scoped.chain(extra_methods) {
+            if skipped(container) {
+                continue;
+            }
             if let Some(applicability) =
                 self.method_match(m, container, step_ty, adjusted, arg_count, object)
                 && (!requires_bound || applicability == MethodMatch::Bound { parameter: true })
