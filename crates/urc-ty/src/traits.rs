@@ -857,6 +857,49 @@ impl<'a, 'h> Solver<'a, 'h> {
                 .any(|goal| goal.def == tr.def && every(tr.args, goal.args))
     }
 
+    /// Whether what a candidate asks for can still hold.
+    fn can_confirm(&self, tr: TraitRef, candidate: &Candidate, depth: u32) -> bool {
+        self.infcx.probe(|| {
+            self.confirm(tr, candidate).is_some_and(|(nested, _)| {
+                (nested.iter()).all(|p| self.evaluate_depth(*p, depth + 1) != Eval::Fails)
+            })
+        })
+    }
+
+    /// `Inc<S, usize>: Program<S, <?R as Reader>::Offset>`: the header of an impl matches the
+    /// projection only once that is known. If a single impl can match, it's that one, and the
+    /// projection must turn out to be what its header says.
+    fn select_whatever_projects(&self, tr: TraitRef, self_ty: Ty, depth: u32) -> SelectResult {
+        let relax = || {
+            let mut waiting = WaitingProjections {
+                solver: self,
+                obligations: Vec::new(),
+            };
+            let relaxed = crate::fold::fold_trait_ref(tr, &mut waiting);
+            (relaxed, waiting.obligations)
+        };
+        let unique = self.infcx.probe(|| {
+            let candidates = self.assemble(relax().0, self_ty);
+            matches!(candidates.as_slice(), [Candidate::Impl(_)])
+        });
+        if !unique {
+            return SelectResult::Ambiguous;
+        }
+        let (relaxed, obligations) = relax();
+        if (relaxed.args.as_slice().iter())
+            .any(|a| (a.as_ty()).is_some_and(|t| self.has_unresolved_projection(t)))
+        {
+            return SelectResult::Ambiguous;
+        }
+        match self.select_among(relaxed, self_ty, depth) {
+            SelectResult::Ok(mut selection) => {
+                selection.nested.extend(obligations);
+                SelectResult::Ok(selection)
+            }
+            other => other,
+        }
+    }
+
     fn select_among(&self, tr: TraitRef, self_ty: Ty, depth: u32) -> SelectResult {
         let mut candidates = self.assemble(tr, self_ty);
         if tr
@@ -869,7 +912,10 @@ impl<'a, 'h> Solver<'a, 'h> {
             // appears in another argument. Use an exact impl match only if
             // no other candidate could match after those projections resolve.
             let [Candidate::Impl(exact)] = candidates.as_slice() else {
-                return SelectResult::Ambiguous;
+                return match candidates.is_empty() {
+                    true => self.select_whatever_projects(tr, self_ty, depth),
+                    false => SelectResult::Ambiguous,
+                };
             };
             let unique = self.infcx.probe(|| {
                 let mut extractor = ExtractProjections {
@@ -889,7 +935,18 @@ impl<'a, 'h> Solver<'a, 'h> {
         if candidates.is_empty() {
             return SelectResult::Err;
         }
-        // Where-clauses win over impls (rustc's winnowing), when they apply at all.
+        // Where-clauses win over impls (rustc's winnowing), when they apply at all. One that
+        // says nothing about parameters (`where String: Clone`) adds nothing to an impl.
+        if candidates.len() > 1
+            && candidates.iter().any(|c| matches!(c, Candidate::Impl(_)))
+            && candidates.iter().all(|c| match c {
+                Candidate::Param(p) => !p.args.has_params() && !p.args.has_infer(),
+                Candidate::Impl(_) => self.can_confirm(tr, c, depth),
+                _ => false,
+            })
+        {
+            candidates.retain(|c| matches!(c, Candidate::Impl(_)));
+        }
         if candidates.iter().any(|c| matches!(c, Candidate::Param(_))) {
             candidates.retain(|c| matches!(c, Candidate::Param(_)));
             // The same where-clause twice is one candidate.
@@ -924,14 +981,7 @@ impl<'a, 'h> Solver<'a, 'h> {
             // not TrustedLen merely because the array-only FlattenCompat impl
             // has a matching outer header. Skipping its projected Item bound
             // incorrectly selects Vec's trusted-length specialization.
-            candidates.retain(|c| {
-                self.infcx.probe(|| match self.confirm(tr, c) {
-                    Some((nested, _)) => nested
-                        .iter()
-                        .all(|p| self.evaluate_depth(*p, depth + 1) != Eval::Fails),
-                    None => false,
-                })
-            });
+            candidates.retain(|c| self.can_confirm(tr, c, depth));
         }
         // An embedded inference variable can distinguish otherwise separate impls. This is
         // common for arrays: `[T; ?N]: Default` has one impl per supported length, and a later
