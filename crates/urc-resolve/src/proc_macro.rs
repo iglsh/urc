@@ -151,7 +151,7 @@ fn tokens(name: &str, span: Span, trees: &[Tree]) -> Result<Vec<Token>, String> 
 }
 
 /// The main source file of a procedural macro crate, which rustc's dep-info names first.
-fn source_of(library: &Path) -> Option<PathBuf> {
+pub fn source_of(library: &Path) -> Option<PathBuf> {
     let filename = library.file_stem()?.to_str()?;
     let filename = filename.strip_prefix("lib").unwrap_or(filename);
     let dep_info = std::fs::read_to_string(library.with_file_name(format!("{filename}.d"))).ok()?;

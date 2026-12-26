@@ -205,6 +205,11 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
         }
     }
 
+    /// Everything there is MIR of so far.
+    pub fn bodies(&self) -> Vec<MirKey> {
+        self.mir.lock().unwrap().keys().copied().collect()
+    }
+
     pub fn mir(&self, key: MirKey) -> Arc<Body> {
         if let MirKey::Coroutine(c) = key {
             return self.coroutine_body(c).body.clone();

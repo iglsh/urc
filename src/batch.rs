@@ -120,6 +120,7 @@ fn prepare(manifest: &Path, native: bool) -> Result<Prepared, String> {
     }
     let mut jobs = Vec::new();
     let mut options: Option<Options> = None;
+    let mut has_checked = false;
     let mut contexts = Vec::new();
     let mut externs = Vec::new();
     let mut search_paths = Vec::new();
@@ -272,11 +273,15 @@ fn prepare(manifest: &Path, native: bool) -> Result<Prepared, String> {
                 search_paths.push(entry);
             }
         }
+        // What a program is compiled with counts, rather than its dependencies.
+        let first_checked = check && !has_checked;
+        has_checked |= check;
         if let Some(options) = &options {
             if options.target.triple != parsed.target.triple || options.sysroot != parsed.sysroot {
                 return Err("source units use different targets or sysroots".into());
             }
-        } else {
+        }
+        if options.is_none() || first_checked {
             options = Some(*parsed);
         }
     }

@@ -210,3 +210,133 @@ fn links_follow_the_c_compiler() {
     assert!(errors.contains("missing_library"), "{errors}");
     let _ = std::fs::remove_dir_all(&place.0);
 }
+
+const PACKAGE: &str = r#"
+    //! A published package.
+    use std::collections::BTreeMap;
+    pub mod shapes {
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct Shape<T> { pub sides: Vec<T>, pub name: &'static str }
+        impl<T: Copy + std::iter::Sum> Shape<T> {
+            pub fn around(&self) -> T { self.sides.iter().copied().sum() }
+        }
+        impl<T> Drop for Shape<T> { fn drop(&mut self) { super::count(); } }
+        pub fn square() -> Shape<u32> { Shape { sides: vec![2; 4], name: NAME } }
+        const NAME: &str = if cfg!(feature = "round") { "circle" } else { "square" };
+    }
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    fn count() { COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    pub fn dropped() -> u32 { COUNT.load(std::sync::atomic::Ordering::Relaxed) }
+    pub trait Visit { fn visit(&mut self, word: &str); }
+    pub fn each(text: &str, visitor: &mut dyn Visit) { text.split(' ').for_each(|w| visitor.visit(w)) }
+    #[derive(Default)]
+    pub struct Tally(pub BTreeMap<String, usize>);
+    impl Visit for Tally {
+        fn visit(&mut self, word: &str) { *self.0.entry(word.to_owned()).or_default() += 1; }
+    }
+    #[macro_export]
+    macro_rules! tally { ($text:expr) => {{
+        let mut tally = $crate::Tally::default();
+        $crate::each($text, &mut tally);
+        tally.0
+    }}; }
+    #[inline] pub fn checked(a: u8, b: u8) -> u8 { a + b }
+    thread_local!(pub static LAST: std::cell::Cell<u8> = const { std::cell::Cell::new(9) });
+"#;
+
+const MEMBER: &str = r#"
+    pub fn sum() -> u32 { package::shapes::square().around() }
+"#;
+
+const USER: &str = r#"
+    use package::{shapes::Shape, Visit};
+    struct Longest(String);
+    impl Visit for Longest {
+        fn visit(&mut self, word: &str) { if word.len() > self.0.len() { self.0 = word.into(); } }
+    }
+    fn main() {
+        {
+            let mine = Shape { sides: vec![1.5, 2.5], name: "mine" };
+            println!("{:?} {} {:?}", mine.clone(), mine.around(), package::shapes::square());
+        }
+        println!("{} {}", member::sum(), package::dropped());
+        println!("{:?}", package::tally!("a b a VERSION"));
+        let mut longest = Longest(String::new());
+        package::each("one three two", &mut longest);
+        println!("{} {}", longest.0, package::LAST.get());
+        println!("{}", std::panic::catch_unwind(|| package::checked(200, 100)).is_err());
+    }
+"#;
+
+/// A crate that is compiled again and again gets an image of the packages it depends on.
+#[test]
+fn programs_are_the_same_with_an_image_of_dependencies() {
+    let root = std::env::temp_dir().join(format!("urc-dependencies-{}", std::process::id()));
+    let place = Place(root.canonicalize().unwrap_or(root));
+    let source = place.0.join("registry/src/package-1.0.0");
+    let out = place.0.join("deps");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&out).unwrap();
+    let write = |path: &Path, text: &str| std::fs::write(path, text).unwrap();
+    let (package, member, user) = (
+        source.join("lib.rs"),
+        place.0.join("member.rs"),
+        place.0.join("user.rs"),
+    );
+    write(&package, PACKAGE);
+    write(&member, MEMBER);
+    let directory = format!("dependency={}", out.display());
+    let external = |name: &str| format!("{name}={}", out.join(format!("lib{name}.rlib")).display());
+    let (of_package, of_member) = (external("package"), external("member"));
+    let library = |source: &Path, name: &str, more: &[&str]| {
+        let mut args = vec!["--crate-type=lib", "--crate-name", name, "-L", &directory];
+        args.extend(more);
+        check(&place.compile("0", source, &format!("deps/lib{name}.rlib"), &args));
+    };
+    let count = |ending: &str| {
+        let images = place.images();
+        let names = images.iter().map(|image| image.to_string_lossy());
+        names.filter(|name| name.ends_with(ending)).count()
+    };
+    for (round, feature) in ["square", "round"].into_iter().enumerate() {
+        let cfg = format!("feature=\"{feature}\"");
+        library(&package, "package", &["--cfg", &cfg]);
+        library(&member, "member", &["--extern", &of_package]);
+        for optimize in [&["-Copt-level=0"][..], &["-Copt-level=3"]] {
+            let args = [
+                "-L",
+                &directory,
+                "--extern",
+                &of_package,
+                "--extern",
+                &of_member,
+            ];
+            let args = [&args[..], optimize].concat();
+            for version in 0..3 {
+                write(&user, &USER.replace("VERSION", &version.to_string()));
+                check(&place.compile("0", &user, "without", &args));
+                check(&place.compile("wait-all", &user, "with", &args));
+                let output = place.run("without");
+                assert_eq!(place.run("with"), output);
+                assert_eq!(output.0, Some(0));
+                assert_eq!(output.1.contains("circle"), round == 1, "{}", output.1);
+            }
+        }
+        // The same package with other features: the images are made again.
+        assert_eq!(count(".dependencies.image"), 2);
+    }
+    assert_eq!(count(".failed"), 0);
+    // Mistakes are found all the same.
+    write(&user, &USER.replace("Longest(String::new())", "Longest(1)"));
+    let args = [
+        "-L",
+        &directory,
+        "--extern",
+        &of_package,
+        "--extern",
+        &of_member,
+    ];
+    let output = place.compile("wait-all", &user, "with", &args);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("E0308"));
+    std::fs::remove_dir_all(&place.0).unwrap();
+}

@@ -79,10 +79,44 @@ pub(crate) fn options(opts: &Options) -> Options {
     }
 }
 
+/// What the image of a crate's dependencies depends on. Doing this again changes nothing.
+pub(crate) fn dependencies(opts: &Options) -> Options {
+    let externs = crate::dependencies::published(opts);
+    let directories = externs
+        .iter()
+        .filter_map(|entry| entry.path.as_ref()?.parent());
+    let mut search_paths: Vec<_> = directories
+        .map(|directory| ("dependency".to_owned(), directory.to_owned()))
+        .collect();
+    search_paths.sort();
+    search_paths.dedup();
+    Options {
+        externs,
+        search_paths,
+        opt_level: opts.opt_level.clone(),
+        ..options(opts)
+    }
+}
+
+fn report(sess: &Session) {
+    if std::env::var_os("URC_DEBUG_PREBUILD").is_some() {
+        for diag in sess.dcx.take() {
+            eprint!("{}", urc_span::render_human(&diag, false));
+        }
+    }
+}
+
 impl Base {
     /// Compiles the standard library. `None` if there is none, or something about it isn't as
     /// expected: programs then get to see what.
-    pub fn build(opts: &Options) -> Option<Base> {
+    ///
+    /// With `uses`, also the dependencies in `opts`, and of those the functions it names.
+    /// `note` gets to see the dependencies' resolver.
+    pub fn build(
+        opts: &Options,
+        uses: Option<&str>,
+        note: impl FnOnce(&Resolver<'_>) -> bool,
+    ) -> Option<Base> {
         if !urc_codegen::supports_target(&opts.target) {
             return None;
         }
@@ -90,16 +124,25 @@ impl Base {
         sess.dcx = DiagCtxt::buffered();
         // The resolver refers to its session until a crate goes on with it.
         let sess: &'static Session = Box::leak(Box::new(sess));
-        let mut resolver = urc_resolve::resolve_sysroot(sess)?;
+        let dependencies = uses.map(|_| {
+            let mut sess = Session::new(dependencies(opts));
+            sess.dcx = DiagCtxt::buffered();
+            &*Box::leak(Box::new(sess))
+        });
+        let resolver = urc_resolve::resolve_sysroot(sess, dependencies);
+        let sess = dependencies.unwrap_or(sess);
+        if resolver.is_none() {
+            report(sess);
+        }
+        let mut resolver = resolver?;
+        if !note(&resolver) {
+            return None;
+        }
         let mut krate = urc_hir::lower_crate(&resolver, None);
         resolver.release_ast();
-        let mut compiled = Compiled::build(sess, &krate);
+        let mut compiled = Compiled::build(sess, &krate, uses)?;
         if sess.dcx.has_errors() {
-            if std::env::var_os("URC_DEBUG_PREBUILD").is_some() {
-                for diag in sess.dcx.take() {
-                    eprint!("{}", urc_span::render_human(&diag, false));
-                }
-            }
+            report(sess);
             return None;
         }
         resolver.reserve_room();
@@ -114,7 +157,7 @@ impl Base {
 }
 
 impl Compiled {
-    fn build(sess: &Session, krate: &urc_hir::Crate) -> Compiled {
+    fn build(sess: &Session, krate: &urc_hir::Crate, uses: Option<&str>) -> Option<Compiled> {
         let panic_abort = sess.opts.panic == PanicStrategy::Abort;
         let tcx = type_context(sess, krate, Answers::default());
         let mut mcx = MonoCtxt::new(&tcx, sess.opts.overflow_checks);
@@ -123,13 +166,29 @@ impl Compiled {
         let cx = CodegenCx::new(&tcx, &mcx, sess.target())
             .with_opt_level("3")
             .with_panic_abort(panic_abort);
-        let code = cx.prebuild(&urc_mir::mono::library_roots(&tcx));
+        let mut code = cx.prebuild(&urc_mir::mono::library_roots(&tcx));
+        if let Some(uses) = uses {
+            // These are compiled like the crate that uses them.
+            let roots = crate::dependencies::prepare(&mcx, &tcx, uses);
+            let cx = CodegenCx::resume(code, &tcx, &mcx, sess.target())
+                .with_opt_level(&sess.opts.opt_level)
+                .with_panic_abort(panic_abort)
+                .with_reuse(true);
+            let out = urc_codegen::codegen(&cx, &roots, &[], None);
+            if !out.errors.is_empty() {
+                if std::env::var_os("URC_DEBUG_PREBUILD").is_some() {
+                    eprintln!("{}", out.errors.join("\n"));
+                }
+                return None;
+            }
+            code = cx.into_cache()?;
+        }
         let mono = mcx.into_small_cache();
-        Compiled {
+        Some(Compiled {
             answers: tcx.into_answers(),
             mono,
             code,
-        }
+        })
     }
 }
 

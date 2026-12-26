@@ -26,7 +26,7 @@ mod loader;
 pub mod macros;
 mod paths;
 mod proc_macro;
-pub use proc_macro::supported as supported_proc_macro_bridge;
+pub use proc_macro::{source_of as proc_macro_source, supported as supported_proc_macro_bridge};
 mod test_harness;
 
 pub use defs::*;
@@ -326,6 +326,25 @@ impl Resolver<'_> {
                 .or_default()
                 .insert(path);
         }
+    }
+
+    /// The files that the libraries loaded so far come from, other than the toolchain's, and
+    /// the environment variables that went into them.
+    pub fn dependency_inputs(&self) -> (Vec<std::path::PathBuf>, Vec<String>) {
+        let sysroot = self.sess.opts.sysroot.as_deref();
+        let own = |path: &&std::path::PathBuf| !sysroot.is_some_and(|root| path.starts_with(root));
+        let read = self.source_files.values().flatten();
+        let mut files: Vec<_> = read
+            .chain(self.extern_artifacts.keys())
+            .filter(own)
+            .cloned()
+            .collect();
+        files.sort();
+        files.dedup();
+        let mut variables: Vec<_> = self.source_env.values().flatten().cloned().collect();
+        variables.sort();
+        variables.dedup();
+        (files, variables)
     }
 
     pub(crate) fn record_source_env(&mut self, krate: CrateNum, name: &str) {
@@ -660,8 +679,16 @@ impl<'s> Resolver<'s> {
 
 /// The standard library alone, for crates to be resolved on top of. `None` if there is none,
 /// or something about it isn't as expected.
-pub fn resolve_sysroot(sess: &Session) -> Option<Resolver<'_>> {
-    collect::sysroot_resolver(sess)
+/// `dependencies`: a session whose `--extern` crates come on top of it.
+pub fn resolve_sysroot<'s>(
+    sess: &'s Session,
+    dependencies: Option<&'s Session>,
+) -> Option<Resolver<'s>> {
+    let resolver = collect::sysroot_resolver(sess)?;
+    match dependencies {
+        Some(sess) => collect::dependencies_resolver(sess, resolver),
+        None => Some(resolver),
+    }
 }
 
 /// Runs phase 1 and phase 2 on a crate: everything expanded, every module-level name

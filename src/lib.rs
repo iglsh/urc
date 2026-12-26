@@ -4,7 +4,9 @@ pub mod args;
 mod base;
 mod batch;
 mod crate_attributes;
+mod dependencies;
 mod image;
+mod instances;
 mod native_link;
 mod runtime;
 mod source_metadata;
@@ -316,6 +318,8 @@ pub(crate) fn compile_jobs(
     let base = (!dev.interface_only).then(|| image::load(&opts)).flatten();
     timer.stage("image");
     let has_image = base.is_some();
+    let (base, has_dependencies) = base.unzip();
+    let has_dependencies = has_dependencies.unwrap_or(false);
     let sess = Session::new(opts);
     if dev.interface_only {
         // This is a preparation phase, not a successful check. Igel must run
@@ -355,7 +359,7 @@ pub(crate) fn compile_jobs(
     // `URC_BASE=1`: as with an image, but made on the spot.
     let base = base.or_else(|| {
         std::env::var_os("URC_BASE")?;
-        base::Base::build(&sess.opts).map(Box::new)
+        base::Base::build(&sess.opts, None, |_| true).map(Box::new)
     });
     timer.stage("standard library");
     let (base, compiled) = match base.map(|base| *base) {
@@ -365,6 +369,7 @@ pub(crate) fn compile_jobs(
     let resolver = urc_resolve::resolve_crate(&sess, &crate_name, &input, base);
     // Not every crate can be compiled on top of it.
     let extends = resolver.base.defs > 0;
+    let mut uses = dependencies::Uses::after(resolver.base.defs);
     let compiled = compiled.filter(|_| extends);
     let (base_hir, compiled) = compiled.unzip();
     timer.stage("parse, expand, resolve");
@@ -530,7 +535,8 @@ pub(crate) fn compile_jobs(
             let mut shared = Kept::new((mono, code), extends);
             // The options that what's in there was compiled with. Anything goes with std.
             let key = |opts: &Options| (opts.opt_level != "0", opts.panic, opts.overflow_checks);
-            let mut last = extends.then(|| (None, sess.opts.panic, sess.opts.overflow_checks));
+            let release = has_dependencies.then_some(sess.opts.opt_level != "0");
+            let mut last = extends.then(|| (release, sess.opts.panic, sess.opts.overflow_checks));
             for (index, job) in jobs.iter().enumerate() {
                 if let Some(progress) = sess.opts.progress {
                     progress(&job.interface, "building", false);
@@ -578,6 +584,7 @@ pub(crate) fn compile_jobs(
                     &[],
                     caches,
                     more,
+                    &mut uses,
                 );
                 if fits {
                     let empty = shared.1.is_empty();
@@ -620,10 +627,14 @@ pub(crate) fn compile_jobs(
             &own_env,
             &mut Kept::new((mono, code), extends),
             false,
+            &mut uses,
         )
     });
     if code == 0 && !has_image {
         image::make_in_background(&sess.opts);
+    }
+    if code == 0 && extends && !has_dependencies && !uses.is_empty() {
+        image::make_of_dependencies(&sess.opts, &uses);
     }
     code
 }
@@ -642,6 +653,7 @@ fn finish_compile(
     caches: &mut Kept<(urc_mir::mono::MonoCache, urc_codegen::Cache)>,
     // Whether to leave them for another crate.
     more: bool,
+    uses: &mut dependencies::Uses,
 ) -> i32 {
     let krate = tcx.hir;
     let wants_obj = sess
@@ -773,6 +785,7 @@ fn finish_compile(
             }
             timer.stage("assemble");
         }
+        uses.add(&mcx, cx.take_compiled());
         if more && let Some(code) = cx.into_inner().into_cache() {
             **caches = (mcx.into_inner().into_cache(), code);
         }

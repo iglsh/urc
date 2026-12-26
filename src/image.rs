@@ -3,7 +3,12 @@
 //!
 //! A compilation that finds no image for its options goes without. If it succeeds, it leaves
 //! a process behind that makes one for the next.
+//!
+//! There are also images that have a crate's dependencies as well, for a crate that is compiled
+//! again and again. The first time, what it uses of them is noted. The second time, an image is
+//! made of that.
 use crate::base::{self, Base};
+use crate::dependencies;
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -19,10 +24,14 @@ const RECORD: &str = "--urc-record-image";
 
 /// How long an image may take. After that, whoever was making it is thought to be gone.
 const PATIENCE: Duration = Duration::from_secs(120);
+/// Dependencies that no image can be made of are tried again after this.
+const RETRY: Duration = Duration::from_secs(60 * 60);
 /// Images nobody has used for so long are removed.
 const RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 /// They are large. This many of those used last stay.
 const LIMIT: usize = 6;
+/// The same for those with dependencies.
+const DEPENDENCIES_LIMIT: usize = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -31,12 +40,15 @@ enum Mode {
     Off,
     /// Make a missing image first.
     Wait,
+    /// Also one of the dependencies.
+    WaitForAll,
 }
 
 fn mode() -> Mode {
     match std::env::var("URC_IMAGE").as_deref() {
         Ok("0" | "off") => Mode::Off,
         Ok("wait") => Mode::Wait,
+        Ok("wait-all") => Mode::WaitForAll,
         _ => Mode::Auto,
     }
 }
@@ -53,10 +65,13 @@ struct Place {
     directory: PathBuf,
     executable: String,
     name: String,
+    dependencies: bool,
+    arguments: Vec<OsString>,
 }
 
 impl Place {
-    fn of(opts: &Options) -> Option<Place> {
+    /// `dependencies`: `None` if the crate has none.
+    fn of(opts: &Options, dependencies: bool) -> Option<Place> {
         // Only what `sysroot::prepare` makes stays as it is.
         let cache = crate::sysroot::cache_directory()?;
         let sysroot = opts.sysroot.as_ref()?;
@@ -81,19 +96,54 @@ impl Place {
         let file = std::fs::metadata(&executable).ok()?;
         let modified = file.modified().ok()?;
         let stamp = hash(&|h| (file.len(), modified).hash(h));
-        let options = hash(&|h| {
-            arguments(opts).hash(h);
-        });
+        let arguments = match dependencies {
+            true => arguments(&base::dependencies(opts)),
+            false => arguments(&base::options(opts)),
+        };
+        if dependencies && !arguments.iter().any(|argument| argument == "--extern") {
+            return None;
+        }
+        let options = hash(&|h| arguments.hash(h));
         let executable = hash(&|h| executable.hash(h));
         Some(Place {
             directory: cache.join("images"),
             name: format!("{executable}-{stamp}-{options}"),
             executable,
+            dependencies,
+            arguments,
         })
     }
 
     fn image(&self) -> PathBuf {
-        self.directory.join(format!("{}.image", self.name))
+        let kind = if self.dependencies {
+            ".dependencies"
+        } else {
+            ""
+        };
+        self.directory.join(format!("{}{kind}.image", self.name))
+    }
+
+    /// What the crate uses of its dependencies, from when it was compiled without an image.
+    fn uses(&self) -> PathBuf {
+        self.directory.join(format!("{}.uses", self.name))
+    }
+
+    /// What the dependencies were when the image was made.
+    fn inputs(&self) -> PathBuf {
+        self.directory.join(format!("{}.inputs", self.name))
+    }
+
+    /// Whether there is an image that is still right.
+    fn is_ready(&self) -> bool {
+        self.image().exists()
+            && (!self.dependencies
+                || std::fs::read_to_string(self.inputs())
+                    .is_ok_and(|inputs| dependencies::unchanged(&inputs)))
+    }
+
+    /// Says that no image can be made.
+    fn failure(&self) -> PathBuf {
+        self.directory.join(format!("{}.failed", self.name))
     }
 
     /// Exists while a process makes the image, or after it failed to.
@@ -102,9 +152,9 @@ impl Place {
     }
 }
 
-/// What the compiler has to be told to get the same [`base::options`].
+/// What the compiler has to be told to get the options that [`base::options`] or
+/// [`base::dependencies`] made.
 fn arguments(opts: &Options) -> Vec<OsString> {
-    let opts = base::options(opts);
     let mut out: Vec<OsString> = Vec::new();
     if let Some(sysroot) = &opts.sysroot {
         out.extend(["--sysroot".into(), sysroot.into()]);
@@ -118,20 +168,54 @@ fn arguments(opts: &Options) -> Vec<OsString> {
     ] {
         out.extend(["-C".into(), option.into()]);
     }
+    if !opts.externs.is_empty() {
+        // How well isn't part of it: all of them are compiled alike.
+        let level = if opts.opt_level == "0" { "0" } else { "3" };
+        out.extend(["-C".into(), format!("opt-level={level}").into()]);
+        let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.into());
+        for entry in &opts.externs {
+            let mut argument = OsString::from(&entry.name);
+            if let Some(path) = &entry.path {
+                argument.push("=");
+                argument.push(absolute(path));
+            }
+            out.extend(["--extern".into(), argument]);
+        }
+        for (kind, path) in &opts.search_paths {
+            let mut argument = OsString::from(if kind.is_empty() { "all" } else { kind });
+            argument.push("=");
+            argument.push(absolute(path));
+            out.extend(["-L".into(), argument]);
+        }
+    }
     out
 }
 
-/// The standard library from an image, if there is one. Nothing may have used a symbol yet.
-pub(crate) fn load(opts: &Options) -> Option<Box<Base>> {
+/// An image, if there is one, and whether it has the crate's dependencies. Nothing may have
+/// used a symbol yet.
+pub(crate) fn load(opts: &Options) -> Option<(Box<Base>, bool)> {
     let mode = mode();
     if mode == Mode::Off {
         return None;
     }
-    let place = Place::of(opts)?;
-    let image = place.image();
-    if mode == Mode::Wait && !image.exists() {
-        let _ = claim(&place).and_then(|()| command(&image, opts)?.status());
+    if let Some(place) = Place::of(opts, true)
+        && let Some(base) = load_from(&place, mode == Mode::WaitForAll)
+    {
+        return Some((base, true));
     }
+    let place = Place::of(opts, false)?;
+    let wait = matches!(mode, Mode::Wait | Mode::WaitForAll);
+    Some((load_from(&place, wait)?, false))
+}
+
+fn load_from(place: &Place, wait: bool) -> Option<Box<Base>> {
+    if wait && !place.is_ready() && (!place.dependencies || place.uses().exists()) {
+        let _ = claim(place).and_then(|()| command(place)?.status());
+    }
+    if !place.is_ready() {
+        return None;
+    }
+    let image = place.image();
     // SAFETY: the name says that it's from this executable. `record` makes a `Base` with the
     // same roots.
     let base = unsafe { image::load(&image, &roots()) }?;
@@ -152,15 +236,41 @@ pub(crate) fn load(opts: &Options) -> Option<Box<Base>> {
 
 /// Has an image made for the next compilation with these options, unless there is one.
 pub(crate) fn make_in_background(opts: &Options) {
-    if mode() != Mode::Auto || !image::is_enabled() {
+    if mode() == Mode::Auto
+        && image::is_enabled()
+        && let Some(place) = Place::of(opts, false)
+        && !place.is_ready()
+    {
+        spawn(&place);
+    }
+}
+
+/// For a crate that was compiled without its dependencies in an image: notes what it `uses` of
+/// them, or has an image made if that was noted before.
+pub(crate) fn make_of_dependencies(opts: &Options, uses: &dependencies::Uses) {
+    if mode() == Mode::Off || !image::is_enabled() {
         return;
     }
-    let Some(place) = Place::of(opts) else { return };
-    let image = place.image();
-    if image.exists() || claim(&place).is_err() {
+    let Some(place) = Place::of(opts, true) else {
+        return;
+    };
+    let failure = std::fs::metadata(place.failure()).and_then(|file| file.modified());
+    if failure.is_ok_and(|time| time.elapsed().is_ok_and(|age| age < RETRY)) {
         return;
     }
-    let _ = command(&image, opts).and_then(|mut command| {
+    if !place.uses().exists() {
+        let _ = std::fs::create_dir_all(&place.directory);
+        let _ = std::fs::write(place.uses(), uses.text());
+    } else if mode() == Mode::Auto {
+        spawn(&place);
+    }
+}
+
+fn spawn(place: &Place) {
+    if claim(place).is_err() {
+        return;
+    }
+    let _ = command(place).and_then(|mut command| {
         #[cfg(unix)]
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command.spawn()
@@ -178,13 +288,17 @@ fn claim(place: &Place) -> std::io::Result<()> {
 }
 
 /// This executable, as a compiler with other arguments.
-fn command(output: &Path, opts: &Options) -> std::io::Result<Command> {
+fn command(place: &Place) -> std::io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
     // `igl __urc …`
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "__urc") {
         command.arg("__urc");
     }
-    command.arg(RECORD).arg(output).args(arguments(opts));
+    command.arg(RECORD).arg(match place.dependencies {
+        true => "dependencies",
+        false => "library",
+    });
+    command.args(&place.arguments);
     command.stdin(Stdio::null()).stdout(Stdio::null());
     if std::env::var_os("URC_DEBUG_IMAGE").is_none() {
         command.stderr(Stdio::null());
@@ -194,7 +308,7 @@ fn command(output: &Path, opts: &Options) -> std::io::Result<Command> {
 
 /// Makes an image, if that's what the arguments are for.
 pub(crate) fn run(args: &[String]) -> Option<i32> {
-    let [what, output, options @ ..] = args else {
+    let [what, kind, options @ ..] = args else {
         return None;
     };
     if what != RECORD {
@@ -205,14 +319,15 @@ pub(crate) fn run(args: &[String]) -> Option<i32> {
     let Ok(crate::args::Command::Compile(opts, _)) = crate::args::parse(options.collect()) else {
         return Some(1);
     };
-    if let Err(error) = record(&opts, Path::new(output)) {
+    let place = Place::of(&opts, kind == "dependencies")?;
+    if let Err(error) = record(&opts, &place) {
         eprintln!("error: no compiler image: {error}");
         return Some(1);
     }
     Some(0)
 }
 
-fn record(opts: &Options, output: &Path) -> std::io::Result<()> {
+fn record(opts: &Options, place: &Place) -> std::io::Result<()> {
     // The arena is for one thread.
     let pool = rayon::ThreadPoolBuilder::new()
         .stack_size(urc_syntax::PARSER_STACK_SIZE)
@@ -220,21 +335,37 @@ fn record(opts: &Options, output: &Path) -> std::io::Result<()> {
         .num_threads(1)
         .build()
         .map_err(std::io::Error::other)?;
+    let output = place.image();
     let unfinished = output.with_extension(format!("{}.unfinished", std::process::id()));
+    let uses = match place.dependencies {
+        true => Some(std::fs::read_to_string(place.uses())?),
+        false => None,
+    };
+    let start = SystemTime::now();
+    let make = || {
+        Base::build(opts, uses.as_deref(), |resolver| {
+            if !place.dependencies {
+                return true;
+            }
+            dependencies::inputs(resolver, start)
+                .is_some_and(|inputs| std::fs::write(place.inputs(), inputs).is_ok())
+        })
+    };
     let result = pool
-        .install(|| image::record(&unfinished, &roots(), || Base::build(opts)))
-        .and_then(|()| std::fs::rename(&unfinished, output));
+        .install(|| image::record(&unfinished, &roots(), make))
+        .and_then(|()| std::fs::rename(&unfinished, &output));
+    // A claim that stays keeps others from trying what doesn't work, for a while.
     if result.is_ok() {
-        // A claim that stays keeps others from trying what doesn't work, for a while.
-        let _ = std::fs::remove_file(output.with_extension("claim"));
+        let _ = std::fs::remove_file(place.claim());
     } else {
         let _ = std::fs::remove_file(&unfinished);
-    }
-    if let Some(place) = Place::of(opts) {
-        remove_old(&place);
-        if let Some(cache) = crate::sysroot::cache_directory() {
-            remove_old_notes(&cache);
+        if place.dependencies {
+            let _ = std::fs::write(place.failure(), "");
         }
+    }
+    remove_old(place);
+    if let Some(cache) = crate::sysroot::cache_directory() {
+        remove_old_notes(&cache);
     }
     result
 }
@@ -264,7 +395,7 @@ fn remove_old_notes(cache: &Path) {
 fn remove_old(place: &Place) {
     let kind = |name: &str| name.rsplit('-').nth(1).map(str::to_owned);
     let stamp = kind(&place.name);
-    let mut kept = Vec::new();
+    let mut kept = [const { Vec::new() }; 2];
     for entry in std::fs::read_dir(&place.directory)
         .into_iter()
         .flatten()
@@ -278,11 +409,14 @@ fn remove_old(place: &Place) {
         if replaced || age > RETENTION {
             let _ = std::fs::remove_file(entry.path());
         } else if name.ends_with(".image") {
-            kept.push((age, entry.path()));
+            let dependencies = name.ends_with(".dependencies.image");
+            kept[usize::from(dependencies)].push((age, entry.path()));
         }
     }
-    kept.sort();
-    for (_, image) in kept.into_iter().skip(LIMIT) {
-        let _ = std::fs::remove_file(image);
+    for (mut kept, limit) in kept.into_iter().zip([LIMIT, DEPENDENCIES_LIMIT]) {
+        kept.sort();
+        for (_, image) in kept.into_iter().skip(limit) {
+            let _ = std::fs::remove_file(image);
+        }
     }
 }

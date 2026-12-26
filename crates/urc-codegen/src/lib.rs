@@ -76,6 +76,7 @@ pub struct CodegenCx<'a, 'h> {
     /// Instances code generation found it needs that collection didn't (panic functions).
     requested: Mutex<Vec<Instance>>,
     requested_statics: Mutex<Vec<DefId>>,
+    done: Mutex<Vec<Instance>>,
     constants: Mutex<constant::Pool>,
     vtables: Mutex<Named<(Ty, urc_ty::PredList), VTable>>,
     drop_glues: Mutex<Named<(Ty, bool), ((Ty, bool), Name)>>,
@@ -226,6 +227,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             symbols: cache.symbols,
             requested: Mutex::new(Vec::new()),
             requested_statics: Mutex::new(Vec::new()),
+            done: Mutex::new(Vec::new()),
             constants: Mutex::new(cache.constants),
             vtables: named(cache.vtables),
             drop_glues: named(cache.drop_glues),
@@ -240,6 +242,11 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
     pub fn with_reuse(mut self, reuse: bool) -> Self {
         self.keep = reuse;
         self
+    }
+
+    /// What [`codegen`] made machine code for.
+    pub fn take_compiled(&self) -> Vec<Instance> {
+        std::mem::take(&mut self.done.lock().unwrap())
     }
 
     pub fn with_opt_level(mut self, level: &str) -> Self {
@@ -1577,6 +1584,7 @@ pub fn codegen(
     // Assembly isn't kept, and which functions have some isn't known.
     let keep = cx.keep && !extended_calls && cx.assembly.lock().unwrap().len() == 0;
     let mut finished = keep.then(|| prebuilt::Finished::new(cx, &done, &static_images));
+    *cx.done.lock().unwrap() = done.into_iter().collect();
     if extended_calls {
         compiled.extend(prebuilt_functions().map(|function| function.to_owned()));
         // C runtime objects follow this object's text at link time. Keep the

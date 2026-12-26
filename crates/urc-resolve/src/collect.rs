@@ -11,7 +11,7 @@ use crate::{
 use std::path::{Path, PathBuf};
 use urc_span::hygiene::ExpnId;
 use urc_span::session::Session;
-use urc_span::{Diag, FxHashSet, Ident, Span, Symbol, SyntaxContext, kw, sym};
+use urc_span::{Diag, FxHashMap, FxHashSet, Ident, Span, Symbol, SyntaxContext, kw, sym};
 use urc_syntax::ast::{
     self, AssocItemKind, ForeignItemKind, ItemKind, ModKind, P, UseTreeKind, VariantData,
 };
@@ -196,18 +196,38 @@ pub(crate) fn sysroot_resolver(sess: &Session) -> Option<Resolver<'_>> {
     }
     r.resolve_items();
     r.expand_bodies();
-    if sess.dcx.has_errors() || !r.pending_imports.is_empty() || !r.pending_invocations.is_empty() {
-        return None;
-    }
-    r.base = crate::Base {
-        defs: r.defs.len(),
-        imports: r.imports.len(),
-        crates: r.crate_roots.len(),
-    };
-    Some(r)
+    r.is_complete().then(|| r.into_base())
+}
+
+/// The crates that `sess` has as `--extern`, on top of the standard library, for the crates that
+/// use them.
+pub(crate) fn dependencies_resolver<'s>(
+    sess: &'s Session,
+    mut r: Resolver<'s>,
+) -> Option<Resolver<'s>> {
+    r.begin(sess, kw::Empty);
+    r.load_extern_crates();
+    r.resolve_items();
+    r.expand_bodies();
+    r.is_complete().then(|| r.into_base())
 }
 
 impl<'s> Resolver<'s> {
+    fn is_complete(&self) -> bool {
+        !self.sess.dcx.has_errors()
+            && self.pending_imports.is_empty()
+            && self.pending_invocations.is_empty()
+    }
+
+    fn into_base(mut self) -> Self {
+        self.base = crate::Base {
+            defs: self.defs.len(),
+            imports: self.imports.len(),
+            crates: self.crate_roots.len(),
+        };
+        self
+    }
+
     /// Makes a resolver of the sysroot one for the crate `sess` is about.
     fn begin(&mut self, sess: &'s Session, crate_name: Symbol) {
         self.sess = sess;
@@ -232,6 +252,31 @@ impl<'s> Resolver<'s> {
         self.source_env.clear();
         self.prelude = None;
         self.has_prelude_import = false;
+        self.adopt_copies();
+    }
+
+    /// Igel gives a workspace's compiler copies of the interfaces. Those of crates that are
+    /// loaded already stand for these.
+    fn adopt_copies(&mut self) {
+        let mut loaded: FxHashMap<_, Vec<_>> = FxHashMap::default();
+        for (path, &root) in &self.extern_artifacts {
+            loaded
+                .entry(path.file_name().map(ToOwned::to_owned))
+                .or_default()
+                .push((path.clone(), root));
+        }
+        for copy in &self.sess.opts.batch_artifacts {
+            let copy = extern_artifact_key(copy);
+            for (path, root) in loaded
+                .get(&copy.file_name().map(ToOwned::to_owned))
+                .into_iter()
+                .flatten()
+            {
+                if *path != copy && std::fs::read(path).ok() == std::fs::read(&copy).ok() {
+                    self.extern_artifacts.insert(copy.clone(), *root);
+                }
+            }
+        }
     }
 }
 
