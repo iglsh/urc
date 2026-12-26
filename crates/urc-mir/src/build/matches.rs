@@ -26,7 +26,8 @@ impl<'a, 'h> Builder<'a, 'h> {
         arms: &[hir::Arm],
         span: Span,
     ) -> BasicBlock {
-        let (b, place) = self.as_place(block, scrutinee, false);
+        let pats: Vec<PatId> = arms.iter().map(|arm| arm.pat).collect();
+        let (b, place) = self.matched_place(block, scrutinee, &pats);
         let join = self.new_block();
         let mut next = b;
         for arm in arms {
@@ -37,7 +38,11 @@ impl<'a, 'h> Builder<'a, 'h> {
             let guard_outer = self.enter_scope(true);
             let guard_scope = self.scopes.len() - 1;
             let body_block = self.new_block();
-            for choices in self.alternatives(arm.pat) {
+            // Declared in the order they first appear, whichever alternative matches.
+            self.variables = arm_scope;
+            self.declare_bindings(arm.pat);
+            self.variables = guard_scope;
+            for choices in self.alternatives(arm.pat, arm.guard.is_some()) {
                 let fail = self.new_block();
                 let ok = self.test_pattern(next, arm.pat, place.clone(), fail, &choices);
                 let ok = if let Some(guard) = arm.guard {
@@ -63,9 +68,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 } else {
                     ok
                 };
-                self.variables = arm_scope;
                 let ok = self.bind_pattern(ok, arm.pat, place.clone(), &choices);
-                self.variables = guard_scope;
                 self.goto(ok, body_block, arm.span);
                 next = fail;
             }
@@ -76,6 +79,20 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
         self.terminate(next, TerminatorKind::Unreachable, span);
         join
+    }
+
+    /// The place `pats` are matched against. A `ref mut` in one of them borrows from it
+    /// mutably, which overloaded dereferences on the way need to know.
+    pub(super) fn matched_place(
+        &mut self,
+        block: BasicBlock,
+        scrutinee: hir::ExprId,
+        pats: &[PatId],
+    ) -> (BasicBlock, Place) {
+        let mutable = pats
+            .iter()
+            .any(|&pat| self.tr.pat_has_ref_mut(self.hir, pat));
+        self.as_place(block, scrutinee, mutable)
     }
 
     /// Tests and binds `pat`: on success to `yes` (bindings done), else to `no`.
@@ -89,7 +106,8 @@ impl<'a, 'h> Builder<'a, 'h> {
     ) {
         let mut next = block;
         let span = self.hir.pat(pat).span;
-        for choices in self.alternatives(pat) {
+        self.declare_bindings(pat);
+        for choices in self.alternatives(pat, false) {
             let fail = self.new_block();
             let ok = self.test_pattern(next, pat, place.clone(), fail, &choices);
             let ok = self.bind_pattern(ok, pat, place.clone(), &choices);
@@ -131,36 +149,37 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
     }
 
-    /// Every combination of choices at the or-patterns in `pat`.
-    fn alternatives(&self, pat: PatId) -> Vec<Choices> {
+    /// Every combination of choices at the or-patterns in `pat`, in the order they're tried:
+    /// the leftmost or-pattern changes last. One that binds nothing is only tested, unless
+    /// a guard must run for each choice.
+    fn alternatives(&self, pat: PatId, guarded: bool) -> Vec<Choices> {
         let mut out = vec![Choices::default()];
-        self.expand(pat, &mut out);
+        self.expand(pat, guarded, &mut out);
         out
     }
 
-    fn expand(&self, pat: PatId, acc: &mut Vec<Choices>) {
+    fn expand(&self, pat: PatId, guarded: bool, acc: &mut Vec<Choices>) {
         if let PatKind::Or(alts) = &self.hir.pat(pat).kind {
+            let mut locals = Vec::new();
+            self.collect_locals(pat, &mut locals);
+            if locals.is_empty() && !guarded {
+                return;
+            }
             let mut result = Vec::new();
-            for (i, &a) in alts.iter().enumerate() {
-                let mut branch: Vec<Choices> = acc
-                    .iter()
-                    .map(|c| {
-                        let mut c = c.clone();
-                        c.insert(pat, i);
-                        c
-                    })
-                    .collect();
-                self.expand(a, &mut branch);
-                result.extend(branch);
-                if result.len() > 4096 {
-                    break;
+            for before in std::mem::take(acc) {
+                for (i, &a) in alts.iter().enumerate() {
+                    let mut chosen = before.clone();
+                    chosen.insert(pat, i);
+                    let mut branch = vec![chosen];
+                    self.expand(a, guarded, &mut branch);
+                    result.extend(branch);
                 }
             }
             *acc = result;
             return;
         }
         for c in self.hir.pat_children(pat) {
-            self.expand(c, acc);
+            self.expand(c, guarded, acc);
         }
     }
 
@@ -277,8 +296,21 @@ impl<'a, 'h> Builder<'a, 'h> {
                 None => block,
             },
             PatKind::Or(alts) => {
-                let i = choices.get(&pat).copied().unwrap_or(0);
-                self.test_pattern(block, alts[i], place, fail, choices)
+                if let Some(&i) = choices.get(&pat) {
+                    return self.test_pattern(block, alts[i], place, fail, choices);
+                }
+                let matched = self.new_block();
+                let mut next = block;
+                for (i, &alt) in alts.iter().enumerate() {
+                    let other = match i + 1 == alts.len() {
+                        true => fail,
+                        false => self.new_block(),
+                    };
+                    let ok = self.test_pattern(next, alt, place.clone(), other, choices);
+                    self.goto(ok, matched, span);
+                    next = other;
+                }
+                matched
             }
             PatKind::Tuple { pats, rest } => {
                 let idx = Self::seq_indices(pats.len(), *rest, self.n_fields(ty, 0));
@@ -634,7 +666,10 @@ impl<'a, 'h> Builder<'a, 'h> {
                 }
             }
             PatKind::Or(alts) => {
-                let i = choices.get(&pat).copied().unwrap_or(0);
+                // One without a choice binds nothing.
+                let Some(&i) = choices.get(&pat) else {
+                    return block;
+                };
                 self.bind_pattern_inner(block, alts[i], place, choices, guard_aliases)
             }
             PatKind::Tuple { pats, rest } => {

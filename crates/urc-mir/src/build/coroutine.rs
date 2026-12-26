@@ -156,6 +156,7 @@ pub fn constructor(tcx: &TyCtxt<'_>, body_id: BodyId) -> Body {
         c_variadic: false,
         unwind: None,
         required: Vec::new(),
+        drop_order: Vec::new(),
         blocks: vec![BasicBlockData {
             scope: Scope::default(),
             stmts: vec![Statement {

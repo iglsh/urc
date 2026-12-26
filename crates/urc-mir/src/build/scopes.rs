@@ -68,6 +68,17 @@ impl Builder<'_, '_> {
         outer
     }
 
+    /// Enters the scope of an expression's operands. Until the expression takes them they
+    /// are dropped, when control leaves it, before the temporaries around it.
+    pub(super) fn enter_operands(&mut self) -> Outer {
+        let outer = Outer {
+            temporaries: self.temporaries,
+            variables: self.variables,
+        };
+        self.scopes.push(Vec::new());
+        outer
+    }
+
     /// Leaves the innermost scope at the end of `block`.
     pub(super) fn leave_scope(&mut self, block: BasicBlock, outer: Outer, span: Span) {
         self.end_scopes(block, self.scopes.len() - 1, span);
@@ -76,7 +87,8 @@ impl Builder<'_, '_> {
 
     /// Leaves the innermost scope, whose exits were all taken care of.
     pub(super) fn forget_scope(&mut self, outer: Outer) {
-        self.scopes.pop();
+        let ended = self.scopes.pop().unwrap_or_default();
+        self.drop_order.extend(ended.into_iter().rev());
         self.temporaries = outer.temporaries;
         self.variables = outer.variables;
     }

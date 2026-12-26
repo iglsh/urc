@@ -378,6 +378,7 @@ pub fn body(
         c_variadic: false,
         unwind: None,
         required: Vec::new(),
+        drop_order: Vec::new(),
         span,
         locals: vec![
             LocalDecl {

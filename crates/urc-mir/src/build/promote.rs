@@ -83,7 +83,8 @@ impl Builder<'_, '_> {
             ExprKind::AddrOf(BorrowKind::Ref, Mutability::Not, inner) => {
                 self.promotable(*inner, true)
             }
-            ExprKind::Field(base, _) => self.is_constant(*base),
+            // The rest of a temporary that has to be dropped can't live on either.
+            ExprKind::Field(base, _) => self.is_constant(*base) && !self.must_drop(*base),
             // In bounds, or else it must fail when it's evaluated.
             ExprKind::Index(base, index) if !overloaded => {
                 let length = match *self.expr_ty_adjusted(*base).kind() {
@@ -98,6 +99,7 @@ impl Builder<'_, '_> {
                 };
                 matches!((index, length), (Some(index), Some(length)) if index < length as u128)
                     && self.is_constant(*base)
+                    && !self.must_drop(*base)
             }
             ExprKind::Unary(hir::UnOp::Neg | hir::UnOp::Not, inner) if !overloaded => {
                 self.is_constant(*inner)
@@ -175,6 +177,39 @@ impl Builder<'_, '_> {
         [Obstacle::NeedsDrop, Obstacle::InteriorMutability]
             .into_iter()
             .any(|obstacle| self.value_has(self.hir, &self.tr, e, obstacle, 0))
+    }
+
+    /// Whether a promoted expression has arithmetic of its own that is checked.
+    pub(super) fn may_overflow(&self, e: ExprId) -> bool {
+        match &self.hir.expr(e).kind {
+            ExprKind::Binary(op, left, right) => {
+                matches!(op, BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul)
+                    && self.expr_ty(*left).is_integral()
+                    || self.may_overflow(*left)
+                    || self.may_overflow(*right)
+            }
+            ExprKind::Unary(hir::UnOp::Neg, inner) => {
+                self.expr_ty(e).is_integral()
+                    && !matches!(self.hir.expr(*inner).kind, ExprKind::Lit(_))
+                    || self.may_overflow(*inner)
+            }
+            ExprKind::Tuple(items) | ExprKind::Array(items) | ExprKind::Call(_, items) => {
+                items.iter().any(|&item| self.may_overflow(item))
+            }
+            ExprKind::Struct { fields, .. } => fields.iter().any(|f| self.may_overflow(f.expr)),
+            ExprKind::Repeat(inner, _)
+            | ExprKind::Type(inner, _)
+            | ExprKind::Cast(inner, _)
+            | ExprKind::Field(inner, _)
+            | ExprKind::Index(inner, _)
+            | ExprKind::Unary(_, inner)
+            | ExprKind::AddrOf(_, _, inner) => self.may_overflow(*inner),
+            _ => false,
+        }
+    }
+
+    fn must_drop(&self, e: ExprId) -> bool {
+        self.value_has(self.hir, &self.tr, e, Obstacle::NeedsDrop, 0)
     }
 
     /// Whether the value of an expression in `body` may contain the obstacle.

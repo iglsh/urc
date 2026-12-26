@@ -50,6 +50,7 @@ fn failed_body(source: MirSource, span: Span) -> Body {
         c_variadic: false,
         unwind: None,
         required: Vec::new(),
+        drop_order: Vec::new(),
     }
 }
 
@@ -75,6 +76,8 @@ pub(crate) struct Builder<'a, 'h> {
     captured: Vec<Captured>,
     /// The scopes being built, outermost first: what each drops, in order of creation.
     scopes: Vec<Vec<Local>>,
+    /// The locals of the scopes that ended, in the order they're dropped.
+    drop_order: Vec<Local>,
     /// Which scope new temporaries and new variables go in.
     temporaries: usize,
     variables: usize,
@@ -273,6 +276,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             outside: Vec::new(),
             captured: Vec::new(),
             scopes: vec![Vec::new()],
+            drop_order: Vec::new(),
             temporaries: 0,
             variables: 0,
             extended: FxHashMap::default(),
@@ -369,6 +373,10 @@ impl<'a, 'h> Builder<'a, 'h> {
 
     fn finish(mut self, source: MirSource, arg_count: usize, c_variadic: bool) -> Body {
         self.resolve_captures();
+        let mut drop_order = self.drop_order;
+        for scope in self.scopes.iter().rev() {
+            drop_order.extend(scope.iter().rev());
+        }
         let mut blocks = self.blocks;
         // Blocks left open (after `return` or `break`) are unreachable.
         for b in blocks.iter_mut() {
@@ -404,6 +412,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             c_variadic,
             unwind: None,
             required: Vec::new(),
+            drop_order,
         }
     }
 

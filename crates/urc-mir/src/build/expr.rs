@@ -582,23 +582,20 @@ impl<'a, 'h> Builder<'a, 'h> {
                     self.terminate(block, TerminatorKind::Unreachable, span);
                     return self.new_block();
                 };
-                let mut b = block;
-                let mut ops = Vec::with_capacity(args.len() + 1);
-                let (nb, r) = self.as_operand(b, *receiver);
-                b = nb;
-                ops.push(r);
-                for &a in args.iter() {
-                    let (nb, o) = self.as_operand(b, a);
-                    b = nb;
-                    ops.push(o);
-                }
-                self.emit_call(
+                let outer = self.enter_operands();
+                let inputs: Vec<_> = std::iter::once(*receiver)
+                    .chain(args.iter().copied())
+                    .collect();
+                let (b, ops) = self.operands(block, &inputs, None);
+                let end = self.emit_call(
                     b,
                     dest,
                     Operand::constant(Ty::fn_def(callee.def, callee.args), ConstValue::ZeroSized),
                     ops,
                     segment.ident.span,
-                )
+                );
+                self.leave_scope(end, outer, span);
+                end
             }
             ExprKind::Binary(op, l, r) => self.binary_into(dest, block, e, *op, *l, *r, ty, span),
             ExprKind::Unary(op, x) => {
@@ -710,6 +707,12 @@ impl<'a, 'h> Builder<'a, 'h> {
                     // A borrow of an immutable constant aggregate can outlive this
                     // frame. Materialize its allocation in the constant pool,
                     // rather than borrowing a temporary copy on the stack.
+                    // What can overflow must still panic here.
+                    let mut block = block;
+                    if self.overflow_checks && self.may_overflow(*x) {
+                        let value = self.temp(self.expr_ty_adjusted(*x), span);
+                        block = self.expr_into(Place::local(value), block, *x);
+                    }
                     self.assign(
                         block,
                         dest,
@@ -730,8 +733,10 @@ impl<'a, 'h> Builder<'a, 'h> {
                 b
             }
             ExprKind::Tuple(es) => {
-                let (b, ops) = self.operands(block, es);
+                let outer = self.enter_operands();
+                let (b, ops) = self.operands(block, es, None);
                 self.assign(b, dest, Rvalue::Aggregate(AggregateKind::Tuple, ops), span);
+                self.leave_scope(b, outer, span);
                 b
             }
             ExprKind::Array(es) => {
@@ -739,13 +744,15 @@ impl<'a, 'h> Builder<'a, 'h> {
                     TyKind::Array(t, _) => t,
                     _ => Ty::ERROR,
                 };
-                let (b, ops) = self.operands(block, es);
+                let outer = self.enter_operands();
+                let (b, ops) = self.operands(block, es, None);
                 self.assign(
                     b,
                     dest,
                     Rvalue::Aggregate(AggregateKind::Array(elem), ops),
                     span,
                 );
+                self.leave_scope(b, outer, span);
                 b
             }
             ExprKind::Repeat(x, _) => {
@@ -753,7 +760,26 @@ impl<'a, 'h> Builder<'a, 'h> {
                     TyKind::Array(_, n) => n,
                     _ => Const::from_usize(0),
                 };
-                let (b, o) = self.as_operand(block, *x);
+                let (mut b, o) = self.as_operand(block, *x);
+                // `[value; 0]` takes the value and drops it. A constant isn't even made.
+                if len.try_to_usize() == Some(0)
+                    && let Operand::Move(place) = &o
+                {
+                    let next = self.new_block();
+                    self.terminate(
+                        b,
+                        TerminatorKind::Drop {
+                            place: place.clone(),
+                            target: next,
+                            shallow: false,
+                        },
+                        span,
+                    );
+                    let none = Rvalue::Aggregate(AggregateKind::Array(ty), Vec::new());
+                    b = next;
+                    self.assign(b, dest, none, span);
+                    return b;
+                }
                 self.assign(b, dest, Rvalue::Repeat(o, len), span);
                 b
             }
@@ -831,7 +857,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 let yes = self.new_block();
                 let no = self.new_block();
                 let join = self.new_block();
-                let (b, place) = self.as_place(block, *init, false);
+                let (b, place) = self.matched_place(block, *init, &[*pat]);
                 self.test_and_bind(b, *pat, place, yes, no);
                 self.assign(
                     yes,
@@ -850,7 +876,9 @@ impl<'a, 'h> Builder<'a, 'h> {
                 join
             }
             ExprKind::Assign(l, r) => {
-                let (b, o) = self.as_operand(block, *r);
+                let outer = self.enter_operands();
+                let (b, mut ops) = self.operands(block, &[*r], Some(*l));
+                let o = ops.remove(0);
                 let (b, p) = self.as_place(b, *l, true);
                 let (b, o) = if self.async_borrowed_assignment(&p) {
                     // Preserve the replacement before destroying the old value.
@@ -874,6 +902,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 };
                 self.assign(b, p, Rvalue::Use(o), span);
                 self.assign(b, dest, Rvalue::Use(Operand::unit()), span);
+                self.leave_scope(b, outer, span);
                 b
             }
             ExprKind::AssignOp(op, l, r) => {
@@ -896,7 +925,9 @@ impl<'a, 'h> Builder<'a, 'h> {
                     );
                 }
                 // Primitives: the right side first.
-                let (b, o) = self.as_operand(block, *r);
+                let outer = self.enter_operands();
+                let (b, mut ops) = self.operands(block, &[*r], Some(*l));
+                let o = ops.remove(0);
                 let (b, p) = self.as_place(b, *l, true);
                 let lt = self.expr_ty_adjusted(*l);
                 let b = self.arith_into(
@@ -909,6 +940,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     span,
                 );
                 self.assign(b, dest, Rvalue::Use(Operand::unit()), span);
+                self.leave_scope(b, outer, span);
                 b
             }
             ExprKind::Break { target, value } => {
@@ -1055,14 +1087,93 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
     }
 
-    fn operands(&mut self, mut block: BasicBlock, es: &[ExprId]) -> (BasicBlock, Vec<Operand>) {
+    /// The operands of an expression, each with the value it had when its turn came:
+    /// evaluating a later one, or `rest` after them, may write to where it is or panic.
+    /// The caller enters a scope for them first (`enter_operands`).
+    fn operands(
+        &mut self,
+        mut block: BasicBlock,
+        es: &[ExprId],
+        rest: Option<ExprId>,
+    ) -> (BasicBlock, Vec<Operand>) {
+        let last = es.iter().rposition(|&e| !self.is_inert(e));
+        let fixed = match rest {
+            Some(rest) if !self.is_inert(rest) => es.len(),
+            _ => last.unwrap_or(0),
+        };
         let mut ops = Vec::with_capacity(es.len());
-        for &x in es {
-            let (b, o) = self.as_operand(block, x);
+        for (i, &x) in es.iter().enumerate() {
+            let (b, mut o) = self.as_operand(block, x);
             block = b;
+            if i < fixed {
+                o = self.settled_operand(block, x, o);
+            }
             ops.push(o);
         }
         (block, ops)
+    }
+
+    /// `operand`, the value of `e`, out of reach of the code that runs before it's used and
+    /// owned by the innermost scope.
+    fn settled_operand(&mut self, block: BasicBlock, e: ExprId, operand: Operand) -> Operand {
+        let ty = self.expr_ty_adjusted(e);
+        let scope = self.scopes.len() - 1;
+        let temporary = match &operand {
+            Operand::Constant(_) => {
+                if !crate::layout::LayoutCx::new(self.tcx).needs_drop(ty) {
+                    return operand;
+                }
+                None
+            }
+            Operand::Copy(place) | Operand::Move(place) => {
+                (place.is_local() && !self.reads_place(e)).then_some(place.local)
+            }
+        };
+        if let Some(local) = temporary {
+            let owner = self.scopes[..scope]
+                .iter()
+                .rposition(|locals| locals.contains(&local));
+            if let Some(owner) = owner {
+                self.scopes[owner].retain(|&l| l != local);
+                self.scopes[scope].push(local);
+            }
+            return operand;
+        }
+        let span = self.span_of(e);
+        let local = self.new_local(ty, None, span, true);
+        self.scopes[scope].push(local);
+        self.assign(block, Place::local(local), Rvalue::Use(operand), span);
+        self.operand_from_place(Place::local(local), ty)
+    }
+
+    /// Whether the value of `e` is read from a place the program can name, not from a
+    /// temporary of its own.
+    fn reads_place(&self, e: ExprId) -> bool {
+        match self.tr.adjustments.get(&e).and_then(|a| a.last()) {
+            Some(last) => matches!(last.kind, Adjust::Deref(_)),
+            None => matches!(
+                self.hir.expr(e).kind,
+                ExprKind::Path(_)
+                    | ExprKind::Field(..)
+                    | ExprKind::Index(..)
+                    | ExprKind::Unary(hir::UnOp::Deref, _)
+            ),
+        }
+    }
+
+    /// Whether evaluating `e` can neither write to memory nor panic.
+    fn is_inert(&self, e: ExprId) -> bool {
+        let overloaded = self.tr.adjustments.get(&e).is_some_and(|adjustments| {
+            adjustments
+                .iter()
+                .any(|a| matches!(a.kind, Adjust::Deref(Some(_))))
+        });
+        !overloaded
+            && match self.hir.expr(e).kind {
+                ExprKind::Lit(_) | ExprKind::Path(_) => true,
+                ExprKind::Field(x, _) | ExprKind::AddrOf(_, _, x) => self.is_inert(x),
+                _ => false,
+            }
     }
 
     fn path_into(
@@ -1147,9 +1258,11 @@ impl<'a, 'h> Builder<'a, 'h> {
         span: Span,
     ) -> BasicBlock {
         // Overloaded: `Fn::call(&f, (args…))`.
+        let outer = self.enter_operands();
         if let Some(callee) = self.tr.overloaded.get(&e).copied() {
-            let (b, fo) = self.as_operand(block, f);
-            let (b, ops) = self.operands(b, args);
+            let inputs: Vec<_> = std::iter::once(f).chain(args.iter().copied()).collect();
+            let (b, mut ops) = self.operands(block, &inputs, None);
+            let fo = ops.remove(0);
             let tuple_ty = callee.args.ty(1);
             let t = self.temp(tuple_ty, span);
             self.assign(
@@ -1158,20 +1271,22 @@ impl<'a, 'h> Builder<'a, 'h> {
                 Rvalue::Aggregate(AggregateKind::Tuple, ops),
                 span,
             );
-            return self.emit_call(
+            let end = self.emit_call(
                 b,
                 dest,
                 Operand::constant(Ty::fn_def(callee.def, callee.args), ConstValue::ZeroSized),
                 vec![fo, Operand::Move(Place::local(t))],
                 span,
             );
+            self.leave_scope(end, outer, span);
+            return end;
         }
         let callee_ty = self.expr_ty_adjusted(f);
         // Constructors build the value directly.
         if let TyKind::FnDef(d, cargs) = *callee_ty.kind()
             && matches!(self.tcx.hir.def_kind(d), DefKind::Struct | DefKind::Variant)
         {
-            let (b, ops) = self.operands(block, args);
+            let (b, ops) = self.operands(block, args, None);
             let (adt, v) = match self.tcx.hir.def_kind(d) {
                 DefKind::Variant => {
                     let adt = self.tcx.hir.parent(d).unwrap();
@@ -1188,9 +1303,15 @@ impl<'a, 'h> Builder<'a, 'h> {
                 Rvalue::Aggregate(AggregateKind::Adt(adt, v, cargs, None), ops),
                 span,
             );
+            self.leave_scope(b, outer, span);
             return b;
         }
-        let (mut b, fo) = self.as_operand(block, f);
+        let (b, mut fo) = self.as_operand(block, f);
+        if !matches!(callee_ty.kind(), TyKind::FnDef(..) | TyKind::Closure(..))
+            && !args.iter().all(|&a| self.is_inert(a))
+        {
+            fo = self.settled_operand(b, f, fo);
+        }
         let mut ops = Vec::with_capacity(args.len() + 1);
         // A closure called directly: its environment goes first.
         let mut func = fo.clone();
@@ -1232,15 +1353,17 @@ impl<'a, 'h> Builder<'a, 'h> {
                 .and_then(|item| item.attrs.legacy_const_generics.as_deref()),
             _ => None,
         };
-        for (index, &a) in args.iter().enumerate() {
-            if legacy_indices.is_some_and(|indices| indices.contains(&index)) {
-                continue;
-            }
-            let (nb, o) = self.as_operand(b, a);
-            b = nb;
-            ops.push(o);
-        }
-        self.emit_call(b, dest, func, ops, span)
+        let passed: Vec<_> = args
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !legacy_indices.is_some_and(|indices| indices.contains(i)))
+            .map(|(_, &a)| a)
+            .collect();
+        let (b, values) = self.operands(b, &passed, None);
+        ops.extend(values);
+        let end = self.emit_call(b, dest, func, ops, span);
+        self.leave_scope(end, outer, span);
+        end
     }
 
     /// Whether calling a closure goes through its by-move version: a generator closure
@@ -1291,23 +1414,30 @@ impl<'a, 'h> Builder<'a, 'h> {
             _ => {}
         }
         if let Some(callee) = self.tr.overloaded.get(&e).copied() {
-            let (b, lo) = self.as_operand(block, l);
-            let (b, ro) = self.as_operand(b, r);
             let func =
                 Operand::constant(Ty::fn_def(callee.def, callee.args), ConstValue::ZeroSized);
             if op.is_comparison() {
+                let (b, lo) = self.as_operand(block, l);
+                let (b, ro) = self.as_operand(b, r);
                 // `PartialEq::eq(&a, &b)`; `!=` is `ne`.
                 let (b, la) = self.ref_of(b, lo, callee.args.ty(0), span);
                 let (b, ra) = self.ref_of(b, ro, callee.args.ty(1), span);
                 return self.emit_call(b, dest, func, vec![la, ra], span);
             }
-            return self.emit_call(b, dest, func, vec![lo, ro], span);
+            let outer = self.enter_operands();
+            let (b, ops) = self.operands(block, &[l, r], None);
+            let end = self.emit_call(b, dest, func, ops, span);
+            self.leave_scope(end, outer, span);
+            return end;
         }
-        let (b, lo) = self.as_operand(block, l);
-        let (b, ro) = self.as_operand(b, r);
+        let outer = self.enter_operands();
+        let (b, ops) = self.operands(block, &[l, r], None);
+        let [lo, ro] = <[Operand; 2]>::try_from(ops).unwrap();
         let lt = self.expr_ty_adjusted(l);
         let _ = ty;
-        self.arith_into(dest, b, BinOp::from_hir(op), lo, ro, lt, span)
+        let end = self.arith_into(dest, b, BinOp::from_hir(op), lo, ro, lt, span);
+        self.leave_scope(end, outer, span);
+        end
     }
 
     fn ref_of(
@@ -1486,11 +1616,15 @@ impl<'a, 'h> Builder<'a, 'h> {
         let (_, vidx) = self.tr.variant_of_expr(e).unwrap_or((adt, 0));
         let indices = self.tr.struct_fields.get(&e).cloned().unwrap_or_default();
         let variant = &adt_def.variants[vidx];
-        let mut b = block;
+        let outer = self.enter_operands();
         let mut ops: Vec<Option<Operand>> = vec![None; variant.fields.len()];
-        for (f, &i) in fields.iter().zip(&indices) {
-            let (nb, o) = self.as_operand(b, f.expr);
-            b = nb;
+        let base = match tail {
+            hir::StructTail::Base(base) => Some(*base),
+            _ => None,
+        };
+        let values: Vec<_> = fields.iter().map(|f| f.expr).collect();
+        let (mut b, values) = self.operands(block, &values, base);
+        for (o, &i) in values.into_iter().zip(&indices) {
             if i < ops.len() {
                 ops[i] = Some(o);
             }
@@ -1507,10 +1641,11 @@ impl<'a, 'h> Builder<'a, 'h> {
                 Rvalue::Aggregate(AggregateKind::Adt(adt, 0, args, Some(i as u32)), vec![o]),
                 span,
             );
+            self.leave_scope(b, outer, span);
             return b;
         }
-        if let hir::StructTail::Base(base) = tail {
-            let (nb, bp) = self.as_place(b, *base, false);
+        if let Some(base) = base {
+            let (nb, bp) = self.as_place(b, base, false);
             b = nb;
             for (i, o) in ops.iter_mut().enumerate() {
                 if o.is_none() {
@@ -1538,6 +1673,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             Rvalue::Aggregate(AggregateKind::Adt(adt, vidx as u32, args, None), ops),
             span,
         );
+        self.leave_scope(b, outer, span);
         b
     }
 
@@ -1601,7 +1737,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     return end;
                 };
                 // `let pat = init else { … };`: no temporary is left in the `else` block.
-                let (b, place) = self.as_place(block, *init, false);
+                let (b, place) = self.matched_place(block, *init, &[*pat]);
                 let extended = self.scopes[scope][first..].to_vec();
                 let yes = self.new_block();
                 let no = self.new_block();
@@ -1649,7 +1785,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             scope.push(place.local);
             return end;
         }
-        let (b, place) = self.as_place(block, init, false);
+        let (b, place) = self.matched_place(block, init, &[pat]);
         self.bind_irrefutable(b, pat, place)
     }
 
@@ -1664,7 +1800,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         let span = self.span_of(cond);
         match &self.hir.expr(cond).kind {
             ExprKind::Let { pat, init } => {
-                let (b, place) = self.as_place(block, *init, false);
+                let (b, place) = self.matched_place(block, *init, &[*pat]);
                 self.test_and_bind(b, *pat, place, yes, no);
             }
             ExprKind::Binary(BinOpKind::And, l, r) => {

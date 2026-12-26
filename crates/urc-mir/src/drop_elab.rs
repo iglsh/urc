@@ -500,7 +500,24 @@ pub fn elaborate(
         index: None,
     };
     let mut flags = Vec::new();
-    for local in (1..count).rev() {
+    // Operands that are in no scope go first, then what the scopes have, then arguments.
+    let mut ordered = vec![false; count];
+    for local in &body.drop_order {
+        ordered[local.index()] = true;
+    }
+    let (arguments, others): (Vec<usize>, Vec<usize>) = (1..count)
+        .rev()
+        .filter(|&local| !ordered[local])
+        .partition(|&local| local <= body.arg_count);
+    let order = others
+        .into_iter()
+        .chain(body.drop_order.iter().map(|local| local.index()))
+        .chain(arguments);
+    let mut seen = vec![false; count];
+    let order: Vec<usize> = order
+        .filter(|&local| !std::mem::replace(&mut seen[local], true))
+        .collect();
+    for local in order {
         if !tracked[local] {
             continue;
         }

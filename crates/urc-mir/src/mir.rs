@@ -79,6 +79,9 @@ pub struct Body {
     pub unwind: Option<BasicBlock>,
     /// Constants of code that was removed. Whether they can be evaluated still matters.
     pub required: Vec<Constant>,
+    /// The locals of scopes, in the order a panic drops them: those of inner scopes first,
+    /// and in each scope the last one first.
+    pub drop_order: Vec<Local>,
 }
 
 impl Body {

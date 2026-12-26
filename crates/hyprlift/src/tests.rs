@@ -37,6 +37,7 @@ fn body(blocks: Vec<BasicBlockData>) -> Body {
         c_variadic: false,
         unwind: None,
         required: Vec::new(),
+        drop_order: Vec::new(),
     }
 }
 

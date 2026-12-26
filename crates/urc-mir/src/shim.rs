@@ -97,6 +97,7 @@ impl ShimBuilder {
             c_variadic: false,
             unwind: None,
             required: Vec::new(),
+            drop_order: Vec::new(),
         }
     }
 }
