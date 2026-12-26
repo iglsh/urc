@@ -1,8 +1,10 @@
 //! Test entry points are generated after item macros, separately for each
 //! producer. Dependencies do not inherit the consumer's `cfg(test)`.
 use crate::cfg::attr_item;
+use crate::paths::Lookup;
 use crate::{CrateNum, DefId, DefKind, FragmentKind, ItemNode, Ns, Res, Resolver, ScopeId, Vis};
 use urc_span::hygiene::ExpnId;
+use urc_span::session::PanicStrategy;
 use urc_span::{Diag, Ident, Span, Symbol, kw};
 use urc_syntax::ast::{self, ItemKind};
 use urc_syntax::token::{LitKind, TokenKind};
@@ -278,10 +280,25 @@ impl Resolver<'_> {
                 descriptions.push_str(&format!("&{alias},"));
             }
         }
+        // Newer libtests read the arguments themselves and hand back the exit code.
+        let returns_code = matches!(
+            self.lookup_in_module(libtest, Symbol::intern("test_main_env_args"), Ns::Value),
+            Lookup::Found(_)
+        );
+        let (runner, result) = if returns_code {
+            ("test_main_env_args", "crate::__urc_test::ExitCode")
+        } else {
+            ("test_main_static", "()")
+        };
+        let abort = match self.sess.opts.panic {
+            PanicStrategy::Abort => "_abort",
+            PanicStrategy::Unwind => "",
+        };
         self.generated(
             root,
             &format!(
-                "fn __urc_test_main() {{ crate::__urc_test::test_main_static(&[{descriptions}]) }}"
+                "fn __urc_test_main() -> {result} {{ \
+                 crate::__urc_test::{runner}{abort}(&[{descriptions}]) }}"
             ),
             Span::DUMMY,
         );
