@@ -30,15 +30,15 @@ param 1
 nested 1
   leaving
   drop a
+  drop b
   drop c
   drop d
-  drop b
 nested not 1
   leaving
-  drop c
-  drop d
   drop a
   drop b
+  drop c
+  drop d
 one 2
   got a
   drop a
@@ -63,15 +63,15 @@ nested 2
   drop a
   x
   leaving
+  drop b
   drop c
   drop d
-  drop b
 nested not 2
   end
-  drop c
-  drop d
   drop a
   drop b
+  drop c
+  drop d
   ready
   leaving
 one 3
@@ -100,15 +100,15 @@ nested 3
   drop a
   x
   leaving
+  drop b
   drop c
   drop d
-  drop b
 nested not 3
   end
-  drop c
-  drop d
   drop a
   drop b
+  drop c
+  drop d
   ready
   leaving
 one 4
@@ -138,16 +138,16 @@ nested 4
   drop a
   x
   end
+  drop b
   drop c
   drop d
-  drop b
   ready
   leaving
 nested not 4
   end
-  drop c
-  drop d
   drop a
   drop b
+  drop c
+  drop d
   ready
   leaving

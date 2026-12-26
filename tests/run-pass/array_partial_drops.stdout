@@ -1,19 +1,19 @@
 1
   drop a
   x
+  drop b
   drop c
   drop d
-  drop b
 2
+  drop a
+  drop b
   drop c
   drop d
-  drop b
-  drop a
 3
   drop b
+  drop a
   drop c
   drop d
-  drop a
 4
   drop b
   drop a

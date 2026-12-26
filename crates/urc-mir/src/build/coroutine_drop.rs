@@ -11,8 +11,6 @@ pub struct DropNode {
     field: u32,
     expanded: bool,
     shallow: bool,
-    /// Whether it or a part of it is moved somewhere.
-    taken: bool,
     /// Whether dropping it may do anything: only then it has a flag.
     pub tracked: bool,
 }
@@ -43,7 +41,6 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                 field: 0,
                 expanded: false,
                 shallow: false,
-                taken: false,
             })
             .collect();
         Self {
@@ -104,7 +101,6 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                             field: 0,
                             expanded: false,
                             shallow,
-                            taken: false,
                         });
                         self.nodes[index].children.push(child);
                     }
@@ -140,7 +136,6 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                         field: offset as u32,
                         expanded: false,
                         shallow: false,
-                        taken: false,
                     });
                     self.nodes[index].children.push(id);
                 }
@@ -165,7 +160,6 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                 field,
                 expanded: false,
                 shallow: false,
-                taken: false,
             });
             self.nodes[index].children.push(id);
         }
@@ -183,7 +177,6 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                 }
                 self.expand(node);
                 node = *self.nodes[node].children.first()?;
-                self.nodes[node].taken = true;
                 route.push(node);
                 path = &path[1..];
                 continue;
@@ -202,16 +195,8 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                     ..
                 }) if matches!(self.nodes[node].ty.kind(), TyKind::Array(..)) => *offset as u32,
                 // Several elements: `consume` takes one after the other.
-                Some(PlaceElem::Subslice { from, to, .. }) => {
+                Some(PlaceElem::Subslice { .. }) => {
                     self.expand(node);
-                    let elements = self.nodes[node].children.clone();
-                    for &element in elements
-                        .iter()
-                        .take(elements.len().saturating_sub(*to as usize))
-                        .skip(*from as usize)
-                    {
-                        self.nodes[element].taken = true;
-                    }
                     return None;
                 }
                 _ => return None,
@@ -220,7 +205,6 @@ impl<'a, 'h> MovePaths<'a, 'h> {
             node = *self.nodes[node].children.iter().find(|child| {
                 self.nodes[**child].variant == variant && self.nodes[**child].field == field
             })?;
-            self.nodes[node].taken = true;
             route.push(node);
             path = &path[1..];
         }
@@ -321,14 +305,6 @@ impl Cleanup<'_> {
         let mut partial = next;
         let array = matches!(value.ty.kind(), TyKind::Array(..)) && !value.children.is_empty();
         let mut children = value.children.clone();
-        if array {
-            children = crate::drop_elab::array_order(children.len() as u64, |i| {
-                self.nodes[value.children[i as usize]].taken
-            })
-            .into_iter()
-            .map(|i| value.children[i as usize])
-            .collect();
-        }
         children.reverse();
         for child in children {
             partial = self.node(body, child, partial, span, needs_drop);
