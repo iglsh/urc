@@ -996,7 +996,7 @@ impl BodyExpander<'_, '_> {
             let scope = inv.scope;
             match self.r.resolve_macro_path(&path, module, scope, bang) {
                 MacroLookup::Found(def) => self.r.expand_invocation(i, def),
-                _ if self.r.expand_harness_fallback(i) => {}
+                _ if self.r.pass_over_attribute(i, true) => {}
                 _ => {
                     let name = path
                         .segments

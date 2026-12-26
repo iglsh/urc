@@ -730,65 +730,6 @@ impl<'s> Resolver<'s> {
         scope
     }
 
-    /// The first attribute that may name an attribute macro: its index, span, path, arguments
-    /// and whether it is one of the test harness's.
-    fn attribute_macro(
-        &self,
-        attrs: &[ast::Attribute],
-        module: DefId,
-        scope: ScopeId,
-        first_attr: usize,
-    ) -> Option<(usize, Span, ast::Path, ast::AttrArgs, bool)> {
-        if self.attribute_macro_names.is_empty() {
-            return None;
-        }
-        let helpers = std::cell::OnceCell::new();
-        attrs
-            .iter()
-            .enumerate()
-            .skip(first_attr)
-            .find_map(|(index, attr)| {
-                let data = cfg::attr_item(attr)?;
-                let name = data.path.segments.last()?.ident.name;
-                // A loaded proc macro such as rustversion::stable must not
-                // capture the built-in stability attributes on sysroot items.
-                if data.path.segments.len() == 1 && matches!(name.as_str(), "stable" | "unstable") {
-                    return None;
-                }
-                if !self.attribute_macro_names.contains(&name) {
-                    return None;
-                }
-                if data.path.segments.len() == 1
-                    && !self.derive_helpers.is_empty()
-                    && helpers
-                        .get_or_init(|| {
-                            let mut names = FxHashSet::default();
-                            for (path, _, _) in derive_paths(attrs) {
-                                if let crate::expand::MacroLookup::Found(def) =
-                                    self.resolve_macro_path(&path, module, scope, false)
-                                    && let Some(helpers) = self.derive_helpers.get(&def)
-                                {
-                                    names.extend(helpers.iter().copied());
-                                }
-                            }
-                            names
-                        })
-                        .contains(&name)
-                {
-                    return None;
-                }
-                let is_harness_attr = crate::test_harness::named(attr, "test")
-                    || crate::test_harness::named(attr, "bench");
-                Some((
-                    index,
-                    attr.span,
-                    data.path.clone(),
-                    data.args.clone(),
-                    is_harness_attr,
-                ))
-            })
-    }
-
     /// Queues the attribute macro on an associated or foreign item, if there is one.
     /// `Ok` is the textual scope after its expansion.
     fn expand_nested_item_attribute<K>(
@@ -799,9 +740,10 @@ impl<'s> Resolver<'s> {
         fragment: FragmentKind,
         expn: ExpnId,
     ) -> Option<ScopeId> {
-        let (index, span, path, args, harness) =
-            self.attribute_macro(&item.attrs, module, scope, 0)?;
-        if harness {
+        let (index, macro_) = self.attribute_macro(&item.attrs, module, scope, 0)?;
+        let (path, args) = (macro_.path.clone(), macro_.args.clone());
+        let span = item.attrs[index].span;
+        if path.segments.len() == 1 && matches!(path.segments[0].ident.as_str(), "test" | "bench") {
             return None;
         }
         match crate::proc_macro::item_input(item, None, |i, _| i == index, &self.sess.dcx) {
@@ -810,7 +752,7 @@ impl<'s> Resolver<'s> {
                     path,
                     body,
                     args: attribute_arguments(args),
-                    harness_fallback: None,
+                    item: None,
                 },
                 module,
                 scope,
@@ -835,33 +777,23 @@ impl<'s> Resolver<'s> {
         first_attr: usize,
     ) -> ScopeId {
         let attribute = self.attribute_macro(&item.attrs, module, scope, first_attr);
-        if let Some((index, attr_span, path, args, is_harness_attr)) = attribute {
-            match crate::proc_macro::item_input(
-                &item,
-                Some(&item.kind),
-                |i, _| i == index,
-                &self.sess.dcx,
-            ) {
-                Ok(body) => {
-                    let args = attribute_arguments(args);
-                    return self.push_invocation(
-                        InvocKind::Attr {
-                            path,
-                            body,
-                            args,
-                            harness_fallback: is_harness_attr.then_some((item, index)),
-                        },
-                        module,
-                        scope,
-                        FragmentKind::Items,
-                        attr_span,
-                        expn,
-                        Vec::new(),
-                    );
-                }
-                Err(diag) => self.sess.dcx.emit(diag),
-            }
-            return scope;
+        if let Some((index, macro_)) = attribute {
+            let (path, args) = (macro_.path.clone(), macro_.args.clone());
+            let span = item.attrs[index].span;
+            return self.push_invocation(
+                InvocKind::Attr {
+                    path,
+                    body: Vec::new(),
+                    args: attribute_arguments(args),
+                    item: Some((item, index)),
+                },
+                module,
+                scope,
+                FragmentKind::Items,
+                span,
+                expn,
+                Vec::new(),
+            );
         }
         if self.keep_harness_item(&item.attrs) {
             self.collect_item(module, item, scope, expn)
@@ -2127,7 +2059,6 @@ impl<'s> Resolver<'s> {
                     self.nodes.push(ItemNode::None);
                     if kind == MacroKind::Derive
                         && let Some(names) = helpers.get(&symbol)
-                        && !names.is_empty()
                     {
                         self.derive_helpers.insert(def, names.clone());
                     }

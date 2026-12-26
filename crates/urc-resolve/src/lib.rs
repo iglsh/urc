@@ -13,6 +13,7 @@
 //! What comes out: the definitions (`defs`), their syntax trees (`nodes`), and the module
 //! scopes later stages resolve paths in (`modules`, through [`Resolver::resolve_path`]).
 
+mod attributes;
 mod body;
 pub mod cfg;
 mod collect;
@@ -129,9 +130,11 @@ pub enum InvocKind {
     Bang(P<ast::MacCall>),
     Attr {
         path: ast::Path,
+        /// The associated or foreign item it is on, without the attribute.
         body: Vec<urc_syntax::token::Token>,
         args: Vec<urc_syntax::token::Token>,
-        harness_fallback: Option<(P<ast::Item>, usize)>,
+        /// The free item it is on, and the attribute's index there.
+        item: Option<(P<ast::Item>, usize)>,
     },
     /// `#[derive(Path)]` on the item with this `DefId` (`#[derive_const(Path)]`: `is_const`).
     Derive {
@@ -619,7 +622,7 @@ impl<'s> Resolver<'s> {
                 },
                 body: Vec::new(),
                 args: Vec::new(),
-                harness_fallback: None,
+                item: None,
             };
         }
     }

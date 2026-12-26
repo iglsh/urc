@@ -147,3 +147,49 @@ fn unstable_library_items_take_a_feature() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Attributes that aren't the compiler's own are resolved like other macros, whatever they
+/// were imported as, and are an error if there is no such macro.
+#[test]
+fn attributes_are_resolved_like_other_macros() {
+    let root = std::env::temp_dir().join(format!("urc-attributes-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let tests = root.join("tests");
+    let source = "use core::prelude::v1::test as maybe;
+        #[maybe] fn a() {}
+        #[test] fn b() {}
+        mod m { pub use core::prelude::v1::test as other; }
+        #[m::other] #[should_panic] fn c() { panic!() }
+        #[rustfmt::skip] #[clippy::msrv = \"1.80\"] fn d() {}
+        fn main() { d() }";
+    for compiler in [env!("CARGO_BIN_EXE_urc"), "rustc"] {
+        let arguments = [
+            "--edition=2021",
+            "--test",
+            "-o",
+            tests.to_str().unwrap(),
+            "-",
+        ];
+        let output = compile(compiler, &arguments, source);
+        let errors = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{compiler}: {errors}");
+        let output = Command::new(&tests).output().unwrap();
+        let output = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.contains("3 passed; 0 failed"),
+            "{compiler}: {output}"
+        );
+
+        let out = root.to_str().unwrap();
+        let arguments = ["--edition=2021", "--crate-type=lib", "--out-dir", out, "-"];
+        for name in ["nope", "serde"] {
+            let source = format!("#[derive(Clone)] #[{name}] pub struct Probe;");
+            let output = compile(compiler, &arguments, &source);
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{compiler}: {name}");
+            let expected = format!("cannot find attribute `{name}` in this scope");
+            assert!(errors.contains(&expected), "{compiler}: {errors}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

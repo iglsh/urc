@@ -228,20 +228,17 @@ impl Resolver<'_> {
                     self.expand_invocation(i, def);
                     progress = true;
                 }
+                _ if self.pass_over_attribute(i, forced) => progress = true,
                 // Forced, an undetermined name is as good as missing (rustc's `force`).
                 MacroLookup::NotFound | MacroLookup::Indeterminate if forced => {
                     let name = path_to_string(&path);
-                    if self.expand_harness_fallback(i) {
-                        progress = true;
-                    } else {
-                        let what = self.invocations[i].kind.describe();
-                        self.sess.dcx.emit(
-                            Diag::error(format!("cannot find {what} `{name}` in this scope"))
-                                .span(path.span, ""),
-                        );
-                        self.fail_invocation(i);
-                        progress = true;
-                    }
+                    let what = self.invocations[i].kind.describe();
+                    self.sess.dcx.emit(
+                        Diag::error(format!("cannot find {what} `{name}` in this scope"))
+                            .span(path.span, ""),
+                    );
+                    self.fail_invocation(i);
+                    progress = true;
                 }
                 _ => {}
             }
@@ -416,15 +413,14 @@ impl Resolver<'_> {
             self.current_krate = prev_krate;
             return;
         }
+        // The standard library's own are looked for by their names, whatever they were
+        // imported as.
         if matches!(
             self.invocations[i].kind,
-            InvocKind::Attr {
-                harness_fallback: Some(_),
-                ..
-            }
+            InvocKind::Attr { item: Some(_), .. }
         ) && matches!(self.macro_impl(def).0, MacroImpl::Builtin(_))
         {
-            self.expand_harness_fallback(i);
+            self.expand_without_attribute(i, Some(self.def(def).name));
             self.current_krate = prev_krate;
             return;
         }
@@ -454,12 +450,19 @@ impl Resolver<'_> {
                 r
             }
             InvocKind::Attr {
-                path, body, args, ..
+                path,
+                body,
+                args,
+                item,
             } => {
+                let body = item.map_or(Ok(body), |(item, at)| {
+                    let dcx = &self.sess.dcx;
+                    crate::proc_macro::item_input(&item, Some(&item.kind), |i, _| i == at, dcx)
+                });
                 let result = match self.macro_impl(def).0 {
-                    MacroImpl::Procedural { library, name } => {
+                    MacroImpl::Procedural { library, name } => body.and_then(|body| {
                         self.expand_procedural(&library, &name, &body, Some(&args), call_site, expn)
-                    }
+                    }),
                     _ => {
                         Err(Diag::error("expected a procedural attribute macro")
                             .span(call_site, ""))
@@ -467,9 +470,9 @@ impl Resolver<'_> {
                 };
                 self.invocations[i].kind = InvocKind::Attr {
                     path,
-                    body,
+                    body: Vec::new(),
                     args,
-                    harness_fallback: None,
+                    item: None,
                 };
                 result
             }
@@ -505,17 +508,23 @@ impl Resolver<'_> {
         }
     }
 
-    pub(crate) fn expand_harness_fallback(&mut self, i: usize) -> bool {
+    /// Goes on with an item whose attribute is no procedural macro. `builtin` is the name of
+    /// the library's macro it is instead.
+    pub(crate) fn expand_without_attribute(&mut self, i: usize, builtin: Option<Symbol>) {
         let inv = &mut self.invocations[i];
-        let InvocKind::Attr {
-            harness_fallback, ..
-        } = &mut inv.kind
-        else {
-            return false;
+        let InvocKind::Attr { item, .. } = &mut inv.kind else {
+            return;
         };
-        let Some((item, index)) = harness_fallback.take() else {
-            return false;
+        let Some((mut item, index)) = item.take() else {
+            return;
         };
+        if let Some(name) = builtin
+            && let ast::AttrKind::Normal(attribute) = &mut item.attrs[index].kind
+            && let Some(mut last) = attribute.path.segments.pop()
+        {
+            last.ident.name = name;
+            attribute.path.segments = vec![last];
+        }
         let (module, scope, expn) = (inv.module, inv.scope, inv.parent_expn);
         let previous = self.current_krate;
         self.current_krate = self.def(module).krate;
@@ -525,7 +534,6 @@ impl Resolver<'_> {
         self.invocations[i].done = true;
         self.fail_pending(module);
         self.current_krate = previous;
-        true
     }
 
     /// Parses an item-level expansion and collects what it defines.
@@ -1219,7 +1227,7 @@ fn group(tokens: &[Token], pos: usize) -> (&[Token], usize) {
     (&tokens[(pos + 1).min(tokens.len())..], tokens.len())
 }
 
-fn path_to_string(path: &ast::Path) -> String {
+pub(crate) fn path_to_string(path: &ast::Path) -> String {
     path.segments
         .iter()
         .map(|s| s.ident.name.as_str())
