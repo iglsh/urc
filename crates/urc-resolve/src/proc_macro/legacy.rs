@@ -13,7 +13,7 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 use urc_span::{FxHashMap, Span, Symbol, SyntaxContext};
-use urc_syntax::token::{Delim, LitKind};
+use urc_syntax::token::{Delim, LitKind, Token};
 
 struct Server {
     child: Child,
@@ -338,15 +338,21 @@ impl Reply<'_> {
     }
 
     fn subtree(&self, group: usize) -> Result<Tree, String> {
+        let delim = match Self::number(&self.tree["subtree"], group * 5 + 2)? {
+            0 => Delim::Invisible,
+            1 => Delim::Paren,
+            2 => Delim::Brace,
+            3 => Delim::Bracket,
+            _ => return Err("invalid macro delimiter".into()),
+        };
+        let stream = self.group(group)?;
+        // The server doesn't say which groups the macro made and which it was given and only
+        // passed on, which keep their content together. It makes no difference for one token.
+        let skipped = delim == Delim::Invisible && stream.len() == 1;
         Ok(Tree::Group {
-            delim: match Self::number(&self.tree["subtree"], group * 5 + 2)? {
-                0 => Delim::Invisible,
-                1 => Delim::Paren,
-                2 => Delim::Brace,
-                3 => Delim::Bracket,
-                _ => return Err("invalid macro delimiter".into()),
-            },
-            stream: Rc::new(self.group(group)?),
+            delim,
+            fragment: Symbol::intern(if skipped { Token::SKIPPED } else { "" }),
+            stream: Rc::new(stream),
             open: Span::DUMMY,
             close: Span::DUMMY,
             tight: (false, false),

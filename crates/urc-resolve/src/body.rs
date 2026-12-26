@@ -57,6 +57,10 @@ impl Resolver<'_> {
             let node = std::mem::replace(&mut self.nodes[def.0 as usize], ItemNode::None);
             let node = match node {
                 ItemNode::None => continue,
+                node @ ItemNode::DeriveInput(_) => {
+                    self.nodes[def.0 as usize] = node;
+                    continue;
+                }
                 node => node,
             };
             let module = self.scope_of(def);
@@ -100,7 +104,7 @@ impl Resolver<'_> {
                     ex.foreign_item(&mut item);
                     ItemNode::Foreign(item)
                 }
-                ItemNode::None => unreachable!(),
+                ItemNode::None | ItemNode::DeriveInput(_) => unreachable!(),
             };
             self.nodes[def.0 as usize] = node;
             self.current_krate = prev_krate;

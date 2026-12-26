@@ -130,22 +130,28 @@ fn tokens(name: &str, span: Span, trees: &[Tree]) -> Result<Vec<Token>, String> 
             .peek()
             .is_some_and(|(offset, _)| file.start + *offset as u32 <= token.span.lo)
         {
-            let (offset, kind) = groups.next().unwrap();
+            let (offset, mark) = groups.next().unwrap();
             let mut group_span = token.span.shrink_to_lo();
             group_span.lo = file.start + offset as u32;
             group_span.hi = group_span.lo;
-            output.push(Token::new(kind, group_span));
+            output.push(Token {
+                span: group_span,
+                ..mark
+            });
         }
         output.push(token);
     }
     if names.next().is_some() {
         return Err("unmatched token in procedural macro output".into());
     }
-    for (offset, kind) in groups {
+    for (offset, mark) in groups {
         let mut group_span = span;
         group_span.lo = file.start + offset as u32;
         group_span.hi = group_span.lo;
-        output.push(Token::new(kind, group_span));
+        output.push(Token {
+            span: group_span,
+            ..mark
+        });
     }
     Ok(output)
 }
@@ -380,7 +386,11 @@ pub(crate) fn item_input<K>(
     for (attr_index, attr) in item.attrs.iter().enumerate() {
         // The resolver already tested cfg on this item. Host macros see
         // the configured item without its consumed outer cfg attributes.
-        if skip(attr_index, attr) || attr.name().is_some_and(|name| name.as_str() == "cfg") {
+        if skip(attr_index, attr)
+            || attr.name().is_some_and(|name| {
+                name.as_str() == "cfg" || name.as_str() == crate::collect::EXPANDED_DERIVE
+            })
+        {
             continue;
         }
         let data = match &attr.kind {
@@ -413,6 +423,9 @@ pub(crate) fn item_input<K>(
         match &data.args {
             AttrArgs::Empty => {}
             AttrArgs::Delimited(args) => {
+                if let Some(name) = output.last_mut() {
+                    name.joint = name.span.hi == args.open.lo;
+                }
                 output.push(Token::new(TokenKind::Open(args.delim), args.open));
                 output.extend(
                     args.tokens

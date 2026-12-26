@@ -576,11 +576,7 @@ impl TyCtxt<'_> {
                             )
                             .ok()?,
                             '\n' => {
-                                while chars
-                                    .clone()
-                                    .next()
-                                    .is_some_and(|c| is_skipped_space(c))
-                                {
+                                while chars.clone().next().is_some_and(|c| is_skipped_space(c)) {
                                     chars.next();
                                 }
                                 continue;

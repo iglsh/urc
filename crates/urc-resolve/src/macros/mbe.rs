@@ -1454,6 +1454,7 @@ impl MacroRules {
         derive: bool,
     ) -> Result<Vec<Token>, Diag> {
         let mut input = desugar_doc_comments(args);
+        input.retain(|token| !token.is_skipped());
         input.push(Token::new(TokenKind::Eof, call_span.shrink_to_hi()));
         let mut best: Option<(MatchError, usize)> = None;
         for rule in self.rules.iter().filter(|rule| rule.derive == derive) {

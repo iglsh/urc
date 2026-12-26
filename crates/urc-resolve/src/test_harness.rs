@@ -375,7 +375,7 @@ impl Resolver<'_> {
             ExpnId::ROOT,
             self.edition_of(module),
             span,
-            None,
+            crate::expand::MadeFrom::Call,
         );
     }
 }

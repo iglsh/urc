@@ -203,8 +203,10 @@ impl Resolver<'_> {
 
     fn bridge_methods(&mut self, root: crate::DefId) -> Result<String, String> {
         const MISSING: &str = "procedural macros need the source of the `proc_macro` library";
+        let name = Symbol::intern("proc_macro");
         let library = self
-            .extern_crate_for(Symbol::intern("proc_macro"), root)
+            .extern_crate_for(name, root)
+            .or_else(|| self.try_load_named_crate(name))
             .ok_or(MISSING)?;
         let directory = self.modules.get(&library).ok_or(MISSING)?.dir.path.clone();
         let bridge = std::fs::read_to_string(directory.join(Path::new("bridge/mod.rs")))

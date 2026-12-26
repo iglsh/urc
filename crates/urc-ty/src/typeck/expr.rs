@@ -958,7 +958,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 let projections = projections.filter(|p| matches!(p, Predicate::Projection(..)));
                 self.solver().solve_now(projections.collect());
             }
-            if inputs.iter().any(|&t| self.has_unsized_parts(self.resolve(t)))
+            if inputs
+                .iter()
+                .any(|&t| self.has_unsized_parts(self.resolve(t)))
             {
                 return vec![None; inputs.len()];
             }
@@ -989,15 +991,23 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             return formal;
         }
         let list = |a: Args, b: Args| -> Args {
-            let args = a.as_slice().iter().zip(b.as_slice()).map(|(&a, &b)| match (a, b) {
-                (GenericArg::Ty(a), GenericArg::Ty(b)) => GenericArg::Ty(self.keep_known(a, b)),
-                _ => b,
-            });
+            let args = a
+                .as_slice()
+                .iter()
+                .zip(b.as_slice())
+                .map(|(&a, &b)| match (a, b) {
+                    (GenericArg::Ty(a), GenericArg::Ty(b)) => GenericArg::Ty(self.keep_known(a, b)),
+                    _ => b,
+                });
             Args::new(&args.collect::<Vec<_>>())
         };
         let types = |a: TyList, b: TyList| -> TyList {
             let types = a.as_slice().iter().zip(b.as_slice());
-            TyList::new(&types.map(|(&a, &b)| self.keep_known(a, b)).collect::<Vec<_>>())
+            TyList::new(
+                &types
+                    .map(|(&a, &b)| self.keep_known(a, b))
+                    .collect::<Vec<_>>(),
+            )
         };
         match (*formal.kind(), *expected.kind()) {
             (TyKind::Infer(_), TyKind::Infer(InferTy::TyVar(_))) => formal,
@@ -1011,9 +1021,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             (TyKind::RawPtr(a, _), TyKind::RawPtr(b, m)) => Ty::ptr(self.keep_known(a, b), m),
             (TyKind::Array(a, _), TyKind::Array(b, n)) => Ty::array(self.keep_known(a, b), n),
             (TyKind::Slice(a), TyKind::Slice(b)) => Ty::slice(self.keep_known(a, b)),
-            (TyKind::Tuple(a), TyKind::Tuple(b)) => {
-                Ty::tuple(types(a, b).as_slice())
-            }
+            (TyKind::Tuple(a), TyKind::Tuple(b)) => Ty::tuple(types(a, b).as_slice()),
             (TyKind::FnPtr(a), TyKind::FnPtr(b)) => Ty::fn_ptr(FnSig {
                 inputs_and_output: types(a.inputs_and_output, b.inputs_and_output),
                 ..b
@@ -1025,8 +1033,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     /// Whether a type has an unsized one where only a sized one may be, as the result of
     /// unifying with an expected type can.
     fn has_unsized_parts(&self, t: Ty) -> bool {
-        let is_unsized =
-            |t: Ty| matches!(t.kind(), TyKind::Dynamic(_) | TyKind::Slice(_) | TyKind::Str);
+        let is_unsized = |t: Ty| {
+            matches!(
+                t.kind(),
+                TyKind::Dynamic(_) | TyKind::Slice(_) | TyKind::Str
+            )
+        };
         match *t.kind() {
             TyKind::Tuple(ts) => {
                 let ts = ts.as_slice();

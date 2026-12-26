@@ -1756,7 +1756,14 @@ impl<'a, 'h> Solver<'a, 'h> {
             ExistentialPredicate::Projection { def, args, term } => {
                 let args = [&[GenericArg::Ty(from)], args.as_slice()].concat();
                 let args = Args::new(&args);
-                Some(Predicate::Projection(AliasTy { def, args, index: 0 }, term))
+                Some(Predicate::Projection(
+                    AliasTy {
+                        def,
+                        args,
+                        index: 0,
+                    },
+                    term,
+                ))
             }
             _ => None,
         });

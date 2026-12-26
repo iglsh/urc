@@ -103,7 +103,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 let pending = self.obligations.borrow().len();
                 let t = self.infcx.commit_if_ok(|| {
                     let t = self.normalize(target);
-                    if self.resolve(c) == known { Ok(t) } else { Err(()) }
+                    if self.resolve(c) == known {
+                        Ok(t)
+                    } else {
+                        Err(())
+                    }
                 });
                 let Ok(t) = t else {
                     self.obligations.borrow_mut().truncate(pending);
@@ -380,8 +384,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             && let TyKind::Dynamic(preds) = *this.kind()
             && self.tcx.is_trait(pick.container)
             && self.infcx.resolve_args(container_args).has_infer()
-            && let Some(tr) = (solver.object_traits(this, preds).into_iter())
-                .find(|tr| tr.def == pick.container)
+            && let Some(tr) =
+                (solver.object_traits(this, preds).into_iter()).find(|tr| tr.def == pick.container)
         {
             let _ = self.infcx.unify_args(container_args, tr.args);
         }

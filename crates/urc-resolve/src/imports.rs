@@ -114,7 +114,10 @@ impl Resolver<'_> {
         // Splitting a single import leaves only the root marker in `path`.
         // In Rust 2018 and later, `use ::dep` names the extern prelude.
         let absolute_extern = matches!(self.imports[idx].path.as_slice(), [root] if root.name == kw::PathRoot)
-            && (self.edition_of(module).at_least_2018() || source.span.ctxt != SyntaxContext::ROOT);
+            && self
+                .path_edition(self.imports[idx].path[0], module)
+                .at_least_2018();
+        let relative = !self.path_edition(source, module).at_least_2018();
         let mut scope = if absolute_extern {
             Ok(None)
         } else {
@@ -195,8 +198,27 @@ impl Resolver<'_> {
                     }),
                     _ => Lookup::NotFound,
                 },
-                None if !self.edition_of(module).at_least_2018() => {
-                    self.lookup_in_module_ident(self.crate_root_of(module), source, ns)
+                None if relative => {
+                    let root = self.crate_root_of(module);
+                    match self.lookup_in_module_ident(root, source, ns) {
+                        // From a macro of an older edition, crates count as well.
+                        Lookup::NotFound
+                            if ns == Ns::Type && self.edition_of(module).at_least_2018() =>
+                        {
+                            self.extern_crate_for(source.name, module).map_or(
+                                Lookup::NotFound,
+                                |root| {
+                                    Lookup::Found(Binding {
+                                        res: Res::Def(DefKind::Mod, root),
+                                        vis: Vis::Public,
+                                        span: source.span,
+                                        kind: BindingKind::Def,
+                                    })
+                                },
+                            )
+                        }
+                        lookup => lookup,
+                    }
                 }
                 None => {
                     // `use name;` in 2018: a `macro_rules!` above it, a name in scope here,
@@ -296,7 +318,7 @@ impl Resolver<'_> {
         if !found_any
             && !indeterminate
             && scope.is_none()
-            && (absolute_extern || self.edition_of(module).at_least_2018())
+            && (absolute_extern || !relative)
             && !source.name.is_path_segment_keyword()
             && !source.name.is_reserved(true)
             && self.extern_crate_for(source.name, module).is_none()
@@ -326,8 +348,11 @@ impl Resolver<'_> {
         current: usize,
     ) -> Option<Binding> {
         let key = |name: Ident| (name.name, ns, name.span.ctxt);
+        let importer = self.imports[current].module;
         let glob = *self.modules.get(&module)?.resolutions.get(&key(name))?;
-        if !matches!(glob.kind, BindingKind::Glob(_)) || !matches!(glob.vis, Vis::Public) {
+        if !matches!(glob.kind, BindingKind::Glob(_))
+            || !self.is_accessible_from(glob.vis, importer)
+        {
             return None;
         }
         for _ in 0..64 {
@@ -368,7 +393,7 @@ impl Resolver<'_> {
             if idx == current {
                 return Some(glob);
             }
-            if !matches!(self.imports[idx].vis, Vis::Public) {
+            if !self.is_accessible_from(self.imports[idx].vis, importer) {
                 return None;
             }
             module = self.import_source_scope(idx).ok()??;
@@ -380,6 +405,7 @@ impl Resolver<'_> {
     fn resolve_glob_import(&mut self, idx: usize) -> bool {
         let module = self.imports[idx].module;
         let path = self.imports[idx].path.clone();
+        let glob_name = Ident::new(kw::Empty, self.imports[idx].span);
         self.set_current_import(Some(idx));
         let extern_root = match self.imports[idx].kind {
             ImportKind::Glob { extern_root, .. } => extern_root,
@@ -387,6 +413,10 @@ impl Resolver<'_> {
         };
         let mut target = match extern_root {
             Some(root) => self.resolve_path_from(&path[1..], Ns::Type, module, true, Some(root)),
+            // `use *;` in 2015: everything in the crate's root.
+            None if path.is_empty() && !self.path_edition(glob_name, module).at_least_2018() => {
+                PathResult::Module(self.crate_root_of(module))
+            }
             None => self.resolve_path(&path, Ns::Type, module, true),
         };
         self.set_current_import(None);

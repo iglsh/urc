@@ -16,6 +16,8 @@ pub(super) enum Tree {
         stream: Stream,
         open: Span,
         close: Span,
+        /// Of invisible delimiters, the kind of fragment (see [`Token::open_fragment`]).
+        fragment: Symbol,
         /// Whether something stands right after the opening and the closing delimiter.
         tight: (bool, bool),
     },
@@ -103,13 +105,18 @@ pub(super) fn to_tokens(trees: &[Tree], out: &mut Vec<Token>) {
                 stream,
                 open,
                 close,
+                fragment,
                 tight,
             } => {
-                let mut token = Token::new(TokenKind::Open(*delim), *open);
+                let mark = |kind, span| Token {
+                    sym: *fragment,
+                    ..Token::new(kind, span)
+                };
+                let mut token = mark(TokenKind::Open(*delim), *open);
                 token.joint = tight.0;
                 out.push(token);
                 to_tokens(stream, out);
-                out.push(Token::new(TokenKind::Close(*delim), *close));
+                out.push(mark(TokenKind::Close(*delim), *close));
                 tight.1
             }
             Tree::Punct { ch: '\'', span, .. } => {
@@ -217,6 +224,7 @@ fn trees(
                     stream,
                     open: span,
                     close,
+                    fragment: token.sym,
                     tight: (token.joint, tight),
                 });
             }
@@ -281,7 +289,7 @@ fn trees(
 pub(super) struct Source {
     pub text: String,
     /// The invisible delimiters, which have no text.
-    pub groups: Vec<(usize, TokenKind)>,
+    pub groups: Vec<(usize, Token)>,
     /// Where each identifier and literal starts, its context, whether it is `$crate`.
     pub names: Vec<(usize, SyntaxContext, bool)>,
 }
@@ -309,7 +317,12 @@ impl Source {
         for (index, tree) in trees.iter().enumerate() {
             let next = trees.get(index + 1);
             match tree {
-                Tree::Group { delim, stream, .. } => {
+                Tree::Group {
+                    delim,
+                    stream,
+                    fragment,
+                    ..
+                } => {
                     let (open, close) = match delim {
                         Delim::Invisible => ("", " "),
                         Delim::Paren => ("(", ") "),
@@ -317,13 +330,18 @@ impl Source {
                         Delim::Bracket => ("[", "] "),
                     };
                     let invisible = *delim == Delim::Invisible;
+                    let mark = |kind| Token {
+                        sym: *fragment,
+                        ..Token::new(kind, Span::DUMMY)
+                    };
                     if invisible {
-                        self.groups.push((self.text.len(), TokenKind::Open(*delim)));
+                        let start = (self.text.len(), mark(TokenKind::Open(*delim)));
+                        self.groups.push(start);
                     }
                     self.text.push_str(open);
                     self.push(stream, depth + 1)?;
                     if invisible {
-                        let end = (self.text.len(), TokenKind::Close(*delim));
+                        let end = (self.text.len(), mark(TokenKind::Close(*delim)));
                         self.groups.push(end);
                     }
                     self.text.push_str(close);

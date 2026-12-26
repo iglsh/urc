@@ -412,6 +412,7 @@ fn write(
             &directory.join("src/lib.rs"),
             directory,
             &environment.map(|(key, value)| (key.to_owned(), value)),
+            &[],
         )?;
         std::fs::write(out.join(format!("lib{name}.rmeta")), content)?;
     }

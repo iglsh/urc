@@ -236,9 +236,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     /// object. They can't be the same type then, so the one unsizes to the other once known.
     fn is_open_pointee(&self, from: Ty, to: Ty) -> bool {
         let (mut from, mut to) = match (*from.kind(), *to.kind()) {
-            (TyKind::Ref(a, _) | TyKind::RawPtr(a, _), TyKind::Ref(b, _) | TyKind::RawPtr(b, _)) => {
-                (a, b)
-            }
+            (
+                TyKind::Ref(a, _) | TyKind::RawPtr(a, _),
+                TyKind::Ref(b, _) | TyKind::RawPtr(b, _),
+            ) => (a, b),
             (TyKind::Adt(d1, a), TyKind::Adt(d2, b)) if d1 == d2 && !a.as_slice().is_empty() => {
                 match (a.as_slice()[0], b.as_slice()[0]) {
                     (GenericArg::Ty(a), GenericArg::Ty(b)) => (a, b),

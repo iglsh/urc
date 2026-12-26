@@ -43,7 +43,7 @@ impl ModDir {
             return ModDir {
                 path: self.path.join(p.as_str()),
                 relative: None,
-                in_block: self.in_block,
+                in_block: false,
             };
         }
         let mut path = self.path.clone();

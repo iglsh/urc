@@ -122,6 +122,9 @@ impl<'a> Parser<'a> {
     pub fn bump(&mut self) {
         self.split = false;
         self.prev_token = self.token;
+        while self.tokens.get(self.pos).is_some_and(Token::is_skipped) {
+            self.pos += 1;
+        }
         self.token = match self.tokens.get(self.pos) {
             Some(&t) => t,
             None => Token::new(TokenKind::Eof, self.eof_span.shrink_to_hi()),
@@ -135,7 +138,16 @@ impl<'a> Parser<'a> {
         if n == 0 {
             return self.token;
         }
-        match self.tokens.get(self.pos + n - 1) {
+        let mut at = self.pos;
+        let mut left = n;
+        while let Some(token) = self.tokens.get(at) {
+            left -= usize::from(!token.is_skipped());
+            if left == 0 {
+                break;
+            }
+            at += 1;
+        }
+        match self.tokens.get(at) {
             Some(&t) => t,
             None => Token::new(TokenKind::Eof, self.eof_span.shrink_to_hi()),
         }

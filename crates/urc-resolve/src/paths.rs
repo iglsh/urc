@@ -3,7 +3,7 @@
 use crate::{
     Binding, BindingKind, DefId, DefKind, ItemNode, MacroKind, Ns, PrimTy, Res, Resolver, Vis,
 };
-use urc_span::{Ident, Span, Symbol, SyntaxContext, kw};
+use urc_span::{Edition, Ident, Span, Symbol, SyntaxContext, kw};
 use urc_syntax::token::TokenKind;
 
 #[derive(Clone, Copy, Debug)]
@@ -218,7 +218,7 @@ impl Resolver<'_> {
             }
             break;
         }
-        match self.resolve_in_preludes(ident.name, ns, no_prelude, cur, bang) {
+        match self.resolve_in_preludes(ident, ns, no_prelude, cur, bang) {
             Lookup::NotFound if weak => Lookup::Indeterminate,
             other => other,
         }
@@ -243,12 +243,13 @@ impl Resolver<'_> {
 
     pub fn resolve_in_preludes(
         &self,
-        name: Symbol,
+        ident: Ident,
         ns: Ns,
         no_implicit_prelude: bool,
         scope: DefId,
         bang: Option<bool>,
     ) -> Lookup {
+        let name = ident.name;
         let allow_prelude = !no_implicit_prelude || self.has_prelude_import_for(scope);
         match ns {
             Ns::Type => {
@@ -257,8 +258,11 @@ impl Resolver<'_> {
                 }
             }
             Ns::Macro => {
-                if allow_prelude
-                    && let Some(m) = self.macro_use_for(name, scope)
+                // Built-in macros don't need the prelude to be imported.
+                if let Some(m) = self.macro_use_for(name, scope)
+                    && (allow_prelude
+                        || !self.path_edition(ident, scope).at_least_2018()
+                        || self.is_builtin_macro(m))
                     && self.is_called_like(&Res::Def(self.def_kind(m), m), bang)
                 {
                     return Self::found(Res::Def(self.def_kind(m), m));
@@ -293,6 +297,15 @@ impl Resolver<'_> {
             .unwrap_or_else(|| self.crate_root_of(scope))
     }
 
+    /// The edition whose rules a path starting with `first` follows: that of the macro which
+    /// wrote it, or of the code in `scope`.
+    pub(crate) fn path_edition(&self, first: Ident, scope: DefId) -> Edition {
+        first
+            .span
+            .expn_edition()
+            .unwrap_or_else(|| self.edition_of(scope))
+    }
+
     /// Resolves a path in `scope`; `ns` is the namespace of the last segment.
     ///
     /// `import`: resolving a `use` path. In 2015 such paths start at the crate root; in 2018
@@ -319,20 +332,21 @@ impl Resolver<'_> {
             if i == 0 || (name == kw::Super && module.is_some()) {
                 let handled = match name {
                     kw::PathRoot => {
-                        // In Rust 2015 a source-written `::name` starts at this crate's root, or
-                        // else names an extern crate. Compiler-generated paths such as a built-in
-                        // derive's `::core`, however, carry expansion hygiene and name an extern
-                        // crate first, just as they do in newer editions.
-                        let relative = !self.edition_of(scope).at_least_2018();
+                        // In Rust 2015 `::name` starts at this crate's root, or else names an
+                        // extern crate. A macro there may still make a module of that name, but
+                        // waiting for it could be waiting for the macro this path names.
+                        let relative = !self.path_edition(seg, scope).at_least_2018();
                         let root = self.crate_root_of(scope);
                         let by_crate = !relative
-                            || next_path_segment_is_from_expansion(path)
                             || path.get(1).is_some_and(|next| {
                                 let ns = if path.len() == 2 { ns } else { Ns::Type };
-                                matches!(
-                                    self.lookup_in_module_ident(root, *next, ns),
-                                    Lookup::NotFound
-                                )
+                                match self.lookup_in_module_ident(root, *next, ns) {
+                                    Lookup::Found(_) => false,
+                                    Lookup::NotFound => true,
+                                    Lookup::Indeterminate => {
+                                        self.extern_crate_for(next.name, scope).is_some()
+                                    }
+                                }
                             });
                         if by_crate {
                             // `::crate_name::…`
@@ -402,7 +416,7 @@ impl Resolver<'_> {
             let lookup = match module {
                 Some(m) => self.lookup_in_module_ident(m, seg, seg_ns),
                 None => {
-                    if import && !self.edition_of(scope).at_least_2018() {
+                    if import && !self.path_edition(seg, scope).at_least_2018() {
                         let l = self.lookup_in_module_ident(self.crate_root_of(scope), seg, seg_ns);
                         if let Lookup::NotFound = l {
                             if let Some(root) = self.extern_crate_for(name, scope) {
@@ -485,11 +499,6 @@ impl Resolver<'_> {
             _ => None,
         }
     }
-}
-
-fn next_path_segment_is_from_expansion(path: &[Ident]) -> bool {
-    path.get(1)
-        .is_some_and(|segment| segment.span.ctxt != SyntaxContext::ROOT)
 }
 
 /// Whether a `macro_rules!` has rules like `derive() (…) => {…}`.

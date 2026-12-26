@@ -145,6 +145,17 @@ impl Token {
         token
     }
 
+    /// The kind of the invisible delimiters that procedural macros put around tokens. Only
+    /// other procedural macros see those.
+    pub const SKIPPED: &str = "proc_macro";
+
+    pub fn is_skipped(&self) -> bool {
+        matches!(
+            self.kind,
+            TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)
+        ) && self.sym.as_str() == Self::SKIPPED
+    }
+
     pub fn opens_fragment(self, kind: &str) -> bool {
         self.kind == TokenKind::Open(Delim::Invisible) && self.sym.as_str() == kind
     }

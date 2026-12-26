@@ -1,6 +1,7 @@
 //! Driving macro expansion: resolving macro paths, expanding, and collecting the results.
 
 use crate::cfg;
+use crate::collect::{EXPANDED_DERIVE, is_expanded_before_macros};
 use crate::macros::builtin::{self, BuiltinMacro, err, str_lit};
 use crate::macros::print;
 use crate::macros::{MacroImpl, mbe};
@@ -15,6 +16,14 @@ use urc_span::{Diag, DiagCtxt, Edition, Ident, Span, Symbol, kw};
 use urc_syntax::Parser;
 use urc_syntax::ast::{self, ItemKind, P};
 use urc_syntax::token::{Delim, LitKind, Token, TokenKind};
+
+/// What an item-level expansion comes from, which says what is left to do for its items.
+pub(crate) enum MadeFrom {
+    Call,
+    Derive(DefId),
+    /// The item, the index of the attribute, and the expansion the item is from.
+    Attribute(P<ast::Item>, usize, ExpnId),
+}
 
 pub(crate) enum MacroLookup {
     Found(DefId),
@@ -191,18 +200,49 @@ impl Resolver<'_> {
                 _ => MacroLookup::NotFound,
             }
         };
-        // A qualified miss must stay a miss. Falling back by its last segment
-        // makes `missing::panic!` invoke an unrelated exported panic macro.
-        if segs.len() == 1 && matches!(res, MacroLookup::NotFound) {
-            if let Some(last) = segs.last() {
-                if let Some(d) = self.macro_use_for(last.name, module)
-                    && self.is_called_like(&Res::Def(self.def_kind(d), d), Some(bang))
-                {
-                    return MacroLookup::Found(d);
-                }
-            }
-        }
         res
+    }
+
+    /// Whether the compiler expands a macro itself (`#[rustc_builtin_macro]`).
+    pub(crate) fn is_builtin_macro(&self, def: DefId) -> bool {
+        match &self.nodes[def.0 as usize] {
+            ItemNode::Item(item) => cfg::has_attr(&item.attrs, "rustc_builtin_macro"),
+            _ => self
+                .macros
+                .get(&def)
+                .is_some_and(|data| matches!(data.kind, MacroImpl::Builtin(_))),
+        }
+    }
+
+    /// Whether `panic!` and the like take their arguments as from 2021 on. A macro that says
+    /// so (`assert!`) passes on the edition of its caller.
+    fn use_panic_2021(&self, mut span: Span) -> bool {
+        loop {
+            let expn = span.ctxt.outer_expn();
+            if expn == ExpnId::ROOT {
+                break;
+            }
+            let data = expn.data();
+            let passes_on = matches!(
+                self.nodes.get(data.macro_def as usize),
+                Some(ItemNode::Item(item)) if item.attrs.iter().any(|attr| {
+                    attr.name().is_some_and(|name| name.as_str() == "allow_internal_unstable")
+                        && matches!(
+                            cfg::attr_item(attr).map(|item| &item.args),
+                            Some(ast::AttrArgs::Delimited(args)) if args
+                                .tokens
+                                .tokens()
+                                .iter()
+                                .any(|token| token.sym.as_str() == "edition_panic")
+                        )
+                })
+            );
+            if !passes_on {
+                break;
+            }
+            span = data.call_site;
+        }
+        span.expn_edition().unwrap_or(self.edition) >= Edition::E2021
     }
 
     fn expand_invocations_round(&mut self, forced: bool) -> bool {
@@ -380,6 +420,13 @@ impl Resolver<'_> {
                 rules.expand(mac.args.tokens.tokens(), span, expn, t)
             }
             MacroImpl::Builtin(b) => {
+                if mac.args.tokens.tokens().iter().any(Token::is_skipped) {
+                    let mut mac = mac.clone();
+                    let tokens = mac.args.tokens.tokens();
+                    let tokens = tokens.iter().copied().filter(|t| !t.is_skipped()).collect();
+                    mac.args.tokens = ast::TokenStream::new(tokens);
+                    return self.expand_builtin(b, &mac, span, expn, module, scope, fragment);
+                }
                 self.expand_builtin(b, mac, span, expn, module, scope, fragment)
             }
             MacroImpl::Broken => Ok(Vec::new()),
@@ -430,6 +477,7 @@ impl Resolver<'_> {
             return;
         }
         let expn = self.new_expansion(def, parent_expn, call_site);
+        let mut attribute_input = None;
         let tokens = match std::mem::replace(
             &mut self.invocations[i].kind,
             InvocKind::Bang(dummy_mac(call_site)),
@@ -460,10 +508,13 @@ impl Resolver<'_> {
                 args,
                 item,
             } => {
-                let body = item.map_or(Ok(body), |(item, at)| {
-                    let dcx = &self.sess.dcx;
-                    crate::proc_macro::item_input(&item, Some(&item.kind), |i, _| i == at, dcx)
+                let body = item.as_ref().map_or(Ok(body), |(item, at)| {
+                    let taken = |i, attr: &ast::Attribute| {
+                        i == *at || (i < *at && is_expanded_before_macros(attr))
+                    };
+                    crate::proc_macro::item_input(item, Some(&item.kind), taken, &self.sess.dcx)
                 });
+                attribute_input = item;
                 let result = match self.macro_impl(def).0 {
                     MacroImpl::Procedural { library, name } => body.and_then(|body| {
                         self.expand_procedural(&library, &name, &body, Some(&args), call_site, expn)
@@ -482,9 +533,12 @@ impl Resolver<'_> {
                 result
             }
         };
-        let derive_of = match self.invocations[i].kind {
-            InvocKind::Derive { item, .. } => Some(item),
-            InvocKind::Bang(_) | InvocKind::Attr { .. } => None,
+        let made_from = match self.invocations[i].kind {
+            InvocKind::Derive { item, .. } => MadeFrom::Derive(item),
+            InvocKind::Bang(_) | InvocKind::Attr { .. } => attribute_input
+                .map_or(MadeFrom::Call, |(item, at)| {
+                    MadeFrom::Attribute(item, at, parent_expn)
+                }),
         };
         let tokens = match tokens {
             Ok(t) => t,
@@ -501,7 +555,7 @@ impl Resolver<'_> {
         let _modules = (rules && tokens.iter().any(|token| token.sym == kw::Mod))
             .then(|| self.enter_source_directory(self.current_krate));
         let out_scope = self.collect_fragment(
-            tokens, fragment, module, scope, expn, edition, call_site, derive_of,
+            tokens, fragment, module, scope, expn, edition, call_site, made_from,
         );
         self.invocations[i].output_scope = Some(out_scope);
         self.invocations[i].done = true;
@@ -553,7 +607,7 @@ impl Resolver<'_> {
         expn: ExpnId,
         edition: Edition,
         call_site: Span,
-        derive_of: Option<DefId>,
+        made_from: MadeFrom,
     ) -> ScopeId {
         tokens.push(Token::new(TokenKind::Eof, call_site.shrink_to_hi()));
         let dcx = &self.sess.dcx;
@@ -562,8 +616,13 @@ impl Resolver<'_> {
         match fragment {
             FragmentKind::Items => {
                 let mut items = p.parse_items_until(TokenKind::Eof);
-                if let Some(item) = derive_of {
-                    crate::derive::finish(self, item, &mut items);
+                let mut scope = scope;
+                match made_from {
+                    MadeFrom::Call => {}
+                    MadeFrom::Derive(item) => crate::derive::finish(self, item, &mut items),
+                    MadeFrom::Attribute(item, at, parent) => {
+                        scope = self.expand_earlier(item, at, module, scope, parent, &mut items);
+                    }
                 }
                 self.collect_items(module, items, scope, expn)
             }
@@ -579,6 +638,68 @@ impl Resolver<'_> {
                 scope
             }
         }
+    }
+
+    /// The attributes of `item` before the attribute macro at `at` came first: `#[derive]`
+    /// is about the item as it was then, `#[test]` about the function of that name.
+    fn expand_earlier(
+        &mut self,
+        item: P<ast::Item>,
+        at: usize,
+        module: DefId,
+        scope: ScopeId,
+        expn: ExpnId,
+        items: &mut [P<ast::Item>],
+    ) -> ScopeId {
+        let earlier = item.attrs[..at].iter();
+        let (derives, tests): (Vec<_>, Vec<_>) = earlier
+            .filter(|attr| is_expanded_before_macros(attr))
+            .cloned()
+            .partition(|attr| {
+                attr.has_name(Symbol::intern(EXPANDED_DERIVE))
+                    || crate::collect::derive_attribute(attr).is_some()
+            });
+        for test in tests {
+            let made = items.iter_mut().find(|made| {
+                made.ident.name == item.ident.name && matches!(made.kind, ItemKind::Fn(_))
+            });
+            match made {
+                Some(made) => made.attrs.insert(0, test),
+                None => self.sess.dcx.emit(
+                    Diag::error(format!(
+                        "cannot find function `{}` in this scope",
+                        item.ident.name
+                    ))
+                    .code("E0425")
+                    .span(item.ident.span, ""),
+                ),
+            }
+        }
+        if derives.is_empty() {
+            return scope;
+        }
+        let paths = crate::collect::derive_paths(&item.attrs[..at]);
+        // What the derives declare as attributes stays known on what the macro made.
+        for made in items.iter_mut() {
+            if matches!(
+                made.kind,
+                ItemKind::Struct(..) | ItemKind::Enum(..) | ItemKind::Union(..)
+            ) {
+                let kept = derives.iter().cloned().map(|mut attr| {
+                    if let ast::AttrKind::Normal(data) = &mut attr.kind
+                        && let Some(last) = data.path.segments.last_mut()
+                    {
+                        last.ident.name = Symbol::intern(EXPANDED_DERIVE);
+                    }
+                    attr
+                });
+                made.attrs.splice(0..0, kept);
+            }
+        }
+        let vis = crate::Vis::Restricted(module);
+        let input = self.new_def(DefKind::Use, Some(module), item.ident.name, item.span, vis);
+        self.nodes[input.0 as usize] = ItemNode::DeriveInput(item);
+        self.push_derives(paths, input, module, scope, expn)
     }
 
     fn expand_procedural(
@@ -627,10 +748,10 @@ impl Resolver<'_> {
         }
         let declarative = matches!(&kind, MacroImpl::Rules(rules) if rules.has_derive_rules());
         if declarative || matches!(kind, MacroImpl::Procedural { .. }) {
-            let ItemNode::Item(input) = &self.nodes[item.0 as usize] else {
+            let Some(input) = self.nodes[item.0 as usize].derive_input() else {
                 return Err(Diag::error("expected an item for derive").span(span, ""));
             };
-            let tokens = crate::proc_macro::item_input(
+            let mut tokens = crate::proc_macro::item_input(
                 input,
                 Some(&input.kind),
                 |index, attr| {
@@ -638,6 +759,8 @@ impl Resolver<'_> {
                 },
                 &self.sess.dcx,
             )?;
+            // Derives see every part of the item configured, attribute macros only its outside.
+            cfg::expand_cfg_attr_tokens(&self.active_cfg_context(), &self.sess.dcx, &mut tokens);
             return match kind {
                 MacroImpl::Procedural { library, name } => {
                     self.expand_procedural(&library, &name, &tokens, None, span, expn)
@@ -746,13 +869,16 @@ impl Resolver<'_> {
             }
             BuiltinMacro::Env | BuiltinMacro::OptionEnv => {
                 let parts = cfg::split_commas(args);
-                let name_tok = parts
+                let name_tokens = parts
                     .first()
-                    .and_then(|p| p.first())
                     .copied()
+                    .filter(|part| !part.is_empty())
                     .ok_or_else(|| err(span, "expected a variable name"))?;
-                let name = builtin::literal_value(&name_tok)
-                    .ok_or_else(|| err(name_tok.span, "expected string literal"))?;
+                let name = match name_tokens {
+                    [token] => builtin::literal_value(token)
+                        .ok_or_else(|| err(token.span, "expected string literal"))?,
+                    _ => self.eager_literal(name_tokens, module, scope, expn)?,
+                };
                 self.record_source_env(self.def(module).krate, &name);
                 let value = (|| {
                     // Eager attribute expansion can run outside the body's
@@ -764,7 +890,8 @@ impl Resolver<'_> {
                         {
                             return Some(value.clone());
                         }
-                        if name.starts_with("CARGO_")
+                        if context.missing.contains(&name)
+                            || name.starts_with("CARGO_")
                             || matches!(
                                 name.as_str(),
                                 "OUT_DIR" | "HOST" | "TARGET" | "STD_ENV_ARCH"
@@ -895,7 +1022,12 @@ impl Resolver<'_> {
                 let crate_span =
                     span.with_ctxt(span.ctxt.apply_mark(expn, Transparency::SemiTransparent));
                 if has_fmt {
-                    out.extend(tokens_of("$crate::panic::panic_2021!", crate_span));
+                    // Before 2021 it is whichever `panic!` the caller has.
+                    if self.use_panic_2021(mac.path.span) {
+                        out.extend(tokens_of("$crate::panic::panic_2021!", crate_span));
+                    } else {
+                        out.extend(tokens_of("panic!", mac.path.span));
+                    }
                     out.push(Token::new(TokenKind::Open(Delim::Paren), span));
                     out.extend_from_slice(fmt_args);
                     out.push(Token::new(TokenKind::Close(Delim::Paren), span));
@@ -913,8 +1045,7 @@ impl Resolver<'_> {
             }
             BuiltinMacro::CorePanic | BuiltinMacro::StdPanic => {
                 // `panic!` picks the 2015 or 2021 flavor by the caller's edition.
-                let edition = mac.path.span.expn_edition().unwrap_or(self.edition);
-                let which = if edition >= Edition::E2021 {
+                let which = if self.use_panic_2021(mac.path.span) {
                     "panic_2021"
                 } else {
                     "panic_2015"
@@ -929,8 +1060,7 @@ impl Resolver<'_> {
             }
             BuiltinMacro::PatternType => Ok(args.to_vec()),
             BuiltinMacro::UnreachablePanic => {
-                let edition = mac.path.span.expn_edition().unwrap_or(self.edition);
-                let which = if edition >= Edition::E2021 {
+                let which = if self.use_panic_2021(mac.path.span) {
                     "unreachable_2021"
                 } else {
                     "unreachable_2015"

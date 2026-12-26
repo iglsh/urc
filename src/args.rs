@@ -32,7 +32,145 @@ fn split_kv(s: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Puts the arguments that `@path` files hold, one a line, in the place of those. With
+/// `-Zshell-argfiles`, `@shell:path` is split as a shell does.
+fn expand_argument_files(args: Vec<String>) -> Result<Vec<String>, String> {
+    if !args.iter().any(|arg| arg.starts_with('@')) {
+        return Ok(args);
+    }
+    let mut out: Vec<String> = Vec::with_capacity(args.len());
+    for arg in args {
+        let Some(path) = arg.strip_prefix('@') else {
+            out.push(arg);
+            continue;
+        };
+        let shell = out.iter().any(|arg| arg == "-Zshell-argfiles")
+            || out.windows(2).any(|pair| pair == ["-Z", "shell-argfiles"]);
+        let shell_path = path.strip_prefix("shell:").filter(|_| shell);
+        let path = shell_path.unwrap_or(path);
+        let content = std::fs::read_to_string(path)
+            .map_err(|error| format!("failed to load argument file: {path}: {error}"))?;
+        if shell_path.is_some() {
+            out.extend(shell_words(&content).ok_or_else(|| {
+                format!("failed to load argument file: invalid shell-style arguments in {path}")
+            })?);
+        } else {
+            out.extend(content.lines().map(str::to_string));
+        }
+    }
+    Ok(out)
+}
+
+/// The words of a shell command line; `None` if a quote or an escape isn't finished.
+fn shell_words(text: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ' ' | '\t' | '\n' => words.extend(word.take()),
+            '#' if word.is_none() => {
+                chars.by_ref().find(|c| *c == '\n');
+            }
+            '\'' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                let word = word.get_or_insert_default();
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            '\n' => {}
+                            c @ ('$' | '`' | '"' | '\\') => word.push(c),
+                            c => word.extend(['\\', c]),
+                        },
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => match chars.next()? {
+                '\n' => {}
+                c => word.get_or_insert_default().push(c),
+            },
+            c => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    Some(words)
+}
+
+/// The numbers of threads that `--jobs` and its kin allow. Only the frontend's matters here,
+/// the others are checked.
+#[derive(Default)]
+struct Jobs {
+    all: Option<String>,
+    frontend: Option<String>,
+    backend: Option<String>,
+    linker: Option<String>,
+    threads: Option<String>,
+}
+
+impl Jobs {
+    /// The number of frontend threads, if the command line says one.
+    fn check(&self, unstable: bool) -> Result<Option<usize>, String> {
+        let available = || std::thread::available_parallelism().map_or(1, |n| n.get().min(255));
+        let parse = |value: &Option<String>, option: &str| -> Result<Option<usize>, String> {
+            let Some(value) = value else { return Ok(None) };
+            let name = option.trim_start_matches('-');
+            if !unstable && option.starts_with("--") {
+                return Err(format!(
+                    "the `-Z unstable-options` flag must also be passed to enable the flag `{name}`"
+                ));
+            }
+            if value == "sync" {
+                if !unstable {
+                    return Err(format!("`{option}=sync` requires `-Z unstable-options`"));
+                }
+                return Ok(Some(1));
+            }
+            match value.parse::<u8>() {
+                Ok(0) => Ok(Some(available())),
+                Ok(n) => Ok(Some(n.into())),
+                Err(_) => Err(format!(
+                    "`{option}`: expected a number from 0 to 255 or `sync`"
+                )),
+            }
+        };
+        let all = parse(&self.all, "--jobs")?;
+        let frontend = parse(&self.frontend, "--jobs-frontend")?;
+        let threads = parse(&self.threads, "-Zthreads")?;
+        let backend = parse(&self.backend, "--jobs-backend")?;
+        let linker = parse(&self.linker, "--jobs-linker")?;
+        for (value, option) in [
+            (frontend, "--jobs-frontend"),
+            (threads, "-Zthreads"),
+            (backend, "--jobs-backend"),
+            (linker, "--jobs-linker"),
+        ] {
+            if let (Some(value), Some(all)) = (value, all)
+                && value > all
+            {
+                return Err(format!("`{option}` cannot be larger than `--jobs`"));
+            }
+        }
+        if frontend.is_some() && threads.is_some() {
+            return Err("cannot use both `--jobs-frontend` and `-Zthreads`".to_string());
+        }
+        Ok(frontend.or(threads))
+    }
+}
+
 pub fn parse(args: Vec<String>) -> Result<Command, String> {
+    let args = expand_argument_files(args)?;
+    let mut jobs = Jobs::default();
+    let mut unstable = false;
     let mut o = Options::default();
     let mut given: Vec<String> = Vec::new();
     let mut dev = DevFlags::default();
@@ -106,7 +244,7 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
                 let spec = take(&mut i, "--cfg", &args)?;
                 let (name, value) = split_kv(&spec);
                 o.cfgs.push((
-                    name.to_string(),
+                    name.strip_prefix("r#").unwrap_or(name).to_string(),
                     value.map(|v| v.trim_matches('"').to_string()),
                 ));
             }
@@ -188,10 +326,12 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
                 || matches(&a, "-W")
                 || matches(&a, "-D")
                 || matches(&a, "-F")
-                || matches(&a, "--force-warn") =>
+                || ["--allow", "--warn", "--deny", "--forbid", "--force-warn"]
+                    .iter()
+                    .any(|flag| matches(&a, flag)) =>
             {
-                let flag = if a.starts_with("--force-warn") {
-                    "--force-warn".to_string()
+                let flag = if a.starts_with("--") {
+                    a.split('=').next().unwrap().to_string()
                 } else {
                     a[..2].to_string()
                 };
@@ -251,10 +391,27 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
             _ if matches(&a, "-Z") => {
                 let spec = take(&mut i, "-Z", &args)?;
                 if let Some(n) = spec.strip_prefix("threads=") {
-                    o.threads = n.parse().unwrap_or(0);
+                    jobs.threads = Some(n.to_string());
                 } else {
+                    unstable |= matches!(spec.as_str(), "unstable-options" | "unstable_options");
                     o.ignored.push(format!("-Z {spec}"));
                 }
+            }
+            _ if matches(&a, "-j") || a.starts_with("--jobs") => {
+                let flag = a.split('=').next().unwrap();
+                let (slot, name) = match flag {
+                    "--jobs-frontend" => (&mut jobs.frontend, "jobs-frontend"),
+                    "--jobs-backend" => (&mut jobs.backend, "jobs-backend"),
+                    "--jobs-linker" => (&mut jobs.linker, "jobs-linker"),
+                    "--jobs" => (&mut jobs.all, "jobs"),
+                    _ if a.starts_with("-j") => (&mut jobs.all, "jobs"),
+                    _ => return Err(format!("unknown flag: `{a}`")),
+                };
+                if slot.is_some() {
+                    return Err(format!("Option '{name}' given more than once"));
+                }
+                let flag = if a.starts_with("--") { flag } else { "-j" };
+                *slot = Some(take(&mut i, flag, &args)?);
             }
             "--urc-time" => o.time_passes = true,
             "--urc-interface-only" => dev.interface_only = true,
@@ -273,6 +430,9 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
             }
         }
         i += 1;
+    }
+    if let Some(threads) = jobs.check(unstable)? {
+        o.threads = threads;
     }
     // rustc's defaults: debug builds keep debug assertions and overflow checks.
     if o.opt_level != "0" && !given.iter().any(|k| k == "debug-assertions") {

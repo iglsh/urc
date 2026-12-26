@@ -917,12 +917,18 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     path.res,
                     hir::Res::Def(hir::DefKind::Const | hir::DefKind::AssocConst, _)
                 ),
-                hir::ExprKind::Path(_) => (self.r.borrow().type_dependent.get(&x))
-                    .is_some_and(|item| self.tcx.hir.def_kind(item.def) == hir::DefKind::AssocConst),
+                hir::ExprKind::Path(_) => {
+                    (self.r.borrow().type_dependent.get(&x)).is_some_and(|item| {
+                        self.tcx.hir.def_kind(item.def) == hir::DefKind::AssocConst
+                    })
+                }
                 _ => false,
             };
             let len = self.infcx.resolve_const(len);
-            if !constant && !matches!(len.kind(), ConstKind::Infer(..)) && len.try_to_usize().is_none_or(|n| n > 1) {
+            if !constant
+                && !matches!(len.kind(), ConstKind::Infer(..))
+                && len.try_to_usize().is_none_or(|n| n > 1)
+            {
                 let tr = TraitRef::new(copy, Args::from_tys(&[ty]));
                 self.register(Predicate::Trait(tr), self.span(x));
             }

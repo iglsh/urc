@@ -554,6 +554,11 @@ impl Server<'_> {
                     stream: stream.unwrap_or_default(),
                     open,
                     close,
+                    // As in rustc, one that a macro makes doesn't keep its content together.
+                    fragment: Symbol::intern(match delim {
+                        Delim::Invisible => Token::SKIPPED,
+                        _ => "",
+                    }),
                     tight: (false, false),
                 }
             }

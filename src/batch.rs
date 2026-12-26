@@ -259,6 +259,7 @@ fn prepare(manifest: &Path, native: bool) -> Result<Prepared, String> {
             input,
             directory: directory.clone(),
             environment,
+            missing: Vec::new(),
             check: unit.get("check").and_then(Value::as_bool).unwrap_or(true),
         });
         if check {

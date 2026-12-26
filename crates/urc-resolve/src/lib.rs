@@ -45,6 +45,17 @@ pub enum ItemNode {
     Item(P<ast::Item>),
     Assoc(P<ast::AssocItem>),
     Foreign(P<ast::ForeignItem>),
+    /// An item as its derives see it, before an attribute macro after them changed it.
+    DeriveInput(P<ast::Item>),
+}
+
+impl ItemNode {
+    pub(crate) fn derive_input(&self) -> Option<&ast::Item> {
+        match self {
+            ItemNode::Item(item) | ItemNode::DeriveInput(item) => Some(item),
+            _ => None,
+        }
+    }
 }
 
 /// A name in a module's scope.

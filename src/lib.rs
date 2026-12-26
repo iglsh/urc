@@ -174,6 +174,24 @@ pub fn print_info(what: &[String], opts: &Options) -> i32 {
                      For example, rustc -C target-cpu=mycpu -C target-feature=+feature1,-feature2"
                 );
             }
+            "calling-conventions" => {
+                println!("{}", CALLING_CONVENTIONS.replace(' ', "\n"));
+            }
+            "deployment-target" => {
+                if !opts.target.triple.contains("-apple-") {
+                    eprintln!(
+                        "error: only Apple targets currently support deployment version info"
+                    );
+                    return 1;
+                }
+                match deployment_target(&opts.target.arch_name) {
+                    Ok(version) => println!("MACOSX_DEPLOYMENT_TARGET={version}"),
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        return 1;
+                    }
+                }
+            }
             "host-tuple" => println!("{}", urc_span::target::Target::host().triple),
             "target-libdir" => {
                 let sysroot = opts.sysroot.clone().or_else(sysroot::active);
@@ -261,6 +279,32 @@ pub fn print_info(what: &[String], opts: &Options) -> i32 {
         }
     }
     0
+}
+
+/// The names an `extern "…"` can have, on whichever target.
+const CALLING_CONVENTIONS: &str = "C C-unwind Rust Swift aapcs aapcs-unwind avr-interrupt \
+    avr-non-blocking-interrupt cdecl cdecl-unwind cmse-nonsecure-call cmse-nonsecure-entry \
+    custom efiapi fastcall fastcall-unwind gpu-kernel llvm-intrinsic msp430-interrupt \
+    ptx-kernel riscv-interrupt-m riscv-interrupt-s rust-call rust-cold rust-invalid \
+    rust-preserve-none stdcall stdcall-unwind system system-unwind sysv64 sysv64-unwind tail \
+    thiscall thiscall-unwind vectorcall vectorcall-unwind win64 win64-unwind x86-interrupt";
+
+/// The oldest macOS that what is built should run on. Build scripts ask for it to compile C
+/// code for the same one.
+fn deployment_target(arch: &str) -> Result<String, String> {
+    const NAME: &str = "MACOSX_DEPLOYMENT_TARGET";
+    let oldest = if arch == "aarch64" { (11, 0) } else { (10, 12) };
+    let mut version = oldest;
+    if let Ok(asked) = std::env::var(NAME) {
+        let mut parts = asked.split('.').map(str::parse::<u32>);
+        let mut part = || parts.next().unwrap_or(Ok(0));
+        let asked = part().and_then(|major| Ok((major, part()?)));
+        let asked = asked.map_err(|error| {
+            format!("failed to parse deployment target specified in {NAME}: {error}")
+        })?;
+        version = asked.max(oldest);
+    }
+    Ok(format!("{}.{}", version.0, version.1))
 }
 
 struct Timer {

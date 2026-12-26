@@ -90,6 +90,8 @@ pub struct SourceContext {
     pub input: PathBuf,
     pub directory: PathBuf,
     pub environment: Vec<(String, String)>,
+    /// Variables it asked for that weren't set.
+    pub missing: Vec<String>,
     pub check: bool,
 }
 

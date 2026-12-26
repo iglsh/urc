@@ -345,6 +345,49 @@ pub fn expand_cfg_attrs_ctx<C: CfgContext + ?Sized>(
     }
 }
 
+/// Expands each `#[cfg_attr(…)]` among the tokens of an item.
+pub(crate) fn expand_cfg_attr_tokens<C: CfgContext + ?Sized>(
+    ctx: &C,
+    dcx: &DiagCtxt,
+    tokens: &mut Vec<Token>,
+) {
+    let starts = |tokens: &[Token], at: usize| {
+        matches!(tokens[at..], [pound, open, name, args, ..]
+            if pound.kind == TokenKind::Pound
+                && open.kind == TokenKind::Open(Delim::Bracket)
+                && name.sym.as_str() == "cfg_attr"
+                && args.kind == TokenKind::Open(Delim::Paren))
+    };
+    let mut at = 0;
+    while at < tokens.len() {
+        if !starts(tokens, at) {
+            at += 1;
+            continue;
+        }
+        let (pound, open) = (tokens[at], tokens[at + 1]);
+        let mut end = at + 3;
+        let args = group(tokens, &mut end).to_vec();
+        let close = tokens.get(end).copied();
+        let mut made = Vec::new();
+        let parts = split_commas(&args);
+        if let (Some((pred, attributes)), Some(close)) = (parts.split_first(), close) {
+            match parse_cfg_pred(pred, pound.span) {
+                Ok(pred) if pred.eval_with(ctx) => {
+                    for attribute in attributes.iter().filter(|part| !part.is_empty()) {
+                        made.extend([pound, open]);
+                        made.extend_from_slice(attribute);
+                        made.push(close);
+                    }
+                }
+                Ok(_) => {}
+                Err(diag) => dcx.emit(diag),
+            }
+        }
+        // What it makes can hold more of them.
+        tokens.splice(at..(end + 1).min(tokens.len()), made);
+    }
+}
+
 pub fn expand_cfg_attrs(sess: &Session, edition: Edition, attrs: &mut Vec<Attribute>) {
     expand_cfg_attrs_ctx(sess, &sess.dcx, edition, attrs)
 }

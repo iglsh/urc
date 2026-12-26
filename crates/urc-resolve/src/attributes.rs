@@ -1,5 +1,5 @@
 //! Which attributes are the compiler's own, and which are resolved like any other macro.
-use crate::collect::derive_paths;
+use crate::collect::{EXPANDED_DERIVE, derive_paths, derive_paths_of};
 use crate::expand::MacroLookup;
 use crate::macros::MacroImpl;
 use crate::{DefId, InvocKind, ItemNode, Resolver, ScopeId, cfg};
@@ -65,7 +65,11 @@ impl Resolver<'_> {
         scope: ScopeId,
     ) -> Helper {
         let mut result = Helper::No;
-        for (path, _, _) in derive_paths(attrs) {
+        let expanded = derive_paths_of(attrs, |attr| {
+            attr.has_name(Symbol::intern(EXPANDED_DERIVE))
+                .then(|| cfg::attr_item(attr).map(|item| (item, false)))?
+        });
+        for (path, _, _) in derive_paths(attrs).into_iter().chain(expanded) {
             let MacroLookup::Found(def) = self.resolve_macro_path(&path, module, scope, false)
             else {
                 result = Helper::Unknown;

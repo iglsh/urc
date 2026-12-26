@@ -1983,7 +1983,10 @@ fn unescape_bytes(s: &str) -> Vec<u8> {
             }
             // In a C string.
             Some(b'u') => {
-                let end = b[i..].iter().position(|&c| c == b'}').map_or(b.len(), |n| i + n);
+                let end = b[i..]
+                    .iter()
+                    .position(|&c| c == b'}')
+                    .map_or(b.len(), |n| i + n);
                 let hex: String = (b[i..end].iter().skip(2).map(|&c| c as char))
                     .filter(|&c| c != '_')
                     .collect();

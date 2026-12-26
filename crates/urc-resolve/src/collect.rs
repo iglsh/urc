@@ -347,7 +347,7 @@ pub(crate) fn new_resolver<'s>(
     }
     r.load_extern_crates();
 
-    if !no_implicit_prelude {
+    {
         let prelude_crate = if !r.no_std
             && r.crate_name != Symbol::intern("std")
             && r.extern_prelude.contains_key(&Symbol::intern("std"))
@@ -383,7 +383,8 @@ pub(crate) fn new_resolver<'s>(
                 urc_span::Edition::E2018 => Symbol::intern("rust_2018"),
                 urc_span::Edition::E2015 => Symbol::intern("rust_2015"),
             };
-            r.imports.push(Import {
+            // `#![no_implicit_prelude]` is about the names, not about the crate.
+            let imports = (!no_implicit_prelude).then(|| Import {
                 module: root,
                 scope: ScopeId::EMPTY,
                 vis: Vis::Restricted(root),
@@ -402,6 +403,7 @@ pub(crate) fn new_resolver<'s>(
                 resolved: false,
                 failed: false,
             });
+            r.imports.extend(imports);
         }
     }
 
@@ -982,15 +984,25 @@ impl<'s> Resolver<'s> {
         }
         let id = self.define_item(module, &mut item, vis, scope, expn);
         // Derives queue their expansions after the item they apply to.
-        let mut scope = scope;
         let derives = derive_paths(&item.attrs);
         self.nodes[id.0 as usize] = ItemNode::Item(item);
+        self.push_derives(derives, id, module, scope, expn)
+    }
+
+    pub(crate) fn push_derives(
+        &mut self,
+        derives: Vec<(ast::Path, bool, usize)>,
+        item: DefId,
+        module: DefId,
+        mut scope: ScopeId,
+        expn: ExpnId,
+    ) -> ScopeId {
         for (path, is_const, attr_index) in derives {
             let span = path.span;
             scope = self.push_invocation(
                 InvocKind::Derive {
                     path,
-                    item: id,
+                    item,
                     is_const,
                     attr_index,
                 },
@@ -1524,11 +1536,31 @@ pub(crate) fn derive_attribute(attr: &ast::Attribute) -> Option<(&ast::AttrItem,
     }
 }
 
+/// The name `#[derive]` gets on an item that an attribute macro after it made: what it
+/// derives is done, but the attributes of its macros can still be there.
+pub(crate) const EXPANDED_DERIVE: &str = "rustc_expanded_derive";
+
+/// Whether the compiler expands an attribute itself, so that a macro after it on the same
+/// item doesn't see it.
+pub(crate) fn is_expanded_before_macros(attr: &ast::Attribute) -> bool {
+    derive_attribute(attr).is_some()
+        || attr.has_name(Symbol::intern(EXPANDED_DERIVE))
+        || crate::test_harness::named(attr, "test")
+        || crate::test_harness::named(attr, "bench")
+}
+
 /// Derive paths in expansion order, with their constness and attribute index.
 pub(crate) fn derive_paths(attrs: &[ast::Attribute]) -> Vec<(ast::Path, bool, usize)> {
+    derive_paths_of(attrs, derive_attribute)
+}
+
+pub(crate) fn derive_paths_of(
+    attrs: &[ast::Attribute],
+    derive: impl Fn(&ast::Attribute) -> Option<(&ast::AttrItem, bool)>,
+) -> Vec<(ast::Path, bool, usize)> {
     let mut out = Vec::new();
     for (attr_index, a) in attrs.iter().enumerate() {
-        let Some((item, is_const)) = derive_attribute(a) else {
+        let Some((item, is_const)) = derive(a) else {
             continue;
         };
         let ast::AttrArgs::Delimited(args) = &item.args else {
@@ -1806,6 +1838,9 @@ impl<'s> Resolver<'s> {
                     if !self.source_contexts.contains_key(&krate) {
                         let entry =
                             |name: &str| content.lines().find_map(|line| line.strip_prefix(name));
+                        let missing = entry("missing=")
+                            .and_then(|names| serde_json::from_str(names).ok())
+                            .unwrap_or_default();
                         if let (Some(directory), Some(input), Some(environment)) =
                             (entry("directory="), entry("input="), entry("environment="))
                         {
@@ -1825,6 +1860,7 @@ impl<'s> Resolver<'s> {
                                             input,
                                             directory,
                                             environment,
+                                            missing,
                                             check: false,
                                         },
                                     );
@@ -1953,7 +1989,7 @@ impl<'s> Resolver<'s> {
         module.no_implicit_prelude = no_implicit_prelude;
         self.modules.insert(root, module);
 
-        if !no_implicit_prelude && !cfg::has_attr(&attrs, "no_core") && name != sym::core {
+        if !cfg::has_attr(&attrs, "no_core") && name != sym::core {
             let is_no_std = cfg::has_attr(&attrs, "no_std");
             let prelude_crate = if !is_no_std {
                 if !self.extern_prelude.contains_key(&Symbol::intern("std")) {
@@ -1998,7 +2034,7 @@ impl<'s> Resolver<'s> {
                 urc_span::Edition::E2018 => Symbol::intern("rust_2018"),
                 urc_span::Edition::E2015 => Symbol::intern("rust_2015"),
             };
-            self.imports.push(Import {
+            let imports = (!no_implicit_prelude).then(|| Import {
                 module: root,
                 scope: ScopeId::EMPTY,
                 vis: Vis::Restricted(root),
@@ -2017,6 +2053,7 @@ impl<'s> Resolver<'s> {
                 resolved: false,
                 failed: false,
             });
+            self.imports.extend(imports);
         }
 
         let cfg_ctx = self.active_cfg_context();
@@ -2199,6 +2236,9 @@ impl<'s> Resolver<'s> {
         if let Some(path) = find_sysroot_crate(self.sess, name_str) {
             return self.load_extern_crate(name, &path, None);
         }
+        if let Some((artifact, source)) = library_in_search_paths(name_str, self.sess) {
+            return self.load_extern_crate(name, &source, Some(&artifact));
+        }
         if let Some(src) = resolve_extern_source(name_str, Path::new(""), self.sess) {
             return self.load_extern_crate(name, &src, None);
         }
@@ -2240,7 +2280,8 @@ impl<'s> Resolver<'s> {
                     } else if name_sym == Symbol::intern("std") {
                         loaded_std = true;
                     }
-                } else if is_proc_macro_dylib(p) {
+                } else if is_proc_macro_dylib(p) && p.exists() {
+                    // One that isn't there is an error where the crate is named.
                     self.load_proc_macro_crate(name_sym, p);
                 }
             } else {
@@ -2487,6 +2528,35 @@ fn resolve_extern_source(name: &str, p: &Path, sess: &Session) -> Option<PathBuf
     res
 }
 
+/// The library of a crate in the `-L` directories that another URC compiled, and its source.
+fn library_in_search_paths(name: &str, sess: &Session) -> Option<(PathBuf, PathBuf)> {
+    let name_snake = name.replace('-', "_");
+    for (_, search) in &sess.opts.search_paths {
+        for entry in sess.directory_entries(search).iter() {
+            let Some(file_name) = entry.file_name() else {
+                continue;
+            };
+            let file_name = file_name.to_string_lossy();
+            if !(is_library_of(&file_name, &name_snake) || is_library_of(&file_name, name))
+                || !(file_name.ends_with(".rmeta") || file_name.ends_with(".rlib"))
+            {
+                continue;
+            }
+            let artifact = entry.to_path_buf();
+            if let Ok(content) = std::fs::read_to_string(&artifact)
+                && content.starts_with("URC_META")
+                && let Some(source) = content
+                    .lines()
+                    .find_map(|line| line.strip_prefix("source="))
+                && Path::new(source).is_file()
+            {
+                return Some((artifact, PathBuf::from(source)));
+            }
+        }
+    }
+    None
+}
+
 fn resolve_extern_source_inner(name: &str, p: &Path, sess: &Session) -> Option<PathBuf> {
     if is_proc_macro_dylib(p) {
         return None;
@@ -2549,33 +2619,9 @@ fn resolve_extern_source_inner(name: &str, p: &Path, sess: &Session) -> Option<P
     // A dependency reached through another crate's source is not repeated in this rustc
     // invocation's `--extern` flags. Find urc's source-bearing metadata in `-L dependency`
     // before the sysroot, preserving the exact selected version.
-    let name_snake = name.replace('-', "_");
-    for (_, search) in &sess.opts.search_paths {
-        {
-            for entry in sess.directory_entries(search).iter() {
-                let Some(file_name) = entry.file_name() else {
-                    continue;
-                };
-                let file_name = file_name.to_string_lossy();
-                if (is_library_of(&file_name, &name_snake) || is_library_of(&file_name, name))
-                    && (file_name.ends_with(".rmeta") || file_name.ends_with(".rlib"))
-                {
-                    if let Ok(content) = std::fs::read_to_string(entry.to_path_buf()) {
-                        if content.starts_with("URC_META")
-                            && let Some(source) = content
-                                .lines()
-                                .find_map(|line| line.strip_prefix("source="))
-                            && Path::new(source).is_file()
-                        {
-                            return Some(PathBuf::from(source));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    find_sysroot_crate(sess, name)
+    library_in_search_paths(name, sess)
+        .map(|(_, source)| source)
+        .or_else(|| find_sysroot_crate(sess, name))
 }
 
 fn find_sysroot_crate(sess: &Session, crate_name: &str) -> Option<PathBuf> {

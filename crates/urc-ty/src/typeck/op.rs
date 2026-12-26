@@ -163,13 +163,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
 
     /// `5.0 + &6.0f32` goes through an impl, but its operands' types are as tied to each other
     /// as those of the built-in operator, so inference can use that. The left one's, if so.
-    fn demand_operands_behind_refs(
-        &self,
-        op: BinOpKind,
-        r: ExprId,
-        lt: Ty,
-        rt: Ty,
-    ) -> Option<Ty> {
+    fn demand_operands_behind_refs(&self, op: BinOpKind, r: ExprId, lt: Ty, rt: Ty) -> Option<Ty> {
         let behind = |ty: Ty| match *ty.kind() {
             TyKind::Ref(inner, Mutability::Not) => self.structurally_resolve(inner),
             _ => ty,

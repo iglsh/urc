@@ -109,7 +109,11 @@ pub(crate) fn write(
         // The library is what others use.
         "URC_PROC_MACRO\n".into()
     } else {
-        interface(session, name, input, &directory, &environment)?
+        let missing: Vec<_> = reads
+            .iter()
+            .filter(|name| std::env::var_os(name).is_none())
+            .collect();
+        interface(session, name, input, &directory, &environment, &missing)?
     };
     // As in rustc, `-` is the standard output.
     if path == Path::new("-") {
@@ -132,6 +136,7 @@ pub(crate) fn interface(
     input: &Path,
     directory: &Path,
     environment: &[(String, String)],
+    missing: &[&String],
 ) -> std::io::Result<String> {
     let mut content = format!(
         "URC_META\ncrate-name={name}\nsource={}\nedition={}\n",
@@ -142,6 +147,7 @@ pub(crate) fn interface(
         ("directory", serde_json::to_string(&directory)),
         ("input", serde_json::to_string(input)),
         ("environment", serde_json::to_string(&environment)),
+        ("missing", serde_json::to_string(&missing)),
     ] {
         content.push_str(&format!(
             "{key}={}\n",

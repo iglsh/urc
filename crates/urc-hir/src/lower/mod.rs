@@ -393,7 +393,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 let kind = self.lower_foreign_item(def, item);
                 (&item.attrs, kind)
             }
-            ItemNode::None => return None,
+            ItemNode::None | ItemNode::DeriveInput(_) => return None,
         };
         let mut attrs = self.lower_attrs(attrs_src);
         if matches!(kind, ItemKind::Fn(_)) {

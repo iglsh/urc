@@ -7,7 +7,7 @@
 
 use crate::expand::{Expansion, tokens_of};
 use crate::macros::builtin::{BuiltinMacro, err};
-use crate::{DefId, ItemNode, Resolver};
+use crate::{DefId, Resolver};
 use std::fmt::Write;
 use urc_span::hygiene::{ExpnId, Transparency};
 use urc_span::{Ident, Span, Symbol};
@@ -135,7 +135,7 @@ pub(crate) fn expand(
     is_const: bool,
 ) -> Expansion {
     let span = span.with_ctxt(span.ctxt.apply_mark(expn, Transparency::Transparent));
-    let ItemNode::Item(it) = &r.nodes[item.0 as usize] else {
+    let Some(it) = r.nodes[item.0 as usize].derive_input() else {
         return Err(err(
             span,
             "`derive` may only be applied to `struct`s, `enum`s and `union`s",
@@ -578,7 +578,7 @@ fn enum_pairs(
 
 /// Puts the derived item's generics and self type into the impls a derive produced.
 pub(crate) fn finish(r: &Resolver<'_>, item: DefId, items: &mut [P<ast::Item>]) {
-    let ItemNode::Item(it) = &r.nodes[item.0 as usize] else {
+    let Some(it) = r.nodes[item.0 as usize].derive_input() else {
         return;
     };
     let generics = match &it.kind {
