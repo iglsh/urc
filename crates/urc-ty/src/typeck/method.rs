@@ -44,6 +44,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     /// The types reachable from `ty` by dereferencing: references and `Box` (built-in),
     /// then `Deref` impls. Raw pointers are not dereferenced implicitly.
     pub(crate) fn autoderef_steps(&self, ty: Ty, span: Span) -> Vec<Step> {
+        self.autoderef_steps_with(ty, span, true)
+    }
+
+    /// [`Self::autoderef_steps`]; without `guess` it stops where the only `Deref` impl there is
+    /// would say what a type still unknown is (`Foo<_>` with an impl for `Foo<()>`).
+    fn autoderef_steps_with(&self, ty: Ty, span: Span, guess: bool) -> Vec<Step> {
         let mut steps: Vec<Step> = vec![(ty, None)];
         let mut cur = ty;
         for _ in 0..16 {
@@ -82,14 +88,29 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             let Some(method) = self.tcx.assoc_item(deref, sym::deref, true) else {
                 break;
             };
-            let t = self.normalize(Ty::new(TyKind::Alias(
+            let target = Ty::new(TyKind::Alias(
                 AliasKind::Projection,
                 AliasTy {
                     def: target,
                     args: tr.args,
                     index: 0,
                 },
-            )));
+            ));
+            let t = if guess || !self.resolve(c).has_infer() {
+                self.normalize(target)
+            } else {
+                let known = self.resolve(c);
+                let pending = self.obligations.borrow().len();
+                let t = self.infcx.commit_if_ok(|| {
+                    let t = self.normalize(target);
+                    if self.resolve(c) == known { Ok(t) } else { Err(()) }
+                });
+                let Ok(t) = t else {
+                    self.obligations.borrow_mut().truncate(pending);
+                    break;
+                };
+                t
+            };
             steps.push((
                 t,
                 Some(Some(OverloadedDeref {
@@ -154,24 +175,26 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let rcvr_ty = self.check_expr(receiver);
         let span = self.span(e);
         let name = segment.ident.name;
-        let mut steps = self.autoderef_steps(rcvr_ty, span);
+        let mut steps = self.autoderef_steps_with(rcvr_ty, span, false);
+        // A method of something that is only known to come from a `!` is one of `!`.
+        if let Some(&(last, _)) = steps.last()
+            && self.shallow(last).is_ty_var()
+        {
+            self.select_where_possible();
+            let last = self.shallow(last);
+            if last.is_ty_var()
+                && (self.diverging_vars.borrow().iter()).any(|&v| self.shallow(v) == last)
+            {
+                let _ = self.infcx.unify(last, Ty::NEVER);
+            }
+            steps = self.autoderef_steps_with(rcvr_ty, span, false);
+        }
         let mut pick = self.probe_method(&steps, name, Some(args.len()), span);
         if pick.is_none() {
             self.select_where_possible();
             let rcvr_ty = self.resolve(rcvr_ty);
             steps = self.autoderef_steps(rcvr_ty, span);
             pick = self.probe_method(&steps, name, Some(args.len()), span);
-            // A method of something that is only known to come from a `!` is one of `!`.
-            if pick.is_none()
-                && let Some(&(last, _)) = steps.last()
-                && let last = self.shallow(last)
-                && last.is_ty_var()
-                && (self.diverging_vars.borrow().iter()).any(|&v| self.shallow(v) == last)
-            {
-                let _ = self.infcx.unify(last, Ty::NEVER);
-                steps = self.autoderef_steps(rcvr_ty, span);
-                pick = self.probe_method(&steps, name, Some(args.len()), span);
-            }
         }
         let Some(pick) = pick else {
             for &a in args {
@@ -576,13 +599,26 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     !self.tcx.is_trait(trait_) || self.evaluate(Predicate::Trait(tr)) != Eval::Fails
                 })
             });
-            (projects
-                && self
-                    .tcx
-                    .predicates_of(container)
-                    .iter()
-                    .all(|p| self.evaluate(p.subst(container_args)) != Eval::Fails))
-            .then_some(MethodMatch::Other)
+            if !projects {
+                return None;
+            }
+            let mut open = Vec::new();
+            for p in self.tcx.predicates_of(container).iter() {
+                let p = p.subst(container_args);
+                match self.evaluate(p) {
+                    Eval::Fails => return None,
+                    Eval::Ambiguous => open.push(p),
+                    Eval::Holds => {}
+                }
+            }
+            // What one clause infers can refute another (`A: Tr<Out = B>, B: Other`).
+            if open.len() > 1 {
+                solver.solve_now(open.clone());
+                if open.iter().any(|&p| self.evaluate(p) == Eval::Fails) {
+                    return None;
+                }
+            }
+            Some(MethodMatch::Other)
         })
     }
 
