@@ -380,7 +380,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 let inner = match *t.kind() {
                     TyKind::Ref(inner, _) => inner,
                     TyKind::RawPtr(inner, _) => {
-                        self.require_unsafe(span, "dereference of raw pointer");
+                        // `&raw const *pointer` doesn't access anything.
+                        if self.raw_borrow_place.get() != Some(e) {
+                            self.require_unsafe(span, "dereference of raw pointer");
+                        }
                         inner
                     }
                     TyKind::Adt(d, args) if self.tcx.adt_def(d).is_box => args.ty(0),

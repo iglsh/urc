@@ -13,6 +13,8 @@ use urc_syntax::ast;
 pub(crate) struct Rib {
     bindings: Vec<(Symbol, SyntaxContext, LocalId)>,
     macro_def: Option<u32>,
+    /// The items of the block, which hide the variables around it.
+    items: Option<DefId>,
 }
 
 impl Rib {
@@ -192,8 +194,28 @@ impl LowerCtx<'_, '_> {
                     return Some(local);
                 }
             }
+            if let Some(items) = rib.items
+                && self.has_item(items, ident, Ns::Value)
+            {
+                return None;
+            }
         }
         None
+    }
+
+    fn has_item(&self, block: DefId, ident: Ident, ns: Ns) -> bool {
+        let found = self.r.lookup_in_module_ident(block, ident, ns);
+        matches!(found, urc_resolve::Lookup::Found(_))
+    }
+
+    /// Whether a name means an item of a block, not a parameter of the function around it.
+    pub(crate) fn is_block_item(&self, ident: Ident, ns: Ns) -> bool {
+        let body = self.body_stack.last();
+        body.is_some_and(|body| {
+            body.scopes
+                .iter()
+                .any(|&block| self.has_item(block, ident, ns))
+        })
     }
 
     fn push_rib(&mut self) {
@@ -498,7 +520,10 @@ impl LowerCtx<'_, '_> {
         if let Some(s) = scope {
             self.b().scopes.push(s);
         }
-        self.push_rib();
+        self.b().ribs.push(Rib {
+            items: scope,
+            ..Rib::default()
+        });
         let mut stmts = Vec::with_capacity(block.stmts.len());
         let mut macro_ribs = 0;
         let mut tail = None;
@@ -545,8 +570,8 @@ impl LowerCtx<'_, '_> {
                         && it.id != ast::NodeId::DUMMY =>
                 {
                     self.b().ribs.push(Rib {
-                        bindings: Vec::new(),
                         macro_def: Some(it.id.0),
+                        ..Rib::default()
                     });
                     macro_ribs += 1;
                 }
