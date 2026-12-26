@@ -638,7 +638,14 @@ impl<'a, 'h> Solver<'a, 'h> {
             return false;
         }
         match *t.kind() {
-            TyKind::Alias(AliasKind::Projection, _) => true,
+            // `T::Assoc<?X>` stays that whatever `?X` is.
+            TyKind::Alias(AliasKind::Projection, alias) => {
+                let count = (self.tcx.assoc_container(alias.def))
+                    .map_or(0, |trait_| self.tcx.generics_of(trait_).count() as usize);
+                alias.args.len() <= count
+                    || alias.args.truncate(count).has_infer()
+                    || !matches!(self.project(alias), Projected::Rigid)
+            }
             TyKind::Tuple(ts) => ts
                 .as_slice()
                 .iter()
@@ -1151,10 +1158,18 @@ impl<'a, 'h> Solver<'a, 'h> {
         // `dyn Trait` implements its principal trait, the supertraits, and its auto traits.
         if let TyKind::Dynamic(preds) = *self_ty.kind() {
             for obj_tr in self.object_traits(self_ty, preds) {
-                if obj_tr.def == tr.def
-                    && self
-                        .infcx
-                        .probe(|| self.infcx.unify_args(obj_tr.args, tr.args).is_ok())
+                if obj_tr.def != tr.def {
+                    continue;
+                }
+                // `trait Bar<T: Iterator>: Foo<T::Item>`
+                let obj_tr = if obj_tr.has_aliases() {
+                    self.normalize_trait_ref(obj_tr)
+                } else {
+                    obj_tr
+                };
+                if self
+                    .infcx
+                    .probe(|| self.infcx.unify_args(obj_tr.args, tr.args).is_ok())
                 {
                     out.push(Candidate::Object(obj_tr));
                 }
@@ -1251,13 +1266,23 @@ impl<'a, 'h> Solver<'a, 'h> {
             && let TyKind::Alias(outer_kind @ (AliasKind::Projection | AliasKind::Opaque), outer) =
                 *receiver.kind()
         {
+            // Bounds on what is projected from it are for those projections in turn.
             let self_ty = Ty::new(TyKind::Alias(kind, alias));
+            let about = |mut ty: Ty| {
+                while ty != self_ty {
+                    match *ty.kind() {
+                        TyKind::Alias(AliasKind::Projection, a) if !a.args.is_empty() => {
+                            ty = a.args.ty(0);
+                        }
+                        _ => return false,
+                    }
+                }
+                true
+            };
             for predicate in self.alias_bounds(outer_kind, outer) {
                 let applies = match predicate {
-                    Predicate::Trait(tr) => tr.self_ty() == self_ty,
-                    Predicate::Projection(projection, _) => {
-                        projection.args.get(0).and_then(|arg| arg.as_ty()) == Some(self_ty)
-                    }
+                    Predicate::Trait(tr) => about(tr.self_ty()),
+                    Predicate::Projection(projection, _) => about(projection.args.ty(0)),
                     _ => false,
                 };
                 if applies && !preds.contains(&predicate) {
@@ -2442,6 +2467,16 @@ impl<'a, 'h> Solver<'a, 'h> {
         if self_ty.is_ty_var() || self.has_unresolved_projection(self_ty) {
             return Projected::Ambiguous;
         }
+        // `Assoc<u32> == U` doesn't say that the argument of an `Assoc<?X>` is `u32`.
+        let guesses = |a: AliasTy| {
+            let own = Args::new(own_args);
+            self.infcx.resolve_args(own).has_infer()
+                && self.infcx.probe(|| {
+                    let open = self.infcx.resolve_args(own);
+                    self.infcx.unify_args(a.args, alias.args).is_ok()
+                        && self.infcx.resolve_args(own) != open
+                })
+        };
         // A where-clause `<T as Trait>::Assoc == U`.
         let mut env_projections = Vec::new();
         for p in &self.env.preds {
@@ -2464,6 +2499,9 @@ impl<'a, 'h> Solver<'a, 'h> {
             return Projected::Ambiguous;
         }
         if let Some((a, t)) = env_projections.pop() {
+            if guesses(a) {
+                return Projected::Ambiguous;
+            }
             let _ = self.infcx.unify_args(a.args, alias.args);
             return Projected::Normalized(t, Vec::new());
         }
@@ -2533,6 +2571,9 @@ impl<'a, 'h> Solver<'a, 'h> {
                         })
                     {
                         continue;
+                    }
+                    if guesses(a) {
+                        return Projected::Ambiguous;
                     }
                     let _ = self.infcx.unify_args(a.args, alias.args);
                     return Projected::Normalized(t, Vec::new());
