@@ -7,6 +7,7 @@ mod image;
 mod native_link;
 mod runtime;
 mod source_metadata;
+mod stdin;
 mod sysroot;
 mod target_features;
 
@@ -75,17 +76,19 @@ where
             0
         }
         Ok(Command::Version { verbose }) => {
-            println!("rustc 1.85.0 (urc {VERSION})");
-            if verbose {
-                println!(
-                    "binary: rustc\ncommit-hash: unknown\ncommit-date: unknown\nhost: {}\nrelease: 1.85.0",
-                    urc_span::target::Target::host().triple
-                );
-            }
+            print_version(verbose);
             0
         }
         Ok(Command::Print(what, opts)) => print_info(&what, &opts),
-        Ok(Command::Compile(opts, dev)) => {
+        Ok(Command::Compile(mut opts, dev)) => {
+            // Deleted when it's compiled, unless its interface refers to it.
+            let _source = match stdin::take(&mut opts) {
+                Ok(source) => source,
+                Err(error) => {
+                    eprintln!("error: couldn't read from stdin: {error}");
+                    return 1;
+                }
+            };
             if dev.interface_only {
                 return compile(*opts, dev);
             }
@@ -100,6 +103,23 @@ where
         Err(msg) => {
             eprintln!("error: {msg}");
             1
+        }
+    }
+}
+
+/// The version of the toolchain whose standard library is used: build scripts go by it.
+fn print_version(verbose: bool) {
+    let host = urc_span::target::Target::host().triple;
+    let toolchain = sysroot::version().unwrap_or_else(|| {
+        format!(
+            "rustc 1.85.0\nbinary: rustc\ncommit-hash: unknown\ncommit-date: unknown\nhost: {host}\nrelease: 1.85.0"
+        )
+    });
+    let mut lines = toolchain.lines();
+    println!("{} (urc {VERSION})", lines.next().unwrap_or_default());
+    if verbose {
+        for line in lines.filter(|line| !line.starts_with("LLVM version")) {
+            println!("{line}");
         }
     }
 }

@@ -232,8 +232,32 @@ fn record(opts: &Options, output: &Path) -> std::io::Result<()> {
     }
     if let Some(place) = Place::of(opts) {
         remove_old(&place);
+        if let Some(cache) = crate::sysroot::cache_directory() {
+            remove_old_notes(&cache);
+        }
     }
     result
+}
+
+/// Removes what was noted for directories, toolchains and probes long ago.
+fn remove_old_notes(cache: &Path) {
+    let old = |entry: &std::fs::DirEntry| {
+        let modified = entry.metadata().and_then(|file| file.modified());
+        let age = modified.ok().and_then(|time| time.elapsed().ok());
+        age.is_some_and(|age| age > RETENTION)
+    };
+    for (directory, prefixes) in [
+        (cache.to_owned(), &["active-", "version-"][..]),
+        (cache.join("stdin"), &[""][..]),
+    ] {
+        for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if prefixes.iter().any(|prefix| name.starts_with(prefix)) && old(&entry) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
 }
 
 /// Removes the images of executables that were replaced, and those that are used least.

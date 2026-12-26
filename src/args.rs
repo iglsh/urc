@@ -257,8 +257,7 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
             _ if a.starts_with("--urc-dump=") => dev
                 .dump
                 .extend(a["--urc-dump=".len()..].split(',').map(str::to_string)),
-            "-" => return Err("reading source from stdin isn't supported".to_string()),
-            _ if a.starts_with('-') => return Err(format!("unknown flag: `{a}`")),
+            _ if a.starts_with('-') && a != "-" => return Err(format!("unknown flag: `{a}`")),
             _ => {
                 if o.input.is_some() {
                     return Err(format!(

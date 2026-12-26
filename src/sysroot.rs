@@ -154,33 +154,44 @@ fn interfaces(sysroot: &Path, opts: &Options) -> PathBuf {
 
 /// The sysroot of the `rustc` in the path.
 pub(crate) fn active() -> Option<PathBuf> {
+    let is_there = |sysroot: &str| Path::new(sysroot).join("lib").is_dir();
+    ask("active", &["--print", "sysroot"], is_there).map(PathBuf::from)
+}
+
+/// What the `rustc` in the path says about its version, whose standard library it is.
+pub(crate) fn version() -> Option<String> {
+    ask("version", &["-vV"], |text| text.starts_with("rustc "))
+}
+
+/// The answer of the `rustc` in the path, if it's `usable`.
+fn ask(what: &str, arguments: &[&str], usable: impl Fn(&str) -> bool) -> Option<String> {
     // Asking takes longer than most compilations.
     let known =
-        choice().and_then(|key| Some(cache_directory()?.join(format!("active-{key:016x}"))));
+        choice().and_then(|key| Some(cache_directory()?.join(format!("{what}-{key:016x}"))));
     if let Some(known) = &known
-        && let Ok(sysroot) = std::fs::read_to_string(known)
-        && Path::new(&sysroot).join("lib").is_dir()
+        && let Ok(answer) = std::fs::read_to_string(known)
+        && usable(&answer)
     {
-        return Some(sysroot.into());
+        return Some(answer);
     }
     let output = std::process::Command::new("rustc")
-        .args(["--print", "sysroot"])
+        .args(arguments)
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let sysroot = std::str::from_utf8(&output.stdout).ok()?.trim();
-    if sysroot.is_empty() {
+    let answer = std::str::from_utf8(&output.stdout).ok()?.trim();
+    if answer.is_empty() {
         return None;
     }
     if let Some(known) = known {
         let unfinished = known.with_extension(std::process::id().to_string());
         let _ = std::fs::create_dir_all(known.with_file_name(""))
-            .and_then(|()| std::fs::write(&unfinished, sysroot))
+            .and_then(|()| std::fs::write(&unfinished, answer))
             .and_then(|()| std::fs::rename(&unfinished, &known));
     }
-    Some(sysroot.into())
+    Some(answer.into())
 }
 
 /// Identifies what decides which toolchain `rustc` is: the executable and, as that can be

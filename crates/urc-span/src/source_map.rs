@@ -172,6 +172,14 @@ pub struct SourceMap {
     files: RwLock<Vec<Arc<SourceFile>>>,
 }
 
+/// Where the source from standard input is. Not in the map: that can come from an image.
+static STDIN: OnceLock<PathBuf> = OnceLock::new();
+
+/// Says that this file's text came from standard input.
+pub fn set_stdin(path: &Path) {
+    let _ = STDIN.set(path.to_owned());
+}
+
 pub fn source_map() -> &'static SourceMap {
     MAP.get()
 }
@@ -210,7 +218,12 @@ impl SourceMap {
         if src.starts_with('\u{feff}') {
             src.drain(..3);
         }
-        Ok(self.add_file(path.display().to_string(), Some(path.to_path_buf()), src))
+        let name = if STDIN.get().is_some_and(|stdin| stdin == path) {
+            "<anon>".to_owned()
+        } else {
+            path.display().to_string()
+        };
+        Ok(self.add_file(name, Some(path.to_path_buf()), src))
     }
 
     pub fn file(&self, id: FileId) -> Arc<SourceFile> {
