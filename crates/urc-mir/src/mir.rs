@@ -436,10 +436,46 @@ pub enum AssertKind {
     OverflowNeg,
     DivisionByZero,
     RemainderByZero,
-    MisalignedPointerDereference,
+    MisalignedPointerDereference {
+        required: Operand,
+        found: Operand,
+    },
+    NullPointerDereference,
+    NullReferenceConstructed,
+    /// `transmute` made an enum with this tag, which isn't of a variant.
+    InvalidEnumConstruction(Operand),
     /// Polling a future that returned, or panicked.
     ResumedAfterReturn,
     ResumedAfterPanic,
+}
+
+impl AssertKind {
+    /// What the message says of the values at run time.
+    pub fn operands(&self) -> impl Iterator<Item = &Operand> {
+        let [a, b] = match self {
+            AssertKind::BoundsCheck { len: a, index: b }
+            | AssertKind::MisalignedPointerDereference {
+                required: a,
+                found: b,
+            } => [Some(a), Some(b)],
+            AssertKind::InvalidEnumConstruction(tag) => [Some(tag), None],
+            _ => [None, None],
+        };
+        a.into_iter().chain(b)
+    }
+
+    pub fn operands_mut(&mut self) -> impl Iterator<Item = &mut Operand> {
+        let [a, b] = match self {
+            AssertKind::BoundsCheck { len: a, index: b }
+            | AssertKind::MisalignedPointerDereference {
+                required: a,
+                found: b,
+            } => [Some(a), Some(b)],
+            AssertKind::InvalidEnumConstruction(tag) => [Some(tag), None],
+            _ => [None, None],
+        };
+        a.into_iter().chain(b)
+    }
 }
 
 #[derive(Clone, Debug)]

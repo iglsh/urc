@@ -837,9 +837,8 @@ pub(super) fn visit_terminator(t: &mut Terminator, f: &mut impl FnMut(&mut Place
         TerminatorKind::Drop { place, .. } => f(place, false),
         TerminatorKind::Assert { cond, msg, .. } => {
             operand(cond, f);
-            if let AssertKind::BoundsCheck { len, index } = msg {
-                operand(len, f);
-                operand(index, f);
+            for value in msg.operands_mut() {
+                operand(value, f);
             }
         }
         TerminatorKind::InlineAsm { operands, .. } => {

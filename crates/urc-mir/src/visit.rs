@@ -18,7 +18,7 @@ pub enum PlaceUse {
 }
 
 macro_rules! walks {
-    ($rvalue:ident, $statement:ident, $terminator:ident, $operand:ident, $($mut:tt)?) => {
+    ($rvalue:ident, $statement:ident, $terminator:ident, $operand:ident, $operands:ident, $($mut:tt)?) => {
         fn $operand(operand: & $($mut)? Operand, f: &mut dyn FnMut(& $($mut)? Place, PlaceUse)) {
             match operand {
                 Operand::Copy(place) | Operand::Move(place) => f(place, PlaceUse::Read),
@@ -78,9 +78,8 @@ macro_rules! walks {
                 TerminatorKind::Drop { place, .. } => f(place, PlaceUse::Address),
                 TerminatorKind::Assert { cond, msg, .. } => {
                     $operand(cond, f);
-                    if let AssertKind::BoundsCheck { len, index } = msg {
-                        $operand(len, f);
-                        $operand(index, f);
+                    for operand in msg.$operands() {
+                        $operand(operand, f);
                     }
                 }
                 TerminatorKind::InlineAsm { operands, .. } => {
@@ -119,12 +118,14 @@ walks!(
     statement_places,
     terminator_places,
     operand_place,
+    operands,
 );
 walks!(
     rvalue_places_mut,
     statement_places_mut,
     terminator_places_mut,
     operand_place_mut,
+    operands_mut,
     mut
 );
 
@@ -151,10 +152,7 @@ pub fn terminator_operands_mut(terminator: &mut TerminatorKind, f: &mut dyn FnMu
         }
         TerminatorKind::Assert { cond, msg, .. } => {
             f(cond);
-            if let AssertKind::BoundsCheck { len, index } = msg {
-                f(len);
-                f(index);
-            }
+            msg.operands_mut().for_each(f);
         }
         TerminatorKind::InlineAsm { operands, .. } => {
             for operand in operands {

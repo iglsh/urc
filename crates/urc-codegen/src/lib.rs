@@ -2,6 +2,7 @@
 //! Mach-O/ELF objects and target-aware linking.
 
 mod aarch64;
+mod checks;
 mod constant;
 mod dynamic;
 pub mod elf;

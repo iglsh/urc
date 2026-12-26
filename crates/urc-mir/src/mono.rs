@@ -74,6 +74,9 @@ pub struct MonoCtxt<'a, 'h> {
     owner: Option<u32>,
     pub tcx: &'a TyCtxt<'h>,
     pub overflow_checks: bool,
+    /// Whether what's compiled here looks for undefined behaviour, and std's functions their
+    /// preconditions.
+    pub ub_checks: bool,
     pub panic_abort: bool,
     mir: Mutex<FxHashMap<MirKey, Arc<Body>>>,
     shims: Mutex<FxHashMap<Instance, Arc<Body>>>,
@@ -105,6 +108,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
             owner: None,
             tcx,
             overflow_checks,
+            ub_checks: false,
             panic_abort: false,
             mir: cache.mir,
             shims: cache.shims,
@@ -209,6 +213,20 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
     /// Everything there is MIR of so far.
     pub fn bodies(&self) -> Vec<MirKey> {
         self.mir.lock().unwrap().keys().copied().collect()
+    }
+
+    /// Whether the crate a function's body is from was compiled with checks for undefined
+    /// behaviour.
+    pub fn checks_ub(&self, inst: Instance) -> bool {
+        let def = match inst.kind {
+            InstanceKind::Item(def) => def,
+            InstanceKind::Closure(c)
+            | InstanceKind::CoroutinePoll(c)
+            | InstanceKind::CoroutineDrop(c) => c.owner,
+            _ => return false,
+        };
+        let krate = self.tcx.hir.def_krates[def.0 as usize] as usize;
+        self.tcx.hir.crate_ub_checks[krate].unwrap_or(self.ub_checks)
     }
 
     pub fn mir(&self, key: MirKey) -> Arc<Body> {

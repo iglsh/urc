@@ -300,6 +300,9 @@ impl CodegenCx<'_, '_> {
             }
         }
         self.lower_intrinsics(&mut body)?;
+        if self.mcx.checks_ub(inst) {
+            self.add_ub_checks(&mut body);
+        }
         let stats = hyprlift::optimize_with_drop_flags(&mut body, self.release, &flags);
         *self.lift_stats.lock().unwrap() += stats;
         Ok(body)
@@ -518,7 +521,8 @@ impl CodegenCx<'_, '_> {
         let checked = |op| Rvalue::CheckedBinaryOp(op, args[0].clone(), args[1].clone());
         let value = match name {
             "assume" | "cold_path" | "forget" => return Some(None),
-            "ub_checks" | "contract_checks" | "is_val_statically_known" => scalar(0),
+            "ub_checks" => scalar(self.mcx.ub_checks as u128),
+            "contract_checks" | "is_val_statically_known" => scalar(0),
             "overflow_checks" => scalar(self.mcx.overflow_checks as u128),
             "needs_drop" => scalar(self.needs_drop(fn_args.ty(0)) as u128),
             "size_of" => scalar(self.lcx.layout_of(fn_args.ty(0)).ok()?.size as u128),

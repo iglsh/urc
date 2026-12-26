@@ -3185,7 +3185,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             AssertKind::RemainderByZero => "panic_const_rem_by_zero",
             AssertKind::ResumedAfterReturn => "panic_const_async_fn_resumed",
             AssertKind::ResumedAfterPanic => "panic_const_async_fn_resumed_panic",
-            _ => "",
+            AssertKind::MisalignedPointerDereference { .. } => {
+                "panic_misaligned_pointer_dereference"
+            }
+            AssertKind::NullPointerDereference => "panic_null_pointer_dereference",
+            AssertKind::NullReferenceConstructed => "panic_null_reference_constructed",
+            AssertKind::InvalidEnumConstruction(_) => "panic_invalid_enum_construction",
+            AssertKind::Overflow(_) => "",
         };
         let Some(def) = self.cx.tcx.lang_item(name).filter(|&d| {
             self.cx.tcx.hir.def_kind(d) == DefKind::Fn && self.cx.tcx.generics_of(d).count() == 0
@@ -3196,11 +3202,23 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         let inst = Instance::item(def, urc_ty::Args::EMPTY);
         let mut sym = self.cx.symbol_for(inst);
         self.cx.request(inst);
-        if let AssertKind::BoundsCheck { len, index } = msg {
-            self.load_scalar(index, Reg::Rax)?;
+        let arguments = match msg {
+            AssertKind::BoundsCheck { len, index } => Some((index, len)),
+            AssertKind::MisalignedPointerDereference { required, found } => Some((required, found)),
+            _ => None,
+        };
+        if let Some((first, second)) = arguments {
+            self.load_scalar(first, Reg::Rax)?;
             self.a.push(Reg::Rax);
-            self.load_scalar(len, self.arg_regs()[1])?;
+            self.load_scalar(second, self.arg_regs()[1])?;
             self.a.pop(self.arg_regs()[0]);
+        }
+        if let AssertKind::InvalidEnumConstruction(tag) = msg {
+            let slot = self.alloc(16, 16);
+            self.store_operand(mem(Reg::Rbp, slot), tag, 16)?;
+            for (i, half) in [slot, slot + 8].into_iter().enumerate() {
+                (self.a).load(Size::B64, self.arg_regs()[i], mem(Reg::Rbp, half));
+            }
         }
         if self.cx.tracked_definition(inst).is_some() {
             self.load_caller_location(self.caller_register(), span)?;
@@ -5722,7 +5740,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 self.store_imm(d.mem(0), u128::from(self.cx.mcx.overflow_checks), 1);
                 Ok(())
             }
-            "is_val_statically_known" | "ub_checks" | "contract_checks" => {
+            "ub_checks" => {
+                let d = self.place(dest, DEST)?;
+                self.store_imm(d.mem(0), u128::from(self.cx.mcx.ub_checks), 1);
+                Ok(())
+            }
+            "is_val_statically_known" | "contract_checks" => {
                 self.a.mov_ri(Reg::Rax, 0);
                 self.store_result(dest, 1)
             }

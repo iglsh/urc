@@ -94,12 +94,14 @@ pub fn lower_crate(r: &Resolver<'_>, base: Option<Crate>) -> Crate {
     out.crate_entries = each(r, entry_of);
     out.crate_no_main = each(r, |root| r.crate_no_main.contains(&krate_of(root)));
     out.crate_editions = each(r, |&root| r.edition_of(root));
-    out.crate_overflow_checks = each(r, |root| {
+    let interface_cfg = |root: &DefId, name| {
         let krate = krate_of(root);
         let cfgs = r.crate_cfgs.get(&krate)?;
         (krate != urc_resolve::CrateNum::LOCAL && r.interface_crates.contains(&krate))
-            .then(|| cfgs.contains(&(Symbol::intern("overflow_checks"), None)))
-    });
+            .then(|| cfgs.contains(&(Symbol::intern(name), None)))
+    };
+    out.crate_overflow_checks = each(r, |root| interface_cfg(root, "overflow_checks"));
+    out.crate_ub_checks = each(r, |root| interface_cfg(root, "ub_checks"));
     out.checked_crates = each(r, |root| r.checked_crates.contains(&krate_of(root)));
     out.interface_crates = each(r, |root| r.interface_crates.contains(&krate_of(root)));
     // The root, and what the base doesn't have.

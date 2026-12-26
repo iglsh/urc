@@ -299,9 +299,8 @@ pub fn saved_locals(
                     TerminatorKind::SwitchInt { discr, .. } => e.operand(discr),
                     TerminatorKind::Assert { cond, msg, .. } => {
                         e.operand(cond);
-                        if let AssertKind::BoundsCheck { len, index } = msg {
-                            e.operand(len);
-                            e.operand(index);
+                        for operand in msg.operands() {
+                            e.operand(operand);
                         }
                     }
                     TerminatorKind::InlineAsm { operands, .. } => {

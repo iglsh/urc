@@ -162,6 +162,7 @@ impl Compiled {
         let tcx = type_context(sess, krate, Answers::default());
         let mut mcx = MonoCtxt::new(&tcx, sess.opts.overflow_checks);
         mcx.panic_abort = panic_abort;
+        mcx.ub_checks = sess.opts.debug_assertions;
         // As in Rust's own builds of it, whatever the options of the programs.
         let cx = CodegenCx::new(&tcx, &mcx, sess.target())
             .with_opt_level("3")

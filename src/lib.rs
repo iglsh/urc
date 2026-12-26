@@ -534,9 +534,13 @@ pub(crate) fn compile_jobs(
         if sess.opts.batch_check {
             let mut shared = Kept::new((mono, code), extends);
             // The options that what's in there was compiled with. Anything goes with std.
-            let key = |opts: &Options| (opts.opt_level != "0", opts.panic, opts.overflow_checks);
-            let release = has_dependencies.then_some(sess.opts.opt_level != "0");
-            let mut last = extends.then(|| (release, sess.opts.panic, sess.opts.overflow_checks));
+            let key = |opts: &Options| {
+                let checks = (opts.overflow_checks, opts.debug_assertions);
+                (opts.opt_level != "0", opts.panic, checks)
+            };
+            let (optimize, panic, checks) = key(&sess.opts);
+            let release = has_dependencies.then_some(optimize);
+            let mut last = extends.then_some((release, panic, checks));
             for (index, job) in jobs.iter().enumerate() {
                 if let Some(progress) = sess.opts.progress {
                     progress(&job.interface, "building", false);
@@ -560,17 +564,16 @@ pub(crate) fn compile_jobs(
                 ARTIFACT_CAPTURE.with(|capture| *capture.borrow_mut() = Some(Vec::new()));
                 let input = session.opts.input.as_ref().unwrap();
                 let name = session.opts.crate_name.as_deref().unwrap();
-                let (release, panic, overflow) = key(&job.options);
+                let (release, panic, checks) = key(&job.options);
                 let fits = last.is_none_or(|last| {
-                    last.0.is_none_or(|last| last == release)
-                        && (last.1, last.2) == (panic, overflow)
+                    last.0.is_none_or(|last| last == release) && (last.1, last.2) == (panic, checks)
                 });
                 let mut own = Kept::new(Default::default(), false);
                 let caches = if fits { &mut shared } else { &mut own };
                 let more = fits
                     && jobs[index + 1..]
                         .iter()
-                        .any(|job| key(&job.options) == (release, panic, overflow));
+                        .any(|job| key(&job.options) == (release, panic, checks));
                 let code = finish_compile(
                     &session,
                     &dev,
@@ -588,7 +591,7 @@ pub(crate) fn compile_jobs(
                 );
                 if fits {
                     let empty = shared.1.is_empty();
-                    last = (!empty).then_some((Some(release), panic, overflow));
+                    last = (!empty).then_some((Some(release), panic, checks));
                 }
                 let artifacts =
                     ARTIFACT_CAPTURE.with(|capture| capture.borrow_mut().take().unwrap());
@@ -722,6 +725,7 @@ fn finish_compile(
         let extends = !code.is_empty();
         let mcx = urc_mir::mono::MonoCtxt::resume(mono, tcx, sess.opts.overflow_checks);
         let mut mcx = Kept::new(mcx.with_crate(owner), extends);
+        mcx.ub_checks = sess.opts.debug_assertions;
         mcx.panic_abort = sess.opts.panic == urc_span::session::PanicStrategy::Abort;
         let roots = urc_mir::mono::roots_for_crate(&tcx, &mcx, owner);
         // Normal builds start emitting roots immediately. Eager collection is

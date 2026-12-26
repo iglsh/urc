@@ -47,6 +47,8 @@ pub struct Crate {
     pub crate_editions: Vec<urc_span::Edition>,
     /// Whether a crate's interface says it checks for overflow; `None` without one.
     pub crate_overflow_checks: Vec<Option<bool>>,
+    /// The same for undefined behaviour.
+    pub crate_ub_checks: Vec<Option<bool>>,
     pub crate_features: Vec<urc_span::FxHashSet<Symbol>>,
     /// Indexed by `DefId`; `None` for definitions without an item (blocks, variants, …).
     pub items: Vec<Option<Item>>,

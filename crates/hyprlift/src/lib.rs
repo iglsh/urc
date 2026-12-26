@@ -270,9 +270,8 @@ fn propagate_scalars(body: &mut Body, stats: &mut Statistics) {
             }
             TerminatorKind::Assert { cond, msg, .. } => {
                 replace_copy(cond, &known);
-                if let AssertKind::BoundsCheck { len, index } = msg {
-                    replace_copy(len, &known);
-                    replace_copy(index, &known);
+                for operand in msg.operands_mut() {
+                    replace_copy(operand, &known);
                 }
             }
             // Moves, drops, reference formation and asm inputs stay explicit.
