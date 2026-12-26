@@ -3,6 +3,7 @@
 pub mod args;
 mod base;
 mod batch;
+mod crate_attributes;
 mod image;
 mod native_link;
 mod runtime;
@@ -79,7 +80,13 @@ where
             print_version(verbose);
             0
         }
-        Ok(Command::Print(what, opts)) => print_info(&what, &opts),
+        Ok(Command::Print(what, mut opts)) => {
+            if let Err(error) = crate_attributes::apply(&mut opts) {
+                eprintln!("error: {error}");
+                return 1;
+            }
+            print_info(&what, &opts)
+        }
         Ok(Command::Compile(mut opts, dev)) => {
             // Deleted when it's compiled, unless its interface refers to it.
             let _source = match stdin::take(&mut opts) {
@@ -89,6 +96,10 @@ where
                     return 1;
                 }
             };
+            if let Err(error) = crate_attributes::apply(&mut opts) {
+                eprintln!("error: {error}");
+                return 1;
+            }
             if dev.interface_only {
                 return compile(*opts, dev);
             }

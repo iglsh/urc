@@ -298,6 +298,14 @@ fn output_sysroot_crates_and_included_modules() {
         "use ::proc_macro::*; #[proc_macro] pub fn m(t: TokenStream) -> TokenStream { t }",
     );
     write("empty.rs", "pub fn f() {}");
+    write(
+        "typed.rs",
+        "//! Docs [x]\n#![allow(unused)] /* a */ #![crate_type = \"lib\"]\n#![crate_name = \"named\"]\npub fn f() -> u8 { 3 }",
+    );
+    write(
+        "user.rs",
+        "extern crate named; fn main() { assert_eq!(named::f(), 3) }",
+    );
     for compiler in [env!("CARGO_BIN_EXE_urc"), "rustc"] {
         let run = |arguments: &[&str]| {
             let mut command = Command::new(compiler);
@@ -326,6 +334,13 @@ fn output_sysroot_crates_and_included_modules() {
         ]);
         assert!(!metadata.is_empty(), "{compiler}");
         assert!(!root.join("-").exists(), "{compiler}");
+        // The crate's type and name are in its source, and it's found by name in `-L`.
+        let out = format!("--out-dir={}", if compiler == "rustc" { "r" } else { "u" });
+        run(&["typed.rs", &out]);
+        run(&["user.rs", "-L", &out["--out-dir=".len()..], "-o", "user"]);
+        assert!(Command::new(root.join("user")).status().unwrap().success());
+        let name = run(&["typed.rs", "--print=crate-name"]);
+        assert_eq!(name, b"named\n", "{compiler}");
     }
     std::fs::remove_dir_all(root).unwrap();
 }

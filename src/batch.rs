@@ -146,9 +146,12 @@ fn prepare(manifest: &Path, native: bool) -> Result<Prepared, String> {
                     .ok_or("non-string argument")
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let Command::Compile(parsed, _) = args::parse(arguments)? else {
+        let Command::Compile(mut parsed, _) = args::parse(arguments)? else {
             return Err("unit is not a compile command".into());
         };
+        if parsed.crate_types.is_empty() {
+            parsed.crate_types.push(CrateType::Bin);
+        }
         if parsed.crate_types.contains(&CrateType::ProcMacro) {
             return Err("host macros must be compiled before checking".into());
         }

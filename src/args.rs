@@ -283,9 +283,6 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
     if !prints.is_empty() {
         return Ok(Command::Print(prints, Box::new(o)));
     }
-    if o.crate_types.is_empty() {
-        o.crate_types.push(CrateType::Bin);
-    }
     if o.emit.is_empty() {
         o.emit.push((EmitKind::Link, None));
     }

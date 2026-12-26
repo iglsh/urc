@@ -2165,9 +2165,7 @@ impl<'s> Resolver<'s> {
                         continue;
                     };
                     let fname = file_name.to_string_lossy();
-                    if fname.starts_with(&format!("lib{name_snake}-"))
-                        || fname.starts_with(&format!("lib{name_str}-"))
-                    {
+                    if is_library_of(&fname, &name_snake) || is_library_of(&fname, name_str) {
                         let path = entry.to_path_buf();
                         if is_proc_macro_dylib(&path) {
                             return Some(self.load_proc_macro_crate(name, &path));
@@ -2415,6 +2413,14 @@ fn is_proc_macro_dylib(p: &Path) -> bool {
     is_shared_library(p) && !has_source_interface(&p.with_extension("rmeta"))
 }
 
+/// `libname.rmeta`, or `libname-hash.rmeta`, whatever the extension.
+fn is_library_of(file_name: &str, name: &str) -> bool {
+    file_name
+        .strip_prefix("lib")
+        .and_then(|file_name| file_name.strip_prefix(name))
+        .is_some_and(|rest| rest.starts_with(['-', '.']))
+}
+
 fn resolve_extern_source(name: &str, p: &Path, sess: &Session) -> Option<PathBuf> {
     let artifact = source_artifact(p, sess);
     let res = if sess.opts.batch_check && !is_proc_macro_dylib(&artifact) {
@@ -2506,8 +2512,7 @@ fn resolve_extern_source_inner(name: &str, p: &Path, sess: &Session) -> Option<P
                     continue;
                 };
                 let file_name = file_name.to_string_lossy();
-                if (file_name.starts_with(&format!("lib{name_snake}-"))
-                    || file_name.starts_with(&format!("lib{name}-")))
+                if (is_library_of(&file_name, &name_snake) || is_library_of(&file_name, name))
                     && (file_name.ends_with(".rmeta") || file_name.ends_with(".rlib"))
                 {
                     if let Ok(content) = std::fs::read_to_string(entry.to_path_buf()) {
