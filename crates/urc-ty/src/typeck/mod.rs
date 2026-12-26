@@ -923,11 +923,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let edition = self.tcx.hir.crate_editions[krate as usize];
         for &v in self.diverging_vars.borrow().iter() {
             if let TyKind::Infer(InferTy::TyVar(n)) = *self.shallow(v).kind() {
-                // Before `!` was a type of its own this was `()`, and older code relies on it
-                // (`parse()?;` with `T: FromStr`).
+                // Before edition 2024 this is `()` in a stable release and `!` in newer ones,
+                // so take `!` where only that works.
                 let unit = edition < urc_span::Edition::E2024
-                    && !self.fallback_works(n, Ty::NEVER)
-                    && self.fallback_works(n, Ty::UNIT);
+                    && (self.fallback_works(n, Ty::UNIT) || !self.fallback_works(n, Ty::NEVER));
                 let fallback = if unit { Ty::UNIT } else { Ty::NEVER };
                 self.infcx.force_ty_var(n, fallback);
             }
