@@ -447,6 +447,8 @@ pub struct Solver<'a, 'h> {
     /// overflow.
     nesting: std::cell::Cell<u32>,
     search_steps: std::cell::Cell<u32>,
+    /// The goals being selected for, as they were when that began.
+    goals: std::cell::RefCell<Vec<TraitRef>>,
     auto_stack: std::cell::RefCell<Vec<AutoProof>>,
     auto_proven: std::cell::RefCell<Vec<AutoProof>>,
     auto_proven_stable: std::cell::RefCell<FxHashSet<TraitRef>>,
@@ -485,6 +487,7 @@ impl<'a, 'h> Solver<'a, 'h> {
             env,
             closures,
             nesting: std::cell::Cell::new(0),
+            goals: Default::default(),
             search_steps: std::cell::Cell::new(0),
             auto_stack: std::cell::RefCell::new(Vec::new()),
             auto_proven: std::cell::RefCell::new(Vec::new()),
@@ -800,6 +803,61 @@ impl<'a, 'h> Solver<'a, 'h> {
         if self.has_unresolved_projection(self_ty) {
             return SelectResult::Ambiguous;
         }
+        self.goals.borrow_mut().push(tr);
+        let result = self.select_among(tr, self_ty, depth);
+        self.goals.borrow_mut().pop();
+        result
+    }
+
+    /// Whether what's asked is asked while looking for the answer to the same with inference
+    /// variables that say no more: `U: Dist<?A>` for `U: Dist<(?A, ?B)>` for `U: Dist<?T>`.
+    /// That's ambiguous without looking (as in rustc; there is no end to it otherwise).
+    fn repeats_open_goal(&self, tr: TraitRef) -> bool {
+        fn covers(goal: GenericArg, open: GenericArg) -> bool {
+            match (goal, open) {
+                (GenericArg::Ty(goal), GenericArg::Ty(open)) => {
+                    if matches!(goal.kind(), TyKind::Infer(_)) || goal == open {
+                        return true;
+                    }
+                    let all = |goal: &[Ty], open: &[Ty]| {
+                        goal.len() == open.len()
+                            && (goal.iter().zip(open))
+                                .all(|(&g, &o)| covers(GenericArg::Ty(g), GenericArg::Ty(o)))
+                    };
+                    match (*goal.kind(), *open.kind()) {
+                        (TyKind::Adt(g, ga), TyKind::Adt(o, oa)) => g == o && every(ga, oa),
+                        (TyKind::Ref(g, gm), TyKind::Ref(o, om))
+                        | (TyKind::RawPtr(g, gm), TyKind::RawPtr(o, om)) => {
+                            gm == om && all(&[g], &[o])
+                        }
+                        (TyKind::Slice(g), TyKind::Slice(o)) => all(&[g], &[o]),
+                        (TyKind::Array(g, gn), TyKind::Array(o, on)) => {
+                            all(&[g], &[o]) && covers(GenericArg::Const(gn), GenericArg::Const(on))
+                        }
+                        (TyKind::Tuple(g), TyKind::Tuple(o)) => all(g.as_slice(), o.as_slice()),
+                        _ => false,
+                    }
+                }
+                _ => goal == open,
+            }
+        }
+        fn every(goal: Args, open: Args) -> bool {
+            goal.len() == open.len()
+                && (goal.as_slice().iter().zip(open.as_slice())).all(|(&g, &o)| covers(g, o))
+        }
+        if self.goals.borrow().is_empty() || !tr.args.has_infer() {
+            return false;
+        }
+        let tr = self.infcx.resolve_trait_ref(tr);
+        let open = |arg: &GenericArg| {
+            (arg.as_ty()).is_some_and(|ty| matches!(ty.kind(), TyKind::Infer(_)))
+        };
+        tr.args.as_slice().iter().any(open)
+            && (self.goals.borrow().iter())
+                .any(|goal| goal.def == tr.def && every(tr.args, goal.args))
+    }
+
+    fn select_among(&self, tr: TraitRef, self_ty: Ty, depth: u32) -> SelectResult {
         let mut candidates = self.assemble(tr, self_ty);
         if tr
             .args
@@ -1594,18 +1652,22 @@ impl<'a, 'h> Solver<'a, 'h> {
     /// (`take() -> impl Parser<I, <I as Stream>::Slice>`) fits what the goal has in its place,
     /// and leaves that equality to prove.
     fn unify_bound(&self, bound: TraitRef, tr: TraitRef) -> Option<Vec<Predicate>> {
-        if self
-            .infcx
-            .probe(|| self.infcx.unify_args(bound.args, tr.args).is_ok())
+        // Self is the alias the bound is about.
+        let (this, rest) = bound.args.as_slice().split_first()?;
+        let waits = (rest.iter()).any(|argument| {
+            (argument.as_ty()).is_some_and(|ty| ty.has_aliases() && ty.has_infer())
+        });
+        // What the goal leaves open must not take such a projection for its answer: nothing
+        // would normalize it once the variable in it is known.
+        if !(waits && tr.args.has_infer())
+            && (self.infcx).probe(|| self.infcx.unify_args(bound.args, tr.args).is_ok())
         {
             self.infcx.unify_args(bound.args, tr.args).ok()?;
             return Some(Vec::new());
         }
-        if !bound.args.has_infer() || !bound.has_aliases() {
+        if !waits {
             return None;
         }
-        // Self is the alias the bound is about.
-        let (this, rest) = bound.args.as_slice().split_first()?;
         let mut waiting = WaitingProjections {
             solver: self,
             obligations: Vec::new(),
@@ -2080,6 +2142,11 @@ impl<'a, 'h> Solver<'a, 'h> {
             return Eval::Ambiguous;
         };
         match p {
+            Predicate::Trait(tr)
+                if !self.tcx.is_auto_trait(tr.def) && self.repeats_open_goal(tr) =>
+            {
+                Eval::Ambiguous
+            }
             Predicate::Trait(tr) => match self.select_depth(tr, depth) {
                 SelectResult::Ok(sel) => {
                     let mut nested = sel.nested;

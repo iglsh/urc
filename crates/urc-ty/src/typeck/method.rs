@@ -671,7 +671,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     }
 
     /// Whether using another crate's item takes a feature this crate didn't enable.
-    fn is_unstable(&self, item: DefId) -> bool {
+    pub(super) fn is_unstable(&self, item: DefId) -> bool {
         let hir = self.tcx.hir;
         let feature = hir.item(item).attrs.unstable_feature;
         hir.def_krates[item.0 as usize] != hir.def_krates[self.owner.0 as usize]

@@ -1261,7 +1261,7 @@ impl TyCtxt<'_> {
                 _ => return None,
             },
             hir::ExprKind::Path(hir::QPath::TypeRelative(base, segment)) => {
-                let base = TyLowerer::new(self, body.owner).lower(base).subst(args);
+                let base = TyLowerer::in_body(self, body.owner).lower(base).subst(args);
                 if base != expected {
                     return None;
                 }
@@ -1483,7 +1483,13 @@ impl TyCtxt<'_> {
                     ..
                 } => {
                     let ty = match ty {
-                        Some(ty) => TyLowerer::new(self, body.owner).lower(ty).subst(args),
+                        Some(ty) => {
+                            let ty = TyLowerer::in_body(self, body.owner).lower(ty).subst(args);
+                            if ty.has_errors() {
+                                return None;
+                            }
+                            ty
+                        }
                         None if untyped_integer(body, *init) => return None,
                         None => Ty::ERROR,
                     };
@@ -1698,9 +1704,7 @@ impl TyCtxt<'_> {
                         Ty::USIZE
                     }
                 } else {
-                    crate::lower_ty::TyLowerer::new(self, b.owner)
-                        .lower(t)
-                        .subst(args)
+                    TyLowerer::in_body(self, b.owner).lower(t).subst(args)
                 };
                 if target.is_integral()
                     && let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = &b.expr(*inner).kind
@@ -1999,7 +2003,7 @@ impl TyCtxt<'_> {
                         && call_args.len() == 1
                         && matches!(expected.kind(), TyKind::Adt(def, _) if self.def_path(*def) == "core::time::Duration")
                     {
-                        let ty = TyLowerer::new(self, b.owner).lower(base).subst(args);
+                        let ty = TyLowerer::in_body(self, b.owner).lower(base).subst(args);
                         if let TyKind::Adt(def, _) = *ty.kind()
                             && self.def_path(def) == "core::time::Duration"
                             && expected == ty
@@ -2015,7 +2019,7 @@ impl TyCtxt<'_> {
                         && call_args.len() == 1
                         && matches!(expected.kind(), TyKind::Adt(def, _) if self.def_path(*def) == "core::num::niche_types::UsizeNoHighBit")
                     {
-                        let ty = TyLowerer::new(self, b.owner).lower(base).subst(args);
+                        let ty = TyLowerer::in_body(self, b.owner).lower(base).subst(args);
                         if let TyKind::Adt(def, _) = *ty.kind()
                             && self.def_path(def) == "core::num::niche_types::UsizeNoHighBit"
                             && expected == ty
@@ -2059,7 +2063,7 @@ impl TyCtxt<'_> {
                         "repeat_u16" => 16,
                         _ => return None,
                     };
-                    let ty = TyLowerer::new(self, b.owner).lower(base).subst(args);
+                    let ty = TyLowerer::in_body(self, b.owner).lower(base).subst(args);
                     if !ty.is_integral() || call_args.len() != 1 {
                         return None;
                     }
@@ -2144,7 +2148,10 @@ impl TyCtxt<'_> {
                         let hir::GenericArg::Type(hir_ty) = generic.args.first()? else {
                             return None;
                         };
-                        let ty = TyLowerer::new(self, b.owner).lower(hir_ty).subst(args);
+                        let ty = TyLowerer::in_body(self, b.owner).lower(hir_ty).subst(args);
+                        if ty.has_errors() {
+                            return None;
+                        }
                         if let Some((size, align)) = context.layout.and_then(|layout| layout(ty)) {
                             return Some(Val::Bits(
                                 if fn_name == "size_of" { size } else { align },
@@ -2179,7 +2186,7 @@ impl TyCtxt<'_> {
                     {
                         return None;
                     }
-                    let lowered = TyLowerer::new(self, b.owner)
+                    let lowered = TyLowerer::in_body(self, b.owner)
                         .lower_args(def, Some(written), &[], None, path.span)
                         .subst(args);
                     if lowered.has_infer()
@@ -2229,7 +2236,7 @@ impl TyCtxt<'_> {
                         && let Some(owner) = self.assoc_container(d)
                         && self.is_trait(owner)
                     {
-                        let self_ty = TyLowerer::new(self, b.owner).lower(base).subst(args);
+                        let self_ty = TyLowerer::in_body(self, b.owner).lower(base).subst(args);
                         self.trait_const(b.owner, owner, d, self_ty)?
                     } else {
                         (d, args)

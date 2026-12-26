@@ -24,6 +24,8 @@ pub struct TyLowerer<'a, 'h> {
     pub value_path: bool,
     /// Lowering a struct literal path: all parameters should be inferred, not defaulted.
     pub struct_literal: bool,
+    /// The type is in a body: checking that says what's wrong with it.
+    quiet: bool,
 }
 
 fn err(span: Span, msg: impl Into<String>) -> Diag {
@@ -40,6 +42,16 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
             reported: RefCell::new(0),
             value_path: false,
             struct_literal: false,
+            quiet: false,
+        }
+    }
+
+    /// For a type in a body, which may leave parts of it to inference: those are errors, but
+    /// not reported.
+    pub fn in_body(tcx: &'a TyCtxt<'h>, owner: DefId) -> Self {
+        TyLowerer {
+            quiet: true,
+            ..Self::new(tcx, owner)
         }
     }
 
@@ -57,12 +69,15 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
             reported: RefCell::new(0),
             value_path: false,
             struct_literal: false,
+            quiet: false,
         }
     }
 
     fn report(&self, d: Diag) {
         *self.reported.borrow_mut() += 1;
-        self.tcx.emit(d);
+        if !self.quiet {
+            self.tcx.emit(d);
+        }
     }
 
     pub fn lower(&self, t: &hir::Ty) -> Ty {

@@ -633,13 +633,25 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             self.diverges.set(cond_diverges);
             return Ty::UNIT;
         };
-        let t1 = self.check_expr_with(then, expected);
+        // What the first branch settles is known in the second, as with the arms of a `match`.
+        let mut merged = None;
+        let mut branch = |branch: ExprId| {
+            let ty = self.check_expr_with(branch, expected);
+            if let Some(expected) = expected.only_has_type() {
+                self.demand_coerce(branch, ty, expected);
+            } else {
+                self.merge_branch(&mut merged, ty);
+            }
+            let adjusted = self.r.borrow().expr_ty_adjusted(branch);
+            (branch, adjusted)
+        };
+        let first = branch(then);
         let then_diverges = self.diverges.replace(false);
-        let t2 = self.check_expr_with(els, expected);
+        let second = branch(els);
         let else_diverges = self.diverges.get();
         self.diverges
             .set(cond_diverges || (then_diverges && else_diverges));
-        self.coerce_branches(&[(then, t1), (els, t2)], expected, span)
+        self.coerce_branches(&[first, second], expected, span)
     }
 
     fn check_match(

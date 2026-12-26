@@ -450,10 +450,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
         }
         let mut found = None;
-        for t in traits {
-            let Some(item) = self.tcx.assoc_item(t, name, true) else {
-                continue;
-            };
+        let mut items: Vec<_> = (traits.into_iter())
+            .filter_map(|t| Some((t, self.tcx.assoc_item(t, name, true)?)))
+            .collect();
+        // What a library may still name so gives way to what is meant today.
+        items.sort_by_key(|&(_, item)| self.is_unstable(item));
+        for (t, item) in items {
             let trait_args = self.solver().fresh_args(t);
             let g = self.tcx.generics_of(t);
             let ok = self.infcx.probe(|| {
