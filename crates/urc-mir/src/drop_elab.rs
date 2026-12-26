@@ -270,6 +270,22 @@ impl ProjectedMoves<'_> {
     }
 }
 
+/// The order in which the elements of an array that's taken apart go (as in rustc): the last
+/// first, but those next to each other that stay whole together, in order.
+pub(crate) fn array_order(length: u64, mut taken: impl FnMut(u64) -> bool) -> Vec<u64> {
+    let mut parts: Vec<std::ops::Range<u64>> = Vec::new();
+    let mut whole = false;
+    for offset in 0..length {
+        let taken = taken(offset);
+        match parts.last_mut() {
+            Some(part) if whole && !taken => part.end = offset + 1,
+            _ => parts.push(offset..offset + 1),
+        }
+        whole = !taken;
+    }
+    parts.into_iter().rev().flatten().collect()
+}
+
 fn leaves(
     tcx: &TyCtxt<'_>,
     lcx: &LayoutCx<'_, '_>,
@@ -291,12 +307,16 @@ fn leaves(
             if moves.below(&place, true)
                 && let Some(length) = length.try_to_usize() =>
         {
-            for offset in 0..length {
-                let element_place = place.project(PlaceElem::ConstantIndex {
+            let element_at = |offset| {
+                place.project(PlaceElem::ConstantIndex {
                     offset,
                     min_length: length,
                     from_end: false,
-                });
+                })
+            };
+            let order = array_order(length, |offset| moves.below(&element_at(offset), false));
+            for offset in order {
+                let element_place = element_at(offset);
                 leaves(tcx, lcx, element_place, element, moves, guards, out);
             }
             return;

@@ -28,6 +28,13 @@ impl Bits {
         }
         changed
     }
+    fn iter(&self) -> impl Iterator<Item = usize> {
+        self.0.iter().enumerate().flat_map(|(word, &bits)| {
+            (0..64)
+                .filter(move |bit| bits & (1 << bit) != 0)
+                .map(move |bit| word * 64 + bit)
+        })
+    }
     fn subtract(&mut self, other: &Self) {
         for (a, b) in self.0.iter_mut().zip(&other.0) {
             *a &= !b;
@@ -99,11 +106,59 @@ impl Effects {
     }
 }
 
+/// What a block does to storage, in order: locals it uses, and those it's done with.
+#[derive(Clone, Copy)]
+enum Storage {
+    Used(Local),
+    Done(Local),
+}
+
+fn storage(block: &BasicBlockData, borrowed: &Bits) -> Vec<Storage> {
+    let mut out = Vec::new();
+    // What a statement writes to can't be where its operands are: those are done with after it.
+    type See<'a> = &'a mut dyn FnMut(&mut Place, bool);
+    let step = |out: &mut Vec<Storage>, visit: &mut dyn FnMut(See<'_>)| {
+        let mut moved = Vec::new();
+        visit(&mut |place, moves| {
+            out.push(Storage::Used(place.local));
+            for element in &place.projection {
+                if let PlaceElem::Index(index) = element {
+                    out.push(Storage::Used(*index));
+                }
+            }
+            // A pointer to what was moved may still be there.
+            if moves && place.is_local() && !borrowed.contains(place.local) {
+                moved.push(Storage::Done(place.local));
+            }
+        });
+        out.append(&mut moved);
+    };
+    for statement in &block.stmts {
+        let mut statement = statement.clone();
+        step(&mut out, &mut |mut see| {
+            super::coroutine::visit_statement(&mut statement, &mut see)
+        });
+        if let StatementKind::StorageDead(local) = statement.kind {
+            out.push(Storage::Done(local));
+        }
+    }
+    if let Some(mut terminator) = block.terminator.clone() {
+        step(&mut out, &mut |mut see| {
+            super::coroutine::visit_terminator(&mut terminator, &mut see)
+        });
+    }
+    out
+}
+
+/// The locals that need a place in the frame, and for each of them, those that can't be in the
+/// same place.
 pub fn saved_locals(
     tcx: &TyCtxt<'_>,
     body: &Body,
     pending: &[(BasicBlock, BasicBlock)],
-) -> Vec<Local> {
+    polled: &[Local],
+    generator: bool,
+) -> (Vec<Local>, Vec<Vec<bool>>) {
     let n = body.locals.len();
     let count = body.blocks.len();
     let mut borrowed = Bits::new(n);
@@ -259,24 +314,92 @@ pub fn saved_locals(
             }
         }
     }
-    let mut saved = borrowed;
-    saved.insert(Local(0));
-    for (suspend, resume) in pending {
-        if reachable[suspend.index()] {
-            saved.union(&live[resume.index()]);
+    // Forward, which locals have storage.
+    let storage: Vec<_> = body
+        .blocks
+        .iter()
+        .map(|bb| storage(bb, &borrowed))
+        .collect();
+    let mut stored = vec![Bits::new(n); count];
+    let end_of = |bb: usize, stored: &Bits| {
+        let mut out = stored.clone();
+        for event in &storage[bb] {
+            match *event {
+                Storage::Used(local) => out.insert(local),
+                Storage::Done(local) => out.remove(local),
+            }
+        }
+        out
+    };
+    let mut queue: VecDeque<_> = (0..count).filter(|bb| reachable[*bb]).collect();
+    let mut queued = reachable.clone();
+    while let Some(bb) = queue.pop_front() {
+        queued[bb] = false;
+        let out = end_of(bb, &stored[bb]);
+        for next in &successors[bb] {
+            let next = next.index();
+            if stored[next].union(&out) && !queued[next] {
+                queue.push_back(next);
+                queued[next] = true;
+            }
         }
     }
     let drop = crate::layout::LayoutCx::for_frame_drop_analysis(tcx);
+    let mut saved = Bits::new(n);
+    // The result only stays on the stack.
+    if generator {
+        saved.insert(Local(0));
+    }
+    for (suspend, resume) in pending {
+        if reachable[suspend.index()] {
+            saved.union(&live[resume.index()]);
+            // Pointers to it may be used after.
+            let kept = end_of(suspend.index(), &stored[suspend.index()]);
+            saved.union_intersection(&borrowed, &kept);
+        }
+    }
     for (i, local) in body.locals.iter().enumerate().skip(3) {
         let index = Local(i as u32);
         if (owned_at_boundary.contains(index) || scoped.contains(index))
+            && !polled.contains(&index)
             && drop.needs_drop(local.ty)
         {
             saved.insert(index);
         }
     }
-    (0..n)
-        .filter(|i| *i == 0 || (*i >= 3 && saved.contains(Local(*i as u32))))
+    let locals: Vec<_> = (0..n)
+        .filter(|i| !matches!(i, 1 | 2) && saved.contains(Local(*i as u32)))
         .map(|i| Local(i as u32))
-        .collect()
+        .collect();
+    // Those that have storage at the same time.
+    let mut position = vec![None; n];
+    for (i, local) in locals.iter().enumerate() {
+        position[local.index()] = Some(i);
+    }
+    let mut conflicts = vec![vec![false; locals.len()]; locals.len()];
+    let mut conflict = |local: usize, others: &Bits| {
+        let Some(local) = position[local] else { return };
+        for other in others.iter().filter_map(|other| position[other]) {
+            conflicts[local][other] = true;
+            conflicts[other][local] = true;
+        }
+    };
+    for bb in (0..count).filter(|bb| reachable[*bb]) {
+        let mut now = stored[bb].clone();
+        for local in stored[bb].iter() {
+            conflict(local, &now);
+        }
+        for event in &storage[bb] {
+            match *event {
+                Storage::Used(local) => {
+                    if !now.contains(local) {
+                        now.insert(local);
+                        conflict(local.index(), &now);
+                    }
+                }
+                Storage::Done(local) => now.remove(local),
+            }
+        }
+    }
+    (locals, conflicts)
 }

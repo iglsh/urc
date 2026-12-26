@@ -11,9 +11,14 @@ pub struct DropNode {
     field: u32,
     expanded: bool,
     shallow: bool,
+    /// Whether it or a part of it is moved somewhere.
+    taken: bool,
+    /// Whether dropping it may do anything: only then it has a flag.
+    pub tracked: bool,
 }
 pub struct MovePaths<'a, 'h> {
     tcx: &'a TyCtxt<'h>,
+    layout: crate::layout::LayoutCx<'a, 'h>,
     pub nodes: Vec<DropNode>,
     pub roots: usize,
     base: Place,
@@ -26,9 +31,11 @@ impl<'a, 'h> MovePaths<'a, 'h> {
         base: Place,
         flag_base: usize,
     ) -> Self {
+        let layout = crate::layout::LayoutCx::for_frame_drop_analysis(tcx);
         let nodes: Vec<_> = roots
             .into_iter()
             .map(|(place, ty)| DropNode {
+                tracked: layout.needs_drop(ty),
                 place,
                 ty,
                 children: Vec::new(),
@@ -36,10 +43,12 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                 field: 0,
                 expanded: false,
                 shallow: false,
+                taken: false,
             })
             .collect();
         Self {
             tcx,
+            layout,
             roots: nodes.len(),
             nodes,
             base,
@@ -50,6 +59,9 @@ impl<'a, 'h> MovePaths<'a, 'h> {
         self.base.field((self.flag_base + index) as u32, Ty::BOOL)
     }
     fn set(&self, index: usize, value: bool, out: &mut Vec<Statement>, span: Span) {
+        if !self.nodes[index].tracked {
+            return;
+        }
         out.push(Statement {
             kind: StatementKind::Assign(
                 self.flag(index),
@@ -84,6 +96,7 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                     {
                         let child = self.nodes.len();
                         self.nodes.push(DropNode {
+                            tracked: self.layout.needs_drop(child_ty),
                             place: child_place,
                             ty: child_ty,
                             children: Vec::new(),
@@ -91,6 +104,7 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                             field: 0,
                             expanded: false,
                             shallow,
+                            taken: false,
                         });
                         self.nodes[index].children.push(child);
                     }
@@ -109,6 +123,29 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                     }
                 }
             }
+            TyKind::Array(element, length) => {
+                let length = length.try_to_usize().unwrap_or(0);
+                for offset in 0..length {
+                    let id = self.nodes.len();
+                    self.nodes.push(DropNode {
+                        tracked: self.layout.needs_drop(element),
+                        place: place.project(PlaceElem::ConstantIndex {
+                            offset,
+                            min_length: length,
+                            from_end: false,
+                        }),
+                        ty: element,
+                        children: Vec::new(),
+                        variant: None,
+                        field: offset as u32,
+                        expanded: false,
+                        shallow: false,
+                        taken: false,
+                    });
+                    self.nodes[index].children.push(id);
+                }
+                return;
+            }
             _ => return,
         }
         for (variant, field, ty) in fields {
@@ -120,6 +157,7 @@ impl<'a, 'h> MovePaths<'a, 'h> {
             .field(field, ty);
             let id = self.nodes.len();
             self.nodes.push(DropNode {
+                tracked: self.layout.needs_drop(ty),
                 place,
                 ty,
                 children: Vec::new(),
@@ -127,6 +165,7 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                 field,
                 expanded: false,
                 shallow: false,
+                taken: false,
             });
             self.nodes[index].children.push(id);
         }
@@ -144,6 +183,7 @@ impl<'a, 'h> MovePaths<'a, 'h> {
                 }
                 self.expand(node);
                 node = *self.nodes[node].children.first()?;
+                self.nodes[node].taken = true;
                 route.push(node);
                 path = &path[1..];
                 continue;
@@ -154,13 +194,33 @@ impl<'a, 'h> MovePaths<'a, 'h> {
             } else {
                 None
             };
-            let Some(PlaceElem::Field(field, _)) = path.first() else {
-                return None;
+            let field = match path.first() {
+                Some(PlaceElem::Field(field, _)) => *field,
+                Some(PlaceElem::ConstantIndex {
+                    offset,
+                    from_end: false,
+                    ..
+                }) if matches!(self.nodes[node].ty.kind(), TyKind::Array(..)) => *offset as u32,
+                // Several elements: `consume` takes one after the other.
+                Some(PlaceElem::Subslice { from, to, .. }) => {
+                    self.expand(node);
+                    let elements = self.nodes[node].children.clone();
+                    for &element in elements
+                        .iter()
+                        .take(elements.len().saturating_sub(*to as usize))
+                        .skip(*from as usize)
+                    {
+                        self.nodes[element].taken = true;
+                    }
+                    return None;
+                }
+                _ => return None,
             };
             self.expand(node);
             node = *self.nodes[node].children.iter().find(|child| {
-                self.nodes[**child].variant == variant && self.nodes[**child].field == *field
+                self.nodes[**child].variant == variant && self.nodes[**child].field == field
             })?;
+            self.nodes[node].taken = true;
             route.push(node);
             path = &path[1..];
         }
@@ -186,24 +246,26 @@ impl<'a, 'h> MovePaths<'a, 'h> {
         span: Span,
     ) {
         let Some(route) = self.route(root, path) else {
-            // These require allocation/element move paths, rather than
-            // retaining a whole-value drop flag after moving its contents.
-            let mut ty = self.nodes[root].ty;
-            for projection in path {
-                match projection {
-                    PlaceElem::Field(_, field) => ty = *field,
-                    PlaceElem::Downcast(_) => {}
-                    PlaceElem::Deref => break,
-                    PlaceElem::ConstantIndex { .. } if matches!(ty.kind(), TyKind::Array(..)) => {
-                        self.tcx.emit(
-                            urc_span::Diag::error(
-                                "partial array moves in async bodies aren't supported yet",
-                            )
-                            .span(span, ""),
-                        );
-                        break;
-                    }
-                    _ => break,
+            if let Some((
+                PlaceElem::Subslice {
+                    from,
+                    to,
+                    from_end: false,
+                },
+                array,
+            )) = path.split_last()
+                && let Some(node) = self.route(root, array).and_then(|r| r.last().copied())
+                && let TyKind::Array(_, length) = *self.nodes[node].ty.kind()
+                && let Some(length) = length.try_to_usize()
+            {
+                for offset in *from..length - to {
+                    let mut element = array.to_vec();
+                    element.push(PlaceElem::ConstantIndex {
+                        offset,
+                        min_length: length,
+                        from_end: false,
+                    });
+                    self.consume(root, &element, out, span);
                 }
             }
             return;
@@ -211,7 +273,9 @@ impl<'a, 'h> MovePaths<'a, 'h> {
         for pair in route.windows(2) {
             let (parent, child) = (pair[0], pair[1]);
             for sibling in &self.nodes[parent].children {
-                if self.nodes[*sibling].variant == self.nodes[child].variant {
+                if self.nodes[*sibling].tracked
+                    && self.nodes[*sibling].variant == self.nodes[child].variant
+                {
                     out.push(Statement {
                         kind: StatementKind::Assign(
                             self.flag(*sibling),
@@ -251,33 +315,56 @@ impl Cleanup<'_> {
         let value = &self.nodes[id];
         // Most suspension slots are scalars, pointers or references. They
         // require neither cleanup branches nor downstream drop instances.
-        if !needs_drop(value.ty) {
+        if !value.tracked || !needs_drop(value.ty) {
             return next;
         }
         let mut partial = next;
-        for child in value.children.iter().rev() {
-            partial = self.node(body, *child, partial, span, needs_drop);
+        let array = matches!(value.ty.kind(), TyKind::Array(..)) && !value.children.is_empty();
+        let mut children = value.children.clone();
+        if array {
+            children = crate::drop_elab::array_order(children.len() as u64, |i| {
+                self.nodes[value.children[i as usize]].taken
+            })
+            .into_iter()
+            .map(|i| value.children[i as usize])
+            .collect();
+        }
+        children.reverse();
+        for child in children {
+            partial = self.node(body, child, partial, span, needs_drop);
         }
         let flag = self.frame.field((self.flag_base + id) as u32, Ty::BOOL);
         let drop = BasicBlock(body.blocks.len() as u32);
+        let store = |id: usize, value: bool| Statement {
+            kind: StatementKind::Assign(
+                self.frame.field((self.flag_base + id) as u32, Ty::BOOL),
+                Rvalue::Use(Operand::constant(
+                    Ty::BOOL,
+                    ConstValue::Scalar(value as u128),
+                )),
+            ),
+            span,
+        };
+        let mut stmts = vec![store(id, false)];
+        if array {
+            stmts.extend(value.children.iter().map(|&child| store(child, true)));
+        }
         let mut place = self.frame.clone();
         place
             .projection
             .extend_from_slice(&value.place.projection[self.env_len..]);
         body.blocks.push(BasicBlockData {
             scope: Scope::default(),
-            stmts: vec![Statement {
-                kind: StatementKind::Assign(
-                    flag.clone(),
-                    Rvalue::Use(Operand::constant(Ty::BOOL, ConstValue::Scalar(0))),
-                ),
-                span,
-            }],
+            stmts,
             terminator: Some(Terminator {
-                kind: TerminatorKind::Drop {
-                    place,
-                    target: next,
-                    shallow: value.shallow,
+                kind: if array {
+                    TerminatorKind::Goto(partial)
+                } else {
+                    TerminatorKind::Drop {
+                        place,
+                        target: next,
+                        shallow: value.shallow,
+                    }
                 },
                 span,
             }),
@@ -353,7 +440,11 @@ pub fn body(
         env_len: super::coroutine::env(tcx, ty).projection.len(),
     };
     let mut next = BasicBlock(1);
-    for root in 0..data.captures + data.saved {
+    // Values of the body go in reverse, then captured ones in order.
+    for root in (0..data.captures)
+        .rev()
+        .chain(data.captures..data.captures + data.saved)
+    {
         next = cleanup.node(&mut body, root, next, span, &|ty| {
             layout.needs_drop(crate::monomorphize(tcx, args, ty))
         });

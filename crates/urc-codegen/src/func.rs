@@ -2962,8 +2962,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 }
                 let body = self.cx.lcx.coroutine_body(*c);
                 let d = self.place(p, DEST)?;
-                self.store_imm(d.mem(dl.field_offset(body.captures) as i32), 0, 4);
-                for i in 0..body.drops.len() {
+                let size = self.layout(body.fields[body.captures])?.size;
+                self.store_imm(d.mem(dl.field_offset(body.captures) as i32), 0, size);
+                for (i, node) in body.drops.iter().enumerate() {
+                    if !node.tracked {
+                        continue;
+                    }
                     self.store_imm(
                         d.mem(dl.field_offset(body.captures + 1 + body.saved + i) as i32),
                         u128::from(i < body.captures),

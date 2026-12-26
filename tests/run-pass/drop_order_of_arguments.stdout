@@ -1,0 +1,141 @@
+  a x y
+  drop y
+  drop _
+  drop a
+  drop b
+  drop x
+cap 0
+  leaving
+  drop c
+  drop b
+  drop a
+scopes 0
+  leaving
+  drop x
+cap 1
+  leaving
+  drop l
+  drop c
+  drop b
+  drop a
+scopes 1
+  leaving
+  drop b
+  drop a
+  drop x
+cap 2
+  l
+  drop b
+  leaving
+  drop l
+  drop c
+  drop a
+scopes 2
+  leaving
+  drop c
+  drop b
+  drop a
+  drop x
+cap 3
+  l
+  drop b
+  drop l
+  drop c
+  drop a
+  ready
+  leaving
+scopes 3
+  drop c
+  drop b
+  leaving
+  drop y2
+  drop _2
+  drop a2
+  drop b2
+  drop x2
+  drop d
+  drop a
+  drop x
+cap 4
+  l
+  drop b
+  drop l
+  drop c
+  drop a
+  ready
+  leaving
+scopes 4
+  drop c
+  drop b
+  a2 x2 y2
+  drop y2
+  drop _2
+  drop a2
+  drop b2
+  drop x2
+  drop d
+  drop a
+  drop x
+  ready
+  leaving
+  a c
+  drop c
+  drop a
+  drop b
+tup 0
+  leaving
+  drop a
+  drop b
+  drop c
+tupl 0
+  leaving
+  drop a
+  drop b
+  drop c
+two 0
+  leaving
+  drop x
+  drop a
+  drop b
+  drop _
+  drop y
+tup 1
+  leaving
+  drop c
+  drop a
+  drop b
+tupl 1
+  leaving
+  drop c
+  drop a
+  drop b
+two 1
+  leaving
+  drop y
+  drop _
+  drop a
+  drop b
+  drop x
+tup 2
+  a c
+  drop c
+  drop a
+  drop b
+  ready
+  leaving
+tupl 2
+  a c
+  drop c
+  drop a
+  drop b
+  ready
+  leaving
+two 2
+  a x y
+  drop y
+  drop _
+  drop a
+  drop b
+  drop x
+  ready
+  leaving

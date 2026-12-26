@@ -5,17 +5,19 @@ use super::*;
 #[derive(Clone)]
 pub struct CoroutineBody {
     pub body: Arc<Body>,
-    /// Captures, state, saved locals, then one initialization flag per value.
+    /// Captures, state, saved locals, then one initialization flag per value (`()` for one
+    /// that needs none).
     pub fields: Vec<Ty>,
+    /// For each saved local, the saved ones that can't be in the same place.
+    pub conflicts: Vec<Vec<bool>>,
     pub captures: usize,
     pub saved: usize,
     pub drops: Vec<super::coroutine_drop::DropNode>,
 }
-/// The states of a coroutine that is done for.
-const RETURNED: u32 = u32::MAX;
-const PANICKED: u32 = u32::MAX - 1;
 
 pub struct Suspensions {
+    /// What polling gave: nothing of it is left once it's looked at.
+    pub polled: Vec<Local>,
     pub pending: Vec<(BasicBlock, BasicBlock)>,
     /// A generator's `Option` of what it yields: its result slot always holds the next
     /// item, `None` once it's done. `None` here for a future.
@@ -184,6 +186,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         return CoroutineBody {
             body: Arc::new(super::failed_body(MirSource::Closure(c), span)),
             fields: vec![Ty::ERROR],
+            conflicts: Vec::new(),
             captures: 0,
             saved: 0,
             drops: Vec::new(),
@@ -195,6 +198,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         return CoroutineBody {
             body: Arc::new(super::failed_body(MirSource::Closure(c), hb.span)),
             fields: vec![Ty::ERROR],
+            conflicts: Vec::new(),
             captures: 0,
             saved: 0,
             drops: Vec::new(),
@@ -227,6 +231,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     let generator = is_gen.then(|| Generator::new(tcx, poll_ty));
     b.coroutine = Some(Suspensions {
         pending: Vec::new(),
+        polled: Vec::new(),
         generator,
     });
     // bb0 is the state dispatch, bb1 the initial execution path.
@@ -236,16 +241,18 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     if c.index == u32::MAX {
         let params = hb.params.clone();
         let inputs = tcx.fn_sig(c.owner).inputs().to_vec();
-        let args = b.declare_params(&params, &inputs);
-        for (i, arg) in args.iter().enumerate() {
+        // One after the other: what a pattern binds goes before earlier arguments do.
+        for (i, param) in params.iter().enumerate() {
+            let arg = b.declare_params(&[*param], &inputs[i..]);
+            b.scopes[b.variables].push(arg[0]);
             b.assign(
                 block,
-                Place::local(*arg),
+                Place::local(arg[0]),
                 Rvalue::Use(Operand::Move(env(tcx, ty).field(i as u32, inputs[i]))),
                 hb.span,
             );
+            block = b.bind_params(block, &[*param], &arg);
         }
-        block = b.bind_params(block, &params, &args);
         value = hb.value;
     } else {
         let data = &hb.closures[c.index as usize];
@@ -270,22 +277,53 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         None => b.terminating_into(Place::ret(), block, value),
     };
     b.terminate(end, TerminatorKind::Return, hb.span);
-    let pending = b.coroutine.take().unwrap().pending;
+    let Suspensions {
+        pending, polled, ..
+    } = b.coroutine.take().unwrap();
     let mut body = b.finish(MirSource::Closure(c), if is_gen { 1 } else { 2 }, false);
-    let raw_tys: Vec<_> = body.locals.iter().map(|local| local.ty).collect();
-    let saved_locals = super::coroutine_liveness::saved_locals(tcx, &body, &pending);
+    // The last two states are those of a coroutine that is done for.
+    let (state_ty, last) = if pending.len() < 254 {
+        (Ty::U8, u32::from(u8::MAX))
+    } else {
+        (Ty::U32, u32::MAX)
+    };
+    let (returned, panicked) = (last, last - 1);
+    let mut raw_tys: Vec<_> = body.locals.iter().map(|local| local.ty).collect();
+    let (saved_locals, conflicts) =
+        super::coroutine_liveness::saved_locals(tcx, &body, &pending, &polled, is_gen);
     let saved = saved_locals.len();
     let mut fields = cap.clone();
-    fields.push(Ty::U32);
+    fields.push(state_ty);
     let mut saved_map = vec![None; raw_tys.len()];
     for local in saved_locals {
         saved_map[local.index()] = Some(fields.len());
         fields.push(raw_tys[local.index()]);
     }
+    // Local 0 becomes what `poll` returns.
+    let mut result_local = Local(0);
+    if saved_map[0].is_none() {
+        result_local = Local(body.locals.len() as u32);
+        body.locals.push(body.locals[0].clone());
+        raw_tys.push(raw_tys[0]);
+        saved_map.push(None);
+        let mut rename = |place: &mut Place, _| {
+            if place.local == Local(0) {
+                place.local = result_local;
+            }
+        };
+        for block in &mut body.blocks {
+            for statement in &mut block.stmts {
+                visit_statement(statement, &mut rename);
+            }
+            if let Some(terminator) = &mut block.terminator {
+                visit_terminator(terminator, &mut rename);
+            }
+        }
+    }
     let base = env(tcx, ty);
     let env_len = base.projection.len();
     let saved_field = |local: Local| saved_map[local.index()];
-    let state = base.field(cap.len() as u32, Ty::U32);
+    let state = base.field(cap.len() as u32, state_ty);
     let root_path = |place: &Place| -> Option<(usize, Vec<PlaceElem>)> {
         if place.local.0 == 0 || place.local.0 >= 3 {
             saved_field(place.local).map(|field| (field - 1, place.projection.clone()))
@@ -425,11 +463,10 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         panic!("poll must return Poll")
     };
     let result = |frame: &Place| {
-        Operand::Move(
-            frame
-                .clone()
-                .field(saved_field(Local(0)).unwrap() as u32, raw_tys[0]),
-        )
+        Operand::Move(match saved_field(result_local) {
+            Some(field) => frame.clone().field(field as u32, raw_tys[0]),
+            None => Place::local(result_local),
+        })
     };
     let pending_blocks: urc_span::FxHashSet<_> = pending.iter().map(|p| p.0).collect();
     let completed_return = BasicBlock(body.blocks.len() as u32);
@@ -453,11 +490,13 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
                 kind: StatementKind::Assign(Place::ret(), value),
                 span: hb.span,
             });
-            paths.clear(cap.len(), &mut bb.stmts, hb.span);
+            if saved_field(result_local).is_some() {
+                paths.clear(cap.len(), &mut bb.stmts, hb.span);
+            }
             bb.stmts.push(Statement {
                 kind: StatementKind::Assign(
                     state.clone(),
-                    Rvalue::Use(scalar(Ty::U32, u128::from(RETURNED))),
+                    Rvalue::Use(scalar(state_ty, u128::from(returned))),
                 ),
                 span: hb.span,
             });
@@ -487,7 +526,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         targets.push((state_id, resume));
         let block = &mut body.blocks[bb.index()];
         block.stmts.push(Statement {
-            kind: StatementKind::Assign(state.clone(), Rvalue::Use(scalar(Ty::U32, state_id))),
+            kind: StatementKind::Assign(state.clone(), Rvalue::Use(scalar(state_ty, state_id))),
             span: hb.span,
         });
         let value = if is_gen {
@@ -504,7 +543,9 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
             span: hb.span,
         });
         if is_gen {
-            paths.clear(cap.len(), &mut block.stmts, hb.span);
+            if saved_field(result_local).is_some() {
+                paths.clear(cap.len(), &mut block.stmts, hb.span);
+            }
         }
         block.terminator = Some(Terminator {
             kind: TerminatorKind::Return,
@@ -513,8 +554,8 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     }
     // Generators are fused.
     for (state_id, message) in [
-        (RETURNED, AssertKind::ResumedAfterReturn),
-        (PANICKED, AssertKind::ResumedAfterPanic),
+        (returned, AssertKind::ResumedAfterReturn),
+        (panicked, AssertKind::ResumedAfterPanic),
     ] {
         let block = BasicBlock(body.blocks.len() as u32);
         targets.push((u128::from(state_id), block));
@@ -582,7 +623,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
         terminator: Some(Terminator {
             kind: TerminatorKind::SwitchInt {
                 discr: Operand::Copy(state.clone()),
-                targets: vec![(u128::from(RETURNED), BasicBlock(entry + 2))],
+                targets: vec![(u128::from(returned), BasicBlock(entry + 2))],
                 otherwise: BasicBlock(entry + 1),
             },
             span: hb.span,
@@ -591,7 +632,7 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     body.blocks.push(BasicBlockData {
         scope: Scope::default(),
         stmts: vec![Statement {
-            kind: StatementKind::Assign(state, Rvalue::Use(scalar(Ty::U32, u128::from(PANICKED)))),
+            kind: StatementKind::Assign(state, Rvalue::Use(scalar(state_ty, u128::from(panicked)))),
             span: hb.span,
         }],
         terminator: Some(Terminator {
@@ -620,9 +661,13 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     CoroutineBody {
         body: Arc::new(body),
         fields: {
-            fields.extend(std::iter::repeat_n(Ty::BOOL, paths.nodes.len()));
+            let flag = |node: &super::coroutine_drop::DropNode| {
+                if node.tracked { Ty::BOOL } else { Ty::UNIT }
+            };
+            fields.extend(paths.nodes.iter().map(flag));
             fields
         },
+        conflicts,
         drops: paths.nodes,
         captures: cap.len(),
         saved,
@@ -934,6 +979,7 @@ impl Builder<'_, '_> {
             .unwrap()
             .pending
             .push((pending, head));
+        self.coroutine.as_mut().unwrap().polled.push(result);
         self.terminate(pending, TerminatorKind::Unreachable, span);
         let output = self.norm(
             self.tcx.adt_def(def).variants[ready as usize].fields[0]

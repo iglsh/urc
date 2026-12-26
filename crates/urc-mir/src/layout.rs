@@ -616,8 +616,9 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
                     .iter()
                     .map(|ty| self.layout_of(*ty))
                     .collect::<Result<Vec<_>, _>>()?;
+                let body = self.coroutine_body(c);
                 let mut layout = self
-                    .aggregate(&fields, &Repr::default(), Kind::AlwaysSized)
+                    .frame(&fields, body.captures + 1, &body.conflicts)
                     .ok_or(LayoutError::SizeOverflow(ty))?;
                 // Suspension slots are MaybeUninit storage. A never-typed
                 // temporary on an unreachable loop edge does not make the
@@ -694,6 +695,68 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
 
     fn aggregate(&self, fields: &[Arc<Layout>], repr: &Repr, kind: Kind) -> Option<Layout> {
         Calculator { ptr: self.ptr }.univariant(fields, repr, kind)
+    }
+
+    /// The frame of a coroutine. Those of its fields from `first` on that don't conflict may
+    /// share their place.
+    fn frame(
+        &self,
+        fields: &[Arc<Layout>],
+        first: usize,
+        conflicts: &[Vec<bool>],
+    ) -> Option<Layout> {
+        let saved = first..(first + conflicts.len()).min(fields.len());
+        let mut others = fields.to_vec();
+        others.drain(saved.clone());
+        let mut layout = self.aggregate(&others, &Repr::default(), Kind::AlwaysSized)?;
+        let FieldsShape::Arbitrary { offsets } = &mut layout.fields else {
+            return Some(layout);
+        };
+        let ends = offsets.iter().zip(&others);
+        let start = ends.map(|(offset, field)| offset + field.size).max();
+        let start = start.unwrap_or(0);
+        let arrange = |order: &[usize]| -> Option<(u64, Vec<Option<u64>>)> {
+            let mut places: Vec<Option<u64>> = vec![None; saved.len()];
+            let mut end = start;
+            for &i in order {
+                let field = &fields[first + i];
+                let mut taken: Vec<(u64, u64)> = (0..saved.len())
+                    .filter(|&other| conflicts[i][other])
+                    .filter_map(|other| Some((places[other]?, fields[first + other].size)))
+                    .filter(|&(_, size)| size != 0)
+                    .collect();
+                taken.sort_unstable();
+                let mut place = start.checked_next_multiple_of(field.align)?;
+                for (offset, size) in taken {
+                    if place.checked_add(field.size)? > offset {
+                        place = place.max((offset + size).checked_next_multiple_of(field.align)?);
+                    } else {
+                        break;
+                    }
+                }
+                places[i] = Some(place);
+                end = end.max(place.checked_add(field.size)?);
+            }
+            Some((end, places))
+        };
+        // The large ones first, as small ones fit in what they leave, or those of a small
+        // alignment first, as they fit behind the state.
+        let mut order: Vec<usize> = (0..saved.len()).collect();
+        order.sort_by_key(|&i| {
+            let field = &fields[first + i];
+            std::cmp::Reverse((field.align, field.size))
+        });
+        let large_first = arrange(&order)?;
+        order.sort_by_key(|&i| {
+            let field = &fields[first + i];
+            (field.align, std::cmp::Reverse(field.size))
+        });
+        let (end, places) = std::cmp::min_by_key(large_first, arrange(&order)?, |(end, _)| *end);
+        let aligns = fields[saved].iter().map(|field| field.align);
+        layout.align = aligns.fold(layout.align, u64::max);
+        offsets.splice(first..first, places.into_iter().flatten());
+        layout.size = end.checked_next_multiple_of(layout.align)?;
+        Some(layout)
     }
 
     /// Whether some value of this struct has an unsized last field.

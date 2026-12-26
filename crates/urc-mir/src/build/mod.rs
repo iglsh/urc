@@ -489,7 +489,27 @@ impl<'a, 'h> Builder<'a, 'h> {
         pats: &[hir::PatId],
         args: &[Local],
     ) -> BasicBlock {
+        // What a pattern binds goes after later arguments and before earlier ones, which are
+        // locals of their own for that.
+        let drops = crate::layout::LayoutCx::for_frame_drop_analysis(self.tcx);
+        let apart = pats.iter().zip(args).enumerate().any(|(i, (&p, &arg))| {
+            !matches!(
+                self.hir.pat(p).kind,
+                hir::PatKind::Binding { .. } | hir::PatKind::Wild
+            ) && drops.needs_drop(self.locals[arg.index()].ty)
+                && (args[i + 1..].iter())
+                    .any(|later| drops.needs_drop(self.locals[later.index()].ty))
+        });
         for (&p, &arg) in pats.iter().zip(args) {
+            let mut arg = arg;
+            if apart {
+                let decl = self.locals[arg.index()].clone();
+                let own = self.new_local(decl.ty, decl.name, decl.span, decl.mutable);
+                self.scopes[self.variables].push(own);
+                let value = self.operand_from_place(Place::local(arg), decl.ty);
+                self.assign(block, Place::local(own), Rvalue::Use(value), decl.span);
+                arg = own;
+            }
             match &self.hir.pat(p).kind {
                 // A plain binding is the argument itself.
                 hir::PatKind::Binding {
