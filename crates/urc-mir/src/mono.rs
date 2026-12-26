@@ -174,7 +174,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
         let body = Arc::new(build::coroutine::build(
             self.tcx,
             c,
-            self.checks_overflow(c.owner),
+            self.checks_overflow(c.owner, false),
         ));
         self.coroutines
             .lock()
@@ -185,16 +185,17 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
     }
 
     /// Whether arithmetic in `def` is checked: as its crate was compiled, except for what
-    /// std leaves to its callers, like `Add::add`.
-    fn checks_overflow(&self, def: DefId) -> bool {
+    /// std leaves to its callers, like `Add::add`. `inherits`: a closure in it that is.
+    fn checks_overflow(&self, def: DefId, inherits: bool) -> bool {
         let hir = self.tcx.hir;
         let krate = hir.def_krates[def.0 as usize] as usize;
         match hir.crate_overflow_checks[krate] {
             Some(checks) if checks != self.overflow_checks => {
-                let inherits = hir.get_item(def).is_some_and(|item| {
-                    let mut attrs = item.attrs.rustc.iter();
-                    attrs.any(|attr| attr.as_str() == "rustc_inherit_overflow_checks")
-                });
+                let inherits = inherits
+                    || hir.get_item(def).is_some_and(|item| {
+                        let mut attrs = item.attrs.rustc.iter();
+                        attrs.any(|attr| attr.as_str() == "rustc_inherit_overflow_checks")
+                    });
                 if inherits {
                     self.overflow_checks
                 } else {
@@ -220,10 +221,14 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
         let body = Arc::new(match key {
             MirKey::Body(b) => {
                 let owner = self.tcx.hir.body(b).owner;
-                build::build(self.tcx, b, self.checks_overflow(owner))
+                build::build(self.tcx, b, self.checks_overflow(owner, false))
             }
             MirKey::Coroutine(_) => unreachable!(),
-            MirKey::Closure(c) => build::build_closure(self.tcx, c, self.checks_overflow(c.owner)),
+            MirKey::Closure(c) => {
+                let body = self.tcx.hir.body(BodyId(c.body));
+                let inherits = body.closures[c.index as usize].inherits_overflow_checks;
+                build::build_closure(self.tcx, c, self.checks_overflow(c.owner, inherits))
+            }
         });
         self.mir.lock().unwrap().entry(key).or_insert(body).clone()
     }

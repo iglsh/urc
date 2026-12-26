@@ -34,6 +34,7 @@ fn split_kv(s: &str) -> (&str, Option<&str>) {
 
 pub fn parse(args: Vec<String>) -> Result<Command, String> {
     let mut o = Options::default();
+    let mut given: Vec<String> = Vec::new();
     let mut dev = DevFlags::default();
     let mut prints = Vec::new();
     let mut version = false;
@@ -205,7 +206,10 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
                 let spec = take(&mut i, flag, &args)?;
                 let (k, v) = split_kv(&spec);
                 let v = v.unwrap_or("");
-                match k {
+                // rustc takes `debug_assertions` for `debug-assertions`, too.
+                let k = k.replace('_', "-");
+                given.push(k.clone());
+                match k.as_str() {
                     "opt-level" => {
                         if !matches!(v, "0" | "1" | "2" | "3" | "s" | "z") {
                             return Err(format!(
@@ -271,10 +275,10 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
         i += 1;
     }
     // rustc's defaults: debug builds keep debug assertions and overflow checks.
-    if o.opt_level != "0" && !args.iter().any(|a| a.contains("debug-assertions")) {
+    if o.opt_level != "0" && !given.iter().any(|k| k == "debug-assertions") {
         o.debug_assertions = false;
     }
-    if o.opt_level != "0" && !args.iter().any(|a| a.contains("overflow-checks")) {
+    if !given.iter().any(|k| k == "overflow-checks") {
         o.overflow_checks = o.debug_assertions;
     }
     if version {

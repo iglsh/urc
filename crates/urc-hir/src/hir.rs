@@ -890,6 +890,8 @@ pub struct ClosureData {
     /// The same, of a `move` closure: it borrows from the closure's environment.
     pub lent: bool,
     pub kind: ClosureKind,
+    /// `#[rustc_inherit_overflow_checks]`: arithmetic is checked as the program asks for.
+    pub inherits_overflow_checks: bool,
     pub span: Span,
 }
 

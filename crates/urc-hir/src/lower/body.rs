@@ -773,6 +773,7 @@ impl LowerCtx<'_, '_> {
                     ast::FnRetTy::Default(_) => None,
                     ast::FnRetTy::Ty(t) => Some(self.lower_ty(t)),
                 };
+                    inherits_overflow_checks: false,
                 let body_start = self.b().locals.len() as u32;
                 let mut body = self.lower_expr(&c.body);
                 self.b().labels = saved_labels;
@@ -828,6 +829,7 @@ impl LowerCtx<'_, '_> {
             K::AssignOp(op, a, b) => {
                 let a = self.lower_expr(a);
                 let b = self.lower_expr(b);
+                        inherits_overflow_checks: false,
                 ExprKind::AssignOp(op.kind, a, b)
             }
             K::Field(e, name) => ExprKind::Field(self.lower_expr(e), *name),
@@ -842,6 +844,10 @@ impl LowerCtx<'_, '_> {
                 self.emit(err(
                     span,
                     "in expressions, `_` can only be used on the left-hand side of an assignment",
+                    inherits_overflow_checks: e
+                        .attrs
+                        .iter()
+                        .any(|attr| attr.has_name(Symbol::intern("rustc_inherit_overflow_checks"))),
                 ));
                 ExprKind::Err
             }
