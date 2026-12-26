@@ -925,14 +925,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         if h.is_ty_var() || h.has_errors() {
             return vec![None; inputs.len()];
         }
+        let formal: Vec<Ty> = inputs.iter().map(|&t| self.resolve(t)).collect();
         self.infcx.probe(|| {
-            if self.infcx.unify(output, h).is_err() {
+            if self.infcx.unify(output, h).is_err()
+                || inputs.iter().any(|&t| self.has_unsized_parts(self.resolve(t)))
+            {
                 return vec![None; inputs.len()];
             }
-            inputs
+            formal
                 .iter()
                 .map(|&t| {
-                    let t = self.infcx.resolve_vars(t);
+                    let t = self.keep_known(t, self.infcx.resolve_vars(t));
                     // A trait object cannot be the by-value parameter type, but its
                     // Fn signature can still guide a closure before the call result
                     // is unsized (for example Box::new(|| Box::new(value))).
@@ -947,6 +950,70 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 })
                 .collect()
         })
+    }
+
+    /// What an expected type says beyond the `formal` one. A variable stays the formal one: that
+    /// it was unified with another is undone, and only the formal one is learned about.
+    fn keep_known(&self, formal: Ty, expected: Ty) -> Ty {
+        if formal == expected || !formal.has_infer() {
+            return formal;
+        }
+        let list = |a: Args, b: Args| -> Args {
+            let args = a.as_slice().iter().zip(b.as_slice()).map(|(&a, &b)| match (a, b) {
+                (GenericArg::Ty(a), GenericArg::Ty(b)) => GenericArg::Ty(self.keep_known(a, b)),
+                _ => b,
+            });
+            Args::new(&args.collect::<Vec<_>>())
+        };
+        let types = |a: TyList, b: TyList| -> TyList {
+            let types = a.as_slice().iter().zip(b.as_slice());
+            TyList::new(&types.map(|(&a, &b)| self.keep_known(a, b)).collect::<Vec<_>>())
+        };
+        match (*formal.kind(), *expected.kind()) {
+            (TyKind::Infer(_), TyKind::Infer(InferTy::TyVar(_))) => formal,
+            (TyKind::Infer(a), TyKind::Infer(b))
+                if std::mem::discriminant(&a) == std::mem::discriminant(&b) =>
+            {
+                formal
+            }
+            (TyKind::Adt(d, a), TyKind::Adt(e, b)) if d == e => Ty::adt(d, list(a, b)),
+            (TyKind::Ref(a, _), TyKind::Ref(b, m)) => Ty::reference(self.keep_known(a, b), m),
+            (TyKind::RawPtr(a, _), TyKind::RawPtr(b, m)) => Ty::ptr(self.keep_known(a, b), m),
+            (TyKind::Array(a, _), TyKind::Array(b, n)) => Ty::array(self.keep_known(a, b), n),
+            (TyKind::Slice(a), TyKind::Slice(b)) => Ty::slice(self.keep_known(a, b)),
+            (TyKind::Tuple(a), TyKind::Tuple(b)) => {
+                Ty::tuple(types(a, b).as_slice())
+            }
+            (TyKind::FnPtr(a), TyKind::FnPtr(b)) => Ty::fn_ptr(FnSig {
+                inputs_and_output: types(a.inputs_and_output, b.inputs_and_output),
+                ..b
+            }),
+            _ => expected,
+        }
+    }
+
+    /// Whether a type has an unsized one where only a sized one may be, as the result of
+    /// unifying with an expected type can.
+    fn has_unsized_parts(&self, t: Ty) -> bool {
+        let is_unsized =
+            |t: Ty| matches!(t.kind(), TyKind::Dynamic(_) | TyKind::Slice(_) | TyKind::Str);
+        match *t.kind() {
+            TyKind::Tuple(ts) => {
+                let ts = ts.as_slice();
+                ts.iter().rev().skip(1).any(|&t| is_unsized(t))
+                    || ts.iter().any(|&t| self.has_unsized_parts(t))
+            }
+            TyKind::Array(t, _) | TyKind::Slice(t) => is_unsized(t) || self.has_unsized_parts(t),
+            TyKind::Ref(t, _) | TyKind::RawPtr(t, _) => self.has_unsized_parts(t),
+            TyKind::Adt(def, args) => {
+                let tys = || args.as_slice().iter().filter_map(|arg| arg.as_ty());
+                tys().any(|t| self.has_unsized_parts(t))
+                    || (tys().any(is_unsized)
+                        && (self.tcx.predicates_of(def).iter())
+                            .any(|p| self.evaluate(p.subst(args)) == crate::traits::Eval::Fails))
+            }
+            _ => false,
+        }
     }
 
     /// Arguments against parameters; closures last, so the others inform them.

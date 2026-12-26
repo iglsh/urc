@@ -64,6 +64,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         if from.is_ty_var() || to.is_ty_var() {
             return self.infcx.unify(from, to);
         }
+        if from.has_infer() && self.is_open_pointee(from, to) {
+            return self.coerce_open_pointee(e, from, to);
+        }
         match (*from.kind(), *to.kind()) {
             (TyKind::Ref(a, m1), TyKind::Ref(b, m2)) => self.coerce_ref(e, from, a, m1, to, b, m2),
             (TyKind::Ref(a, m1), TyKind::RawPtr(b, m2)) => {
@@ -227,6 +230,94 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
             _ => self.infcx.unify(from, to),
         }
+    }
+
+    /// Whether `from` points to a still unknown type that must be sized where `to` has a trait
+    /// object. They can't be the same type then, so the one unsizes to the other once known.
+    fn is_open_pointee(&self, from: Ty, to: Ty) -> bool {
+        let (mut from, mut to) = match (*from.kind(), *to.kind()) {
+            (TyKind::Ref(a, _) | TyKind::RawPtr(a, _), TyKind::Ref(b, _) | TyKind::RawPtr(b, _)) => {
+                (a, b)
+            }
+            (TyKind::Adt(d1, a), TyKind::Adt(d2, b)) if d1 == d2 && !a.as_slice().is_empty() => {
+                match (a.as_slice()[0], b.as_slice()[0]) {
+                    (GenericArg::Ty(a), GenericArg::Ty(b)) => (a, b),
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        for _ in 0..64 {
+            (from, to) = (self.shallow(from), self.shallow(to));
+            match (*from.kind(), *to.kind()) {
+                (TyKind::Infer(InferTy::TyVar(_)), TyKind::Dynamic(_)) => {
+                    let sized = self.tcx.lang_item("sized");
+                    return self.obligations.borrow().iter().any(|o| {
+                        matches!(o.predicate, Predicate::Trait(tr)
+                            if Some(tr.def) == sized && self.shallow(tr.self_ty()) == from)
+                    });
+                }
+                (TyKind::Adt(d1, a), TyKind::Adt(d2, b)) if d1 == d2 && from.has_infer() => {
+                    let adt = self.tcx.adt_def(d1);
+                    let Some(last) = (adt.is_struct())
+                        .then(|| adt.non_enum_variant().fields.last())
+                        .flatten()
+                    else {
+                        return false;
+                    };
+                    (from, to) = (last.ty.subst(a), last.ty.subst(b));
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn coerce_open_pointee(&self, e: ExprId, from: Ty, to: Ty) -> Result<(), TypeError> {
+        let unsize = |kind| Adjustment { kind, target: to };
+        let (lang, args, adjustments) = match (*from.kind(), *to.kind()) {
+            (TyKind::Ref(a, m1), TyKind::Ref(b, m2) | TyKind::RawPtr(b, m2)) => {
+                if !self.infcx.mutability_ok(m1, m2) {
+                    return Err(TypeError::MutabilityMismatch);
+                }
+                let (borrow, pointer) = match to.kind() {
+                    TyKind::Ref(..) => (Adjust::Borrow(m2), Ty::reference(a, m2)),
+                    _ => (Adjust::RawBorrow(m2), Ty::ptr(a, m2)),
+                };
+                let reborrow = vec![
+                    Adjustment {
+                        kind: Adjust::Deref(None),
+                        target: a,
+                    },
+                    Adjustment {
+                        kind: borrow,
+                        target: pointer,
+                    },
+                    unsize(Adjust::Unsize),
+                ];
+                ("unsize", [a, b], reborrow)
+            }
+            (TyKind::RawPtr(a, m1), TyKind::RawPtr(b, m2)) => {
+                if !self.infcx.mutability_ok(m1, m2) {
+                    return Err(TypeError::MutabilityMismatch);
+                }
+                ("unsize", [a, b], vec![unsize(Adjust::Unsize)])
+            }
+            (TyKind::Adt(..), TyKind::Adt(..)) => {
+                ("coerce_unsized", [from, to], vec![unsize(Adjust::Unsize)])
+            }
+            _ => return Err(TypeError::Mismatch(from, to)),
+        };
+        let Some(trait_) = self.tcx.lang_item(lang) else {
+            return Err(TypeError::Mismatch(from, to));
+        };
+        let goal = Predicate::Trait(TraitRef::new(trait_, Args::from_tys(&args)));
+        if self.evaluate(goal) == Eval::Fails {
+            return self.infcx.unify(from, to);
+        }
+        self.register(goal, self.span(e));
+        self.add_adjustments(e, adjustments);
+        Ok(())
     }
 
     fn coerce_ref(
