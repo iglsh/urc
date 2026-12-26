@@ -1859,11 +1859,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let rhs = self.alloc(16, 16);
                 self.store_operand(mem(Reg::Rbp, lhs), a, 16)?;
                 self.store_operand(mem(Reg::Rbp, rhs), b, 16)?;
+                // Integers compare their high halves first, wide pointers their addresses.
+                let (first, second) = if ty.is_integral() { (8, 0) } else { (0, 8) };
                 let yes = self.a.new_label();
                 let no = self.a.new_label();
                 let end = self.a.new_label();
-                self.a.load(Size::B64, Reg::Rax, mem(Reg::Rbp, lhs + 8));
-                self.a.load(Size::B64, Reg::Rcx, mem(Reg::Rbp, rhs + 8));
+                self.a.load(Size::B64, Reg::Rax, mem(Reg::Rbp, lhs + first));
+                self.a.load(Size::B64, Reg::Rcx, mem(Reg::Rbp, rhs + first));
                 self.a.alu_rr(Alu::Cmp, Size::B64, Reg::Rax, Reg::Rcx);
                 let less = if ty.is_signed() { Cond::L } else { Cond::B };
                 let greater = if ty.is_signed() { Cond::G } else { Cond::A };
@@ -1879,8 +1881,10 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         self.a.jcc(less, no);
                     }
                 }
-                self.a.load(Size::B64, Reg::Rax, mem(Reg::Rbp, lhs));
-                self.a.load(Size::B64, Reg::Rcx, mem(Reg::Rbp, rhs));
+                self.a
+                    .load(Size::B64, Reg::Rax, mem(Reg::Rbp, lhs + second));
+                self.a
+                    .load(Size::B64, Reg::Rcx, mem(Reg::Rbp, rhs + second));
                 self.a.alu_rr(Alu::Cmp, Size::B64, Reg::Rax, Reg::Rcx);
                 let condition = match op {
                     BinOp::Eq => Cond::E,
