@@ -1549,7 +1549,7 @@ fn byte_str_len(text: &str, raw: bool) -> usize {
                 Some(b'x') => i += 4,
                 Some(b'\n') => {
                     i += 2;
-                    while i < b.len() && (b[i] as char).is_ascii_whitespace() {
+                    while i < b.len() && crate::consteval::is_skipped_space(b[i] as char) {
                         i += 1;
                     }
                     continue;

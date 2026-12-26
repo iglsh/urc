@@ -140,6 +140,11 @@ pub fn parse_char_lit(text: &str) -> Option<u32> {
     Some(c as u32)
 }
 
+/// What a `\` at the end of a line skips on the next ones.
+pub fn is_skipped_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
 fn urc_resolve_unescape(text: &str) -> Option<String> {
     // The same escapes as strings.
     let mut out = String::new();
@@ -158,7 +163,7 @@ fn urc_resolve_unescape(text: &str) -> Option<String> {
             '\'' => out.push('\''),
             '"' => out.push('"'),
             '\n' => {
-                while chars.peek().is_some_and(|c| c.is_ascii_whitespace()) {
+                while chars.peek().is_some_and(|&c| is_skipped_space(c)) {
                     chars.next();
                 }
             }
@@ -574,7 +579,7 @@ impl TyCtxt<'_> {
                                 while chars
                                     .clone()
                                     .next()
-                                    .is_some_and(|c| c.is_ascii_whitespace())
+                                    .is_some_and(|c| is_skipped_space(c))
                                 {
                                     chars.next();
                                 }

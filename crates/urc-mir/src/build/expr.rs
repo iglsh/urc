@@ -7,6 +7,7 @@ use urc_hir as hir;
 use urc_hir::{BinOpKind, BorrowKind, DefKind, ExprId, ExprKind, Mutability, Res};
 use urc_span::Span;
 use urc_syntax::token::LitKind;
+use urc_ty::consteval::is_skipped_space;
 use urc_ty::typeck::{Adjust, Adjustment};
 use urc_ty::{Args, Const, ConstKind, Ty, TyKind};
 
@@ -1945,7 +1946,7 @@ fn unescape(s: &str) -> String {
                 );
             }
             Some('\n') => {
-                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                while chars.peek().is_some_and(|&c| is_skipped_space(c)) {
                     chars.next();
                 }
             }
@@ -1980,8 +1981,19 @@ fn unescape_bytes(s: &str) -> Vec<u8> {
                 out.push(u8::from_str_radix(hex, 16).unwrap_or(0));
                 i += 2;
             }
+            // In a C string.
+            Some(b'u') => {
+                let end = b[i..].iter().position(|&c| c == b'}').map_or(b.len(), |n| i + n);
+                let hex: String = (b[i..end].iter().skip(2).map(|&c| c as char))
+                    .filter(|&c| c != '_')
+                    .collect();
+                let c = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32);
+                let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+                out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                i = end;
+            }
             Some(b'\n') => {
-                while i + 1 < b.len() && (b[i + 1] as char).is_ascii_whitespace() {
+                while i + 1 < b.len() && is_skipped_space(b[i + 1] as char) {
                     i += 1;
                 }
             }
