@@ -113,7 +113,6 @@ pub fn lower_crate(r: &Resolver<'_>, base: Option<Crate>) -> Crate {
     }
     out.root = r.root;
     out.crate_name = r.crate_name;
-    out.no_core = r.no_core;
     out.no_std = r.no_std;
     out.no_main = r.no_main;
     out.entry = entry_of(&r.root);

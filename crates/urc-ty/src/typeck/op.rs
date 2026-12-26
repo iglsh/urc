@@ -3,7 +3,7 @@
 use super::{Callee, Expectation, FnCtxt};
 use crate::traits::Eval;
 use crate::ty::*;
-use urc_hir::{BinOpKind, ExprId, Mutability, UnOp};
+use urc_hir::{BinOpKind, DefId, ExprId, Mutability, UnOp};
 use urc_span::{Diag, Span, Symbol};
 
 fn op_lang(op: BinOpKind) -> (&'static str, &'static str) {
@@ -161,7 +161,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 _ => ty,
             };
             let left = primitive(lt_s);
-            if !self.tcx.hir.no_core
+            // A crate that brings its own `Shl` gives it a meaning of its own.
+            let from_core = (self.tcx.lang_item(op_lang(op).0))
+                .is_some_and(|trait_| !self.tcx.hir.is_local(trait_));
+            if from_core
                 && integral(left)
                 && integral(primitive(rt_s))
                 && self.shallow(result).is_ty_var()
@@ -209,7 +212,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 true
             } else {
                 let mut matched = None;
-                for &imp in self.tcx.trait_impls(trait_) {
+                for imp in self.operator_impls(trait_) {
                     let res = self.infcx.commit_if_ok(|| {
                         let imp_args = self.solver().fresh_args(imp);
                         let imp_tr = self.tcx.impl_trait_ref(imp).ok_or(())?.subst(imp_args);
@@ -265,6 +268,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         )))
     }
 
+    /// The implementations of an operator that the code being checked can see.
+    fn operator_impls(&self, trait_: DefId) -> impl Iterator<Item = DefId> + use<'a, 'h> {
+        let (tcx, owner) = (self.tcx, self.solver().env.def);
+        let impls = tcx.trait_impls(trait_).iter().copied();
+        impls.filter(move |&imp| owner.is_none_or(|owner| tcx.hir.impl_visible_from(imp, owner)))
+    }
+
     fn report_binop(&self, op: BinOpKind, lt: Ty, rt: Ty, span: Span) {
         let (l, r) = (self.resolve(lt), self.resolve(rt));
         if l.has_errors() || r.has_errors() {
@@ -313,7 +323,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let mut tr = TraitRef::new(trait_, args);
         if self.evaluate(Predicate::Trait(tr)) == Eval::Fails {
             let mut matched = None;
-            for &imp in self.tcx.trait_impls(trait_) {
+            for imp in self.operator_impls(trait_) {
                 let res = self.infcx.commit_if_ok(|| {
                     let imp_args = self.solver().fresh_args(imp);
                     let imp_tr = self.tcx.impl_trait_ref(imp).ok_or(())?.subst(imp_args);

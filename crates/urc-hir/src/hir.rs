@@ -80,7 +80,6 @@ pub struct Crate {
     /// Traits in scope in each module and block scope (for method calls): imported traits,
     /// traits defined there, `use Trait as _`, and the prelude's.
     pub traits_in_scope: FxHashMap<DefId, Vec<DefId>>,
-    pub no_core: bool,
     pub no_std: bool,
     pub no_main: bool,
     /// The `main` function of a binary crate, if any.

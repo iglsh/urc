@@ -66,6 +66,7 @@ fn workspace_check_preserves_source_contexts_and_checks_dependency_bodies() {
             pub fn value()->&'static str {{env!("PACKAGE_TAG")}}
             pub fn file_name() {{let _: [();10]=[();file!().len()];}}
             pub fn configuration()->bool {{cfg!(producer_alpha)}}
+            pub fn shifts(key:&u128,more:&u32)->(u128,usize) {{((key>>32)&((1<<33)-1),1<<more)}}
             pub fn check_configuration() {{let _: [();{expected}]=[();cfg!(producer_alpha) as usize];}}
         "#,expected=usize::from(custom_cfg))).unwrap();
         let environment = serde_json::json!({
@@ -271,7 +272,8 @@ fn native_programs_of_a_workspace_share_only_what_they_have_in_common() {
         pub struct Value(pub i32);
         impl PartialEq<Value> for i32 { fn eq(&self, other: &Value) -> bool { *self == other.0 } }
     "#;
-    let quiet = "assert!(0i32 == Default::default());";
+    let quiet = "assert!(0i32 == Default::default()); let key = &(5u128 << 33);
+        assert!((key >> 32) & ((1 << 33) - 1) == 10);";
     // With libtest beside it.
     let test = r#"
         #[test] fn passes() { assert!(0i32 == Default::default()); assert_eq!(shared::shapes().len(), 2); }
