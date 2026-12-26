@@ -18,7 +18,7 @@ mod path;
 
 use crate::TyCtxt;
 use crate::collect::ClosureKind;
-use crate::infer::{InferCtxt, TypeError};
+use crate::infer::{DefinedOpaque, InferCtxt, TypeError};
 use crate::traits::{ClosureInfo, Eval, ParamEnv, Projected, SelectResult, Solver, SolverCache};
 use crate::ty::*;
 use std::cell::{Cell, RefCell};
@@ -303,9 +303,6 @@ pub(crate) struct FnCtxt<'a, 'h> {
     closure_info: RefCell<Vec<Option<(FnSig, Option<ClosureKind>, Ty)>>>,
     /// Variables constrained by a never coercion.
     diverging_vars: RefCell<Vec<Ty>>,
-    /// Opaque types this function defines: hidden types, as variables until inferred.
-    /// With the arguments a named alias was used with.
-    opaques: RefCell<Vec<((hir::DefId, u32), Args, Ty)>>,
     /// Blocks with items (`use` in a function body) around the expression being checked,
     /// innermost last: their traits are in scope too.
     block_scopes: RefCell<Vec<urc_hir::DefId>>,
@@ -372,7 +369,6 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
         raw_borrow_place: Cell::new(None),
         closure_info: RefCell::new(vec![None; body.closures.len()]),
         diverging_vars: RefCell::new(Vec::new()),
-        opaques: RefCell::new(Vec::new()),
         block_scopes: RefCell::new(Vec::new()),
         traits_in_scope,
         ignore_privacy: std::cell::Cell::new(false),
@@ -463,18 +459,14 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                                 .get_item(self.fcx.owner)
                                 .is_some_and(|i| i.attrs.define_opaque.contains(&a.def))))
                 {
-                    if let Some(&(_, _, v)) =
-                        self.fcx.opaques.borrow().iter().find(|(key, args, _)| {
-                            *key == (a.def, a.index) && (a.def == self.fcx.owner || *args == a.args)
-                        })
-                    {
-                        return v;
+                    let known = self.fcx.infcx.defined_opaques();
+                    if let Some(known) = known.iter().find(|known| {
+                        known.key == (a.def, a.index)
+                            && (a.def == self.fcx.owner || known.args == a.args)
+                    }) {
+                        return known.hidden;
                     }
-                    let v = self.fcx.next_ty_var(self.span);
-                    self.fcx
-                        .opaques
-                        .borrow_mut()
-                        .push(((a.def, a.index), a.args, v));
+                    let v = (self.fcx.infcx).define_opaque((a.def, a.index), a.args, self.span);
                     // The bounds mention the opaque type itself, now the variable (it's
                     // recorded above), and maybe nested ones (`impl Iterator<Item = impl Ord>`).
                     for p in self.fcx.tcx.opaque_bounds(a.def, a.index) {
@@ -832,6 +824,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             hir::BodyKind::Fn => {
                 let sig = self.normalize_sig(self.tcx.fn_sig(self.owner));
                 // The function defines its `impl Trait` return types: inferred here.
+                self.infcx.define_opaques_of(self.owner);
                 let mut ret = self.instantiate_opaques(sig.output(), body.span);
                 if let TyKind::Coroutine(_, args) = *ret.kind() {
                     if let Some(s) = crate::traits::closure_sig_from_args(args) {
@@ -887,6 +880,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         self.select_where_possible();
         self.fallback();
         self.select_where_possible();
+        self.check_opaque_uses();
         self.analyze_closures(true);
         self.select_where_possible();
         self.check_assumed_kinds();
@@ -900,6 +894,23 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         for (p, span) in self.assumed_kinds.take() {
             if self.solver().evaluate(p) == crate::traits::Eval::Fails {
                 self.report_unsatisfied(p, span);
+            }
+        }
+    }
+
+    /// A function that uses its own `impl Trait` type with other arguments than its parameters
+    /// (`f(&x)` in `f<T>(x: T) -> impl Sized`) gets what the type hides for those.
+    fn check_opaque_uses(&self) {
+        let opaques = self.infcx.defined_opaques();
+        for (i, opaque) in opaques.iter().enumerate() {
+            let own = |other: &&DefinedOpaque| other.key == opaque.key;
+            let definition = opaques.iter().find(own).unwrap_or(opaque);
+            if opaque.key.0 != self.owner || opaques[..i].iter().all(|other| !own(&other)) {
+                continue;
+            }
+            let hidden = self.resolve(definition.hidden);
+            if !hidden.has_infer() {
+                self.demand_eq(self.body.span, hidden.subst(opaque.args), opaque.hidden);
             }
         }
     }
@@ -1024,12 +1035,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         }
         let mut seen = urc_span::FxHashSet::default();
         r.coroutine_obligations.retain(|goal| seen.insert(*goal));
-        r.opaque_hidden = self
-            .opaques
-            .borrow()
-            .iter()
-            .map(|&(key, args, v)| {
-                let mut hidden = erase_infer(infcx.resolve_vars(v));
+        r.opaque_hidden = (infcx.defined_opaques().into_iter())
+            .map(|DefinedOpaque { key, args, hidden }| {
+                let mut hidden = erase_infer(infcx.resolve_vars(hidden));
                 // In terms of the alias's own parameters.
                 let mut captures = false;
                 if key.0 != self.owner && hidden.has_params() {

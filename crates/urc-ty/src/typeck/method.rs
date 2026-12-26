@@ -349,6 +349,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         if let Some(&receiver) = raw_sig.inputs().first() {
             let _ = self.infcx.unify(receiver, adjusted);
         }
+        // An object can have a trait twice, `Super<u8> + Super<u16>`: the first is meant.
+        if let Some(this) = container_args.get(0).and_then(|arg| arg.as_ty())
+            && let this = self.shallow(this)
+            && let TyKind::Dynamic(preds) = *this.kind()
+            && self.tcx.is_trait(pick.container)
+            && self.infcx.resolve_args(container_args).has_infer()
+            && let Some(tr) = (solver.object_traits(this, preds).into_iter())
+                .find(|tr| tr.def == pick.container)
+        {
+            let _ = self.infcx.unify_args(container_args, tr.args);
+        }
         let sig = self.normalize_sig(raw_sig);
         (args, sig)
     }

@@ -5,8 +5,9 @@
 
 use crate::fold::{TypeFolder, super_fold_const, super_fold_ty};
 use crate::ty::*;
-use std::cell::RefCell;
-use urc_hir::Mutability;
+use std::cell::{Cell, RefCell};
+use urc_hir::{DefId, Mutability};
+use urc_span::Span;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum VarState<T: Copy> {
@@ -26,6 +27,7 @@ enum Undo {
     NewIntVar,
     NewFloatVar,
     NewConstVar,
+    NewOpaque,
 }
 
 #[derive(Default)]
@@ -36,6 +38,8 @@ struct Tables {
     consts: Vec<VarState<Const>>,
     /// Where each type variable came from, for "type annotations needed".
     ty_origins: Vec<urc_span::Span>,
+    /// The `impl Trait` types being defined.
+    opaques: Vec<DefinedOpaque>,
     undo: Vec<Undo>,
     /// Inside a probe: changes are logged.
     in_snapshot: u32,
@@ -48,6 +52,14 @@ impl Tables {
         self.next_state += 1;
         self.state = self.next_state;
     }
+}
+
+/// A use of an opaque type in a body that defines it, with what it hides there.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DefinedOpaque {
+    pub key: (DefId, u32),
+    pub args: Args,
+    pub hidden: Ty,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -81,6 +93,8 @@ pub enum TypeError {
 pub struct InferCtxt<'a> {
     t: RefCell<Tables>,
     consts: Option<&'a dyn EvalConst>,
+    /// The function being checked: in it, its own `impl Trait` types are what they hide.
+    defining: Cell<Option<DefId>>,
 }
 
 /// Evaluates constants in types when they are compared. Lowering a signature doesn't: it
@@ -95,7 +109,56 @@ impl<'a> InferCtxt<'a> {
         InferCtxt {
             t: Default::default(),
             consts: Some(consts),
+            defining: Cell::new(None),
         }
+    }
+
+    /// Checks the body of `owner`, which defines the opaque types it returns.
+    pub(crate) fn define_opaques_of(&self, owner: DefId) {
+        self.defining.set(Some(owner));
+    }
+
+    /// Runs `f` with the opaque types defined here equal to themselves only.
+    pub(crate) fn with_opaque_types<R>(&self, f: impl FnOnce() -> R) -> R {
+        let defining = self.defining.take();
+        let r = f();
+        self.defining.set(defining);
+        r
+    }
+
+    pub(crate) fn defined_opaques(&self) -> Vec<DefinedOpaque> {
+        self.t.borrow().opaques.clone()
+    }
+
+    /// What an opaque type used with these arguments hides, as a new variable.
+    pub(crate) fn define_opaque(&self, key: (DefId, u32), args: Args, origin: Span) -> Ty {
+        let hidden = self.new_ty_var(origin);
+        let mut t = self.t.borrow_mut();
+        t.opaques.push(DefinedOpaque { key, args, hidden });
+        if t.in_snapshot > 0 {
+            t.undo.push(Undo::NewOpaque);
+        }
+        hidden
+    }
+
+    /// What `ty` hides if it is an `impl Trait` type of the function being checked. A use with
+    /// other arguments (`f::<u8>()` in `f<T>`) has its own answer, compared at the end.
+    fn hidden_here(&self, ty: Ty) -> Option<Ty> {
+        let TyKind::Alias(AliasKind::Opaque, alias) = *ty.kind() else {
+            return None;
+        };
+        if self.defining.get() != Some(alias.def) {
+            return None;
+        }
+        let key = (alias.def, alias.index);
+        let args = self.resolve_args(alias.args);
+        let known = self.defined_opaques().into_iter().find(|opaque| {
+            opaque.key == key && (opaque.args == args || self.resolve_args(opaque.args) == args)
+        });
+        Some(match known {
+            Some(opaque) => opaque.hidden,
+            None => self.define_opaque(key, args, Span::DUMMY),
+        })
     }
 
     /// A constant with its value, if it can be known now.
@@ -227,6 +290,9 @@ impl<'a> InferCtxt<'a> {
                 }
                 Undo::NewConstVar => {
                     t.consts.pop();
+                }
+                Undo::NewOpaque => {
+                    t.opaques.pop();
                 }
             }
         }
@@ -628,14 +694,38 @@ impl<'a> InferCtxt<'a> {
             (TyKind::Alias(k1, x1), TyKind::Alias(k2, x2))
                 if k1 == k2 && x1.def == x2.def && x1.index == x2.index =>
             {
-                self.unify_args(x1.args, x2.args)
+                if self.hidden_here(a).is_none() {
+                    return self.unify_args(x1.args, x2.args);
+                }
+                (self.commit_if_ok(|| self.unify_args(x1.args, x2.args)))
+                    .or_else(|_| self.unify_hidden(a, b))
+            }
+            (TyKind::Alias(AliasKind::Opaque, _), _) | (_, TyKind::Alias(AliasKind::Opaque, _)) => {
+                self.unify_hidden(a, b)
             }
             _ => Err(TypeError::Mismatch(a, b)),
         }
     }
 
+    /// Unifies types that differ but for what opaque types defined here hide.
+    fn unify_hidden(&self, a: Ty, b: Ty) -> Result<(), TypeError> {
+        match (self.hidden_here(a), self.hidden_here(b)) {
+            (None, None) => Err(TypeError::Mismatch(a, b)),
+            (x, y) => self.unify(x.unwrap_or(a), y.unwrap_or(b)),
+        }
+    }
+
     fn bind_ty_var(&self, v: u32, ty: Ty) -> Result<(), TypeError> {
         let v = self.find_ty(v);
+        // An opaque type doesn't hide itself: `fn f(n: u8) -> impl Sized { …; f(n - 1) }`.
+        if matches!(ty.kind(), TyKind::Alias(AliasKind::Opaque, _))
+            && self.defining.get().is_some()
+            && (self.defined_opaques().iter())
+                .any(|opaque| self.shallow_resolve(opaque.hidden) == Ty::var(v))
+            && let Some(hidden) = self.hidden_here(ty)
+        {
+            return self.unify(Ty::var(v), hidden);
+        }
         if self.occurs(v, ty) {
             return Err(TypeError::Cyclic(ty));
         }

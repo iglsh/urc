@@ -1118,16 +1118,20 @@ impl<'a, 'h> Solver<'a, 'h> {
             self_ty.kind(),
             TyKind::Infer(InferTy::IntVar(_) | InferTy::FloatVar(_))
         );
-        for p in self.env.preds.iter().filter(|_| !numeric_infer) {
-            if let Predicate::Trait(p) = p
-                && p.def == tr.def
-                && self
-                    .infcx
-                    .probe(|| self.infcx.unify_args(p.args, tr.args).is_ok())
-            {
-                out.push(Candidate::Param(*p));
+        // A where-clause doesn't say what an opaque type hides: `T: Foo` is no reason for the
+        // `impl Foo` that `f<T: Foo>` returns to be a `T`.
+        self.infcx.with_opaque_types(|| {
+            for p in self.env.preds.iter().filter(|_| !numeric_infer) {
+                if let Predicate::Trait(p) = p
+                    && p.def == tr.def
+                    && self
+                        .infcx
+                        .probe(|| self.infcx.unify_args(p.args, tr.args).is_ok())
+                {
+                    out.push(Candidate::Param(*p));
+                }
             }
-        }
+        });
         // A projection or opaque type without a value here: what its declaration promises
         // (`type IntoIter: Iterator<Item = Self::Item>`, `-> impl FnMut(u8)`).
         if let TyKind::Alias(kind @ (AliasKind::Projection | AliasKind::Opaque), alias) =
@@ -1624,7 +1628,9 @@ impl<'a, 'h> Solver<'a, 'h> {
             (TyKind::Array(e, _), TyKind::Slice(e2)) => {
                 self.infcx.unify(e, e2).ok().map(|_| Vec::new())
             }
-            (TyKind::Dynamic(_), TyKind::Dynamic(_)) => Some(Vec::new()),
+            (TyKind::Dynamic(source), TyKind::Dynamic(target)) => {
+                self.unsize_object(from, source, target)
+            }
             (TyKind::Adt(d1, a1), TyKind::Adt(d2, a2)) if d1 == d2 => {
                 let adt = self.tcx.adt_def(d1);
                 if adt.is_box {
@@ -1684,6 +1690,52 @@ impl<'a, 'h> Solver<'a, 'h> {
             }
             _ => None,
         }
+    }
+
+    /// `dyn Sub + Send` to `dyn Super`: the target's trait is among those of the source, and
+    /// has the associated types the target names.
+    fn unsize_object(
+        &self,
+        from: Ty,
+        source: PredList,
+        target: PredList,
+    ) -> Option<Vec<Predicate>> {
+        let traits = self.object_traits(from, source);
+        let has_autos = target.as_slice().iter().all(|p| match *p {
+            ExistentialPredicate::AutoTrait(def) => traits.iter().any(|tr| tr.def == def),
+            _ => true,
+        });
+        if !has_autos {
+            return None;
+        }
+        let Some((def, args)) = target.principal() else {
+            return Some(Vec::new());
+        };
+        let unify = |tr: &TraitRef| {
+            let source_args = Args::new(&tr.args.as_slice()[1..]);
+            self.infcx.unify_args(source_args, args).is_ok()
+        };
+        let mut fits: Vec<TraitRef> = (traits.into_iter())
+            .filter(|tr| tr.def == def)
+            .map(|tr| self.normalize_trait_ref(tr))
+            .filter(|tr| self.infcx.probe(|| unify(tr)))
+            .collect();
+        fits.dedup();
+        // `Super<u8> + Super<u16>` to `Super<_>` says nothing about the `_`.
+        if fits.len() == 1 || !fits.is_empty() && !args.has_infer() {
+            unify(&fits[0]);
+        } else if fits.is_empty() {
+            return None;
+        }
+        let projections = target.as_slice().iter().filter_map(|p| match *p {
+            ExistentialPredicate::Projection { def, args, term } => {
+                let args = [&[GenericArg::Ty(from)], args.as_slice()].concat();
+                let args = Args::new(&args);
+                Some(Predicate::Projection(AliasTy { def, args, index: 0 }, term))
+            }
+            _ => None,
+        });
+        Some(projections.collect())
     }
 
     fn object_traits_for_unsize(&self, from: Ty, preds: PredList) -> Vec<TraitRef> {
@@ -1812,19 +1864,20 @@ impl<'a, 'h> Solver<'a, 'h> {
 
     /// Reveal a trait method's return-position impl Trait through the
     /// selected implementation once its receiver and arguments are concrete.
-    fn reveal_opaque(&self, alias: AliasTy) -> Option<Ty> {
+    /// Without `hidden`, only as far as the implementation's signature tells.
+    fn reveal_opaque(&self, alias: AliasTy, hidden: bool) -> Option<Ty> {
         let Some(trait_) = self
             .tcx
             .assoc_container(alias.def)
             .filter(|&def| self.tcx.is_trait(def))
         else {
-            return Some(
+            return hidden.then(|| {
                 self.tcx
                     .opaque_hidden_type(alias.def, alias.index)
-                    .subst(alias.args),
-            );
+                    .subst(alias.args)
+            });
         };
-        if alias.args.has_params() || alias.args.has_infer() {
+        if hidden && alias.args.has_params() || alias.args.has_infer() {
             return None;
         }
         let count = self.tcx.generics_of(trait_).count() as usize;
@@ -1845,6 +1898,9 @@ impl<'a, 'h> Solver<'a, 'h> {
             .impl_item(def, args, self.tcx.hir.name(alias.def), true)
             .unwrap_or((alias.def, tr.args));
         if method == alias.def {
+            if !hidden {
+                return None;
+            }
             // A default method uses the hidden type of its own body.
             let hidden = self.tcx.opaque_hidden_type(alias.def, alias.index);
             return (!hidden.is_error()).then(|| hidden.subst(alias.args));
@@ -2791,11 +2847,10 @@ impl TypeFolder for Normalizer<'_, '_, '_> {
             return t;
         }
         let t = crate::fold::super_fold_ty(t, self);
-        if self.reveal
-            && let TyKind::Alias(AliasKind::Opaque, a) = *t.kind()
+        if let TyKind::Alias(AliasKind::Opaque, a) = *t.kind()
             && self.depth <= 32
         {
-            let Some(hidden) = self.s.reveal_opaque(a) else {
+            let Some(hidden) = self.s.reveal_opaque(a, self.reveal) else {
                 return t;
             };
             self.depth += 1;

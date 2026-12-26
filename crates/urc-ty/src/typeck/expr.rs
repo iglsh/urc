@@ -399,7 +399,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 };
                 let ty = match (value, break_ty) {
                     (Some(v), Some(bt)) => self.check_expr_coercible_to(*v, bt),
-                    (Some(v), None) => self.check_expr(*v),
+                    (Some(v), None) => {
+                        let ty = self.check_expr(*v);
+                        // A `break` in the value itself may have said what the type is.
+                        let inner = self.loops.borrow()[target.index()]
+                            .as_ref()
+                            .and_then(|c| c.break_ty);
+                        if let Some(bt) = inner {
+                            self.demand_coerce(*v, ty, bt);
+                        }
+                        ty
+                    }
                     (None, Some(bt)) => {
                         self.demand_eq(span, bt, Ty::UNIT);
                         Ty::UNIT
