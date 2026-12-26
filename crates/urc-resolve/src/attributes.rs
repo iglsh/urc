@@ -2,7 +2,7 @@
 use crate::collect::derive_paths;
 use crate::expand::MacroLookup;
 use crate::macros::MacroImpl;
-use crate::{DefId, InvocKind, Resolver, ScopeId, cfg};
+use crate::{DefId, InvocKind, ItemNode, Resolver, ScopeId, cfg};
 use std::sync::OnceLock;
 use urc_span::{Diag, FxHashSet, Symbol};
 use urc_syntax::ast;
@@ -28,7 +28,8 @@ const BUILTIN: &str = "allow allow_internal_unsafe allow_internal_unstable autom
 /// name can be imported over them.
 const BUILTIN_MACROS: &str = "alloc_error_handler autodiff autodiff_forward autodiff_reverse \
     cfg_accessible cfg_eval contracts_ensures contracts_requires define_opaque derive \
-    derive_const eii eii_declaration global_allocator offload_kernel test_case unsafe_eii";
+    derive_const eii eii_declaration global_allocator offload_kernel rustdoc_skip_body test_case \
+    unsafe_eii";
 
 const TOOLS: [&str; 5] = ["rustfmt", "clippy", "diagnostic", "miri", "rust_analyzer"];
 
@@ -120,6 +121,22 @@ impl Resolver<'_> {
             return Some((index, item));
         }
         None
+    }
+
+    /// Whether an attribute names a macro of the standard library, as far as is known.
+    pub(crate) fn names_builtin_macro(
+        &self,
+        path: &ast::Path,
+        module: DefId,
+        scope: ScopeId,
+    ) -> bool {
+        let MacroLookup::Found(def) = self.resolve_macro_path(path, module, scope, false) else {
+            return false;
+        };
+        match &self.nodes[def.0 as usize] {
+            ItemNode::Item(item) => cfg::has_attr(&item.attrs, "rustc_builtin_macro"),
+            _ => false,
+        }
     }
 
     fn registers_tools(&self, module: DefId) -> bool {

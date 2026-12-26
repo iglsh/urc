@@ -740,12 +740,17 @@ impl<'s> Resolver<'s> {
         fragment: FragmentKind,
         expn: ExpnId,
     ) -> Option<ScopeId> {
-        let (index, macro_) = self.attribute_macro(&item.attrs, module, scope, 0)?;
+        let mut first = 0;
+        let (index, macro_) = loop {
+            let (index, macro_) = self.attribute_macro(&item.attrs, module, scope, first)?;
+            // The compiler looks for the library's own by name.
+            if !self.names_builtin_macro(&macro_.path, module, scope) {
+                break (index, macro_);
+            }
+            first = index + 1;
+        };
         let (path, args) = (macro_.path.clone(), macro_.args.clone());
         let span = item.attrs[index].span;
-        if path.segments.len() == 1 && matches!(path.segments[0].ident.as_str(), "test" | "bench") {
-            return None;
-        }
         match crate::proc_macro::item_input(item, None, |i, _| i == index, &self.sess.dcx) {
             Ok(body) => Some(self.push_invocation(
                 InvocKind::Attr {
