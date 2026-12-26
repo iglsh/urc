@@ -1907,3 +1907,46 @@ fn invalid_method_scopes_and_closure_coercions_match_rustc_codes() {
         );
     }
 }
+
+#[test]
+fn endless_types_are_errors() {
+    let directory = std::env::temp_dir().join(format!("urc-endless-types-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    for (name, source, error) in [
+        (
+            "wider",
+            "trait Endless { fn go(&self); }
+             impl<T> Endless for T { fn go(&self) { (self, self).go(); } }
+             fn main() { ().go(); }",
+            "reached the recursion limit while instantiating `wider::",
+        ),
+        (
+            "deeper",
+            "fn go<T: Iterator>(mut it: T, more: bool) { it.next(); if more { go(&mut it, more) } }
+             fn main() { go(None::<()>.into_iter(), std::env::args().len() > 5); }",
+            "reached the recursion limit while instantiating `",
+        ),
+        (
+            "itself",
+            "trait Has { type Part; }
+             impl Has for () { type Part = Whole<()>; }
+             struct Whole<T: Has>(T::Part);
+             fn take<T: Has>(_: Option<Whole<T>>) {}
+             fn main() { take::<()>(None); }",
+            "cycle detected when computing layout of `itself::Whole<()>`",
+        ),
+    ] {
+        let file = directory.join(format!("{name}.rs"));
+        std::fs::write(&file, source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+            .arg(&file)
+            .arg("-o")
+            .arg(directory.join(name))
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(stderr.contains(error), "{stderr}");
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
+}

@@ -60,6 +60,7 @@ fn empty_resolver(sess: &Session, crate_name: Symbol) -> Resolver<'_> {
         no_std: false,
         no_core: false,
         no_main: false,
+        recursion_limit: 0,
         imports: Vec::new(),
         pending_imports: Vec::new(),
         imports_seen: 0,
@@ -458,6 +459,11 @@ impl<'s> Resolver<'s> {
         self.libtest
     }
 
+    fn raise_recursion_limit(&mut self, attr: &ast::Attribute) {
+        let limit = cfg::attr_str_value(attr).and_then(|limit| limit.as_str().parse().ok());
+        self.recursion_limit = self.recursion_limit.max(limit.unwrap_or(0));
+    }
+
     fn read_crate_attrs(&mut self, attrs: &[ast::Attribute]) {
         for attr in attrs {
             let Some(name) = attr.name() else { continue };
@@ -465,6 +471,7 @@ impl<'s> Resolver<'s> {
                 "no_std" => self.no_std = true,
                 "no_core" => self.no_core = true,
                 "no_main" => self.no_main = true,
+                "recursion_limit" => self.raise_recursion_limit(attr),
                 "feature" => {
                     if let Some(item) = cfg::attr_item(attr)
                         && let ast::AttrArgs::Delimited(args) = &item.args
@@ -1973,6 +1980,12 @@ impl<'s> Resolver<'s> {
         }
         let mut features = FxHashSet::default();
         for attr in &attrs {
+            if attr
+                .name()
+                .is_some_and(|name| name.as_str() == "recursion_limit")
+            {
+                self.raise_recursion_limit(attr);
+            }
             if attr.name().is_some_and(|name| name.as_str() == "feature")
                 && let Some(item) = cfg::attr_item(attr)
                 && let ast::AttrArgs::Delimited(args) = &item.args

@@ -26,6 +26,8 @@ pub struct TyLowerer<'a, 'h> {
     pub struct_literal: bool,
     /// The type is in a body: checking that says what's wrong with it.
     quiet: bool,
+    /// Lowering the type of this constant parameter: only those before it can be in there.
+    const_param: Option<u32>,
 }
 
 fn err(span: Span, msg: impl Into<String>) -> Diag {
@@ -43,6 +45,7 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
             value_path: false,
             struct_literal: false,
             quiet: false,
+            const_param: None,
         }
     }
 
@@ -51,6 +54,13 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
     pub fn in_body(tcx: &'a TyCtxt<'h>, owner: DefId) -> Self {
         TyLowerer {
             quiet: true,
+            ..Self::new(tcx, owner)
+        }
+    }
+
+    pub fn of_const_param(tcx: &'a TyCtxt<'h>, owner: DefId, index: u32) -> Self {
+        TyLowerer {
+            const_param: Some(index),
             ..Self::new(tcx, owner)
         }
     }
@@ -70,6 +80,7 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
             value_path: false,
             struct_literal: false,
             quiet: false,
+            const_param: None,
         }
     }
 
@@ -212,8 +223,16 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
     pub fn lower_const_arg(&self, c: &hir::ConstArg, ty: Ty) -> Const {
         match c {
             hir::ConstArg::Body(b) => {
-                self.tcx
-                    .eval_const_body(*b, ty, self.tcx.identity_args(self.owner))
+                let args = match self.const_param {
+                    Some(_) => Args::EMPTY,
+                    None => self.tcx.identity_args(self.owner),
+                };
+                self.tcx.eval_const_body(*b, ty, args)
+            }
+            hir::ConstArg::Param { index, .. }
+                if self.const_param.is_some_and(|own| *index >= own) =>
+            {
+                Const::error(ty)
             }
             hir::ConstArg::Param { index, owner } => {
                 let name = self

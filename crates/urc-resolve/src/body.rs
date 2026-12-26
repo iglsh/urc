@@ -160,7 +160,7 @@ impl BodyExpander<'_, '_> {
             return None;
         }
         self.depth += 1;
-        if self.depth > 256 {
+        if self.depth > self.r.recursion_limit.max(256) {
             self.r.sess.dcx.emit(
                 Diag::error("recursion limit reached while expanding macros")
                     .span(mac.path.span, "")

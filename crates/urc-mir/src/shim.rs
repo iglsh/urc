@@ -141,18 +141,21 @@ pub fn build_shim(tcx: &TyCtxt<'_>, inst: Instance) -> Option<Body> {
         InstanceKind::FnPtrCallShim(method) => fn_ptr_call_shim(tcx, method, inst.args),
         InstanceKind::CloneShim => clone_shim(tcx, inst.args),
         InstanceKind::ClosureFnPointerShim => closure_fn_pointer_shim(inst.args),
-        InstanceKind::FnPtrAddrShim => {
-            let method = tcx.lang_item("fn_ptr_addr")?;
-            let ret = tcx.fn_sig(method).output().subst(inst.args);
-            let mut b = ShimBuilder::new(ret, &[inst.args.ty(0)]);
+        InstanceKind::FnPtrConversionShim(method) => {
+            let sig = tcx.fn_sig(method).subst(inst.args);
+            let mut b = ShimBuilder::new(sig.output(), sig.inputs());
+            let mut value = Operand::Copy(Place::local(Local(1)));
+            if let TyKind::FnDef(def, args) = *inst.args.ty(0).kind() {
+                let sig = tcx.fn_sig(def).subst(args);
+                let pointer = b.local(Ty::fn_ptr(sig));
+                let reified = Rvalue::Cast(CastKind::ReifyFnPointer, value, Ty::fn_ptr(sig));
+                b.assign(BasicBlock::START, Place::local(pointer), reified);
+                value = Operand::Copy(Place::local(pointer));
+            }
             b.assign(
                 BasicBlock::START,
                 Place::ret(),
-                Rvalue::Cast(
-                    CastKind::PtrToPtr,
-                    Operand::Copy(Place::local(Local(1))),
-                    ret,
-                ),
+                Rvalue::Cast(CastKind::Transmute, value, sig.output()),
             );
             b.terminate(BasicBlock::START, TerminatorKind::Return);
             Some(b.finish(method, 1))

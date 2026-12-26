@@ -122,6 +122,7 @@ pub fn lower_crate(r: &Resolver<'_>, base: Option<Crate>) -> Crate {
     out.crate_name = r.crate_name;
     out.no_std = r.no_std;
     out.no_main = r.no_main;
+    out.recursion_limit = r.recursion_limit;
     out.entry = entry_of(&r.root);
     out.features.clone_from(&r.features);
     out
@@ -444,6 +445,11 @@ impl<'a, 's> LowerCtx<'a, 's> {
             }
             _ => {}
         }
+    }
+
+    fn impl_around(&self, scope: DefId) -> Option<DefId> {
+        let mut around = std::iter::successors(Some(scope), |&def| self.r.def(def).parent);
+        around.find(|&def| matches!(self.r.def_kind(def), DefKind::Impl { .. }))
     }
 
     /// The parameters an item declares, as a scope.
@@ -1114,11 +1120,15 @@ impl<'a, 's> LowerCtx<'a, 's> {
                             "transparent" => out.repr.transparent = true,
                             "simd" => out.repr.simd = true,
                             "packed" => out.repr.packed = Some(1),
+                            // The largest of several counts, and the tightest packing.
                             _ if l.starts_with("align(") => {
-                                out.repr.align = l[6..l.len() - 1].parse().ok();
+                                let align = l[6..l.len() - 1].parse().ok();
+                                out.repr.align = out.repr.align.max(align);
                             }
                             _ if l.starts_with("packed(") => {
-                                out.repr.packed = l[7..l.len() - 1].parse().ok();
+                                let packed = l[7..l.len() - 1].parse().ok();
+                                out.repr.packed =
+                                    [out.repr.packed, packed].into_iter().flatten().min();
                             }
                             other => {
                                 if let Some(p) = PrimTy::from_name(Symbol::intern(other)) {
@@ -1676,6 +1686,8 @@ impl<'a, 's> LowerCtx<'a, 's> {
                         .find_map(|g| g.self_ctor)
                         .map(Res::SelfCtor)
                         .or_else(|| self.self_res())
+                        // rustc still lets items in functions use that of the impl around them.
+                        .or_else(|| self.impl_around(scope).map(Res::SelfCtor))
                 } else {
                     self.self_res()
                 };
@@ -1688,7 +1700,9 @@ impl<'a, 's> LowerCtx<'a, 's> {
                         base_res = Some((Res::Err, 1));
                     }
                 }
-            } else if let Some((owner, index, is_const)) = self.find_ty_param(first.name) {
+            } else if let Some((owner, index, is_const)) = self.find_ty_param(first.name)
+                && !self.is_block_item(first, if segs.len() == 1 { ns } else { Ns::Type })
+            {
                 if is_const {
                     if ns == Ns::Value {
                         base_res = Some((Res::ConstParam { owner, index }, 1));

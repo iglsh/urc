@@ -282,6 +282,11 @@ fn leaves(
     if !lcx.needs_drop(ty) {
         return;
     }
+    // Code generation reports a type that contains itself. It has no last leaf.
+    if place.is_local() && lcx.layout_of(ty).is_err() {
+        out.push((place, false, guards.clone()));
+        return;
+    }
     let fields = match *ty.kind() {
         TyKind::Tuple(types) => Some(types.as_slice().to_vec()),
         TyKind::Closure(_, args) if moves.below(&place, true) => {

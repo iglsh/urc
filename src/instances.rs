@@ -106,7 +106,7 @@ impl<'a, 'h> Writer<'a, 'h> {
             FnPtrCallShim(def) => ("call-pointer", Some(def), None),
             CloneShim => ("clone", None, None),
             ClosureFnPointerShim => ("closure-pointer", None, None),
-            FnPtrAddrShim => ("address", None, None),
+            FnPtrConversionShim(def) => ("convert-pointer", Some(def), None),
             Virtual(_) | Foreign(_) | Intrinsic(_) | AllocatorShim { .. } => return None,
         };
         let _ = write!(line, " {name}");
@@ -314,7 +314,7 @@ impl<'a, 'h> Reader<'a, 'h> {
             "call-pointer" => InstanceKind::FnPtrCallShim(self.definition(words)?),
             "clone" => InstanceKind::CloneShim,
             "closure-pointer" => InstanceKind::ClosureFnPointerShim,
-            "address" => InstanceKind::FnPtrAddrShim,
+            "convert-pointer" => InstanceKind::FnPtrConversionShim(self.definition(words)?),
             _ => return None,
         };
         let args = self.arguments(words)?;

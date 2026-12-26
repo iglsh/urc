@@ -462,6 +462,9 @@ pub struct Solver<'a, 'h> {
 }
 
 const MAX_DEPTH: u32 = 128;
+/// How many projections can come of one another: more than the types of an instance are deep
+/// (`<&mut &mut I as Iterator>::Item`).
+const MOST_PROJECTIONS: u32 = 256;
 const MAX_NESTING: u32 = 256;
 const MAX_SEARCH_STEPS: u32 = 16_384;
 
@@ -1474,6 +1477,8 @@ impl<'a, 'h> Solver<'a, 'h> {
             || self.is_lang(def, "discriminant_kind")
             || self.is_lang(def, "destruct")
             || self.is_lang(def, "fn_ptr_trait") && matches!(self_ty.kind(), TyKind::FnPtr(_))
+            || self.is_lang(def, "fn_addr_trait")
+                && matches!(self_ty.kind(), TyKind::FnPtr(_) | TyKind::FnDef(..))
         {
             out.push(Candidate::Builtin(Vec::new()));
         } else if self.is_lang(def, "unsize") {
@@ -2907,7 +2912,7 @@ impl TypeFolder for Normalizer<'_, '_, '_> {
             return r;
         }
         if let TyKind::Alias(AliasKind::Projection, alias) = *t.kind() {
-            if self.depth > 32 {
+            if self.depth > MOST_PROJECTIONS {
                 return t;
             }
             match self.s.project(alias) {

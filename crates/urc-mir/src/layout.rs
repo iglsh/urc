@@ -6,6 +6,7 @@
 mod shape;
 
 use shape::{Calculator, Kind};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use urc_hir::Repr;
@@ -15,7 +16,30 @@ use urc_ty::collect::AdtDef;
 use urc_ty::{Args, Const, ConstKind, ExistentialPredicate, Ty, TyCtxt, TyKind};
 
 const RECENT_LAYOUTS: usize = 1024;
+/// Works out something about a type that depends on the types in it, unless that would never end.
+fn nested<T>(
+    types: &'static std::thread::LocalKey<RefCell<Vec<Ty>>>,
+    ty: Ty,
+    compute: impl FnOnce() -> T,
+) -> Option<T> {
+    let endless = types.with_borrow(|types| types.contains(&ty) || types.len() >= MOST_NESTED);
+    if endless {
+        return None;
+    }
+    types.with_borrow_mut(|types| types.push(ty));
+    let result = compute();
+    types.with_borrow_mut(|types| types.pop());
+    Some(result)
+}
+
+/// How many types deep the layout or cleanup of a type can depend on others.
+const MOST_NESTED: usize = 512;
+
 thread_local! {
+    /// The types whose layouts are being computed, each for the one before.
+    static COMPUTING: RefCell<Vec<Ty>> = const { RefCell::new(Vec::new()) };
+    /// The types that are being checked for something to drop.
+    static DROPPING: RefCell<Vec<Ty>> = const { RefCell::new(Vec::new()) };
     // Codegen asks for the same scalar and aggregate layouts on every load,
     // store and projection. Keep these reads off the shared RwLock. Context
     // identities must not be addresses: stack addresses are reused between
@@ -257,6 +281,8 @@ impl Layout {
 
 #[derive(Debug, Clone)]
 pub enum LayoutError {
+    /// It contains itself, or ever larger types.
+    Endless(Ty),
     Unknown(Ty),
     SizeOverflow(Ty),
 }
@@ -381,6 +407,11 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
         if let Some(result) = self.drop_cache.read().unwrap().get(&t) {
             return *result;
         }
+        // One that contains itself is an error once it's used.
+        nested(&DROPPING, t, || self.needs_drop_uncached(t)).unwrap_or(true)
+    }
+
+    fn needs_drop_uncached(&self, t: Ty) -> bool {
         let result = match *t.kind() {
             TyKind::Bool
             | TyKind::Char
@@ -446,7 +477,7 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
         let layout = match cached {
             Some(layout) => layout,
             None => {
-                let layout = Arc::new(self.compute(ty)?);
+                let layout = Arc::new(self.compute_once(ty)?);
                 self.cache.write().unwrap().insert(ty, layout.clone());
                 layout
             }
@@ -459,6 +490,11 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
             cache.borrow_mut()[slot] = Some((self.identity, ty, layout.clone()));
         });
         Ok(layout)
+    }
+
+    /// The layout of a type that needs its own first isn't known.
+    fn compute_once(&self, ty: Ty) -> Result<Layout, LayoutError> {
+        nested(&COMPUTING, ty, || self.compute(ty)).unwrap_or(Err(LayoutError::Endless(ty)))
     }
 
     fn int(&self, i: Integer, signed: bool) -> Layout {

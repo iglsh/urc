@@ -86,6 +86,7 @@ pub struct Crate {
     pub traits_in_scope: FxHashMap<DefId, Vec<DefId>>,
     pub no_std: bool,
     pub no_main: bool,
+    pub recursion_limit: u32,
     /// The `main` function of a binary crate, if any.
     pub entry: Option<DefId>,
     pub features: urc_span::FxHashSet<Symbol>,

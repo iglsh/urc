@@ -1219,6 +1219,16 @@ pub struct CodegenOutput {
     pub errors: Vec<String>,
 }
 
+fn instance_path(tcx: &TyCtxt<'_>, inst: Instance) -> String {
+    match inst.kind {
+        InstanceKind::Item(def) => tcx.def_path(def),
+        InstanceKind::Closure(closure) => {
+            format!("a closure in {}", tcx.def_path(closure.owner))
+        }
+        _ => format!("{inst:?}"),
+    }
+}
+
 fn codegen_failure(
     cx: &CodegenCx<'_, '_>,
     errors: Vec<Option<(Instance, String)>>,
@@ -1227,11 +1237,7 @@ fn codegen_failure(
         .into_iter()
         .flatten()
         .map(|(inst, message)| {
-            let name = match inst.kind {
-                InstanceKind::Item(d) => cx.tcx.def_path(d),
-                InstanceKind::Closure(c) => format!("a closure in {}", cx.tcx.def_path(c.owner)),
-                _ => format!("{inst:?}"),
-            };
+            let name = instance_path(cx.tcx, inst);
             format!("{name}: {message}")
         })
         .collect();
@@ -1248,6 +1254,12 @@ enum Failure {
     Functions(Vec<Option<(Instance, String)>>),
     Other(String),
 }
+
+/// How many functions deep an instantiation goes before it counts as endless, if the types get
+/// ever deeper as well.
+const RECURSION_LIMIT: u32 = 128;
+/// How many types the arguments of an instance can consist of.
+const TYPE_LIMIT: u32 = 1 << 22;
 
 /// Demand-driven emission: compiles what is requested, then what that requests, until
 /// nothing is missing.
@@ -1363,9 +1375,19 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
 
     fn run(&mut self) -> Result<(), Failure> {
         let cx = self.cx;
-        loop {
+        let limit = cx.tcx.hir.recursion_limit.max(RECURSION_LIMIT);
+        for round in 0.. {
             let statics = self.requested_statics();
             let mut requested = self.requested_functions();
+            let endless = requested.iter().filter(|inst| {
+                let extent = inst.args.extent();
+                extent.size > TYPE_LIMIT || round > limit && extent.depth > limit
+            });
+            if let Some(path) = endless.map(|&inst| instance_path(cx.tcx, inst)).min() {
+                return Err(Failure::Other(format!(
+                    "reached the recursion limit while instantiating `{path}`"
+                )));
+            }
             let glues = std::mem::take(&mut cx.drop_glues.lock().unwrap().new);
             if statics.is_empty() && requested.is_empty() && glues.is_empty() {
                 break;

@@ -10,7 +10,7 @@ use urc_span::sync::Mutex;
 use urc_span::{FxHashMap, FxHashSet};
 use urc_ty::infer::InferCtxt;
 use urc_ty::traits::{NoClosures, ParamEnv, SelectResult, SelectionKind, Solver};
-use urc_ty::{Args, ClosureRef, TraitRef, Ty, TyCtxt, TyKind};
+use urc_ty::{Args, ClosureRef, GenericArg, TraitRef, Ty, TyCtxt, TyKind};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum InstanceKind {
@@ -38,8 +38,9 @@ pub enum InstanceKind {
     CloneShim,
     /// A captureless closure coerced to a plain function pointer.
     ClosureFnPointerShim,
-    /// The compiler-provided FnPtr::addr method returns the pointer's bits.
-    FnPtrAddrShim,
+    /// The methods the compiler implements that turn function pointers into other pointers with
+    /// the same bits, or back.
+    FnPtrConversionShim(DefId),
     /// A call from alloc to the configured GlobalAlloc implementation.
     AllocatorShim {
         function: DefId,
@@ -295,7 +296,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
             | InstanceKind::FnPtrCallShim(_)
             | InstanceKind::CloneShim
             | InstanceKind::ClosureFnPointerShim
-            | InstanceKind::FnPtrAddrShim
+            | InstanceKind::FnPtrConversionShim(_)
             | InstanceKind::AllocatorShim { .. } => {
                 if let Some(b) = self.shims.lock().unwrap().get(&inst) {
                     return Some(b.clone());
@@ -327,7 +328,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
                 | InstanceKind::FnPtrCallShim(_)
                 | InstanceKind::CloneShim
                 | InstanceKind::ClosureFnPointerShim
-                | InstanceKind::FnPtrAddrShim
+                | InstanceKind::FnPtrConversionShim(_)
                 | InstanceKind::AllocatorShim { .. }
         )
     }
@@ -350,11 +351,15 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
 
     fn resolve_uncached(&self, def: DefId, args: Args) -> Option<Instance> {
         let tcx = self.tcx;
-        if tcx.lang_item("fn_ptr_addr") == Some(def)
-            && matches!(args.ty(0).kind(), TyKind::FnPtr(_))
+        // `FnPtr::addr` was split up in Rust 1.101.
+        if let Some(GenericArg::Ty(ty)) = args.get(0)
+            && matches!(ty.kind(), TyKind::FnPtr(_) | TyKind::FnDef(..))
+            && ["fn_ptr_addr", "fn_addr_as_ptr", "fn_ptr_from_ptr"]
+                .into_iter()
+                .any(|name| tcx.lang_item(name) == Some(def))
         {
             return Some(Instance {
-                kind: InstanceKind::FnPtrAddrShim,
+                kind: InstanceKind::FnPtrConversionShim(def),
                 args,
             });
         }

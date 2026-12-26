@@ -261,6 +261,8 @@ pub struct Resolver<'s> {
     pub no_std: bool,
     pub no_core: bool,
     pub no_main: bool,
+    /// The largest `#![recursion_limit]` of the crates being compiled.
+    pub recursion_limit: u32,
 
     pub(crate) imports: Vec<imports::Import>,
     pending_imports: Vec<usize>,

@@ -12,7 +12,7 @@ use urc_mir::mir::*;
 use urc_mir::mono::{Instance, InstanceKind};
 use urc_mir::visit;
 use urc_span::{FxHashMap, Span};
-use urc_ty::{Args, Ty, TyKind};
+use urc_ty::{Args, Extent, Ty, TyKind};
 
 /// A function's body, ready to be compiled.
 #[derive(Clone)]
@@ -33,6 +33,11 @@ struct Node {
     stacked: bool,
 }
 
+/// How large the types can be that a function to inline is for.
+const MAX_CALLEE_TYPES: Extent = Extent {
+    size: 1 << 16,
+    depth: 100,
+};
 /// Bodies larger than this are never inlined, and not even looked at.
 const MAX_CALLEE_BLOCKS: usize = 64;
 /// How large inlining can make a body.
@@ -196,8 +201,13 @@ impl CodegenCx<'_, '_> {
             | InstanceKind::ClosureCallShim(_)
             | InstanceKind::FnPtrCallShim(_)
             | InstanceKind::CloneShim
-            | InstanceKind::FnPtrAddrShim => {}
+            | InstanceKind::FnPtrConversionShim(_) => {}
             _ => return None,
+        }
+        // Inlined into each other, those that call one with larger types would never end.
+        let extent = inst.args.extent();
+        if extent.depth > MAX_CALLEE_TYPES.depth || extent.size > MAX_CALLEE_TYPES.size {
+            return None;
         }
         // Compiled ahead: its body would have to be made just for this.
         if !self.release && self.prebuilt.function(self.symbol_for(inst)).is_some() {
