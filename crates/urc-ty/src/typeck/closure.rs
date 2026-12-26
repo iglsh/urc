@@ -264,7 +264,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         let args = self.shallow(args);
                         let fields = args.tuple_fields();
                         // `F: Fn(u32) + Fn(<F as Tr>::Out)`: the one that is known says it.
-                        let open = |ty: &Ty| self.shallow(*ty).is_ty_var();
+                        let open = |ty: &Ty| self.resolve(*ty).has_infer();
                         let worse = inputs.is_some() && fields.iter().any(open);
                         if (fields.len() == n || (n == 0 && args.is_unit())) && !worse {
                             inputs = Some(fields.to_vec());
