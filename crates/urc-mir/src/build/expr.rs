@@ -118,6 +118,13 @@ impl<'a, 'h> Builder<'a, 'h> {
                 .first()
                 .is_some_and(|a| matches!(a.kind, Adjust::Borrow(Mutability::Not)))
             && self.promotable(e, false);
+        if !needs_mut
+            && !promoted
+            && (adjs.first()).is_some_and(|a| matches!(a.kind, Adjust::Borrow(Mutability::Not)))
+            && let Some(base) = self.promotable_base(e)
+        {
+            self.promoted_bases.push(base);
+        }
         let (mut b, mut v) = if promoted {
             (
                 block,
@@ -291,6 +298,13 @@ impl<'a, 'h> Builder<'a, 'h> {
     ) -> (BasicBlock, Val) {
         let span = self.span_of(e);
         let ty = self.expr_ty(e);
+        if self.promoted_bases.contains(&e) {
+            let reference = Ty::reference(ty, Mutability::Not);
+            let t = self.temp(reference, span);
+            let whole = Operand::constant(reference, ConstValue::Expr(self.body_id, e, None));
+            self.assign(block, Place::local(t), Rvalue::Use(whole), span);
+            return (block, Val::Place(Place::local(t).deref()));
+        }
         match &self.hir.expr(e).kind {
             ExprKind::ConstBlock(inner) => (
                 block,
@@ -723,6 +737,13 @@ impl<'a, 'h> Builder<'a, 'h> {
                         span,
                     );
                     return block;
+                }
+                if *m == Mutability::Not
+                    && !matches!(kind, BorrowKind::Raw)
+                    && !self.tr.adjustments.contains_key(x)
+                    && let Some(base) = self.promotable_base(*x)
+                {
+                    self.promoted_bases.push(base);
                 }
                 let (b, p) = self.as_place(block, *x, *m == Mutability::Mut);
                 let rv = match kind {

@@ -84,6 +84,8 @@ pub(crate) struct Builder<'a, 'h> {
     /// Expressions whose temporary outlives its usual scope (`let x = &temp();`).
     extended: FxHashMap<ExprId, usize>,
     extended_super_lets: FxHashMap<hir::PatId, usize>,
+    /// Constants borrowed in part, whose whole lives forever (`&CONST[i]`).
+    promoted_bases: Vec<ExprId>,
 }
 
 /// A place in a variable from outside a closure, and where the closure has it.
@@ -281,6 +283,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             variables: 0,
             extended: FxHashMap::default(),
             extended_super_lets: FxHashMap::default(),
+            promoted_bases: Vec::new(),
         }
     }
 

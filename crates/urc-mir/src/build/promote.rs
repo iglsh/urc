@@ -27,6 +27,23 @@ impl Builder<'_, '_> {
         }) && !self.has_obstacle(e)
     }
 
+    /// The constant `e`, a part of a constant that isn't one itself, is a part of:
+    /// `CONST[i]`. A borrow of the part borrows from the promoted whole.
+    pub(super) fn promotable_base(&mut self, e: ExprId) -> Option<ExprId> {
+        let mut base = e;
+        loop {
+            base = match self.hir.expr(base).kind {
+                ExprKind::Field(base, _) => base,
+                ExprKind::Index(of, _) if !self.tr.overloaded.contains_key(&base) => of,
+                _ => break,
+            };
+            if self.tr.adjustments.contains_key(&base) {
+                return None;
+            }
+        }
+        (base != e && self.promotable(base, false)).then_some(base)
+    }
+
     fn is_constant(&mut self, e: ExprId) -> bool {
         let adjustments = self.adjustments(e);
         let builtin = adjustments.iter().enumerate().all(|(i, a)| match a.kind {
@@ -106,7 +123,12 @@ impl Builder<'_, '_> {
             }
             // A division may fail, and then only if it's evaluated.
             ExprKind::Binary(op, left, right) if !overloaded => {
-                let supported = self.expr_ty(*left).is_float()
+                // Whether two addresses are equal isn't known before linking.
+                let left_ty = self.expr_ty(*left);
+                if matches!(left_ty.kind(), TyKind::FnPtr(_) | TyKind::RawPtr(..)) {
+                    return false;
+                }
+                let supported = left_ty.is_float()
                     || !matches!(
                         op,
                         BinOpKind::Div | BinOpKind::Rem | BinOpKind::And | BinOpKind::Or
