@@ -19,7 +19,8 @@ pub mod target;
 pub use diagnostic::{Diag, DiagCtxt, Label, Level, render_human};
 pub use edition::Edition;
 pub use source_map::{
-    FileId, Loc, SourceFile, SourceMap, Span, SyntaxContext, set_stdin, source_map,
+    FileId, Loc, SourceFile, SourceMap, Span, SyntaxContext, normalize_source, set_stdin,
+    source_map,
 };
 pub use symbol::{Ident, Symbol, kw, sym};
 

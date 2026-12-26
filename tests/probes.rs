@@ -285,7 +285,9 @@ fn output_sysroot_crates_and_included_modules() {
     let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
     write(
         "src/main.rs",
-        "include!(\"../data/all.rs\"); fn main() { assert_eq!(part::X + next::Y, 3); }",
+        // With the line ends of another system, which strings don't keep.
+        "include!(\"../data/all.rs\");\r\nfn main() {\r\n    assert_eq!(part::X + next::Y, 3);\r\n    \
+         assert_eq!((\"a\r\nb\", r\"\r\n\", b\"\r\n\"), (\"a\\nb\", \"\\n\", b\"\\n\"));\r\n}",
     );
     write(
         "data/all.rs",

@@ -586,7 +586,8 @@ impl Server<'_> {
     /// The tokens of some text, all at the call.
     fn lex(&self, text: &str) -> Result<Vec<Token>, String> {
         let dcx = DiagCtxt::buffered();
-        let mut tokens = urc_syntax::tokenize(text, 0, &dcx);
+        let text = urc_span::normalize_source(text.to_owned());
+        let mut tokens = urc_syntax::tokenize(&text, 0, &dcx);
         if let Some(diag) = dcx.take().first() {
             return Err(diag.message.clone());
         }

@@ -193,10 +193,8 @@ impl Loader {
             cache.insert(key.clone(), None);
         }
         scope.spawn(move |scope| {
-            let parsed = std::fs::read_to_string(&path).ok().map(|mut text| {
-                if text.starts_with('\u{feff}') {
-                    text.drain(..3);
-                }
+            let parsed = std::fs::read_to_string(&path).ok().map(|text| {
+                let text = urc_span::normalize_source(text);
                 let logical = if relative {
                     path.strip_prefix(directory).unwrap_or(&path)
                 } else {

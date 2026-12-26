@@ -187,6 +187,17 @@ pub fn source_map() -> &'static SourceMap {
 pub(crate) static MAP: crate::sync::Global<SourceMap> =
     crate::sync::Global::new(SourceMap::default);
 
+/// Without the byte order mark, and with `\n` line ends: `"a<CR><LF>b"` is `"a\nb"`.
+pub fn normalize_source(mut text: String) -> String {
+    if text.starts_with('\u{feff}') {
+        text.drain(..3);
+    }
+    if text.contains("\r\n") {
+        text = text.replace("\r\n", "\n");
+    }
+    text
+}
+
 impl SourceMap {
     /// Adds a file. Position 0 is never a file's (it is [`Span::DUMMY`]'s), so the first file
     /// starts at 1.
@@ -213,11 +224,7 @@ impl SourceMap {
     }
 
     pub fn load_file(&self, path: &Path) -> std::io::Result<Arc<SourceFile>> {
-        let mut src = std::fs::read_to_string(path)?;
-        // A byte order mark is not part of the source.
-        if src.starts_with('\u{feff}') {
-            src.drain(..3);
-        }
+        let src = normalize_source(std::fs::read_to_string(path)?);
         let name = if STDIN.get().is_some_and(|stdin| stdin == path) {
             "<anon>".to_owned()
         } else {
