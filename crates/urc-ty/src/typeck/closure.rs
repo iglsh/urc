@@ -152,6 +152,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         })
     }
 
+    /// What a trait bound says about its type beyond the bound itself.
+    fn implied_by(&self, bound: TraitRef) -> Vec<Predicate> {
+        let mut implied = vec![Predicate::Trait(bound)];
+        crate::traits::elaborate(self.tcx, &mut implied);
+        implied.split_off(1)
+    }
+
     /// What the context says about a closure's signature: an expected `fn` pointer type, or
     /// `Fn*` bounds pending on the expected type variable.
     fn deduce_closure_sig(&self, expected: Expectation, n: usize) -> (Option<Vec<Ty>>, Option<Ty>) {
@@ -169,7 +176,29 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             let mut inputs = None;
             let mut output = None;
             let fn_once_output = self.tcx.lang_item("fn_once_output");
+            let mut all = preds.as_slice().to_vec();
             for p in preds.as_slice() {
+                // `dyn Handler`, where `trait Handler: Fn(u8)`.
+                if let ExistentialPredicate::Trait { def, args } = *p
+                    && self.tcx.fn_trait_kind(def).is_none()
+                {
+                    let object = [GenericArg::Ty(t)].into_iter().chain(args.as_slice().iter().copied());
+                    let object = TraitRef::new(def, Args::new(&object.collect::<Vec<_>>()));
+                    all.extend(self.implied_by(object).into_iter().filter_map(|p| match p {
+                        Predicate::Trait(tr) => Some(ExistentialPredicate::Trait {
+                            def: tr.def,
+                            args: Args::new(&tr.args.as_slice()[1..]),
+                        }),
+                        Predicate::Projection(alias, term) => Some(ExistentialPredicate::Projection {
+                            def: alias.def,
+                            args: Args::new(&alias.args.as_slice()[1..]),
+                            term,
+                        }),
+                        _ => None,
+                    }));
+                }
+            }
+            for p in &all {
                 match *p {
                     ExistentialPredicate::Trait { def, args }
                         if self.tcx.fn_trait_kind(def).is_some() =>
@@ -202,19 +231,29 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let mut output = None;
         let fn_once_output = self.tcx.lang_item("fn_once_output");
         let async_output = self.tcx.lang_item("async_fn_once_output");
+        let is_t = |ty: Ty| {
+            let ty = self.shallow(ty);
+            ty == t || matches!(*ty.kind(), TyKind::Ref(inner, _) if self.shallow(inner) == t)
+        };
+        // `F: Handler`, where `trait Handler: Fn(u8)`, says as much as `F: Fn(u8)`.
+        let mut predicates = Vec::new();
         for obligation in self.obligations.borrow().iter() {
-            match &obligation.predicate {
+            predicates.push(obligation.predicate);
+            if let Predicate::Trait(tr) = obligation.predicate
+                && self.tcx.fn_trait_kind(tr.def).is_none()
+                && self.tcx.async_fn_trait_kind(tr.def).is_none()
+                && is_t(tr.self_ty())
+            {
+                predicates.extend(self.implied_by(tr));
+            }
+        }
+        for predicate in &predicates {
+            match predicate {
                 Predicate::Trait(tr)
                     if self.tcx.fn_trait_kind(tr.def).is_some()
                         || self.tcx.async_fn_trait_kind(tr.def).is_some() =>
                 {
-                    let self_ty = self.shallow(tr.self_ty());
-                    let matches_t = self_ty == t
-                        || match *self_ty.kind() {
-                            TyKind::Ref(inner, _) => self.shallow(inner) == t,
-                            _ => false,
-                        };
-                    if matches_t && let Some(GenericArg::Ty(args)) = tr.args.get(1) {
+                    if is_t(tr.self_ty()) && let Some(GenericArg::Ty(args)) = tr.args.get(1) {
                         let args = self.shallow(args);
                         let fields = args.tuple_fields();
                         if fields.len() == n || (n == 0 && args.is_unit()) {
@@ -226,19 +265,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     if Some(alias.def) == fn_once_output
                         || async_output.is_some() && Some(alias.def) == async_output =>
                 {
-                    let self_ty = alias
-                        .args
-                        .get(0)
-                        .and_then(|a| a.as_ty())
-                        .map(|s| self.shallow(s));
-                    let matches_t = self_ty == Some(t)
-                        || match self_ty.and_then(|st| match *st.kind() {
-                            TyKind::Ref(inner, _) => Some(self.shallow(inner)),
-                            _ => None,
-                        }) {
-                            Some(inner) => inner == t,
-                            None => false,
-                        };
+                    let matches_t = alias.args.get(0).and_then(|a| a.as_ty()).is_some_and(is_t);
                     if matches_t && Some(alias.def) == fn_once_output {
                         output = Some(self.shallow(*ty));
                     } else if matches_t {

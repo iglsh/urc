@@ -504,6 +504,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         }
         // Functions, and closures that capture nothing, meet at their pointer type.
         if let (Some(p1), Some(p2)) = (self.fn_item_pointer(target), self.fn_item_pointer(ty))
+            && let (p1, p2) = as_unsafe_as_each_other(p1, p2)
             && self.infcx.probe(|| self.infcx.unify(p1, p2)).is_ok()
             && self.can_coerce(target, p1)
             && self.can_coerce(ty, p1)
@@ -592,5 +593,16 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
         }
         target
+    }
+}
+
+/// Two function pointer types, both `unsafe` if one is: a safe function serves as an unsafe one.
+fn as_unsafe_as_each_other(a: Ty, b: Ty) -> (Ty, Ty) {
+    match (*a.kind(), *b.kind()) {
+        (TyKind::FnPtr(x), TyKind::FnPtr(y)) if x.unsafe_ != y.unsafe_ => {
+            let make = |sig| Ty::fn_ptr(FnSig { unsafe_: true, ..sig });
+            (make(x), make(y))
+        }
+        _ => (a, b),
     }
 }
