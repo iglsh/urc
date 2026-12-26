@@ -454,14 +454,14 @@ pub struct Solver<'a, 'h> {
     auto_proven_stable: std::cell::RefCell<FxHashSet<TraitRef>>,
     auto_ambiguous: std::cell::RefCell<FxHashSet<AmbiguousAutoGoal>>,
     projection_cache: std::cell::RefCell<FxHashMap<AliasTy, Projected>>,
-    /// Definite answers about traits that aren't auto traits, for goals without inference
-    /// variables. A candidate is evaluated when it's picked and again when it's confirmed:
+    /// Definite answers, but about auto traits, for goals without inference variables. A
+    /// candidate is evaluated when it's picked and again when it's confirmed:
     /// without this, a type made of `n` adapters takes 2^n steps.
-    closed_answers: std::cell::RefCell<FxHashMap<TraitRef, Eval>>,
+    closed_answers: std::cell::RefCell<FxHashMap<Predicate, Eval>>,
     shared_cache: Option<&'a SolverCache>,
 }
 
-const MAX_DEPTH: u32 = 64;
+const MAX_DEPTH: u32 = 128;
 const MAX_NESTING: u32 = 256;
 const MAX_SEARCH_STEPS: u32 = 16_384;
 
@@ -1960,24 +1960,37 @@ impl<'a, 'h> Solver<'a, 'h> {
         answer
     }
 
+    /// The predicate with what's known of its inference variables, if none are left.
+    fn closed(&self, p: Predicate) -> Option<Predicate> {
+        Some(match p {
+            Predicate::Trait(tr) => {
+                let tr = self.infcx.resolve_trait_ref(tr);
+                (!tr.args.has_infer()).then_some(Predicate::Trait(tr))?
+            }
+            Predicate::Projection(alias, ty) => {
+                let ty = self.infcx.resolve_vars(ty);
+                let args = self.infcx.resolve_args(alias.args);
+                (!ty.has_infer() && !args.has_infer())
+                    .then_some(Predicate::Projection(AliasTy { args, ..alias }, ty))?
+            }
+            _ => return None,
+        })
+    }
+
     fn evaluate_depth(&self, p: Predicate, depth: u32) -> Eval {
-        let Predicate::Trait(tr) = p else {
+        if matches!(p, Predicate::Trait(tr) if self.tcx.is_auto_trait(tr.def)) {
+            return self.evaluate_uncached(p, depth);
+        }
+        let Some(p) = self.closed(p) else {
             return self.evaluate_uncached(p, depth);
         };
-        if self.tcx.is_auto_trait(tr.def) {
-            return self.evaluate_uncached(p, depth);
-        }
-        let tr = self.infcx.resolve_trait_ref(tr);
-        if tr.args.has_infer() {
-            return self.evaluate_uncached(p, depth);
-        }
-        if let Some(&answer) = self.closed_answers.borrow().get(&tr) {
+        if let Some(&answer) = self.closed_answers.borrow().get(&p) {
             return answer;
         }
         let answer = self.evaluate_uncached(p, depth);
         // Inside the proof of an auto trait, an answer can assume what is being proven.
         if answer != Eval::Ambiguous && self.auto_stack.borrow().is_empty() {
-            self.closed_answers.borrow_mut().insert(tr, answer);
+            self.closed_answers.borrow_mut().insert(p, answer);
         }
         answer
     }
@@ -2252,18 +2265,20 @@ impl<'a, 'h> Solver<'a, 'h> {
         {
             cache.projections.borrow_mut().insert(alias, *ty);
         }
-        // Closed, obligation-free answers do not depend on speculative inference
-        // state. Reuse them across repeated nested associated types.
-        if closed
-            && match &answer {
-                Projected::Rigid => true,
-                Projected::Normalized(ty, nested) => !ty.has_infer() && nested.is_empty(),
-                _ => false,
+        // Closed answers whose obligations are closed too don't depend on speculative
+        // inference state. Reuse them across repeated nested associated types.
+        let reusable = match &answer {
+            _ if !closed => None,
+            Projected::Rigid => Some(Projected::Rigid),
+            Projected::Normalized(ty, nested) => {
+                let ty = self.infcx.resolve_vars(*ty);
+                let nested: Option<Vec<_>> = nested.iter().map(|&p| self.closed(p)).collect();
+                (nested.filter(|_| !ty.has_infer())).map(|nested| Projected::Normalized(ty, nested))
             }
-        {
-            self.projection_cache
-                .borrow_mut()
-                .insert(alias, answer.clone());
+            _ => None,
+        };
+        if let Some(answer) = reusable {
+            self.projection_cache.borrow_mut().insert(alias, answer);
         }
         answer
     }
