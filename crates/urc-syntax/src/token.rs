@@ -137,15 +137,16 @@ impl Token {
         }
     }
 
-    /// An opaque macro path can still be followed by constructor pattern syntax.
-    pub fn invisible_path(span: Span) -> Self {
+    /// Opens the group of a macro fragment that isn't an expression. The parser needs its
+    /// kind (`path`, `ty`, `item` or `stmt`) where more than one could stand.
+    pub fn open_fragment(kind: &str, span: Span) -> Self {
         let mut token = Self::new(TokenKind::Open(Delim::Invisible), span);
-        token.sym = Symbol::intern("path");
+        token.sym = Symbol::intern(kind);
         token
     }
 
-    pub fn is_invisible_path(self) -> bool {
-        self.kind == TokenKind::Open(Delim::Invisible) && self.sym.as_str() == "path"
+    pub fn opens_fragment(self, kind: &str) -> bool {
+        self.kind == TokenKind::Open(Delim::Invisible) && self.sym.as_str() == kind
     }
 
     pub const fn ident(sym: Symbol, span: Span) -> Token {

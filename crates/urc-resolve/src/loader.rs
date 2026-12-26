@@ -118,7 +118,7 @@ pub fn parse_path(path: &Path, edition: Edition, signatures_only: bool) -> Optio
 
 fn parse_file(file: Arc<SourceFile>, edition: Edition, signatures_only: bool) -> ParsedFile {
     let dcx = DiagCtxt::buffered();
-    let tokens = urc_syntax::tokenize(file.src, file.start, &dcx);
+    let tokens = urc_syntax::tokenize_in(file.src, file.start, edition, &dcx);
     let _ = file.edition.set(edition);
     let mut parser = urc_syntax::Parser::new(&tokens, edition, &dcx);
     parser.omit_dependency_bodies = signatures_only;

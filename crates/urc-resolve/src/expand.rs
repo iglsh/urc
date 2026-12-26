@@ -842,7 +842,8 @@ impl Resolver<'_> {
                         };
                         self.include_dirs.insert(expn, (module, dir));
                         let dcx = &self.sess.dcx;
-                        let mut toks = urc_syntax::tokenize(file.src, file.start, dcx);
+                        let mut toks =
+                            urc_syntax::tokenize_in(file.src, file.start, self.edition, dcx);
                         toks.pop();
                         Ok(toks)
                     }

@@ -72,7 +72,7 @@ impl Parser<'_> {
     pub(crate) fn is_item_start(&self) -> bool {
         let t = self.token;
         if t.kind != TokenKind::Ident {
-            return false;
+            return t.opens_fragment("item");
         }
         let s = t.sym;
         if s == kw::Use
@@ -171,9 +171,7 @@ impl Parser<'_> {
                 kw::Const | kw::Unsafe | kw::Safe | kw::Async | kw::Gen => i += 1,
                 kw::Extern => {
                     i += 1;
-                    if matches!(self.look_kind(i), TokenKind::Literal(_)) {
-                        i += 1;
-                    }
+                    i += self.abi_len(i);
                 }
                 _ => return false,
             }
@@ -269,11 +267,7 @@ impl Parser<'_> {
                 self.check_keyword(kw::Unsafe) && self.is_keyword_ahead(1, &[kw::Extern]);
             let ext_at = if unsafe_first { 1 } else { 0 };
             if self.is_keyword_ahead(ext_at, &[kw::Extern]) {
-                let after = if matches!(self.look_kind(ext_at + 1), TokenKind::Literal(_)) {
-                    ext_at + 2
-                } else {
-                    ext_at + 1
-                };
+                let after = ext_at + 1 + self.abi_len(ext_at + 1);
                 if self.look_kind(after) == TokenKind::Open(Delim::Brace) {
                     let safety = if unsafe_first {
                         let s = self.token.span;
@@ -358,7 +352,7 @@ impl Parser<'_> {
         // `const NAME: T = …;` and `const _: T = …;`
         if self.check_keyword(kw::Const)
             && (self.ident_ahead(1) || self.is_keyword_ahead(1, &[kw::Underscore]))
-            && !self.is_keyword_ahead(1, &[kw::Impl, kw::Trait, kw::Auto, kw::Unsafe])
+            && !(self.is_keyword_ahead(1, &[kw::Auto]) && self.is_keyword_ahead(2, &[kw::Trait]))
         {
             self.bump();
             let ident = self.parse_ident_or_underscore()?;

@@ -411,9 +411,7 @@ impl Parser<'_> {
                 }
                 kw::Extern => {
                     i += 1;
-                    if matches!(self.look_kind(i), TokenKind::Literal(_)) {
-                        i += 1;
-                    }
+                    i += self.abi_len(i);
                 }
                 _ => return false,
             }
@@ -443,7 +441,7 @@ impl Parser<'_> {
         }
         let decl_lo = self.token.span;
         self.expect_keyword(kw::Fn)?;
-        let decl = self.parse_fn_decl(false, false)?;
+        let decl = self.parse_fn_decl(false, true)?;
         let _ = lo;
         Ok(TyKind::BareFn(Box::new(BareFnTy {
             safety,
@@ -1048,7 +1046,8 @@ impl Parser<'_> {
                         | kw::SelfLower
                 ) || self.is_non_reserved_ident(t)
             }
-            TokenKind::Open(Delim::Invisible) => true,
+            // A `$t:ty` can't be a bound, even if it's the path of a trait.
+            TokenKind::Open(Delim::Invisible) => !t.opens_fragment("ty"),
             _ => false,
         }
     }
@@ -1058,7 +1057,8 @@ impl Parser<'_> {
         let mut bounds = Vec::new();
         while self.can_begin_bound() {
             bounds.push(self.parse_generic_bound()?);
-            if !self.eat(TokenKind::Plus) {
+            // `T: Bound += Default` is `T: Bound + = Default`.
+            if !self.break_and_eat(TokenKind::Plus) {
                 break;
             }
         }

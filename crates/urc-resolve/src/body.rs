@@ -831,6 +831,17 @@ impl BodyExpander<'_, '_> {
                 block.stmts.remove(i);
                 continue;
             }
+            // `$e;` for a fragment that is a macro call: a statement too, as in rustc.
+            if let StmtKind::Semi(e) = &mut block.stmts[i].kind
+                && let Some(mac) = fragment_call(e)
+            {
+                let attrs = std::mem::take(&mut e.attrs);
+                block.stmts[i].kind = StmtKind::MacCall(Box::new(MacCallStmt {
+                    mac,
+                    style: MacStmtStyle::Semicolon,
+                    attrs,
+                }));
+            }
             // A macro call statement: replaced by its expansion's statements, which are
             // then processed in turn.
             if let StmtKind::MacCall(m) = &block.stmts[i].kind {
@@ -1067,6 +1078,21 @@ impl BodyExpander<'_, '_> {
             _ => return false,
         }
         true
+    }
+}
+
+/// The macro call that an `$e:expr` fragment consists of.
+fn fragment_call(e: &Expr) -> Option<P<MacCall>> {
+    let ExprKind::Paren(inner) = &e.kind else {
+        return None;
+    };
+    // The parentheses of a fragment take no space.
+    if (inner.span.lo, inner.span.hi) != (e.span.lo, e.span.hi) {
+        return None;
+    }
+    match &inner.kind {
+        ExprKind::MacCall(mac) => Some(mac.clone()),
+        _ => fragment_call(inner),
     }
 }
 

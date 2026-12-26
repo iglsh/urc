@@ -1208,6 +1208,16 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 TyKind::Ref(m.mutbl, Box::new(self.lower_ty(&m.ty)))
             }
             K::BareFn(f) => {
+                if let Some(param) = f.decl.inputs.iter().find(|p| p.is_self()) {
+                    self.emit(err(
+                        param.span,
+                        "`self` parameter is only allowed in associated functions",
+                    ));
+                    return Ty {
+                        kind: TyKind::Err,
+                        span: t.span,
+                    };
+                }
                 let inputs = f
                     .decl
                     .inputs

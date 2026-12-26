@@ -83,7 +83,7 @@ impl Parser<'_> {
             TokenKind::Open(Delim::Bracket) => {
                 PatKind::Slice(self.parse_pat_list(Delim::Bracket)?.0)
             }
-            TokenKind::Open(Delim::Invisible) if t.is_invisible_path() => {
+            TokenKind::Open(Delim::Invisible) if t.opens_fragment("path") => {
                 let path = self.parse_path(PathStyle::Expr)?;
                 return self.parse_pat_after_path(None, path, lo, allow_range);
             }
@@ -294,7 +294,8 @@ impl Parser<'_> {
     }
 
     fn maybe_range_pat_expr(&mut self, e: P<Expr>, lo: Span, allow_range: bool) -> PResult<P<Pat>> {
-        if allow_range && self.check_range_op() {
+        // `&1...2` is `&(1...2)`, which `&1..=2` is too ambiguous for.
+        if self.check_range_op() && (allow_range || self.check(TokenKind::DotDotDot)) {
             return self.parse_range_pat_rest(Some(e), lo);
         }
         let span = e.span;

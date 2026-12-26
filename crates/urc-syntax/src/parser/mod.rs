@@ -164,13 +164,25 @@ impl<'a> Parser<'a> {
         if self.split { None } else { Some(self.pos - 1) }
     }
 
-    /// Returns `(consumed_tokens, split_eaten, split_rest)`.
-    pub fn consumed_split(&self) -> (usize, Option<Token>, Option<Token>) {
-        if self.split {
-            (self.pos - 1, Some(self.prev_token), Some(self.token))
-        } else {
-            (self.pos - 1, None, None)
+    /// How many tokens were consumed, and of a split one the parts that were and the rest.
+    pub fn consumed_split(&self) -> (usize, Vec<Token>, Option<Token>) {
+        let consumed = self.pos - 1;
+        if !self.split {
+            return (consumed, Vec::new(), None);
         }
+        // `>>=` can be split twice.
+        let mut eaten = Vec::new();
+        let mut whole = self.tokens[consumed];
+        while whole.span.lo < self.token.span.lo
+            && let Some((first, rest)) = whole.split_first()
+        {
+            let mut part = Token::new(first, whole.span);
+            part.span.hi = whole.span.lo + first.punct_str().map_or(1, |s| s.len() as u32);
+            whole.span.lo = part.span.hi;
+            whole.kind = rest;
+            eaten.push(part);
+        }
+        (consumed, eaten, Some(self.token))
     }
 
     pub(crate) fn snapshot(&self) -> Snapshot {
@@ -720,8 +732,30 @@ impl<'a> Parser<'a> {
         Ok(lit)
     }
 
+    /// The number of tokens of the ABI at `look(n)`, which a macro fragment can hold.
+    pub(crate) fn abi_len(&self, n: usize) -> usize {
+        let mut depth = 0;
+        while self.look_kind(n + depth) == TokenKind::Open(Delim::Invisible) {
+            depth += 1;
+        }
+        let string = matches!(
+            self.look_kind(n + depth),
+            TokenKind::Literal(LitKind::Str | LitKind::StrRaw(_))
+        );
+        let closes = n + depth + 1;
+        let closed = (closes..closes + depth)
+            .all(|i| self.look_kind(i) == TokenKind::Close(Delim::Invisible));
+        if string && closed { 2 * depth + 1 } else { 0 }
+    }
+
     /// A string literal, as in `extern "C"`.
     pub fn parse_str_lit(&mut self) -> Option<StrLit> {
+        if self.check(TokenKind::Open(Delim::Invisible)) && self.abi_len(0) > 0 {
+            self.bump();
+            let literal = self.parse_str_lit();
+            self.bump();
+            return literal;
+        }
         let t = self.token;
         match t.kind {
             TokenKind::Literal(style @ (LitKind::Str | LitKind::StrRaw(_))) => {

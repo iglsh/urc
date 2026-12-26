@@ -5,7 +5,8 @@
 //! (keywords are interned first, so checking for one is comparing two `u32`s).
 
 use crate::token::{AttrStyle, CommentKind, Delim, LitKind, Token, TokenKind};
-use urc_span::{Diag, DiagCtxt, Span, Symbol, kw};
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
+use urc_span::{Diag, DiagCtxt, Edition, Span, Symbol, kw};
 
 pub struct Lexer<'a> {
     src: &'a str,
@@ -17,12 +18,19 @@ pub struct Lexer<'a> {
     tokens: Vec<Token>,
     /// Open delimiters, to report mismatched ones.
     delims: Vec<(Delim, u32)>,
+    /// Before 2021 `c"…"` and `'r#name` aren't one token.
+    before_2021: bool,
 }
 
 /// Tokenizes a whole file (or any text placed in the source map at `base`). The result ends
 /// with an `Eof` token. Unbalanced delimiters are reported and repaired, so the parser can
 /// rely on every `Open` having its `Close`.
 pub fn tokenize(src: &str, base: u32, dcx: &DiagCtxt) -> Vec<Token> {
+    tokenize_in(src, base, Edition::E2021, dcx)
+}
+
+/// Like `tokenize`, for source of the given edition.
+pub fn tokenize_in(src: &str, base: u32, edition: Edition, dcx: &DiagCtxt) -> Vec<Token> {
     let mut lexer = Lexer {
         src,
         bytes: src.as_bytes(),
@@ -31,6 +39,7 @@ pub fn tokenize(src: &str, base: u32, dcx: &DiagCtxt) -> Vec<Token> {
         dcx,
         tokens: Vec::with_capacity(src.len() / 5 + 16),
         delims: Vec::new(),
+        before_2021: edition < Edition::E2021,
     };
     lexer.skip_shebang();
     lexer.run();
@@ -45,6 +54,15 @@ fn is_id_start(c: char) -> bool {
 #[inline]
 fn is_id_continue(c: char) -> bool {
     c == '_' || c.is_ascii_alphanumeric() || (c > '\x7f' && unicode_ident::is_xid_continue(c))
+}
+
+/// An identifier's symbol: names are the same if their NFC forms are.
+fn intern_name(name: &str) -> Symbol {
+    if name.is_ascii() || is_nfc_quick(name.chars()) == IsNormalized::Yes {
+        Symbol::intern(name)
+    } else {
+        Symbol::intern(&name.nfc().collect::<String>())
+    }
 }
 
 /// Rust's whitespace: `Pattern_White_Space`.
@@ -100,11 +118,20 @@ impl<'a> Lexer<'a> {
         if !self.src.starts_with("#!") {
             return;
         }
-        let rest = &self.src[2..];
-        let after = rest.trim_start_matches(|c: char| is_whitespace(c));
-        // Comments between `#!` and `[` still make it an attribute; rare enough to only check
-        // the common case.
-        if after.starts_with('[') {
+        // Whitespace and comments may stand between `#!` and `[`.
+        let quiet = DiagCtxt::buffered();
+        let mut ahead = Lexer {
+            src: self.src,
+            bytes: self.bytes,
+            pos: 2,
+            base: self.base,
+            dcx: &quiet,
+            tokens: Vec::new(),
+            delims: Vec::new(),
+            before_2021: self.before_2021,
+        };
+        ahead.skip_trivia();
+        if ahead.peek() == b'[' {
             return;
         }
         self.pos = memchr::memchr(b'\n', self.bytes).unwrap_or(self.bytes.len());
@@ -225,13 +252,15 @@ impl<'a> Lexer<'a> {
                 match (b, self.peek_at(1), self.peek_at(2)) {
                     (b'b', b'\'', _) => return self.quoted(lo, 2, b'\'', LitKind::Byte),
                     (b'b', b'"', _) => return self.quoted(lo, 2, b'"', LitKind::ByteStr),
-                    (b'c', b'"', _) => return self.quoted(lo, 2, b'"', LitKind::CStr),
+                    (b'c', b'"', _) if !self.before_2021 => {
+                        return self.quoted(lo, 2, b'"', LitKind::CStr);
+                    }
                     (b'b', b'r', b'"' | b'#') => {
                         if let Some(()) = self.raw_str(lo, 2, LitKind::ByteStrRaw) {
                             return;
                         }
                     }
-                    (b'c', b'r', b'"' | b'#') => {
+                    (b'c', b'r', b'"' | b'#') if !self.before_2021 => {
                         if let Some(()) = self.raw_str(lo, 2, LitKind::CStrRaw) {
                             return;
                         }
@@ -250,7 +279,7 @@ impl<'a> Lexer<'a> {
                             self.pos = lo + 2;
                             let name_lo = self.pos;
                             self.eat_ident_chars();
-                            let sym = Symbol::intern(&self.src[name_lo..self.pos]);
+                            let sym = intern_name(&self.src[name_lo..self.pos]);
                             return self.push_sym(RawIdent, lo, sym, kw::Empty);
                         }
                     }
@@ -308,7 +337,7 @@ impl<'a> Lexer<'a> {
         if self.peek() >= 0x80 {
             self.eat_ident_chars();
         }
-        let sym = Symbol::intern(&self.src[lo..self.pos]);
+        let sym = intern_name(&self.src[lo..self.pos]);
         self.push_sym(TokenKind::Ident, lo, sym, kw::Empty);
     }
 
@@ -531,13 +560,14 @@ impl<'a> Lexer<'a> {
     fn quote(&mut self, lo: usize) {
         let first = self.char_at(lo + 1);
         // `'r#name`: a raw lifetime.
-        if self.peek_at(1) == b'r'
+        if !self.before_2021
+            && self.peek_at(1) == b'r'
             && self.peek_at(2) == b'#'
             && self.char_at(lo + 3).is_some_and(is_id_start)
         {
             self.pos = lo + 3;
             self.eat_ident_chars();
-            let sym = Symbol::intern(&format!("'{}", &self.src[lo + 3..self.pos]));
+            let sym = intern_name(&format!("'{}", &self.src[lo + 3..self.pos]));
             return self.push_sym(TokenKind::RawLifetime, lo, sym, kw::Empty);
         }
         let can_be_lifetime = match first {
@@ -562,7 +592,7 @@ impl<'a> Lexer<'a> {
                 let suffix = self.suffix();
                 return self.push_sym(TokenKind::Literal(LitKind::Err), lo, sym, suffix);
             }
-            let sym = Symbol::intern(&self.src[lo..self.pos]);
+            let sym = intern_name(&self.src[lo..self.pos]);
             return self.push_sym(TokenKind::Lifetime, lo, sym, kw::Empty);
         }
         self.quoted(lo, 1, b'\'', LitKind::Char);

@@ -497,6 +497,10 @@ impl Parser<'_> {
                         lo.to(span),
                     );
                 }
+                // `x.0. 1` lexes as `x`, `.`, `0.`, `1`.
+                if text.ends_with('.') {
+                    return self.parse_dot_suffix(e);
+                }
                 Ok(e)
             }
             TokenKind::Ident | TokenKind::RawIdent => {
@@ -1242,11 +1246,15 @@ impl Parser<'_> {
                     // A field path passed through a macro's `expr` fragment comes in
                     // invisible delimiters.
                     while self.eat(TokenKind::Open(Delim::Invisible)) {}
+                    let mut dot = false;
                     match self.token.kind {
                         TokenKind::Literal(LitKind::Float) => {
                             let t = self.token;
                             self.bump();
-                            for part in t.sym.as_str().split('.') {
+                            // `0. 1` lexes as `0.`, `1`.
+                            let text = t.sym.as_str();
+                            dot = text.ends_with('.');
+                            for part in text.trim_end_matches('.').split('.') {
                                 fields.push(Ident::new(Symbol::intern(part), t.span));
                             }
                         }
@@ -1257,7 +1265,8 @@ impl Parser<'_> {
                         _ => fields.push(self.parse_ident_any()?),
                     }
                     while self.eat(TokenKind::Close(Delim::Invisible)) {}
-                    if !self.eat(TokenKind::Dot) {
+                    // `0 .1` comes from the library's macro as two fragments.
+                    if !dot && !self.eat(TokenKind::Dot) {
                         break;
                     }
                 }
@@ -1428,6 +1437,26 @@ impl Parser<'_> {
         let attrs = self.parse_outer_attributes()?;
         let lo = attrs.first().map_or(self.token.span, |a| a.span);
 
+        // A `$s:stmt` fragment is a whole statement: a `;` after it is another one.
+        if self.token.opens_fragment("stmt") {
+            self.bump();
+            let stmt = self.parse_stmt_fragment()?;
+            self.expect(TokenKind::Close(Delim::Invisible))?;
+            return Ok(stmt.map(|mut stmt| {
+                let own = match &mut stmt.kind {
+                    StmtKind::Let(local) => Some(&mut local.attrs),
+                    StmtKind::Item(item) => Some(&mut item.attrs),
+                    StmtKind::Expr(e) | StmtKind::Semi(e) => Some(&mut e.attrs),
+                    StmtKind::MacCall(mac) => Some(&mut mac.attrs),
+                    StmtKind::Empty => None,
+                };
+                if let Some(own) = own {
+                    own.splice(0..0, attrs);
+                }
+                stmt
+            }));
+        }
+
         let super_ = if self.check_keyword(kw::Super) && self.look(1).is_keyword(kw::Let) {
             self.bump();
             Some(self.prev_token.span)
@@ -1492,6 +1521,7 @@ impl Parser<'_> {
             if (brace && !matches!(self.token.kind, TokenKind::Dot | TokenKind::Question))
                 || self.check(TokenKind::Semi)
                 || self.check(TokenKind::Eof)
+                || (self.stmt_fragment && self.check(TokenKind::Close(Delim::Invisible)))
             {
                 let style = if !self.stmt_fragment && self.eat(TokenKind::Semi) {
                     MacStmtStyle::Semicolon
@@ -1544,9 +1574,9 @@ impl Parser<'_> {
                 span: self.prev_token.span,
             }));
         }
-        self.stmt_fragment = true;
+        let outer = std::mem::replace(&mut self.stmt_fragment, true);
         let r = self.parse_full_stmt();
-        self.stmt_fragment = false;
+        self.stmt_fragment = outer;
         r
     }
 

@@ -67,6 +67,8 @@ impl FragKind {
                 | FragKind::Path
                 | FragKind::Pat
                 | FragKind::PatParam
+                | FragKind::Item
+                | FragKind::Stmt
         )
     }
 }
@@ -627,10 +629,7 @@ fn may_begin_with(kind: FragKind, t: &Token, edition2018: bool) -> bool {
                 || (t.kind == K::Ident && (t.sym == kw::True || t.sym == kw::False))
         }
         FragKind::Vis => can_begin_vis(t, edition2018),
-        FragKind::Block => matches!(
-            t.kind,
-            K::Open(Delim::Brace) | K::Open(Delim::Invisible) | K::Lifetime
-        ),
+        FragKind::Block => matches!(t.kind, K::Open(Delim::Brace | Delim::Invisible)),
         FragKind::Path | FragKind::Meta => matches!(
             t.kind,
             K::PathSep | K::Ident | K::RawIdent | K::Open(Delim::Invisible)
@@ -892,10 +891,10 @@ fn parse_nonterminal(
             None,
         ));
     }
-    let (frag_tokens, span) = if let Some(eaten) = split_eaten {
+    let (frag_tokens, span) = if let Some(last) = split_eaten.last() {
+        let span = first.span.to(last.span);
         let mut t = tokens[..n].to_vec();
-        t.push(eaten);
-        let span = first.span.to(eaten.span);
+        t.extend(split_eaten);
         (t.into(), span)
     } else {
         (tokens[..n].into(), first.span.to(tokens[n - 1].span))
@@ -1217,11 +1216,17 @@ impl Transcriber<'_> {
                     Some(idx) => match self.lookup(idx).clone() {
                         NamedMatch::Single(frag) => {
                             if frag.kind.wrapped() {
-                                let open = if frag.kind == FragKind::Path {
-                                    Token::invisible_path(frag.span)
-                                } else {
-                                    Token::new(TokenKind::Open(Delim::Invisible), frag.span)
+                                let kind = match frag.kind {
+                                    FragKind::Path => Some("path"),
+                                    FragKind::Ty => Some("ty"),
+                                    FragKind::Item => Some("item"),
+                                    FragKind::Stmt => Some("stmt"),
+                                    _ => None,
                                 };
+                                let open = kind.map_or_else(
+                                    || Token::new(TokenKind::Open(Delim::Invisible), frag.span),
+                                    |kind| Token::open_fragment(kind, frag.span),
+                                );
                                 self.out.push(open);
                                 self.out.extend_from_slice(&frag.tokens);
                                 self.out.push(Token::new(

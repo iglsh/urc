@@ -5,7 +5,7 @@ pub mod lexer;
 pub mod parser;
 pub mod token;
 
-pub use lexer::tokenize;
+pub use lexer::{tokenize, tokenize_in};
 pub use parser::{
     Edition, MAX_DEPTH, PARSER_STACK_SIZE, PErr, PResult, Parser, PathStyle, parse_file,
 };
