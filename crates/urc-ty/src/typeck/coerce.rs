@@ -600,7 +600,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
 fn as_unsafe_as_each_other(a: Ty, b: Ty) -> (Ty, Ty) {
     match (*a.kind(), *b.kind()) {
         (TyKind::FnPtr(x), TyKind::FnPtr(y)) if x.unsafe_ != y.unsafe_ => {
-            let make = |sig| Ty::fn_ptr(FnSig { unsafe_: true, ..sig });
+            let make = |sig| {
+                Ty::fn_ptr(FnSig {
+                    unsafe_: true,
+                    ..sig
+                })
+            };
             (make(x), make(y))
         }
         _ => (a, b),

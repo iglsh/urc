@@ -419,7 +419,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                             if let Some(hir::FormatCount::Arg(index)) = count
                                 && let Some(&ty) = types.get(*index)
                             {
-                                self.demand_eq(span, Ty::USIZE, ty);
+                                // It's used through a reference, which coerces.
+                                self.demand_eq(span, Ty::USIZE, self.behind_references(ty));
                             }
                         }
                     }
@@ -442,6 +443,16 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 Ty::USIZE
             }
             ExprKind::Err => Ty::ERROR,
+        }
+    }
+
+    fn behind_references(&self, mut ty: Ty) -> Ty {
+        loop {
+            ty = self.shallow(ty);
+            match *ty.kind() {
+                TyKind::Ref(inner, _) => ty = inner,
+                _ => return ty,
+            }
         }
     }
 

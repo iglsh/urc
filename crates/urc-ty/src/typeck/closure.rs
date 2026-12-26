@@ -182,18 +182,22 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 if let ExistentialPredicate::Trait { def, args } = *p
                     && self.tcx.fn_trait_kind(def).is_none()
                 {
-                    let object = [GenericArg::Ty(t)].into_iter().chain(args.as_slice().iter().copied());
+                    let object = [GenericArg::Ty(t)]
+                        .into_iter()
+                        .chain(args.as_slice().iter().copied());
                     let object = TraitRef::new(def, Args::new(&object.collect::<Vec<_>>()));
                     all.extend(self.implied_by(object).into_iter().filter_map(|p| match p {
                         Predicate::Trait(tr) => Some(ExistentialPredicate::Trait {
                             def: tr.def,
                             args: Args::new(&tr.args.as_slice()[1..]),
                         }),
-                        Predicate::Projection(alias, term) => Some(ExistentialPredicate::Projection {
-                            def: alias.def,
-                            args: Args::new(&alias.args.as_slice()[1..]),
-                            term,
-                        }),
+                        Predicate::Projection(alias, term) => {
+                            Some(ExistentialPredicate::Projection {
+                                def: alias.def,
+                                args: Args::new(&alias.args.as_slice()[1..]),
+                                term,
+                            })
+                        }
                         _ => None,
                     }));
                 }
@@ -253,7 +257,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     if self.tcx.fn_trait_kind(tr.def).is_some()
                         || self.tcx.async_fn_trait_kind(tr.def).is_some() =>
                 {
-                    if is_t(tr.self_ty()) && let Some(GenericArg::Ty(args)) = tr.args.get(1) {
+                    if is_t(tr.self_ty())
+                        && let Some(GenericArg::Ty(args)) = tr.args.get(1)
+                    {
                         let args = self.shallow(args);
                         let fields = args.tuple_fields();
                         if fields.len() == n || (n == 0 && args.is_unit()) {

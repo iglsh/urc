@@ -5,7 +5,7 @@ use crate::mir::*;
 use std::sync::Arc;
 use urc_hir::{DefId, FormatArgs, FormatCount, FormatPiece, FormatTrait, Mutability};
 use urc_span::{Span, Symbol};
-use urc_ty::{Args, Const, GenericArg, Ty};
+use urc_ty::{Args, Const, GenericArg, Ty, TyKind};
 
 impl Builder<'_, '_> {
     fn format_method(&self, def: DefId, name: &str) -> Result<DefId, String> {
@@ -155,12 +155,26 @@ impl Builder<'_, '_> {
             } else {
                 Args::EMPTY
             };
+            // `{:w$}` where `w` is a `&usize`.
+            let mut value = value.clone();
+            let mut counted = *ty;
+            while trait_.is_none()
+                && let TyKind::Ref(inner, _) = *counted.kind()
+                && let Operand::Copy(place) | Operand::Move(place) = &value
+            {
+                let shorter = self.temp(counted, span);
+                let place = place.clone().deref();
+                let read = Rvalue::Use(Operand::Copy(place));
+                self.assign(block, Place::local(shorter), read, span);
+                value = Operand::Copy(Place::local(shorter));
+                counted = inner;
+            }
             let local = self.temp(argument_ty, span);
             block = self.emit_call(
                 block,
                 Place::local(local),
                 function(method, args),
-                vec![value.clone()],
+                vec![value],
                 span,
             );
             operands.push(Operand::Move(Place::local(local)));
