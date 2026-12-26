@@ -157,6 +157,8 @@ pub struct TypeckResults {
     pub offset_of: FxHashMap<ExprId, (Ty, Vec<(u32, u32, Ty)>)>,
     /// Hidden types defined by this function, keyed by opaque owner and index.
     pub opaque_hidden: Vec<((hir::DefId, u32), Ty)>,
+    /// What was taken to hold for coroutines of this body before it was known what they keep.
+    pub coroutine_obligations: Vec<(TraitRef, Span)>,
     /// Patterns that are constants (`FOO`, `Self::MAX`, `Alignment::MIN`): the item and
     /// its arguments.
     pub pat_consts: FxHashMap<PatId, (DefId, Args)>,
@@ -593,9 +595,16 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     keep.push(obligation);
                     continue;
                 }
+                let unfinished = crate::UNFINISHED.get();
                 match self.process_obligation(p, span) {
                     ObligationResult::Done(nested) => {
                         progress = true;
+                        if unfinished != crate::UNFINISHED.get()
+                            && let Predicate::Trait(goal) = p
+                        {
+                            let mut results = self.r.borrow_mut();
+                            results.coroutine_obligations.push((goal, span));
+                        }
                         for n in nested {
                             self.obligations.borrow_mut().push(Obligation::new(n, span));
                         }
@@ -747,6 +756,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 let tr = self.infcx.resolve_trait_ref(tr);
                 let self_ty = tr.self_ty();
                 if self_ty.has_errors() {
+                    return;
+                }
+                if self.tcx.is_auto_trait(tr.def) && self.tcx.is_coroutine(self_ty) {
+                    self.emit(self.tcx.unsafe_future(tr).span(span, ""));
                     return;
                 }
                 // `Trait<A, B>`: the arguments after `Self`.
@@ -978,6 +991,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     fn writeback(self) -> TypeckResults {
         let mut r = self.r.into_inner();
         let infcx = &self.infcx;
+        for (goal, _) in &mut r.coroutine_obligations {
+            goal.args = crate::fold::fold_args(infcx.resolve_args(goal.args), &mut Erased);
+        }
+        let mut seen = urc_span::FxHashSet::default();
+        r.coroutine_obligations.retain(|goal| seen.insert(*goal));
         r.opaque_hidden = self
             .opaques
             .borrow()
@@ -1131,33 +1149,31 @@ enum ObligationResult {
 }
 
 /// Unresolved variables after reporting become errors.
-fn erase_infer(t: Ty) -> Ty {
-    if !t.has_infer() {
-        return t;
-    }
-    use crate::fold::TypeFolder;
-    struct E;
-    impl TypeFolder for E {
-        fn fold_ty(&mut self, t: Ty) -> Ty {
-            if !t.has_infer() {
-                return t;
-            }
-            match t.kind() {
-                TyKind::Infer(InferTy::IntVar(_)) => Ty::I32,
-                TyKind::Infer(InferTy::FloatVar(_)) => Ty::F64,
-                TyKind::Infer(_) => Ty::ERROR,
-                _ => crate::fold::super_fold_ty(t, self),
-            }
+/// Replaces what's left of inference variables.
+struct Erased;
+impl crate::fold::TypeFolder for Erased {
+    fn fold_ty(&mut self, t: Ty) -> Ty {
+        if !t.has_infer() {
+            return t;
         }
+        match t.kind() {
+            TyKind::Infer(InferTy::IntVar(_)) => Ty::I32,
+            TyKind::Infer(InferTy::FloatVar(_)) => Ty::F64,
+            TyKind::Infer(_) => Ty::ERROR,
+            _ => crate::fold::super_fold_ty(t, self),
+        }
+    }
 
-        fn fold_const(&mut self, c: Const) -> Const {
-            match c.kind() {
-                ConstKind::Infer(_) => Const::error(c.ty()),
-                _ => crate::fold::super_fold_const(c, self),
-            }
+    fn fold_const(&mut self, c: Const) -> Const {
+        match c.kind() {
+            ConstKind::Infer(_) => Const::error(c.ty()),
+            _ => crate::fold::super_fold_const(c, self),
         }
     }
-    E.fold_ty(t)
+}
+
+fn erase_infer(t: Ty) -> Ty {
+    crate::fold::TypeFolder::fold_ty(&mut Erased, t)
 }
 
 fn erase_args(a: Args) -> Args {

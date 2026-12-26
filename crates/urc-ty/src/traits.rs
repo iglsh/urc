@@ -1552,14 +1552,17 @@ impl<'a, 'h> Solver<'a, 'h> {
             TyKind::Array(e, _) | TyKind::Slice(e) | TyKind::Ref(e, _) | TyKind::RawPtr(e, _) => {
                 Some(vec![same(e)])
             }
-            TyKind::Closure(c, args) | TyKind::Coroutine(c, args) => Some(
-                self.closures
-                    .closure_upvars(c, args)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(same)
-                    .collect(),
-            ),
+            TyKind::Closure(c, args) => {
+                let captures = self.closures.closure_upvars(c, args).unwrap_or_default();
+                Some(captures.into_iter().map(same).collect())
+            }
+            TyKind::Coroutine(c, args) => {
+                let mut parts = self.closures.closure_upvars(c, args).unwrap_or_default();
+                if let Some(kept) = self.tcx.kept_in_coroutine(c) {
+                    parts.extend(kept.iter().map(|ty| ty.subst(args)));
+                }
+                Some(parts.into_iter().map(same).collect())
+            }
             TyKind::Pat(base, _) => Some(vec![same(base)]),
             _ => Some(Vec::new()),
         }

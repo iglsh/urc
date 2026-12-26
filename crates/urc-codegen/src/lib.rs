@@ -35,6 +35,9 @@ use urc_span::{FxHashMap, FxHashSet};
 use urc_ty::{Abi, Args, Const, ConstKind, Ty, TyCtxt, TyKind};
 use x86_64::asm::{Reloc, RelocKind};
 
+/// See [`TyCtxt::kept_types`].
+pub use urc_mir::build::coroutine::kept_types;
+
 /// The evaluator for constants in types; see [`TyCtxt::interpreter`].
 pub fn const_interpreter(target: &Target) -> urc_ty::ConstInterpreter {
     let target = target.clone();

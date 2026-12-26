@@ -173,7 +173,24 @@ pub fn constructor(tcx: &TyCtxt<'_>, body_id: BodyId) -> Body {
     }
 }
 
+/// The types of what a coroutine keeps while it's suspended, besides its captures. `None` if
+/// there are errors in it.
+pub fn kept_types(tcx: &TyCtxt<'_>, c: ClosureRef) -> Option<Vec<Ty>> {
+    let kept = build_parts(tcx, c, tcx.overflow_checks, true).fields;
+    (!kept.iter().any(|ty| ty.has_errors())).then_some(kept)
+}
+
 pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> CoroutineBody {
+    build_parts(tcx, c, overflow_checks, false)
+}
+
+/// With `only_kept`, the fields are only what [`kept_types`] asks for.
+fn build_parts(
+    tcx: &TyCtxt<'_>,
+    c: ClosureRef,
+    overflow_checks: bool,
+    only_kept: bool,
+) -> CoroutineBody {
     if c.body == u32::MAX {
         let span = tcx
             .hir
@@ -290,7 +307,18 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     let (returned, panicked) = (last, last - 1);
     let mut raw_tys: Vec<_> = body.locals.iter().map(|local| local.ty).collect();
     let (saved_locals, conflicts) =
-        super::coroutine_liveness::saved_locals(tcx, &body, &pending, &polled, is_gen);
+        super::coroutine_liveness::saved_locals(tcx, &body, &pending, &polled, is_gen, only_kept);
+    if only_kept {
+        let types = saved_locals.iter().map(|local| raw_tys[local.index()]);
+        return CoroutineBody {
+            fields: types.collect(),
+            body: Arc::new(body),
+            conflicts,
+            captures: 0,
+            saved: 0,
+            drops: Vec::new(),
+        };
+    }
     let saved = saved_locals.len();
     let mut fields = cap.clone();
     fields.push(state_ty);

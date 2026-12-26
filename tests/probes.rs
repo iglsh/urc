@@ -193,3 +193,84 @@ fn attributes_are_resolved_like_other_macros() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Whether a future is `Send` depends on what it keeps over its `.await`s, not on all it uses.
+#[test]
+fn futures_are_send_by_what_they_keep() {
+    let root = std::env::temp_dir().join(format!("urc-futures-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let prelude = "#![allow(unused)]
+        use std::{cell::Cell, future::Future, pin::Pin, rc::Rc, sync::Mutex};
+        fn send<T: Send>(_: T) {}
+        fn sync<T: Sync>(_: T) {}
+        async fn tick() {}
+        async fn take<T>(_: T) {}
+        async fn keep<T>(make: impl Fn() -> T) { let value = make(); tick().await; }
+        async fn inner() { let r = Rc::new(1); tick().await; }
+        async fn outer() { inner().await }
+        ";
+    let (accepted, refused) = (true, false);
+    let programs = [
+        (
+            accepted,
+            "send(async { let r = Rc::new(1); drop(r); tick().await; });",
+        ),
+        (
+            accepted,
+            "send(async { { let r = Rc::new(1); } tick().await; });",
+        ),
+        (
+            accepted,
+            "send(async { let n = *Rc::new(5); take(n).await; });",
+        ),
+        (
+            accepted,
+            "send(async { let c = Cell::new(1); tick().await; c.set(2); });",
+        ),
+        (accepted, "send(keep(|| 1));"),
+        (
+            accepted,
+            "fn count(n: u32) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+                 Box::pin(async move { if n > 0 { count(n - 1).await } })
+             }",
+        ),
+        (
+            refused,
+            "send(async { let r = Rc::new(1); tick().await; });",
+        ),
+        (
+            refused,
+            "send(async { let r = Rc::new(1); r.clone(); drop(r); tick().await; });",
+        ),
+        (refused, "send(async { take(*Rc::new(5)).await; });"),
+        (
+            refused,
+            "sync(async { let c = Cell::new(1); tick().await; c.set(2); });",
+        ),
+        (
+            refused,
+            "send(async { let m = Mutex::new(1); let guard = m.lock(); tick().await; });",
+        ),
+        (refused, "send(keep(|| Rc::new(1)));"),
+        (refused, "send(outer());"),
+        (
+            refused,
+            "let _: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(inner());",
+        ),
+    ];
+    let out = root.to_str().unwrap();
+    let arguments = ["--edition=2024", "--emit=metadata", "--out-dir", out, "-"];
+    for compiler in [env!("CARGO_BIN_EXE_urc"), "rustc"] {
+        for (accepts, body) in programs {
+            let source = format!("{prelude} fn main() {{ {body} }}");
+            let output = compile(compiler, &arguments, &source);
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(
+                output.status.success(),
+                accepts,
+                "{compiler}: {body}: {errors}"
+            );
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

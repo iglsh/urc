@@ -89,6 +89,10 @@ pub struct TyCtxt<'h> {
     /// more than the evaluator in `consteval` handles. The driver sets it: the interpreter
     /// needs MIR and layouts, which are built on this crate.
     pub interpreter: Option<ConstInterpreter>,
+    /// The types of what a coroutine keeps while it's suspended, besides its captures. Set
+    /// by the driver as well: which these are is only known in MIR.
+    pub kept_types: Option<fn(&TyCtxt<'_>, ty::ClosureRef) -> Option<Vec<Ty>>>,
+    kept: RwLock<FxHashMap<ty::ClosureRef, Arc<Vec<Ty>>>>,
     /// What the interpreter couldn't evaluate either.
     failed_consts: RwLock<urc_span::FxHashSet<(BodyId, Ty, Args)>>,
     closed_evaluations: RwLock<urc_span::FxHashSet<ty::TraitRef>>,
@@ -126,6 +130,12 @@ thread_local! {
     static QUERIES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     /// Counts the cycles met, for results that would be different without one.
     pub(crate) static CYCLES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Counts the questions about coroutines whose bodies weren't checked yet, for answers
+    /// that have to be looked at again when they are.
+    pub(crate) static UNFINISHED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Coroutines whose kept types are being computed on this thread. What's wrong in them
+    /// is reported when they are compiled.
+    static ACTIVE_COROUTINES: RefCell<Vec<ty::ClosureRef>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A signature query being computed on this thread. Constants that need the interpreter
@@ -260,6 +270,8 @@ impl<'h> TyCtxt<'h> {
             named_opaque_bodies,
             const_values,
             interpreter: None,
+            kept_types: None,
+            kept: RwLock::default(),
             failed_consts,
             closed_evaluations,
         }
@@ -278,7 +290,79 @@ impl<'h> TyCtxt<'h> {
         }
     }
 
+    /// What the coroutine keeps while it's suspended, in terms of its owner's parameters.
+    pub(crate) fn kept_in_coroutine(&self, c: ty::ClosureRef) -> Option<Arc<Vec<Ty>>> {
+        let compute = self.kept_types?;
+        if c.body == u32::MAX {
+            return None;
+        }
+        if let Some(kept) = self.kept.read().unwrap().get(&c) {
+            return Some(kept.clone());
+        }
+        let key = (self as *const Self as usize, BodyId(c.body));
+        if ACTIVE_BODIES.with(|active| active.borrow().contains(&key))
+            || ACTIVE_COROUTINES.with(|active| active.borrow().contains(&c))
+        {
+            UNFINISHED.set(UNFINISHED.get() + 1);
+            return None;
+        }
+        ACTIVE_COROUTINES.with(|active| active.borrow_mut().push(c));
+        let kept = compute(self, c);
+        ACTIVE_COROUTINES.with(|active| active.borrow_mut().pop());
+        let kept = Arc::new(kept?);
+        self.kept.write().unwrap().insert(c, kept.clone());
+        Some(kept)
+    }
+
+    /// Proves again what depended on coroutines of the body itself, now that it's known what
+    /// they keep.
+    fn check_coroutines(&self, body: BodyId) {
+        let results = self.typeck(body);
+        if results.coroutine_obligations.is_empty() || results.tainted_by_errors {
+            return;
+        }
+        let env = traits::ParamEnv::for_item(self, self.hir.body(body).owner);
+        let infcx = infer::InferCtxt::new(self);
+        let solver = traits::Solver::new(self, &infcx, &env, &traits::NoClosures);
+        for &(goal, span) in &results.coroutine_obligations {
+            if solver.evaluate(ty::Predicate::Trait(goal)) == traits::Eval::Fails {
+                self.emit(self.unsafe_future(goal).span(span, ""));
+            }
+        }
+    }
+
+    /// Whether it's a future or generator, or an opaque type that is one.
+    pub(crate) fn is_coroutine(&self, ty: Ty) -> bool {
+        match *ty.kind() {
+            TyKind::Coroutine(..) => true,
+            TyKind::Alias(AliasKind::Opaque, alias) => {
+                let hidden = self.opaque_hidden_type(alias.def, alias.index);
+                matches!(hidden.kind(), TyKind::Coroutine(..))
+            }
+            _ => false,
+        }
+    }
+
+    /// The error for a coroutine that doesn't have an auto trait.
+    pub(crate) fn unsafe_future(&self, goal: ty::TraitRef) -> Diag {
+        let how = match self.hir.name(goal.def).as_str() {
+            "Send" => "sent",
+            "Sync" => "shared",
+            name => {
+                let message = format!(
+                    "the trait bound `{}: {name}` is not satisfied",
+                    goal.self_ty()
+                );
+                return Diag::error(message).code("E0277");
+            }
+        };
+        Diag::error(format!("future cannot be {how} between threads safely"))
+    }
+
     pub fn emit(&self, d: Diag) {
+        if ACTIVE_COROUTINES.with(|active| !active.borrow().is_empty()) {
+            return;
+        }
         self.dcx.emit(d);
     }
 
@@ -506,7 +590,7 @@ impl<'h> TyCtxt<'h> {
             .for_each(|i| {
                 let body = self.hir.body(BodyId(i as u32));
                 if self.hir.is_checked(body.owner) {
-                    let _ = self.typeck(BodyId(i as u32));
+                    self.check_coroutines(BodyId(i as u32));
                 }
             });
         self.validate_named_opaques();
@@ -652,7 +736,7 @@ impl<'h> TyCtxt<'h> {
                     if !started[owner as usize].swap(true, Ordering::Relaxed) {
                         checked(owner, false);
                     }
-                    let _ = self.typeck(BodyId(i as u32));
+                    self.check_coroutines(BodyId(i as u32));
                     if remaining[owner as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
                         checked(owner, true);
                     }

@@ -106,14 +106,17 @@ impl Effects {
     }
 }
 
-/// What a block does to storage, in order: locals it uses, and those it's done with.
+/// What a block does to storage, in order.
 #[derive(Clone, Copy)]
 enum Storage {
     Used(Local),
-    Done(Local),
+    /// There is a pointer to it from here on.
+    Borrowed(Local),
+    Moved(Local),
+    Dead(Local),
 }
 
-fn storage(block: &BasicBlockData, borrowed: &Bits) -> Vec<Storage> {
+fn storage(block: &BasicBlockData) -> Vec<Storage> {
     let mut out = Vec::new();
     // What a statement writes to can't be where its operands are: those are done with after it.
     type See<'a> = &'a mut dyn FnMut(&mut Place, bool);
@@ -126,9 +129,8 @@ fn storage(block: &BasicBlockData, borrowed: &Bits) -> Vec<Storage> {
                     out.push(Storage::Used(*index));
                 }
             }
-            // A pointer to what was moved may still be there.
-            if moves && place.is_local() && !borrowed.contains(place.local) {
-                moved.push(Storage::Done(place.local));
+            if moves && place.is_local() {
+                moved.push(Storage::Moved(place.local));
             }
         });
         out.append(&mut moved);
@@ -138,8 +140,14 @@ fn storage(block: &BasicBlockData, borrowed: &Bits) -> Vec<Storage> {
         step(&mut out, &mut |mut see| {
             super::coroutine::visit_statement(&mut statement, &mut see)
         });
-        if let StatementKind::StorageDead(local) = statement.kind {
-            out.push(Storage::Done(local));
+        match &statement.kind {
+            StatementKind::StorageDead(local) => out.push(Storage::Dead(*local)),
+            StatementKind::Assign(_, Rvalue::Ref(_, place) | Rvalue::RawPtr(_, place))
+                if in_local(place) =>
+            {
+                out.push(Storage::Borrowed(place.local));
+            }
+            _ => {}
         }
     }
     if let Some(mut terminator) = block.terminator.clone() {
@@ -150,17 +158,85 @@ fn storage(block: &BasicBlockData, borrowed: &Bits) -> Vec<Storage> {
     out
 }
 
+/// What a local points to isn't in the local.
+fn in_local(place: &Place) -> bool {
+    !place.projection.contains(&PlaceElem::Deref)
+}
+
+/// What the locals that keep values over a suspension have in `storage`: a move takes it away
+/// unless there may be pointers to it.
+fn step(event: Storage, stored: &mut Bits, borrowed: &Bits) {
+    match event {
+        Storage::Used(local) => stored.insert(local),
+        Storage::Moved(local) if borrowed.contains(local) => {}
+        Storage::Moved(local) | Storage::Dead(local) => stored.remove(local),
+        Storage::Borrowed(_) => {}
+    }
+}
+
+/// The locals whose values are kept while the coroutine is suspended, for what auto traits
+/// it has. As in rustc, a pointer to a local counts from where it's made: what was borrowed
+/// and then moved is still kept.
+fn kept_locals(
+    reachable: &[bool],
+    successors: &[Vec<BasicBlock>],
+    storage: &[Vec<Storage>],
+    live: &[Bits],
+    pending: &[(BasicBlock, BasicBlock)],
+    n: usize,
+) -> Bits {
+    let count = reachable.len();
+    let mut entry = vec![(Bits::new(n), Bits::new(n)); count];
+    let mut queue: VecDeque<_> = (0..count).filter(|&bb| reachable[bb]).collect();
+    let mut queued = reachable.to_vec();
+    let end_of = |bb: usize, entry: &(Bits, Bits)| {
+        let (mut stored, mut borrowed) = entry.clone();
+        for &event in &storage[bb] {
+            step(event, &mut stored, &borrowed);
+            match event {
+                Storage::Borrowed(local) => borrowed.insert(local),
+                Storage::Dead(local) => borrowed.remove(local),
+                _ => {}
+            }
+        }
+        (stored, borrowed)
+    };
+    while let Some(bb) = queue.pop_front() {
+        queued[bb] = false;
+        let (stored, borrowed) = end_of(bb, &entry[bb]);
+        for next in &successors[bb] {
+            let next = next.index();
+            let changed = entry[next].0.union(&stored) | entry[next].1.union(&borrowed);
+            if changed && !queued[next] {
+                queue.push_back(next);
+                queued[next] = true;
+            }
+        }
+    }
+    let mut kept = Bits::new(n);
+    for (suspend, resume) in pending {
+        if reachable[suspend.index()] {
+            let (stored, borrowed) = end_of(suspend.index(), &entry[suspend.index()]);
+            kept.union_intersection(&stored, &borrowed);
+            kept.union_intersection(&stored, &live[resume.index()]);
+        }
+    }
+    kept
+}
+
 /// The locals that need a place in the frame, and for each of them, those that can't be in the
-/// same place.
+/// same place. With `only_kept`, just those whose values are kept while suspended.
 pub fn saved_locals(
     tcx: &TyCtxt<'_>,
     body: &Body,
     pending: &[(BasicBlock, BasicBlock)],
     polled: &[Local],
     generator: bool,
+    only_kept: bool,
 ) -> (Vec<Local>, Vec<Vec<bool>>) {
     let n = body.locals.len();
     let count = body.blocks.len();
+    let drop = crate::layout::LayoutCx::for_frame_drop_analysis(tcx);
     let mut borrowed = Bits::new(n);
     let effects: Vec<_> = body
         .blocks
@@ -174,8 +250,7 @@ pub fn saved_locals(
                         match rv {
                             Rvalue::Ref(_, p) | Rvalue::RawPtr(_, p) => {
                                 e.read(p);
-                                // What a local points to isn't in the local.
-                                if !p.projection.contains(&PlaceElem::Deref) {
+                                if in_local(p) {
                                     borrowed.insert(p.local);
                                 }
                             }
@@ -192,6 +267,10 @@ pub fn saved_locals(
                             e.scoped_here.insert(*local);
                         } else if !e.defs.contains(*local) {
                             e.scoped_from_entry.insert(*local);
+                        }
+                        // The end of a scope drops what is still there.
+                        if only_kept && drop.needs_drop(body.locals[local.index()].ty) {
+                            e.read(&Place::local(*local));
                         }
                         e.consume(&Place::local(*local));
                     }
@@ -318,19 +397,20 @@ pub fn saved_locals(
         }
     }
     // Forward, which locals have storage.
-    let storage: Vec<_> = body
-        .blocks
-        .iter()
-        .map(|bb| storage(bb, &borrowed))
-        .collect();
+    let storage: Vec<_> = body.blocks.iter().map(storage).collect();
+    let numbered = |locals: &Bits| -> Vec<_> {
+        let locals = locals.iter().filter(|i| !matches!(i, 1 | 2));
+        locals.map(|i| Local(i as u32)).collect()
+    };
+    if only_kept {
+        let kept = kept_locals(&reachable, &successors, &storage, &live, pending, n);
+        return (numbered(&kept), Vec::new());
+    }
     let mut stored = vec![Bits::new(n); count];
     let end_of = |bb: usize, stored: &Bits| {
         let mut out = stored.clone();
-        for event in &storage[bb] {
-            match *event {
-                Storage::Used(local) => out.insert(local),
-                Storage::Done(local) => out.remove(local),
-            }
+        for &event in &storage[bb] {
+            step(event, &mut out, &borrowed);
         }
         out
     };
@@ -347,7 +427,6 @@ pub fn saved_locals(
             }
         }
     }
-    let drop = crate::layout::LayoutCx::for_frame_drop_analysis(tcx);
     let mut saved = Bits::new(n);
     // The result only stays on the stack.
     if generator {
@@ -370,10 +449,7 @@ pub fn saved_locals(
             saved.insert(index);
         }
     }
-    let locals: Vec<_> = (0..n)
-        .filter(|i| !matches!(i, 1 | 2) && saved.contains(Local(*i as u32)))
-        .map(|i| Local(i as u32))
-        .collect();
+    let locals = numbered(&saved);
     // Those that have storage at the same time.
     let mut position = vec![None; n];
     for (i, local) in locals.iter().enumerate() {
@@ -392,15 +468,13 @@ pub fn saved_locals(
         for local in stored[bb].iter() {
             conflict(local, &now);
         }
-        for event in &storage[bb] {
-            match *event {
-                Storage::Used(local) => {
-                    if !now.contains(local) {
-                        now.insert(local);
-                        conflict(local.index(), &now);
-                    }
-                }
-                Storage::Done(local) => now.remove(local),
+        for &event in &storage[bb] {
+            let new = matches!(event, Storage::Used(local) if !now.contains(local));
+            step(event, &mut now, &borrowed);
+            if let Storage::Used(local) = event
+                && new
+            {
+                conflict(local.index(), &now);
             }
         }
     }
