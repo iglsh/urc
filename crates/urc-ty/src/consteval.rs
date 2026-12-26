@@ -240,6 +240,8 @@ const EARLY_CONST_FUEL: u32 = 16_384;
 
 struct EvalContext<'a> {
     locals: FxHashMap<hir::LocalId, Val>,
+    /// Locals of whoever asked, who wouldn't see an assignment to them.
+    given: Vec<hir::LocalId>,
     layout: Option<ConstLayout<'a>>,
     return_ty: Option<Ty>,
     fuel: &'a std::cell::Cell<u32>,
@@ -249,6 +251,7 @@ impl<'a> EvalContext<'a> {
     fn new(fuel: &'a std::cell::Cell<u32>) -> Self {
         Self {
             locals: FxHashMap::default(),
+            given: Vec::new(),
             layout: None,
             return_ty: None,
             fuel,
@@ -529,6 +532,7 @@ impl TyCtxt<'_> {
             context
                 .locals
                 .insert(local, Val::Bits(value.try_to_bits()?, value.ty()));
+            context.given.push(local);
         }
         match self.eval_in(&mut context, self.hir.body(body), expr, ty, args, 0)? {
             Val::Bits(value, _) => Some(mask(value, ty, self.pointer_width)),
@@ -1550,6 +1554,7 @@ impl TyCtxt<'_> {
         }
         let mut call = EvalContext {
             locals: FxHashMap::default(),
+            given: Vec::new(),
             layout: context.layout,
             return_ty: Some(sig.output()),
             fuel: context.fuel,
@@ -1782,6 +1787,9 @@ impl TyCtxt<'_> {
                     return None;
                 };
                 let local = hir::LocalId(local);
+                if context.given.contains(&local) {
+                    return None;
+                }
                 let ty = match context.locals.get(&local)? {
                     Val::Bits(_, ty) => *ty,
                     _ => Ty::ERROR,

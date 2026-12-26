@@ -388,7 +388,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 };
                 value = Cow::Owned(self.cx.deref_image(&value, pointee)?);
                 ty = pointee;
-            } else if let PlaceElem::Subslice { from, to, from_end } = projection {
+            } else if let PlaceElem::Subslice { from, to, .. } = projection {
                 let (element, len) = match *ty.kind() {
                     TyKind::Array(element, len) => (element, self.cx.eval_const(len)? as u64),
                     TyKind::Slice(element) => {
@@ -396,11 +396,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     }
                     _ => return Err("constant subslice on a non-array/slice".into()),
                 };
-                let end = if *from_end {
-                    len.checked_sub(*to).ok_or("constant subslice underflow")?
-                } else {
-                    *to
-                };
+                let end = len.checked_sub(*to).ok_or("constant subslice underflow")?;
                 if *from > end || end > len {
                     return Err("constant subslice out of bounds".into());
                 }
@@ -586,6 +582,10 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 };
                 self.scalar(ty, wanted)?
             }
+            ("discriminant_value", [pointer]) => {
+                let value = self.cx.deref_image(pointer, args.ty(0))?;
+                self.scalar(ty, self.discriminant(&value, args.ty(0))?)?
+            }
             ("variant_count", []) => {
                 let TyKind::Adt(def, _) = *args.ty(0).kind() else {
                     return Ok(None);
@@ -632,6 +632,10 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 let (Some((left, a)), Some((right, b))) =
                     (Self::pointer_parts(left), Self::pointer_parts(right))
                 else {
+                    // Addresses without a place are only as far apart as it takes to be equal.
+                    if left.bits().is_some() && left.bits() == right.bits() {
+                        return Ok(Some(self.scalar(ty, 0)?));
+                    }
                     return Err("constant distance between addresses".into());
                 };
                 let size = layout(args.ty(0))?.size as i64;
@@ -717,7 +721,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     ty = pointee;
                     continue;
                 }
-                PlaceElem::Subslice { from, to, from_end } => {
+                PlaceElem::Subslice { from, to, .. } => {
                     let (element, len) = match *ty.kind() {
                         TyKind::Array(element, len) => (element, self.cx.eval_const(len)? as u64),
                         TyKind::Slice(element) => (
@@ -737,11 +741,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                             );
                         }
                     };
-                    let end = if *from_end {
-                        len.checked_sub(*to).ok_or("constant subslice underflow")?
-                    } else {
-                        *to
-                    };
+                    let end = len.checked_sub(*to).ok_or("constant subslice underflow")?;
                     if *from > end || end > len {
                         return Err("constant subslice out of bounds".into());
                     }
@@ -751,9 +751,17 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                         .layout_of(element)
                         .map_err(|e| format!("constant address: {e:?}"))?
                         .size;
-                    pointer.bytes.resize(16, 0);
-                    pointer.bytes[8..16].copy_from_slice(&(end - from).to_le_bytes());
-                    ty = Ty::slice(element);
+                    if matches!(ty.kind(), TyKind::Slice(_)) {
+                        pointer.bytes[8..16].copy_from_slice(&(end - from).to_le_bytes());
+                    } else {
+                        // Of an array it is an array.
+                        let part = PlaceElem::Subslice {
+                            from: *from,
+                            to: *to,
+                            from_end: false,
+                        };
+                        ty = self.ty(urc_mir::mono::projection_ty(self.cx.tcx, ty, &part));
+                    }
                     from.checked_mul(size).ok_or("constant address overflow")?
                 }
                 _ => {
@@ -912,10 +920,20 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             .layout_of(pointee)
             .map_err(|e| format!("constant pointer element: {e:?}"))?
             .size;
-        let delta = index
-            .checked_mul(size as i128)
-            .ok_or("constant pointer offset overflow")?;
+        let delta = if wrapping {
+            index.wrapping_mul(size as i128)
+        } else {
+            index
+                .checked_mul(size as i128)
+                .ok_or("constant pointer offset overflow")?
+        };
         if delta == 0 {
+            return Ok(pointer);
+        }
+        if wrapping && let Some(address) = pointer.bits() {
+            // An address without a place.
+            let address = (address as u64).wrapping_add(delta as u64);
+            pointer.bytes[..8].copy_from_slice(&address.to_le_bytes());
             return Ok(pointer);
         }
         let reloc = pointer
@@ -936,6 +954,82 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             reloc.addend = i64::try_from(addend).map_err(|_| "constant pointer offset overflow")?;
         }
         Ok(pointer)
+    }
+
+    /// The discriminant of a value of type `source_ty`, sign-extended if it's signed.
+    fn discriminant(&self, value: &Image, source_ty: Ty) -> Result<u128, String> {
+        use urc_mir::layout::{Primitive, TagEncoding, Variants};
+        let TyKind::Adt(def, _) = *source_ty.kind() else {
+            return Ok(0);
+        };
+        if !self.cx.tcx.adt_def(def).is_enum() {
+            return Ok(0);
+        }
+        let layout = self
+            .cx
+            .lcx
+            .layout_of(source_ty)
+            .map_err(|e| format!("constant discriminant: {e:?}"))?;
+        let discriminants = self.cx.lcx.discriminants(&self.cx.tcx.adt_def(def));
+        let variant = match &layout.variants {
+            Variants::Single { index } => *index,
+            Variants::Multiple {
+                tag,
+                encoding,
+                tag_offset,
+                ..
+            } => {
+                let size = tag.prim.size(8);
+                let raw = value.field(
+                    *tag_offset,
+                    Image {
+                        bytes: vec![0; size as usize],
+                        align: 1,
+                        relocs: Vec::new(),
+                    },
+                )?;
+                match encoding {
+                    TagEncoding::Direct => {
+                        let mut bits = raw.bits().ok_or("constant enum tag contains a pointer")?;
+                        if matches!(tag.prim, Primitive::Int(_, true)) && size < 16 {
+                            bits =
+                                (((bits << (128 - size * 8)) as i128) >> (128 - size * 8)) as u128;
+                        }
+                        return Ok(bits);
+                    }
+                    TagEncoding::Niche {
+                        untagged,
+                        variants_start,
+                        variants_end,
+                        niche_start,
+                    } => {
+                        if !raw.relocs.is_empty() {
+                            if !matches!(tag.prim, Primitive::Pointer)
+                                || *niche_start != 0
+                                || variants_start != variants_end
+                            {
+                                return Err(format!(
+                                    "unsupported pointer niche constant for {source_ty}: {tag:?}, {encoding:?}"
+                                ));
+                            }
+                            *untagged
+                        } else {
+                            let bits = raw.bits().ok_or("non-scalar constant enum niche")?;
+                            let relative =
+                                bits.wrapping_sub(*niche_start) & (u128::MAX >> (128 - size * 8));
+                            if relative <= (*variants_end - *variants_start) as u128 {
+                                *variants_start + relative as u32
+                            } else {
+                                *untagged
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        Ok(*discriminants
+            .get(variant as usize)
+            .ok_or("invalid constant enum variant")? as u128)
     }
 
     fn rvalue(&mut self, rv: &Rvalue, ty: Ty) -> Result<Image, String> {
@@ -1055,10 +1149,13 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             }
             Rvalue::Cast(CastKind::IntToInt | CastKind::AddrToPtr, input, _) => {
                 let source_ty = self.operand_ty(input);
-                let bits = self
-                    .operand(input)?
-                    .bits()
-                    .ok_or("non-scalar constant cast")?;
+                let value = self.operand(input)?;
+                // An enum's storage is not its discriminant.
+                if matches!(source_ty.kind(), TyKind::Adt(..)) {
+                    let bits = self.discriminant(&value, source_ty)?;
+                    return self.scalar(ty, bits);
+                }
+                let bits = value.bits().ok_or("non-scalar constant cast")?;
                 let bits = if source_ty.is_signed() {
                     urc_ty::consteval::sext(bits, source_ty, self.cx.tcx.pointer_width) as u128
                 } else {
@@ -1175,98 +1272,23 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 Ok(out)
             }
             Rvalue::Discriminant(place) => {
-                use urc_mir::layout::{Primitive, TagEncoding, Variants};
                 let source_ty = self.place_ty(place);
-                let TyKind::Adt(def, _) = *source_ty.kind() else {
-                    return self.scalar(ty, 0);
+                let bits = if matches!(source_ty.kind(), TyKind::Adt(..)) {
+                    self.discriminant(&self.read_place(place)?, source_ty)?
+                } else {
+                    0
                 };
-                let layout = self
-                    .cx
-                    .lcx
-                    .layout_of(source_ty)
-                    .map_err(|e| format!("constant discriminant: {e:?}"))?;
-                let discriminants = self.cx.lcx.discriminants(&self.cx.tcx.adt_def(def));
-                let variant = match &layout.variants {
-                    Variants::Single { index } => *index,
-                    Variants::Multiple {
-                        tag,
-                        encoding,
-                        tag_offset,
-                        ..
-                    } => {
-                        let value = self.read_place(place)?;
-                        let size = tag.prim.size(8);
-                        let raw = value.field(
-                            *tag_offset,
-                            Image {
-                                bytes: vec![0; size as usize],
-                                align: 1,
-                                relocs: Vec::new(),
-                            },
-                        )?;
-                        match encoding {
-                            TagEncoding::Direct => {
-                                let mut bits =
-                                    raw.bits().ok_or("constant enum tag contains a pointer")?;
-                                if matches!(tag.prim, Primitive::Int(_, true)) && size < 16 {
-                                    bits = (((bits << (128 - size * 8)) as i128)
-                                        >> (128 - size * 8))
-                                        as u128;
-                                }
-                                return self.scalar(ty, bits);
-                            }
-                            TagEncoding::Niche {
-                                untagged,
-                                variants_start,
-                                variants_end,
-                                niche_start,
-                            } => {
-                                if !raw.relocs.is_empty() {
-                                    if !matches!(tag.prim, Primitive::Pointer)
-                                        || *niche_start != 0
-                                        || variants_start != variants_end
-                                    {
-                                        return Err(format!(
-                                            "unsupported pointer niche constant for {source_ty}: {tag:?}, {encoding:?}"
-                                        ));
-                                    }
-                                    *untagged
-                                } else {
-                                    let bits =
-                                        raw.bits().ok_or("non-scalar constant enum niche")?;
-                                    let relative = bits.wrapping_sub(*niche_start)
-                                        & (u128::MAX >> (128 - size * 8));
-                                    if relative <= (*variants_end - *variants_start) as u128 {
-                                        *variants_start + relative as u32
-                                    } else {
-                                        *untagged
-                                    }
-                                }
-                            }
-                        }
-                    }
-                };
-                self.scalar(
-                    ty,
-                    *discriminants
-                        .get(variant as usize)
-                        .ok_or("invalid constant enum variant")? as u128,
-                )
+                self.scalar(ty, bits)
             }
             Rvalue::Len(place) => {
                 let len = match *self.place_ty(place).kind() {
                     TyKind::Array(_, len) => self.cx.eval_const(len)?,
-                    TyKind::Slice(element) => {
-                        let size = self
-                            .cx
-                            .lcx
-                            .layout_of(element)
-                            .map_err(|e| format!("constant slice length: {e:?}"))?
-                            .size;
-                        if size == 0 {
-                            return Err("constant ZST slice length isn't supported yet".into());
-                        }
-                        self.read_place(place)?.bytes.len() as u128 / size as u128
+                    slice @ TyKind::Slice(_) => {
+                        let slice = Ty::new(slice);
+                        let pointer = Ty::reference(slice, hir::Mutability::Not);
+                        let metadata = self.address(place, pointer)?;
+                        let metadata = metadata.field(8, self.cx.empty_image(Ty::USIZE)?)?;
+                        metadata.bits().ok_or("constant metadata missing")?
                     }
                     _ => return Err("constant length requires an array or slice".into()),
                 };

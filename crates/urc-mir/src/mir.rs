@@ -243,7 +243,7 @@ pub enum PlaceElem {
         min_length: u64,
         from_end: bool,
     },
-    /// `[from..len - to]` (slice patterns); for arrays `to` counts from the start.
+    /// `[from..len - to]` (slice patterns). `from_end`: of a slice, not an array.
     Subslice {
         from: u64,
         to: u64,

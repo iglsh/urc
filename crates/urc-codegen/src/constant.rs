@@ -1082,9 +1082,19 @@ impl CodegenCx<'_, '_> {
                             .type_dependent
                             .get(&expr)
                             .ok_or("unresolved constant path")?;
+                        // `T::ITEM` may need to see through an opaque type.
+                        let own = c.args.subst(args);
+                        let own: Vec<_> = (own.as_slice().iter())
+                            .map(|&arg| match arg {
+                                urc_ty::GenericArg::Ty(ty) => {
+                                    urc_ty::GenericArg::Ty(self.mono_const_ty(ty, Args::EMPTY))
+                                }
+                                other => other,
+                            })
+                            .collect();
                         (
                             Res::Def(self.tcx.hir.def_kind(c.def), c.def),
-                            c.args.subst(args),
+                            Args::new(&own),
                         )
                     }
                     QPath::LangItem(name, _) => {
