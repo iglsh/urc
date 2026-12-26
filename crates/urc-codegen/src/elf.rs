@@ -251,7 +251,7 @@ impl Object {
         for (n, &i) in order.iter().enumerate() {
             let s = &self.symbols[i];
             sym_index.insert(s.name, n as u32 + 4);
-            let name = strtab.add(s.name.as_str());
+            let name = strtab.add(s.name.as_str().trim_start_matches('\u{1}'));
             let bind = if s.global { 1u8 } else { 0u8 };
             let ty = match s.kind {
                 SymKind::Func => 2u8,

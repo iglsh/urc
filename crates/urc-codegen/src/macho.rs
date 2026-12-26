@@ -213,8 +213,14 @@ pub fn write(object: &Object, arch: Arch) -> Vec<u8> {
     let mut stridx = Vec::new();
     for s in &symbols {
         stridx.push(strings.len() as u32);
-        strings.push(b'_');
-        strings.extend_from_slice(s.name.as_str().as_bytes());
+        // As in LLVM, a name that starts with `\u{1}` is the symbol as it is.
+        match s.name.as_str().strip_prefix('\u{1}') {
+            Some(verbatim) => strings.extend_from_slice(verbatim.as_bytes()),
+            None => {
+                strings.push(b'_');
+                strings.extend_from_slice(s.name.as_str().as_bytes());
+            }
+        }
         strings.push(0);
     }
 

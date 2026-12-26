@@ -3434,7 +3434,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                             );
                             return self.store_result(dest, 4);
                         }
-                        "llvm.aarch64.crypto.sha256h"
+                        "llvm.aarch64.crypto.sha1c"
+                        | "llvm.aarch64.crypto.sha1h"
+                        | "llvm.aarch64.crypto.sha1m"
+                        | "llvm.aarch64.crypto.sha1p"
+                        | "llvm.aarch64.crypto.sha1su0"
+                        | "llvm.aarch64.crypto.sha1su1"
+                        | "llvm.aarch64.crypto.sha256h"
                         | "llvm.aarch64.crypto.sha256h2"
                         | "llvm.aarch64.crypto.sha256su0"
                         | "llvm.aarch64.crypto.sha256su1"
@@ -3448,6 +3454,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         | "llvm.aarch64.neon.tbl1.v16i8"
                         | "llvm.aarch64.neon.pmull64" => {
                             let (size, count, instruction) = match symbol.as_str() {
+                                "llvm.aarch64.crypto.sha1c" => (16, 3, 0x5e1d03fe),
+                                "llvm.aarch64.crypto.sha1h" => (4, 1, 0x5e280bde),
+                                "llvm.aarch64.crypto.sha1m" => (16, 3, 0x5e1d23fe),
+                                "llvm.aarch64.crypto.sha1p" => (16, 3, 0x5e1d13fe),
+                                "llvm.aarch64.crypto.sha1su0" => (16, 3, 0x5e1d33fe),
+                                "llvm.aarch64.crypto.sha1su1" => (16, 2, 0x5e281bfe),
                                 "llvm.aarch64.crypto.sha256h" => (16, 3, 0x5e1d43fe),
                                 "llvm.aarch64.crypto.sha256h2" => (16, 3, 0x5e1d53fe),
                                 "llvm.aarch64.crypto.sha256su0" => (16, 2, 0x5e282bfe),
@@ -3462,41 +3474,43 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                                 "llvm.aarch64.neon.pmull64" => (16, 2, 0x0effe3de),
                                 _ => (16, 1, 0x6e202bde),
                             };
-                            let input_size = if symbol == "llvm.aarch64.neon.pmull64" {
-                                8
-                            } else {
-                                size
+                            let input_size = |index: usize| match symbol.as_str() {
+                                "llvm.aarch64.neon.pmull64" => 8,
+                                // The hash's fifth word.
+                                "llvm.aarch64.crypto.sha1c"
+                                | "llvm.aarch64.crypto.sha1m"
+                                | "llvm.aarch64.crypto.sha1p"
+                                    if index == 1 =>
+                                {
+                                    4
+                                }
+                                _ => size,
                             };
                             let output_ty =
                                 self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, dest));
                             if !self.arm()
                                 || args.len() != count
                                 || self.layout(output_ty)?.size != size
-                                || args.iter().any(|arg| {
+                                || args.iter().enumerate().any(|(index, arg)| {
                                     !self
                                         .layout(self.operand_ty(arg))
-                                        .is_ok_and(|layout| layout.size == input_size)
+                                        .is_ok_and(|layout| layout.size == input_size(index))
                                 })
                             {
                                 return Err("invalid ARM NEON intrinsic signature".into());
                             }
                             let mut sources = Vec::with_capacity(count);
-                            for argument in args {
-                                let slot = self.alloc(input_size, 16);
-                                self.store_operand(mem(Reg::Rbp, slot), argument, input_size)?;
-                                sources.push(mem(Reg::Rbp, slot));
+                            for (index, argument) in args.iter().enumerate() {
+                                let bytes = input_size(index);
+                                let slot = self.alloc(bytes, 16);
+                                self.store_operand(mem(Reg::Rbp, slot), argument, bytes)?;
+                                sources.push((mem(Reg::Rbp, slot), bytes));
                             }
                             let result = self.alloc(size, 16);
                             let Asm::Arm(a) = &mut self.a else {
                                 unreachable!()
                             };
-                            a.neon_operation(
-                                mem(Reg::Rbp, result),
-                                &sources,
-                                input_size,
-                                size,
-                                instruction,
-                            );
+                            a.neon_operation(mem(Reg::Rbp, result), &sources, size, instruction);
                             let destination = self.place(dest, DEST)?;
                             self.copy_mem(destination.mem(0), mem(Reg::Rbp, result), size);
                             return Ok(());

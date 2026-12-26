@@ -498,7 +498,11 @@ fn local_label(target: &Target, index: usize) -> String {
 
 /// A symbol as the assembler spells it.
 fn symbol_text(target: &Target, symbol: &str) -> String {
-    let prefix = if target.os == "macos" { "_" } else { "" };
+    let (prefix, symbol) = match symbol.strip_prefix('\u{1}') {
+        Some(verbatim) => ("", verbatim),
+        None if target.os == "macos" => ("_", symbol),
+        None => ("", symbol),
+    };
     if symbol
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.'))

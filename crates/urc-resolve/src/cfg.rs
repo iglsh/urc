@@ -410,7 +410,9 @@ pub fn attr_str_value(attr: &Attribute) -> Option<Symbol> {
             urc_syntax::ast::ExprKind::Lit(lit)
                 if matches!(lit.kind, LitKind::Str | LitKind::StrRaw(_)) =>
             {
-                Some(lit.symbol)
+                let raw = matches!(lit.kind, LitKind::StrRaw(_));
+                crate::macros::builtin::unescape_str(lit.symbol.as_str(), raw)
+                    .map(|text| Symbol::intern(&text))
             }
             _ => None,
         },

@@ -323,25 +323,24 @@ impl Asm {
     pub fn neon_operation(
         &mut self,
         dst: Mem,
-        inputs: &[Mem],
-        input_bytes: u64,
+        inputs: &[(Mem, u64)],
         output_bytes: u64,
         instruction: u32,
     ) {
-        let load = if input_bytes == 16 {
-            0x3dc00000
-        } else {
-            0xfd400000
-        };
-        for (&source, register) in inputs.iter().zip([30, 31, 29]) {
+        for (&(source, input_bytes), register) in inputs.iter().zip([30, 31, 29]) {
+            let load = match input_bytes {
+                16 => 0x3dc00000,
+                8 => 0xfd400000,
+                _ => 0xbd400000,
+            };
             let encoded = self.memory(load, input_bytes, source);
             self.emit(encoded | register);
         }
         self.emit(instruction);
-        let store = if output_bytes == 16 {
-            0x3d800000
-        } else {
-            0xfd000000
+        let store = match output_bytes {
+            16 => 0x3d800000,
+            8 => 0xfd000000,
+            _ => 0xbd000000,
         };
         let encoded = self.memory(store, output_bytes, dst);
         self.emit(encoded | 30);
