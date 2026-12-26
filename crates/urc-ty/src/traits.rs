@@ -2154,6 +2154,9 @@ impl<'a, 'h> Solver<'a, 'h> {
     }
 
     fn evaluate_inner(&self, p: Predicate, depth: u32) -> Eval {
+        // In normal form, an alias without inference variables is a type of its own: equal to
+        // itself only. One with inference variables may still normalize to anything.
+        let waits = |t: Ty| t.has_aliases() && t.has_infer();
         if depth > MAX_DEPTH {
             return Eval::Ambiguous;
         }
@@ -2209,7 +2212,7 @@ impl<'a, 'h> Solver<'a, 'h> {
                     let t = self.normalize_keep(self.infcx.resolve_vars(t));
                     if self.infcx.unify(t, ty).is_ok() {
                         Eval::Holds
-                    } else if t.has_aliases() || ty.has_aliases() {
+                    } else if waits(t) || waits(ty) {
                         Eval::Ambiguous
                     } else {
                         Eval::Fails
@@ -2220,7 +2223,7 @@ impl<'a, 'h> Solver<'a, 'h> {
                     let ty = self.normalize_keep(self.infcx.resolve_vars(ty));
                     if self.infcx.unify(a, ty).is_ok() {
                         Eval::Holds
-                    } else if a.has_aliases() || ty.has_aliases() {
+                    } else if waits(self.infcx.resolve_vars(a)) || waits(ty) {
                         Eval::Ambiguous
                     } else {
                         Eval::Fails
