@@ -1518,7 +1518,7 @@ impl<'a, 'h> Solver<'a, 'h> {
         }
         let same = |t: Ty| Predicate::Trait(TraitRef::new(tr.def, Args::from_tys(&[t])));
         match *ty.kind() {
-            TyKind::Param(..) | TyKind::Infer(InferTy::TyVar(_)) => None,
+            TyKind::Param(..) | TyKind::Foreign(_) | TyKind::Infer(InferTy::TyVar(_)) => None,
             TyKind::Alias(AliasKind::Projection, _) => None,
             TyKind::Alias(AliasKind::Opaque, a) => {
                 let hidden = self.tcx.opaque_hidden_type(a.def, a.index).subst(a.args);
@@ -1538,6 +1538,9 @@ impl<'a, 'h> Solver<'a, 'h> {
             }
             TyKind::Adt(d, args) => {
                 let adt = self.tcx.adt_def(d);
+                if adt.is_phantom_data {
+                    return Some(vec![same(args.ty(0))]);
+                }
                 Some(
                     adt.variants
                         .iter()
