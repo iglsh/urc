@@ -265,7 +265,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     .map(|t| self.shallow(t))
                     .map(|t| *t.kind())
                 {
-                    Some(TyKind::Array(t, _)) | Some(TyKind::Slice(t)) => Some(t),
+                    // An unknown type would be that of the first element, not of them all.
+                    Some(TyKind::Array(t, _)) | Some(TyKind::Slice(t))
+                        if !self.structurally_resolve(t).is_ty_var() =>
+                    {
+                        Some(t)
+                    }
                     _ => None,
                 };
                 let elem = if let Some(elem) = hint {
@@ -1346,7 +1351,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         if self.evaluate(Predicate::Trait(direct)) != crate::traits::Eval::Fails {
             return Some(direct);
         }
-        if !matches!(self.shallow(index).kind(), TyKind::Ref(..)) {
+        if !matches!(
+            self.shallow(index).kind(),
+            TyKind::Ref(..) | TyKind::FnDef(..) | TyKind::Closure(..)
+        ) {
             return None;
         }
         // Solving the receiver's Index obligation may give the operand a

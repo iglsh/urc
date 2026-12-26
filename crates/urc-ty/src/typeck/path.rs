@@ -92,7 +92,15 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let infer_const = |ty: Ty| self.infcx.new_const_var(ty);
         let mut lowerer = TyLowerer::with_infer(self.tcx, self.owner, &infer, &infer_const);
         lowerer.struct_literal = true;
-        lowerer.lower_args(def, args, parent, self_ty, span)
+        let lowered = lowerer.lower_args(def, args, parent, self_ty, span);
+        if args.is_none() {
+            return lowered;
+        }
+        // `Wrapper::<<Foo as Tr>::Out> { .. }`
+        match *self.normalize(Ty::adt(def, lowered)).kind() {
+            TyKind::Adt(_, args) => args,
+            _ => lowered,
+        }
     }
 
     /// The item `<qself as Trait>::item` names, with the trait's arguments and its own.
