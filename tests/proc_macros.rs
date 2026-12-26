@@ -235,6 +235,11 @@ fn generate_items_and_report_panics(compiler: &str, sysroot: &Path) {
             output
         }
         #[proc_macro]
+        pub fn times_three(mut input: TokenStream) -> TokenStream {
+            input.extend("* 3".parse::<TokenStream>().unwrap());
+            input
+        }
+        #[proc_macro]
         pub fn grouped(input: TokenStream) -> TokenStream {
             use proc_macro::{Delimiter, Group, Punct, Spacing, Literal};
             TokenStream::from_iter([
@@ -442,7 +447,11 @@ fn generate_items_and_report_panics(compiler: &str, sysroot: &Path) {
             /// Text.
             struct Documented;
         }
-        const GROUPED: [u8; host_macros::grouped!(1 + 2)] = [0; 9];
+        const GROUPED: [u8; host_macros::grouped!(1 + 2)] = [0; 7];
+        macro_rules! passed_on {
+            ($number:expr) => { host_macros::times_three!($number) };
+        }
+        const PASSED_ON: [u8; passed_on!(1 + 2)] = [0; 9];
         pub trait GroupedItem {
             host_macros::grouped_item!(#[doc = "A method."] fn answer(&self) -> u32;);
         }

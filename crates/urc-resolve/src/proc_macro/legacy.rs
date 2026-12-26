@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
-use urc_span::{FxHashMap, Span, Symbol, SyntaxContext};
+use urc_span::{FxHashMap, FxHashSet, Span, Symbol, SyntaxContext};
 use urc_syntax::token::{Delim, LitKind, Token};
 
 struct Server {
@@ -155,6 +155,8 @@ pub(super) fn list(
 struct SpanTable {
     entries: Vec<[u32; 5]>,
     indices: FxHashMap<[u32; 5], u32>,
+    /// The ends of the groups without delimiters.
+    fragments: FxHashSet<[[u32; 5]; 2]>,
     file: Option<std::sync::Arc<urc_span::SourceFile>>,
 }
 
@@ -167,6 +169,7 @@ impl SpanTable {
         SpanTable {
             entries: Vec::new(),
             indices: FxHashMap::default(),
+            fragments: FxHashSet::default(),
             file: None,
         }
     }
@@ -248,6 +251,10 @@ impl FlatTree {
                     Delim::Bracket => 3,
                 };
                 let ends = [spans.index(*open), spans.index(*close)];
+                if kind == 0 {
+                    let fragment = ends.map(|index| spans.entries[index as usize]);
+                    spans.fragments.insert(fragment);
+                }
                 self.group(kind, ends, stream, spans)
             }
             Tree::Punct {
@@ -308,6 +315,7 @@ impl FlatTree {
 struct Reply<'a> {
     tree: &'a Value,
     spans: &'a Value,
+    given: &'a SpanTable,
 }
 
 impl Reply<'_> {
@@ -337,6 +345,16 @@ impl Reply<'_> {
         range.map(|index| self.child(index)).collect()
     }
 
+    /// The span that an end of a group has.
+    fn entry(&self, end: usize) -> Result<[u32; 5], String> {
+        let start = Self::number(&self.tree["subtree"], end)? * 5;
+        let mut entry = [0; 5];
+        for (i, part) in entry.iter_mut().enumerate() {
+            *part = Self::number(self.spans, start + i)? as u32;
+        }
+        Ok(entry)
+    }
+
     fn subtree(&self, group: usize) -> Result<Tree, String> {
         let delim = match Self::number(&self.tree["subtree"], group * 5 + 2)? {
             0 => Delim::Invisible,
@@ -346,9 +364,12 @@ impl Reply<'_> {
             _ => return Err("invalid macro delimiter".into()),
         };
         let stream = self.group(group)?;
-        // The server doesn't say which groups the macro made and which it was given and only
-        // passed on, which keep their content together. It makes no difference for one token.
-        let skipped = delim == Delim::Invisible && stream.len() == 1;
+        // As in rustc, one that the macro made doesn't keep its content together, only one that
+        // it was given and passed on.
+        let skipped = delim == Delim::Invisible && {
+            let ends = [self.entry(group * 5)?, self.entry(group * 5 + 1)?];
+            !self.given.fragments.contains(&ends)
+        };
         Ok(Tree::Group {
             delim,
             fragment: Symbol::intern(if skipped { Token::SKIPPED } else { "" }),
@@ -445,6 +466,7 @@ pub(super) fn expand(sysroot: Option<&Path>, call: &super::Call<'_>) -> Result<V
     let reply = Reply {
         tree: &result["Ok"]["tree"],
         spans: &result["Ok"]["span_data_table"],
+        given: &spans,
     };
     // The root is the output's only group if that is all there is.
     Ok(match reply.subtree(0)? {
