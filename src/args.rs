@@ -11,9 +11,13 @@ use urc_span::target::Target;
 
 pub enum Command {
     Compile(Box<Options>, DevFlags),
-    Version { verbose: bool },
+    Version {
+        verbose: bool,
+    },
     Print(Vec<String>, Box<Options>),
     Help,
+    /// Where to read about an error code.
+    Explain(String),
 }
 
 /// urc's own flags, for looking at its stages.
@@ -315,10 +319,15 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
                 o.sysroot = Some(PathBuf::from(take(&mut i, "--sysroot", &args)?))
             }
             _ if matches(&a, "--print") => prints.push(take(&mut i, "--print", &args)?),
-            _ if matches(&a, "--remap-path-prefix")
-                || matches(&a, "--diagnostic-width")
-                || matches(&a, "--explain") =>
-            {
+            _ if matches(&a, "--explain") => {
+                let code = take(&mut i, "--explain", &args)?;
+                let digits = code.trim_start_matches(['E', 'e']);
+                if digits.len() > 4 || digits.parse::<u16>().is_err() {
+                    return Err(format!("{code} is not a valid error code"));
+                }
+                return Ok(Command::Explain(format!("E{digits:0>4}")));
+            }
+            _ if matches(&a, "--remap-path-prefix") || matches(&a, "--diagnostic-width") => {
                 let flag = a.split('=').next().unwrap().to_string();
                 let _ = take(&mut i, &flag, &args)?;
             }

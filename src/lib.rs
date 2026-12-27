@@ -78,6 +78,10 @@ where
             println!("{}", HELP.trim_start());
             0
         }
+        Ok(Command::Explain(code)) => {
+            println!("https://doc.rust-lang.org/error_codes/{code}.html");
+            0
+        }
         Ok(Command::Version { verbose }) => {
             print_version(verbose);
             0
@@ -569,6 +573,20 @@ pub(crate) fn compile_jobs(
             });
         } else {
             tcx.typeck_all();
+        }
+        if tcx.validate
+            && jobs.is_empty()
+            && !sess.opts.batch_check
+            && sess.opts.crate_types == [urc_span::session::CrateType::Bin]
+            && !krate.no_main
+            // What only shows the source doesn't get to it.
+            && !(sess.opts.ignored.iter()).any(|flag| flag.contains("unpretty"))
+        {
+            let file = urc_span::source_map().file_of(krate.span(krate.root).lo);
+            let end = file.map_or(urc_span::Span::DUMMY, |file| {
+                urc_span::Span::new(file.end(), file.end())
+            });
+            urc_ty::check_entry(&tcx, krate.entry, krate.crate_name.as_str(), end);
         }
         timer.stage("type check");
         if tcx.validate && !sess.dcx.has_errors() && urc_codegen::supports_target(sess.target()) {

@@ -10,6 +10,7 @@ pub(crate) fn apply(opts: &mut Options) -> Result<(), String> {
     if !(named && typed)
         && let Some(input) = opts.input.as_deref()
         && let Ok(text) = std::fs::read_to_string(input)
+        && let text = with_given(opts, text)
         && (text.contains("crate_type") || text.contains("crate_name"))
     {
         for (key, value) in name_values(&text) {
@@ -33,6 +34,13 @@ pub(crate) fn apply(opts: &mut Options) -> Result<(), String> {
         opts.crate_types.push(CrateType::Bin);
     }
     Ok(())
+}
+
+/// The source after the attributes of `-Zcrate-attr=…`.
+fn with_given(opts: &Options, text: String) -> String {
+    let given = (opts.ignored.iter()).filter_map(|flag| flag.strip_prefix("-Z crate-attr="));
+    let given: String = given.map(|attr| format!("#![{attr}]\n")).collect();
+    given + &text
 }
 
 fn check_name(name: &str, input: &Path) -> Result<(), String> {

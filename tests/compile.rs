@@ -212,13 +212,18 @@ fn compile_to(source: &str, edition: &str, emit: &str) -> std::process::Output {
         NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     std::fs::create_dir_all(&out_dir).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(source);
+    let is_program = std::fs::read_to_string(&source)
+        .unwrap()
+        .contains("fn main");
+    let kind = if is_program { "bin" } else { "lib" };
     let output = support::output(
         Command::new(env!("CARGO_BIN_EXE_urc"))
             .env("RUSTC_BOOTSTRAP", "1")
-            .args(["--edition", edition, "--emit", emit])
+            .args(["--edition", edition, "--emit", emit, "--crate-type", kind])
             .arg("--out-dir")
             .arg(&out_dir)
-            .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(source)),
+            .arg(source),
         Duration::from_secs(120),
     )
     .unwrap();
@@ -2042,6 +2047,18 @@ fn what_never_ends_is_refused() {
 fn constants_that_fail_for_a_type_are_refused() {
     refused_where_marked_as("tests/compile-fail/constants_of_instances.rs", "obj");
     refused_where_marked("tests/compile-fail/invalid_constants.rs");
+}
+
+#[test]
+fn values_and_impls_that_do_not_fit_are_refused() {
+    refused_where_marked("tests/compile-fail/lost_values.rs");
+    refused_where_marked("tests/compile-fail/conflicting_impls.rs");
+}
+
+#[test]
+fn programs_have_a_main() {
+    refused_where_marked("tests/compile-fail/main_that_returns_a_number.rs");
+    refused_where_marked("tests/compile-fail/no_main.rs");
 }
 
 #[test]

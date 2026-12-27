@@ -46,5 +46,5 @@ fn main() {
     let _ = Alias { value: 0 }; //~ E0071
     let a = &[];
     let b: &Vec<u8> = &vec![];
-    a > b; //~ E0369
+    a > b; //~ E0277
 }

@@ -3,8 +3,9 @@
 //! They run for the crates being compiled, and not for published packages, which passed them
 //! before (see [`TyCtxt::validate`]). In doubt a program is accepted.
 
-mod coherence;
+pub(crate) mod coherence;
 mod consts;
+pub(crate) mod entry;
 mod impls;
 mod patterns;
 mod types;
