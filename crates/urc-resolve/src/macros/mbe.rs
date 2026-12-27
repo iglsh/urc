@@ -515,6 +515,7 @@ pub fn compile(body: &[Token], edition: Edition, macro_2_0: bool) -> Result<Macr
             matcher: true,
         };
         let matcher = mp.parse_trees(None)?;
+        check_repetitions(&matcher)?;
         let mut tp = DefParser {
             tokens: trans_tokens,
             pos: 0,
@@ -538,6 +539,39 @@ pub fn compile(body: &[Token], edition: Edition, macro_2_0: bool) -> Result<Macr
         }
     }
     Ok(MacroRules { rules, edition })
+}
+
+/// Refuses `$($(x)?)*`: it would match nothing without end.
+fn check_repetitions(trees: &[TTree]) -> Result<(), Diag> {
+    let can_be_empty = |tree: &TTree| {
+        matches!(
+            tree,
+            TTree::Var {
+                kind: Some(FragKind::Vis),
+                ..
+            } | TTree::Repeat {
+                op: RepOp::ZeroOrMore | RepOp::ZeroOrOne,
+                ..
+            }
+        )
+    };
+    for tree in trees {
+        match tree {
+            TTree::Repeat {
+                inner,
+                sep: None,
+                span,
+                ..
+            } if inner.iter().all(can_be_empty) => {
+                return Err(err(*span, "repetition matches empty token tree"));
+            }
+            TTree::Repeat { inner, .. } | TTree::Delimited { inner, .. } => {
+                check_repetitions(inner)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The tokens inside the group opening at `tokens[pos]`, and the index after its close.

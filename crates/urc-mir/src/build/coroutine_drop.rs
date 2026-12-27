@@ -322,7 +322,7 @@ impl Cleanup<'_> {
         if !last.tracked || !needs_drop(last.ty) {
             return next;
         }
-        let mut block = |body: &mut Body, kind| {
+        let block = |body: &mut Body, kind| {
             let id = BasicBlock(body.blocks.len() as u32);
             body.blocks.push(BasicBlockData {
                 scope: Scope::default(),

@@ -534,6 +534,42 @@ fn formatting_macros_keep_their_nested_delimiters_balanced() {
 }
 
 #[test]
+fn macro_repetitions_that_match_nothing_are_refused() {
+    let dir = std::env::temp_dir().join(format!("urc-repetitions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, matcher, refused) in [
+        ("nested", "$($($i:ident)?)*", true),
+        ("documentation", "$(\n/// text\n)+", true),
+        ("visibility", "a [$($v:vis)*]", true),
+        ("separated", "$($($i:ident)?),*", false),
+        ("not_empty", "$($($i:ident)? ;)*", false),
+    ] {
+        let file = dir.join(format!("{name}.rs"));
+        let source = format!("macro_rules! m {{ ({matcher}) => {{}} }}\nm! {{}}\nfn main() {{}}");
+        let source = match name {
+            "visibility" => source.replace("m! {}", "m! { a [] }"),
+            "separated" => source.replace("m! {}", "m! { a, , b }"),
+            _ => source,
+        };
+        std::fs::write(&file, source).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_urc"))
+            .args(["--edition=2021", "--emit=metadata", "--out-dir"])
+            .arg(&dir)
+            .arg(file)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(!output.status.success(), refused, "{name}: {stderr}");
+        assert_eq!(
+            stderr.contains("repetition matches empty token tree"),
+            refused,
+            "{name}: {stderr}"
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn formatting_checks_trait_bounds_and_dynamic_counts() {
     let dir = std::env::temp_dir().join(format!("urc-format-types-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
