@@ -168,6 +168,10 @@ def noted(test):
             at = last if up == "|" else number - up.count("^") + up.count("v")
             last = at
             out += [(f"clippy::{name}", at, file), (name, at, file)]
+        elif note := re.search(r"//~([\^|v]*)\s+ERROR", line):
+            up = note[1]
+            last = at = last if up == "|" else number - up.count("^") + up.count("v")
+            out.append(("", at, file))
     return out
 
 
@@ -226,7 +230,10 @@ def main():
                     scores[lint]["unseen"] += 1
             continue
         want = Counter(f for f in want if f[0] in lints)
-        want |= Counter({f: 1 for f in noted(test) if f[0] in lints and f in have})
+        notes = set(noted(test))
+        new = {f[0] for f in have} - {f[0] for f in want}
+        want |= Counter({f: 1 for f in have if f[0] in lints
+                         and (f in notes or f[0] in new and ("", *f[1:]) in notes)})
         have = Counter(f for f in have if f[0] in lints)
         for kind, found in ("matched", want & have), ("missed", want - have), ("false", have - want):
             for (lint, line, file), count in found.items():

@@ -1,5 +1,6 @@
 //! The rules, a module per family. These functions say what is looked at by which.
 
+mod functions;
 mod ifs;
 mod len;
 mod literals;
@@ -9,6 +10,7 @@ pub mod operators;
 mod question;
 mod returns;
 mod style;
+mod types;
 
 use crate::cx::{BodyCx, Cx};
 use crate::early::{EarlyCx, FnPlace};
@@ -24,8 +26,9 @@ pub fn early_item(cx: &mut EarlyCx<'_>, item: &Item) {
     style::item(cx, item);
 }
 
-pub fn early_fn(cx: &mut EarlyCx<'_>, f: &Fn, _name: Ident, _span: Span, _place: FnPlace) {
+pub fn early_fn(cx: &mut EarlyCx<'_>, f: &Fn, _name: Ident, span: Span, place: FnPlace) {
     style::function(cx, f);
+    functions::early(cx, f, span, place);
 }
 
 pub fn early_generics(cx: &mut EarlyCx<'_>, generics: &Generics) {
@@ -54,10 +57,17 @@ pub fn late_crate(_cx: &Cx<'_>, _defs: &[hir::DefId], _bodies: &[hir::BodyId]) {
 
 pub fn late_item(cx: &Cx<'_>, item: &hir::Item) {
     len::item(cx, item);
+    types::item(cx, item);
+    match &item.kind {
+        hir::ItemKind::Fn(f) => functions::item(cx, item, f),
+        hir::ItemKind::Impl(i) => functions::implementation(cx, item, i),
+        _ => {}
+    }
 }
 
 pub fn late_body(cx: &BodyCx<'_>) {
     returns::body(cx);
+    functions::body(cx);
 }
 
 pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
@@ -105,6 +115,9 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
 
 fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt) {
     question::let_else(cx, stmt);
+    if let hir::StmtKind::Let { ty: Some(ty), .. } = &stmt.kind {
+        types::local(cx, ty, cx.levels.of_node(stmt.span).unwrap_or(cx.set));
+    }
 }
 
 pub fn late_pat(_cx: &BodyCx<'_>, _p: hir::PatId) {}

@@ -168,6 +168,50 @@ or
 ```rust
 condition as i64;
 ```
+clippy::borrowed_box
+### What it does
+Checks for usage of `&Box<T>` anywhere in the code.
+Check the [Box documentation](https://doc.rust-lang.org/std/boxed/index.html) for more information.
+
+### Why is this bad?
+A `&Box<T>` parameter requires the function caller to box `T` first before passing it to a function.
+Using `&T` defines a concrete type for the parameter and generalizes the function, this would also
+auto-deref to `&T` at the function call site if passed a `&Box<T>`.
+
+### Example
+```rust
+fn foo(bar: &Box<T>) { ... }
+```
+
+Better:
+
+```rust
+fn foo(bar: &T) { ... }
+```
+clippy::box_collection
+### What it does
+Checks for usage of `Box<T>` where T is a collection such as Vec anywhere in the code.
+Check the [Box documentation](https://doc.rust-lang.org/std/boxed/index.html) for more information.
+
+### Why is this bad?
+Collections already keeps their contents in a separate area on
+the heap. So if you `Box` them, you just add another level of indirection
+without any benefit whatsoever.
+
+### Example
+```rust
+struct X {
+    values: Box<Vec<Foo>>,
+}
+```
+
+Better:
+
+```rust
+struct X {
+    values: Vec<Foo>,
+}
+```
 clippy::builtin_type_shadow
 ### What it does
 Warns if a generic shadows a built-in type.
@@ -569,6 +613,30 @@ Use instead:
 ```rust
 let last_arg = "echo hello world".split(' ').next_back();
 ```
+clippy::double_must_use
+### What it does
+Checks for a `#[must_use]` attribute without
+further information on functions and methods that return a type already
+considered as `#[must_use]`.
+
+### Why is this bad?
+The attribute isn't needed. Not using the result
+will already be reported. Alternatively, one can add some text to the
+attribute to improve the lint message.
+
+### Examples
+```rust
+#[must_use]
+fn double_must_use() -> Result<(), ()> {
+    unimplemented!();
+}
+```
+
+### Note
+The compiler may consider a type as being indirectly `#[must_use]`. For
+example, although `Box<_>` itself is not `#[must_use]`, `Box<T>` will be
+considered `#[must_use]` if `T` is.
+```rust
 clippy::double_parens
 ### What it does
 Checks for unnecessary double parentheses.
@@ -623,6 +691,23 @@ use std::mem;
 fn remove_all(v: &mut Vec<i32>) -> Vec<i32> {
     mem::take(v)
 }
+```
+clippy::duplicate_underscore_argument
+### What it does
+Checks for function arguments having the similar names
+differing by an underscore.
+
+### Why is this bad?
+It affects code readability.
+
+### Example
+```rust
+fn foo(a: i32, _a: i32) {}
+```
+
+Use instead:
+```rust
+fn bar(a: i32, _b: i32) {}
 ```
 clippy::else_if_without_else
 ### What it does
@@ -1042,6 +1127,33 @@ use std::fmt::Write as _; // import without risk of name clashing
 let mut s = String::new();
 let _ = write!(s, "0x{:X}", 1024);
 ```
+clippy::from_over_into
+### What it does
+Searches for implementations of the `Into<..>` trait and suggests to implement `From<..>` instead.
+
+### Why is this bad?
+According the std docs implementing `From<..>` is preferred since it gives you `Into<..>` for free where the reverse isn't true.
+
+### Example
+```rust
+struct StringWrapper(String);
+
+impl Into<StringWrapper> for String {
+    fn into(self) -> StringWrapper {
+        StringWrapper(self)
+    }
+}
+```
+Use instead:
+```rust
+struct StringWrapper(String);
+
+impl From<String> for StringWrapper {
+    fn from(s: String) -> StringWrapper {
+        StringWrapper(s)
+    }
+}
+```
 clippy::get_first
 ### What it does
 Checks for usage of `x.get(0)` instead of
@@ -1366,6 +1478,74 @@ enum Wrapper {
 
 let wrapper = Wrapper::Data(42);
 let Wrapper::Data(data) = wrapper;
+```
+clippy::inherent_to_string
+### What it does
+Checks for the definition of inherent methods with a signature of `to_string(&self) -> String`.
+
+### Why is this bad?
+This method is also implicitly defined if a type implements the `Display` trait. As the functionality of `Display` is much more versatile, it should be preferred.
+
+### Example
+```rust
+pub struct A;
+
+impl A {
+    pub fn to_string(&self) -> String {
+        "I am A".to_string()
+    }
+}
+```
+
+Use instead:
+```rust
+use std::fmt;
+
+pub struct A;
+
+impl fmt::Display for A {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "I am A")
+    }
+}
+```
+clippy::inherent_to_string_shadow_display
+### What it does
+Checks for the definition of inherent methods with a signature of `to_string(&self) -> String` and if the type implementing this method also implements the `Display` trait.
+
+### Why is this bad?
+This method is also implicitly defined if a type implements the `Display` trait. The less versatile inherent method will then shadow the implementation introduced by `Display`.
+
+### Example
+```rust
+use std::fmt;
+
+pub struct A;
+
+impl A {
+    pub fn to_string(&self) -> String {
+        "I am A".to_string()
+    }
+}
+
+impl fmt::Display for A {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "I am A, too")
+    }
+}
+```
+
+Use instead:
+```rust
+use std::fmt;
+
+pub struct A;
+
+impl fmt::Display for A {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "I am A")
+    }
+}
 ```
 clippy::inspect_for_each
 ### What it does
@@ -1847,6 +2027,39 @@ Use instead:
 ```rust
 let mut lines = BufReader::new(File::open("some-path")?).lines().map_while(Result::ok);
 let first_line: Option<String> = lines.next();
+```
+clippy::linkedlist
+### What it does
+Checks for usage of any `LinkedList`, suggesting to use a
+`Vec` or a `VecDeque` (formerly called `RingBuf`).
+
+### Why is this bad?
+Gankra says:
+
+> The TL;DR of `LinkedList` is that it's built on a massive amount of
+pointers and indirection.
+> It wastes memory, it has terrible cache locality, and is all-around slow.
+`RingBuf`, while
+> "only" amortized for push/pop, should be faster in the general case for
+almost every possible
+> workload, and isn't even amortized at all if you can predict the capacity
+you need.
+>
+> `LinkedList`s are only really good if you're doing a lot of merging or
+splitting of lists.
+> This is because they can just mangle some pointers instead of actually
+copying the data. Even
+> if you're doing a lot of insertion in the middle of the list, `RingBuf`
+can still be better
+> because of how expensive it is to seek to the middle of a `LinkedList`.
+
+### Known problems
+False positives – the instances where using a
+`LinkedList` makes sense are few and far between, but they can still happen.
+
+### Example
+```rust
+let x: LinkedList<usize> = LinkedList::new();
 ```
 clippy::manual_contains
 ### What it does
@@ -2591,6 +2804,40 @@ match x {
     Err(_) => panic!("err"),
 }
 ```
+clippy::misnamed_getters
+### What it does
+Checks for getter methods that return a field that doesn't correspond
+to the name of the method, when there is a field's whose name matches that of the method.
+
+### Why is this bad?
+It is most likely that such a method is a bug caused by a typo or by copy-pasting.
+
+### Example
+```rust
+struct A {
+    a: String,
+    b: String,
+}
+
+impl A {
+    fn a(&self) -> &str{
+        &self.b
+    }
+}
+```
+Use instead:
+```rust
+struct A {
+    a: String,
+    b: String,
+}
+
+impl A {
+    fn a(&self) -> &str{
+        &self.a
+    }
+}
+```
 clippy::misrefactored_assign_op
 ### What it does
 Checks for `a op= a op b` or `a op= b op a` patterns.
@@ -2682,6 +2929,89 @@ fn ty<F>(a: F)
 where
     F: Sized + std::fmt::Debug,
 {}
+```
+clippy::must_use_candidate
+### What it does
+Checks for public functions that have no
+`#[must_use]` attribute, but return something not already marked
+must-use, have no mutable arg and mutate no statics.
+
+### Why is this bad?
+Not bad at all, this lint just shows places where
+you could add the attribute.
+
+### Known problems
+The lint only checks the arguments for mutable
+types without looking if they are actually changed. On the other hand,
+it also ignores a broad range of potentially interesting side effects,
+because we cannot decide whether the programmer intends the function to
+be called for the side effect or the result. Expect many false
+positives. At least we don't lint if the result type is unit or already
+`#[must_use]`.
+
+### Examples
+```rust
+// this could be annotated with `#[must_use]`.
+pub fn id<T>(t: T) -> T { t }
+```
+clippy::must_use_unit
+### What it does
+Checks for a `#[must_use]` attribute on
+unit-returning functions and methods.
+
+### Why is this bad?
+Unit values are useless. The attribute is likely
+a remnant of a refactoring that removed the return type.
+
+### Examples
+```rust
+#[must_use]
+fn useless() { }
+```
+clippy::must_use_without_reason
+### What it does
+Checks for `#[must_use]` attributes without a reason.
+
+### Why restrict this?
+A reason explains why the return value must be used. Without it,
+users only see a generic "unused must-use value" message which is less helpful.
+
+### Example
+```rust
+#[must_use]
+fn compute() -> i32 { 42 }
+```
+Use instead:
+```rust
+#[must_use = "computation is expensive"]
+fn compute() -> i32 { 42 }
+```
+clippy::mut_from_ref
+### What it does
+This lint checks for functions that take immutable references and return
+mutable ones. This will not trigger if no unsafe code exists as there
+are multiple safe functions which will do this transformation
+
+To be on the conservative side, if there's at least one mutable
+reference with the output lifetime, this lint will not trigger.
+
+### Why is this bad?
+Creating a mutable reference which can be repeatably derived from an
+immutable reference is unsound as it allows creating multiple live
+mutable references to the same object.
+
+This [error](https://github.com/rust-lang/rust/issues/39465) actually
+lead to an interim Rust release 1.15.1.
+
+### Known problems
+This pattern is used by memory allocators to allow allocating multiple
+objects while returning mutable references to each one. So long as
+different mutable references are returned each time such a function may
+be safe.
+
+### Example
+```rust
+fn foo(&Foo) -> &mut Bar { .. }
 ```
 clippy::needless_arbitrary_self_type
 ### What it does
@@ -3027,6 +3357,141 @@ Use instead:
 ```rust
 let a = -x;
 ```
+clippy::new_ret_no_self
+### What it does
+Checks for `new` not returning a type that contains `Self`.
+
+### Why is this bad?
+As a convention, `new` methods are used to make a new
+instance of a type.
+
+### Example
+In an impl block:
+```rust
+impl Foo {
+    fn new() -> NotAFoo {
+    }
+}
+```
+
+```rust
+struct Bar(Foo);
+impl Foo {
+    // Bad. The type name must contain `Self`
+    fn new() -> Bar {
+    }
+}
+```
+
+```rust
+impl Foo {
+    // Good. Return type contains `Self`
+    fn new() -> Result<Foo, FooError> {
+    }
+}
+```
+
+Or in a trait definition:
+```rust
+pub trait Trait {
+    // Bad. The type name must contain `Self`
+    fn new();
+}
+```
+
+```rust
+pub trait Trait {
+    // Good. Return type contains `Self`
+    fn new() -> Self;
+}
+```
+clippy::new_without_default
+### What it does
+Checks for public types with a `pub fn new() -> Self` method and no
+implementation of
+[`Default`](https://doc.rust-lang.org/std/default/trait.Default.html).
+
+### Why is this bad?
+The user might expect to be able to use
+[`Default`](https://doc.rust-lang.org/std/default/trait.Default.html) as the
+type can be constructed without arguments.
+
+### Example
+```rust
+pub struct Foo(Bar);
+
+impl Foo {
+    pub fn new() -> Self {
+        Foo(Bar::new())
+    }
+}
+```
+
+To fix the lint, add a `Default` implementation that delegates to `new`:
+
+```rust
+pub struct Foo(Bar);
+
+impl Default for Foo {
+    fn default() -> Self {
+        Foo::new()
+    }
+}
+```
+clippy::not_unsafe_ptr_arg_deref
+### What it does
+Checks for public functions that dereference raw pointer
+arguments but are not marked `unsafe`.
+
+### Why is this bad?
+The function should almost definitely be marked `unsafe`, since for an
+arbitrary raw pointer, there is no way of telling for sure if it is valid.
+
+In general, this lint should **never be disabled** unless it is definitely a
+false positive (please submit an issue if so) since it breaks Rust's
+soundness guarantees, directly exposing API users to potentially dangerous
+program behavior. This is also true for internal APIs, as it is easy to leak
+unsoundness.
+
+### Context
+In Rust, an `unsafe {...}` block is used to indicate that the code in that
+section has been verified in some way that the compiler can not. For a
+function that accepts a raw pointer then accesses the pointer's data, this is
+generally impossible as the incoming pointer could point anywhere, valid or
+not. So, the signature should be marked `unsafe fn`: this indicates that the
+function's caller must provide some verification that the arguments it sends
+are valid (and then call the function within an `unsafe` block).
+
+### Known problems
+* It does not check functions recursively so if the pointer is passed to a
+private non-`unsafe` function which does the dereferencing, the lint won't
+trigger (false negative).
+* It only checks for arguments whose type are raw pointers, not raw pointers
+got from an argument in some other way (`fn foo(bar: &[*const u8])` or
+`some_argument.get_raw_ptr()`) (false negative).
+
+### Example
+```rust
+pub fn foo(x: *const u8) {
+    println!("{}", unsafe { *x });
+}
+
+// this call "looks" safe but will segfault or worse!
+// foo(invalid_ptr);
+```
+
+Use instead:
+```rust
+pub unsafe fn foo(x: *const u8) {
+    println!("{}", unsafe { *x });
+}
+
+// this would cause a compiler error for calling without `unsafe`
+// foo(invalid_ptr);
+
+// sound call if the caller knows the pointer is valid
+unsafe { foo(valid_ptr); }
+```
 clippy::no_effect_replace
 ### What it does
 Checks for `replace` statements which have no effect.
@@ -3204,6 +3669,39 @@ if let Some(msg) = x {
     log_err_msg(format_msg(msg));
 }
 ```
+clippy::option_option
+### What it does
+Checks for usage of `Option<Option<_>>` in function signatures and type
+definitions
+
+### Why is this bad?
+`Option<_>` represents an optional value. `Option<Option<_>>`
+represents an optional value which itself wraps an optional. This is logically the
+same thing as an optional value but has an unneeded extra level of wrapping.
+
+If you have a case where `Some(Some(_))`, `Some(None)` and `None` are distinct cases,
+consider a custom `enum` instead, with clear names for each case.
+
+### Example
+```rust
+fn get_data() -> Option<Option<u32>> {
+    None
+}
+```
+
+Better:
+
+```rust
+pub enum Contents {
+    Data(Vec<u8>), // Was Some(Some(Vec<u8>))
+    NotYetFetched, // Was Some(None)
+    None,          // Was None
+}
+
+fn get_data() -> Contents {
+    Contents::None
+}
+```
 clippy::op_ref
 ### What it does
 Checks for arguments to `==` which have their address
@@ -3244,6 +3742,39 @@ let value = result.unwrap_or(fallback);
 
 // Option
 let value = option.unwrap_or(fallback);
+```
+clippy::owned_cow
+### What it does
+Detects needlessly owned `Cow` types.
+
+### Why is this bad?
+The borrowed types are usually more flexible, in that e.g. a
+`Cow<'_, str>` can accept both `&str` and `String` while
+`Cow<'_, String>` can only accept `&String` and `String`. In
+particular, `&str` is more general, because it allows for string
+literals while `&String` can only be borrowed from a heap-owned
+`String`).
+
+### Known Problems
+The lint does not check for usage of the type. There may be external
+interfaces that require the use of an owned type.
+
+At least the `CString` type also has a different API than `CStr`: The
+former has an `as_bytes` method which the latter calls `to_bytes`.
+There is no guarantee that other types won't gain additional methods
+leading to a similar mismatch.
+
+In addition, the lint only checks for the known problematic types
+`String`, `Vec<_>`, `CString`, `OsString` and `PathBuf`. Custom types
+that implement `ToOwned` will not be detected.
+
+### Example
+```rust
+let wrogn: std::borrow::Cow<'_, Vec<u8>>;
+```
+Use instead:
+```rust
+let right: std::borrow::Cow<'_, [u8]>;
 ```
 clippy::partialeq_to_none
 ### What it does
@@ -3329,6 +3860,36 @@ code.
 
 ### Example
 `0x2345 & 0xF000 >> 12` equals 5, while `(0x2345 & 0xF000) >> 12` equals 2
+clippy::ptr_arg
+### What it does
+This lint checks for function arguments of type `&String`, `&Vec`,
+`&PathBuf`, and `Cow<_>`. It will also suggest you replace `.clone()` calls
+with the appropriate `.to_owned()`/`to_string()` calls.
+
+### Why is this bad?
+Requiring the argument to be of the specific type
+makes the function less useful for no benefit; slices in the form of `&[T]`
+or `&str` usually suffice and can be obtained from other types, too.
+
+### Known problems
+There may be `fn(&Vec)`-typed references pointing to your function.
+If you have them, you will get a compiler error after applying this lint's
+suggestions. You then have the choice to undo your changes or change the
+type of the reference.
+
+Note that if the function is part of your public interface, there may be
+other crates referencing it, of which you may not be aware. Carefully
+deprecate the function before applying the lint suggestions in this case.
+
+### Example
+```rust
+fn foo(&Vec<u32>) { .. }
+```
+
+Use instead:
+```rust
+fn foo(&[u32]) { .. }
+```
 clippy::question_mark
 ### What it does
 Checks for expressions that could be replaced by the `?` operator.
@@ -3383,6 +3944,79 @@ let _ = x.iter().zip(0..x.len());
 Use instead:
 ```rust
 let _ = x.iter().enumerate();
+```
+clippy::rc_buffer
+### What it does
+Checks for `Rc<T>` and `Arc<T>` when `T` is a mutable buffer type such as `String` or `Vec`.
+
+### Why restrict this?
+Expressions such as `Rc<String>` usually have no advantage over `Rc<str>`, since
+it is larger and involves an extra level of indirection, and doesn't implement `Borrow<str>`.
+
+While mutating a buffer type would still be possible with `Rc::get_mut()`, it only
+works if there are no additional references yet, which usually defeats the purpose of
+enclosing it in a shared ownership type. Instead, additionally wrapping the inner
+type with an interior mutable container (such as `RefCell` or `Mutex`) would normally
+be used.
+
+### Known problems
+This pattern can be desirable to avoid the overhead of a `RefCell` or `Mutex` for
+cases where mutation only happens before there are any additional references.
+
+### Example
+```rust
+fn foo(interned: Rc<String>) { ... }
+```
+
+Better:
+
+```rust
+fn foo(interned: Rc<str>) { ... }
+```
+clippy::rc_mutex
+### What it does
+Checks for `Rc<Mutex<T>>`.
+
+### Why restrict this?
+`Rc` is used in single thread and `Mutex` is used in multi thread.
+Consider using `Rc<RefCell<T>>` in single thread or `Arc<Mutex<T>>` in multi thread.
+
+### Known problems
+Sometimes combining generic types can lead to the requirement that a
+type use Rc in conjunction with Mutex. We must consider those cases false positives, but
+alas they are quite hard to rule out. Luckily they are also rare.
+
+### Example
+```rust
+use std::rc::Rc;
+use std::sync::Mutex;
+fn foo(interned: Rc<Mutex<i32>>) { ... }
+```
+
+Better:
+
+```rust
+use std::rc::Rc;
+use std::cell::RefCell
+fn foo(interned: Rc<RefCell<i32>>) { ... }
+```
+clippy::redundant_allocation
+### What it does
+Checks for usage of redundant allocations anywhere in the code.
+
+### Why is this bad?
+Expressions such as `Rc<&T>`, `Rc<Rc<T>>`, `Rc<Arc<T>>`, `Rc<Box<T>>`, `Arc<&T>`, `Arc<Rc<T>>`,
+`Arc<Arc<T>>`, `Arc<Box<T>>`, `Box<&T>`, `Box<Rc<T>>`, `Box<Arc<T>>`, `Box<Box<T>>`, add an unnecessary level of indirection.
+
+### Example
+```rust
+fn foo(bar: Rc<&usize>) {}
+```
+
+Better:
+
+```rust
+fn foo(bar: &usize) {}
 ```
 clippy::redundant_at_rest_pattern
 ### What it does
@@ -3624,6 +4258,48 @@ let s = S { a: 1, b: 2, c: 3 };
 
 let S { a, b, c: _ } = s;
 ```
+clippy::result_large_err
+### What it does
+Checks for functions that return `Result` with an unusually large
+`Err`-variant.
+
+### Why is this bad?
+A `Result` is at least as large as the `Err`-variant. While we
+expect that variant to be seldom used, the compiler needs to reserve
+and move that much memory every single time.
+Furthermore, errors are often simply passed up the call-stack, making
+use of the `?`-operator and its type-conversion mechanics. If the
+`Err`-variant further up the call-stack stores the `Err`-variant in
+question (as library code often does), it itself needs to be at least
+as large, propagating the problem.
+
+### Known problems
+The size determined by Clippy is platform-dependent.
+
+### Examples
+```rust
+pub enum ParseError {
+    UnparsedBytes([u8; 512]),
+    UnexpectedEof,
+}
+
+// The `Result` has at least 512 bytes, even in the `Ok`-case
+pub fn parse() -> Result<(), ParseError> {
+    Ok(())
+}
+```
+should be
+```rust
+pub enum ParseError {
+    UnparsedBytes(Box<[u8; 512]>),
+    UnexpectedEof,
+}
+
+// The `Result` is slightly larger than a pointer
+pub fn parse() -> Result<(), ParseError> {
+    Ok(())
+}
+```
 clippy::result_map_or_into_option
 ### What it does
 Checks for usage of `_.map_or(None, Some)`.
@@ -3668,6 +4344,47 @@ if let Ok(msg) = x {
     log_err_msg(format_msg(msg));
 };
 ```
+clippy::result_unit_err
+### What it does
+Checks for public functions that return a `Result`
+with an `Err` type of `()`. It suggests using a custom type that
+implements `std::error::Error`.
+
+### Why is this bad?
+Unit does not implement `Error` and carries no
+further information about what went wrong.
+
+### Known problems
+Of course, this lint assumes that `Result` is used
+for a fallible operation (which is after all the intended use). However
+code may opt to (mis)use it as a basic two-variant-enum. In that case,
+the suggestion is misguided, and the code should use a custom enum
+instead.
+
+### Examples
+```rust
+pub fn read_u8() -> Result<u8, ()> { Err(()) }
+```
+should become
+```rust
+use std::fmt;
+
+#[derive(Debug)]
+pub struct EndOfStream;
+
+impl fmt::Display for EndOfStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "End of Stream")
+    }
+}
+
+impl std::error::Error for EndOfStream { }
+
+pub fn read_u8() -> Result<u8, EndOfStream> { Err(EndOfStream) }
+```
+
+Note that there are crates that simplify creating the error type, e.g.
+[`thiserror`](https://docs.rs/thiserror).
 clippy::same_functions_in_if_condition
 ### What it does
 Checks for consecutive `if`s with the same function call.
@@ -3768,6 +4485,33 @@ fn copy_position(a: &mut Event, b: &Event) {
     a.x = b.x;
 }
 ```
+clippy::self_named_constructors
+### What it does
+Warns when constructors have the same name as their types.
+
+### Why is this bad?
+Repeating the name of the type is redundant.
+
+### Example
+```rust
+struct Foo {}
+
+impl Foo {
+    pub fn foo() -> Foo {
+        Foo {}
+    }
+}
+```
+Use instead:
+```rust
+struct Foo {}
+
+impl Foo {
+    pub fn new() -> Foo {
+        Foo {}
+    }
+}
+```
 clippy::separated_literal_suffix
 ### What it does
 Warns if literal suffixes are separated by an underscore.
@@ -3785,6 +4529,29 @@ Suffix style should be consistent.
 Use instead:
 ```rust
 123832i32
+```
+clippy::should_implement_trait
+### What it does
+Checks for methods that should live in a trait
+implementation of a `std` trait (see [llogiq's blog
+post](http://llogiq.github.io/2015/07/30/traits.html) for further
+information) instead of an inherent implementation.
+
+### Why is this bad?
+Implementing the traits improve ergonomics for users of
+the code, often with very little cost. Also people seeing a `mul(...)`
+method
+may expect `*` to work equally, so you should have good reason to disappoint
+them.
+
+### Example
+```rust
+struct X;
+impl X {
+    fn add(&self, other: &X) -> X {
+        // ..
+    }
+}
 ```
 clippy::single_char_add_str
 ### What it does
@@ -4181,6 +4948,39 @@ Use instead:
 ```rust
 if foo && !bar {}
 ```
+clippy::too_many_arguments
+### What it does
+Checks for functions with too many parameters.
+
+### Why is this bad?
+Functions with lots of parameters are considered bad
+style and reduce readability (“what does the 5th parameter mean?”). Consider
+grouping some parameters into a new type.
+
+### Example
+```rust
+fn foo(x: u32, y: u32, name: &str, c: Color, w: f32, h: f32, a: f32, b: f32) {
+    // ..
+}
+```
+clippy::too_many_lines
+### What it does
+Checks for functions with a large amount of lines.
+
+### Why is this bad?
+Functions with a lot of lines are harder to understand
+due to having to look at a larger amount of code to understand what the
+function is doing. Consider splitting the body of the function into
+multiple functions.
+
+### Example
+```rust
+fn im_too_long() {
+    println!("");
+    // ... 100 more LoC
+    println!("");
+}
+```
 clippy::trim_split_whitespace
 ### What it does
 Warns about calling `str::trim` (or variants) before `str::split_whitespace`.
@@ -4195,6 +4995,71 @@ Warns about calling `str::trim` (or variants) before `str::split_whitespace`.
 Use instead:
 ```rust
 " A B C ".split_whitespace();
+```
+clippy::type_complexity
+### What it does
+Checks for types used in structs, parameters and `let`
+declarations above a certain complexity threshold.
+
+### Why is this bad?
+Too complex types make the code less readable. Consider
+using a `type` definition to simplify them.
+
+### Example
+```rust
+struct PointMatrixContainer {
+    matrix: Rc<Vec<Vec<Box<(u32, u32, u32, u32)>>>>,
+}
+
+fn main() {
+    let point_matrix: Vec<Vec<Box<(u32, u32, u32, u32)>>> = vec![
+        vec![
+            Box::new((1, 2, 3, 4)),
+            Box::new((5, 6, 7, 8)),
+        ],
+        vec![
+            Box::new((9, 10, 11, 12)),
+        ],
+    ];
+
+    let shared_point_matrix: Rc<Vec<Vec<Box<(u32, u32, u32, u32)>>>> = Rc::new(point_matrix);
+
+    let container = PointMatrixContainer {
+        matrix: shared_point_matrix,
+    };
+
+    // ...
+}
+```
+Use instead:
+### Example
+```rust
+type PointMatrix = Vec<Vec<Box<(u32, u32, u32, u32)>>>;
+type SharedPointMatrix = Rc<PointMatrix>;
+
+struct PointMatrixContainer {
+    matrix: SharedPointMatrix,
+}
+
+fn main() {
+    let point_matrix: PointMatrix = vec![
+        vec![
+            Box::new((1, 2, 3, 4)),
+            Box::new((5, 6, 7, 8)),
+        ],
+        vec![
+            Box::new((9, 10, 11, 12)),
+        ],
+    ];
+
+    let shared_point_matrix: SharedPointMatrix = Rc::new(point_matrix);
+
+    let container = PointMatrixContainer {
+        matrix: shared_point_matrix,
+    };
+
+    // ...
+}
 ```
 clippy::unnecessary_filter_map
 ### What it does
@@ -4572,6 +5437,29 @@ The correct use would be:
 let x: &[i32] = &[1, 2, 3, 4, 5];
 do_stuff(x);
 ```
+clippy::vec_box
+### What it does
+Checks for usage of `Vec<Box<T>>` where T: Sized anywhere in the code.
+Check the [Box documentation](https://doc.rust-lang.org/std/boxed/index.html) for more information.
+
+### Why is this bad?
+`Vec` already keeps its contents in a separate area on
+the heap. So if you `Box` its contents, you just add another level of indirection.
+
+### Example
+```rust
+struct X {
+    values: Vec<Box<i32>>,
+}
+```
+
+Better:
+
+```rust
+struct X {
+    values: Vec<i32>,
+}
+```
 clippy::vec_resize_to_zero
 ### What it does
 Finds occurrences of `Vec::resize(0, an_int)`
@@ -4628,6 +5516,56 @@ Use instead:
 match s {
     "a" => {},
     _ => {},
+}
+```
+clippy::wrong_self_convention
+### What it does
+Checks for methods with certain name prefixes or suffixes, and which
+do not adhere to standard conventions regarding how `self` is taken.
+The actual rules are:
+
+|Prefix |Postfix     |`self` taken                   | `self` type  |
+|-------|------------|-------------------------------|--------------|
+|`as_`  | none       |`&self` or `&mut self`         | any          |
+|`from_`| none       | none                          | any          |
+|`into_`| none       |`self`                         | any          |
+|`is_`  | none       |`&mut self` or `&self` or none | any          |
+|`to_`  | `_mut`     |`&mut self`                    | any          |
+|`to_`  | not `_mut` |`self`                         | `Copy`       |
+|`to_`  | not `_mut` |`&self`                        | not `Copy`   |
+
+Note: Clippy doesn't trigger methods with `to_` prefix in:
+- Traits definition.
+Clippy can not tell if a type that implements a trait is `Copy` or not.
+- Traits implementation, when `&self` is taken.
+The method signature is controlled by the trait and often `&self` is required for all types that implement the trait
+(see e.g. the `std::string::ToString` trait).
+
+Clippy allows `Pin<&Self>` and `Pin<&mut Self>` if `&self` and `&mut self` is required.
+
+Please find more info here:
+<https://rust-lang.github.io/api-guidelines/naming.html#ad-hoc-conversions-follow-as_-to_-into_-conventions-c-conv>
+
+### Why is this bad?
+Consistency breeds readability. If you follow the
+conventions, your users won't be surprised that they, e.g., need to supply a
+mutable reference to a `as_..` function.
+
+### Example
+```rust
+impl X {
+    fn as_str(self) -> &'static str {
+        // ..
+    }
+}
+```
+
+Use instead:
+```rust
+impl X {
+    fn as_str(&self) -> &'static str {
+        // ..
+    }
 }
 ```
 clippy::zero_divided_by_zero

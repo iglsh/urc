@@ -219,6 +219,75 @@ impl<'a> Cx<'a> {
         layouts.layout_of(ty).ok().map(|layout| layout.size)
     }
 
+    /// The size, or for types that don't have one yet what their parts have at least.
+    pub fn approximate_size(&self, ty: Type) -> u64 {
+        if let Some(size) = self.size_of(ty) {
+            return size;
+        }
+        match *ty.kind() {
+            Kind::Tuple(types) => types.as_slice().iter().map(|&ty| self.approximate_size(ty)).sum(),
+            Kind::Array(ty, len) => {
+                len.try_to_usize().unwrap_or(0).saturating_mul(self.approximate_size(ty))
+            }
+            Kind::Adt(def, args) => {
+                let adt = self.tcx.adt_def(def);
+                let sizes = adt.variants.iter().map(|variant| {
+                    let fields = variant.fields.iter().filter(|field| field.ty != ty);
+                    let sizes = fields.map(|field| self.approximate_size(field.ty.subst(args)));
+                    (sizes.collect::<Vec<_>>(), adt.is_union())
+                });
+                sizes
+                    .map(|(sizes, is_union)| match is_union {
+                        true => sizes.into_iter().max().unwrap_or(0),
+                        false => sizes.into_iter().sum(),
+                    })
+                    .max()
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Whether values of the type have to be used.
+    pub fn is_must_use(&self, ty: Type) -> bool {
+        let marked = |def| self.hir.get_item(def).is_some_and(|item| item.attrs.must_use);
+        match *ty.kind() {
+            Kind::Adt(def, args) => {
+                marked(def)
+                    || matches!(self.std_ty(ty), Some("Box" | "Pin"))
+                        && args.as_slice()[0].as_ty().is_some_and(|ty| self.is_must_use(ty))
+            }
+            Kind::Tuple(types) => types.as_slice().iter().any(|&ty| self.is_must_use(ty)),
+            Kind::Array(ty, _) => self.is_must_use(ty),
+            Kind::Alias(urc_ty::AliasKind::Opaque, alias) => {
+                (self.tcx.opaque_bounds(alias.def, alias.index).iter())
+                    .any(|bound| matches!(bound, Predicate::Trait(bound) if marked(bound.def)))
+            }
+            Kind::Dynamic(preds) => preds.principal().is_some_and(|(def, _)| marked(def)),
+            _ => false,
+        }
+    }
+
+    /// Whether nothing in it changes behind a shared reference.
+    pub fn is_freeze(&self, ty: Type) -> bool {
+        match *ty.kind() {
+            Kind::Adt(def, args) => {
+                if self.std_ty(ty) == Some("UnsafeCell") {
+                    return false;
+                }
+                let adt = self.tcx.adt_def(def);
+                adt.is_phantom_data || adt.variants.iter().all(|variant| {
+                    let mut fields = variant.fields.iter();
+                    fields.all(|field| field.ty == ty || self.is_freeze(field.ty.subst(args)))
+                })
+            }
+            Kind::Tuple(types) => types.as_slice().iter().all(|&ty| self.is_freeze(ty)),
+            Kind::Array(ty, _) | Kind::Slice(ty) | Kind::Pat(ty, _) => self.is_freeze(ty),
+            Kind::Alias(..) | Kind::Param(..) | Kind::Dynamic(_) | Kind::Error => false,
+            _ => true,
+        }
+    }
+
     pub fn needs_drop(&self, ty: Type) -> bool {
         !self.is_copy(ty) && urc_mir::layout::LayoutCx::new(self.tcx).needs_drop(ty)
     }
@@ -294,6 +363,22 @@ impl<'a> Cx<'a> {
 
     pub fn snippet(&self, span: Span) -> &'static str {
         source_map().snippet(span).unwrap_or("..")
+    }
+
+    /// The spaces in front of what starts a line.
+    pub fn indent(&self, span: Span) -> String {
+        let Some(file) = source_map().file_of(span.lo) else {
+            return String::new();
+        };
+        let before = self.snippet(Span { lo: file.start, hi: span.lo, ..span });
+        let line = &before[before.rfind('\n').map_or(0, |at| at + 1)..];
+        line.chars().take_while(|c| c.is_whitespace()).collect()
+    }
+
+    /// Without the spaces at its end.
+    pub fn trimmed(&self, span: Span) -> Span {
+        let text = self.snippet(span);
+        Span { hi: span.lo + text.trim_end().len() as u32, ..span }
     }
 
     /// Whether there's a comment in the text.

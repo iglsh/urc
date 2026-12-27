@@ -94,6 +94,14 @@ fn single_component_import(cx: &mut EarlyCx<'_>, tree: &UseTree, span: Span) {
     if !cx.inputs.tcx.hir.edition_of(cx.inputs.root).at_least_2018() {
         return;
     }
+    // As in clippy, modules others see aren't looked into.
+    let mut module = Some(cx.def);
+    while let Some(def) = module.filter(|def| *def != cx.inputs.root) {
+        if cx.item_of(def).is_some_and(|item| matches!(item.vis.kind, VisibilityKind::Public)) {
+            return;
+        }
+        module = cx.r.def(def).parent;
+    }
     let name_of = |tree: &UseTree| match (&tree.prefix.segments[..], &tree.kind) {
         ([segment], UseTreeKind::Simple(None)) => Some(segment.ident.name),
         _ => None,

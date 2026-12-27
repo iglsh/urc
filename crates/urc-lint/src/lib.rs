@@ -70,6 +70,10 @@ impl<'a> Inputs<'a> {
         source_map().snippet(span).is_some_and(|text| text.starts_with('#'))
     }
 
+    pub fn is_no_std(&self) -> bool {
+        attrs::has(self.attributes, "no_std")
+    }
+
     /// The attributes that an item is written with.
     pub fn attributes_of(&self, def: DefId) -> &'a [Attribute] {
         use urc_resolve::ItemNode;
