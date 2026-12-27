@@ -2002,6 +2002,16 @@ fn items_are_checked() {
     refused_where_marked("tests/compile-fail/items.rs");
 }
 
+#[test]
+fn lifetimes_are_declared() {
+    refused_where_marked("tests/compile-fail/lifetimes.rs");
+}
+
+#[test]
+fn dangling_references_are_refused() {
+    refused_where_marked("tests/compile-fail/dangling.rs");
+}
+
 /// The errors are those of the lines with `//~ CODE`, and no others.
 fn refused_where_marked(fixture: &str) {
     let source = std::fs::read_to_string(fixture).unwrap();

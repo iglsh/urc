@@ -4,8 +4,9 @@
 //! forward dataflow tells which locals may hold which borrow, through copies, reborrows,
 //! casts, values built from them, and the operators whose result borrows from their operand.
 //! Where a variable of the program holds a borrow and is read again later, what was borrowed
-//! can't be used in a way that conflicts with it. A reference that goes anywhere else, like
-//! into a function, is no longer followed.
+//! can't be used in a way that conflicts with it, and has to be there still. What a function
+//! returns can't hold a borrow of what is gone with it. A reference that goes anywhere else,
+//! like into a function, is no longer followed.
 
 use super::{At, Checker};
 use crate::mir::*;
@@ -17,6 +18,8 @@ struct Loan {
     at: At,
     mutable: bool,
     place: Place,
+    /// Whether it's of the local itself, not of what a mutable reference in it leads to.
+    own: bool,
 }
 
 /// What happens to a place that a borrow can be in the way of.
@@ -33,16 +36,26 @@ struct Loans {
     /// The locals that may hold a borrow for a variable of the program, and their numbers.
     holders: Vec<Local>,
     number: Vec<Option<usize>>,
+    /// Which of the holders lead to what the function returns.
+    returned: Vec<bool>,
 }
 
 impl Loans {
     fn bit(&self, loan: usize, holder: usize) -> usize {
         loan * self.holders.len() + holder
     }
+
+    fn is_held(&self, state: &[u64], loan: usize, holder: usize) -> bool {
+        let bit = self.bit(loan, holder);
+        state[bit / 64] & (1 << (bit % 64)) != 0
+    }
 }
 
 /// More borrows at once than are worth following.
 const MOST_BITS: usize = 1 << 14;
+
+/// The local a function returns.
+const RETURNED: Local = Local(0);
 
 impl Checker<'_, '_> {
     pub(super) fn check_loans(&mut self) {
@@ -52,6 +65,9 @@ impl Checker<'_, '_> {
         let holds = self.solve_holds(&loans);
         let live = self.solve_live(&loans);
         let mut diags = Vec::new();
+        let mut dangling = vec![false; loans.loans.len()];
+        // Where each holder got the borrow.
+        let mut got = vec![None; loans.loans.len() * loans.holders.len()];
         for &block in &self.order {
             let Some(mut state) = holds[block].clone() else {
                 continue;
@@ -61,7 +77,17 @@ impl Checker<'_, '_> {
                 self.accesses(at, &mut |access, place| {
                     diags.extend(self.check_access(&loans, &state, &live, at, access, place));
                 });
+                diags.extend(self.check_ends(&loans, &state, &live, at, &got, &mut dangling));
                 self.apply_holds(&loans, &mut state, at);
+                if let Some(place) = self.written(at)
+                    && let Some(holder) = loans.number[place.local.index()]
+                {
+                    for loan in 0..loans.loans.len() {
+                        if loans.is_held(&state, loan, holder) {
+                            got[loans.bit(loan, holder)] = Some(at);
+                        }
+                    }
+                }
             }
         }
         self.diags.extend(diags);
@@ -107,27 +133,42 @@ impl Checker<'_, '_> {
                 }
             }
         }
-        candidates.retain(|(_, loan)| {
-            let borrows = disturbed[loan.place.local.index()];
+        // The first variable each local passes a borrow on to. One that was there before what's
+        // borrowed can be there after it too, as is what the function returns.
+        let returns = self.returns();
+        let mut first: Vec<usize> = (0..locals)
+            .map(|index| {
+                let local = Local(index as u32);
+                match self.variable(local).is_some() || local == RETURNED && returns {
+                    true => index,
+                    false => usize::MAX,
+                }
+            })
+            .collect();
+        loop {
+            let mut changed = false;
+            for &(from, to) in passes.iter().rev() {
+                if first[to.index()] < first[from.index()] {
+                    first[from.index()] = first[to.index()];
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        candidates.retain(|(to, loan)| {
+            let of = loan.place.local;
+            let borrows = disturbed[of.index()];
             // A mutable borrow is itself one of what is counted.
-            borrows >= if loan.mutable { 1 } else { 2 }
+            let disturbed = borrows >= if loan.mutable { 1 } else { 2 };
+            let reaches = first[to.index()];
+            let outlived = loan.own && reaches < of.index();
+            outlived || self.variable(of).is_some() && disturbed && reaches != usize::MAX
         });
         if candidates.is_empty() {
             return None;
         }
-        let mut relevant: Vec<bool> = (0..locals)
-            .map(|local| self.variable(Local(local as u32)).is_some())
-            .collect();
-        loop {
-            let before = relevant.iter().filter(|&&r| r).count();
-            for &(from, to) in passes.iter().rev() {
-                relevant[from.index()] |= relevant[to.index()];
-            }
-            if relevant.iter().filter(|&&r| r).count() == before {
-                break;
-            }
-        }
-        candidates.retain(|(to, _)| relevant[to.index()]);
         // Forwards from the borrows, where they get to.
         let mut reached = vec![false; locals];
         for (to, _) in &candidates {
@@ -136,7 +177,7 @@ impl Checker<'_, '_> {
         loop {
             let before = reached.iter().filter(|&&r| r).count();
             for &(from, to) in &passes {
-                reached[to.index()] |= reached[from.index()] && relevant[to.index()];
+                reached[to.index()] |= reached[from.index()] && first[to.index()] != usize::MAX;
             }
             if reached.iter().filter(|&&r| r).count() == before {
                 break;
@@ -144,10 +185,12 @@ impl Checker<'_, '_> {
         }
         let mut number = vec![None; locals];
         let mut holders = Vec::new();
+        let mut returned = Vec::new();
         for (local, reached) in reached.into_iter().enumerate() {
             if reached {
                 number[local] = Some(holders.len());
                 holders.push(Local(local as u32));
+                returned.push(returns && first[local] == RETURNED.index());
             }
         }
         let loans: Vec<Loan> = candidates.into_iter().map(|(_, loan)| loan).collect();
@@ -156,26 +199,31 @@ impl Checker<'_, '_> {
             loans,
             holders,
             number,
+            returned,
         })
     }
 
-    /// The borrow made at `at`, if it's of a variable and not of what a shared reference or
-    /// raw pointer leads to: that stays borrowed whatever happens to the variable.
+    /// The borrow made at `at`, if it's of a local and not of what a shared reference or raw
+    /// pointer leads to: that stays borrowed whatever happens to the local.
     fn loan(&self, at: At) -> Option<Loan> {
         let StatementKind::Assign(_, Rvalue::Ref(mutability, place)) = &self.statement(at)?.kind
         else {
             return None;
         };
-        self.variable(place.local)?;
-        if self.c.facts.captured_enums.contains(&place.local) {
+        if self.c.facts.captured_enums.contains(&place.local) || self.is_frame(place.local) {
             return None;
         }
+        // `&mut []` is there for good, like what a constant refers to.
+        let empty = self.variable(place.local).is_none()
+            && matches!(*self.c.body.local_ty(place.local).kind(),
+                TyKind::Array(_, length) if length.try_to_usize() == Some(0));
+        let mut own = !self.c.outside.contains(&place.local) && !empty;
         for (i, element) in place.projection.iter().enumerate() {
             if *element != PlaceElem::Deref {
                 continue;
             }
             match *self.part_ty(place, i).kind() {
-                TyKind::Ref(_, Mutability::Mut) => {}
+                TyKind::Ref(_, Mutability::Mut) => own = false,
                 TyKind::Adt(def, _) if self.tcx.adt_def(def).is_box => {}
                 _ => return None,
             }
@@ -184,7 +232,14 @@ impl Checker<'_, '_> {
             at,
             mutable: *mutability == Mutability::Mut,
             place: place.clone(),
+            own,
         })
+    }
+
+    /// Whether the body is of something that returns: what a constant refers to stays.
+    fn returns(&self) -> bool {
+        let closure = matches!(self.c.body.source, MirSource::Closure(..));
+        !self.c.is_coroutine && (closure || self.hir.kind == urc_hir::BodyKind::Fn)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -515,8 +570,7 @@ impl Checker<'_, '_> {
                 continue;
             }
             for (holder, &local) in loans.holders.iter().enumerate() {
-                let bit = loans.bit(i, holder);
-                if state[bit / 64] & (1 << (bit % 64)) == 0 || self.variable(local).is_none() {
+                if !loans.is_held(state, i, holder) || self.variable(local).is_none() {
                     continue;
                 }
                 // The borrow for a method's receiver counts from when the method is called.
@@ -537,6 +591,174 @@ impl Checker<'_, '_> {
             }
         }
         None
+    }
+
+    /// Finds what is still borrowed when it goes away at `at`.
+    fn check_ends(
+        &self,
+        loans: &Loans,
+        state: &[u64],
+        live: &[Vec<u64>],
+        at: At,
+        got: &[Option<At>],
+        dangling: &mut [bool],
+    ) -> Vec<Diag> {
+        let ended = match self.statement(at).map(|statement| &statement.kind) {
+            Some(StatementKind::StorageDead(local)) => Some(*local),
+            _ => None,
+        };
+        let returns = matches!(
+            self.terminator(at).map(|terminator| &terminator.kind),
+            Some(TerminatorKind::Return)
+        );
+        let mut diags = Vec::new();
+        if ended.is_none() && !returns {
+            return diags;
+        }
+        for (i, loan) in loans.loans.iter().enumerate() {
+            let ends = returns || ended == Some(loan.place.local);
+            if !ends || !loan.own || dangling[i] {
+                continue;
+            }
+            let diag = (loans.holders.iter().enumerate()).find_map(|(holder, &local)| {
+                if !loans.is_held(state, i, holder) {
+                    return None;
+                }
+                let named = self.variable(local).is_some();
+                if local == RETURNED {
+                    return self.returned(loan, got[loans.bit(i, holder)]?).into();
+                }
+                if returns || !self.is_live_after(loans, live, holder, at) {
+                    return None;
+                }
+                match loans.returned[holder] && !named {
+                    // On its way out of the function.
+                    true => self.returned(loan, got[loans.bit(i, holder)]?).into(),
+                    false => self.outlived(loan, at, local),
+                }
+            });
+            dangling[i] = diag.is_some();
+            diags.extend(diag);
+        }
+        diags
+    }
+
+    /// The expression a temporary has the value of.
+    fn maker_span(&self, local: Local) -> Option<Span> {
+        let all = self
+            .order
+            .iter()
+            .flat_map(|&block| (0..=self.end(block)).map(move |index| At { block, index }));
+        let mut made = all.filter(|&at| self.written(at).is_some_and(|p| p.local == local));
+        Some(self.span_at(made.next()?))
+    }
+
+    /// Where the value that's made at `at` comes from, through temporaries.
+    fn origin(&self, mut at: At) -> At {
+        for _ in 0..16 {
+            let from = match self.passed(at) {
+                Some((_, Some(Rvalue::Use(Operand::Copy(place) | Operand::Move(place)))))
+                    if place.is_local() =>
+                {
+                    place.local
+                }
+                Some((_, Some(Rvalue::Ref(_, place))))
+                    if place.projection.as_slice() == [PlaceElem::Deref] =>
+                {
+                    place.local
+                }
+                _ => break,
+            };
+            if self.variable(from).is_some() {
+                break;
+            }
+            let mut written = self.order.iter().flat_map(|&block| {
+                (0..=self.end(block))
+                    .map(move |index| At { block, index })
+                    .filter(|&at| self.written(at).is_some_and(|place| place.local == from))
+            });
+            match (written.next(), written.next()) {
+                (Some(only), None) => at = only,
+                _ => break,
+            }
+        }
+        at
+    }
+
+    /// The error for returning a borrow of something that's gone with the function.
+    fn returned(&self, loan: &Loan, at: At) -> Diag {
+        let span = self.span_at(self.origin(at));
+        let borrow = self.span_at(loan.at);
+        let of = loan.place.local;
+        let name = self.describe(&loan.place);
+        if self.is_capture(loan.at)
+            && let Some(name) = &name
+        {
+            return Diag::error(format!(
+                "closure may outlive the current function, but it borrows `{name}`, which is \
+                 owned by the current function"
+            ))
+            .code("E0373")
+            .span(span, format!("may outlive borrowed value `{name}`"))
+            .label(borrow, format!("`{name}` is borrowed here"));
+        }
+        let what = match name {
+            None => "temporary value".to_string(),
+            Some(name) if !loan.place.is_local() => format!("local data `{name}`"),
+            Some(name) if (1..=self.c.body.arg_count).contains(&of.index()) => {
+                format!("function parameter `{name}`")
+            }
+            Some(name) => format!("local variable `{name}`"),
+        };
+        if borrow == span {
+            return Diag::error(format!("cannot return reference to {what}"))
+                .code("E0515")
+                .span(
+                    span,
+                    "returns a reference to data owned by the current function",
+                );
+        }
+        let made = match self.variable(of) {
+            Some(variable) => format!("`{}` is borrowed here", variable.name.name.as_str()),
+            None => "temporary value created here".to_string(),
+        };
+        Diag::error(format!("cannot return value referencing {what}"))
+            .code("E0515")
+            .span(
+                span,
+                "returns a value referencing data owned by the current function",
+            )
+            .label(borrow, made)
+    }
+
+    /// The error for a borrow that's read after what it's of is gone.
+    fn outlived(&self, loan: &Loan, at: At, holder: Local) -> Option<Diag> {
+        let mut borrow = self.span_at(loan.at);
+        let later = self.next_read(at, holder)?;
+        if self.variable(loan.place.local).is_none() {
+            borrow = self.maker_span(loan.place.local).unwrap_or(borrow);
+        }
+        Some(match self.describe(&loan.place) {
+            Some(name) => Diag::error(format!("`{name}` does not live long enough"))
+                .code("E0597")
+                .span(borrow, "borrowed value does not live long enough")
+                .label(
+                    self.span_at(at),
+                    format!("`{name}` dropped here while still borrowed"),
+                )
+                .label(later, "borrow later used here"),
+            None => Diag::error("temporary value dropped while borrowed")
+                .code("E0716")
+                .span(
+                    borrow,
+                    "creates a temporary value which is freed while still in use",
+                )
+                .label(
+                    self.span_at(at),
+                    "temporary value is freed at the end of this statement",
+                )
+                .label(later, "borrow later used here"),
+        })
     }
 
     /// Where the mutable reference made at `at` is first used, if nothing branches before
