@@ -1,0 +1,12 @@
+1
+2
+drop temp
+drop local
+1
+drop temp
+drop local
+br
+drop temp
+drop local
+1
+drop g

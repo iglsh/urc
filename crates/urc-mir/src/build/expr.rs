@@ -845,6 +845,17 @@ impl<'a, 'h> Builder<'a, 'h> {
                 self.goto(e_end, join, span);
                 join
             }
+            // The temporaries of a `for` are gone after it, also where it's a block's value.
+            ExprKind::Match {
+                scrutinee,
+                arms,
+                source: urc_hir::MatchSource::ForLoop,
+            } if arms.len() == 1 => {
+                let outer = self.enter_scope(false);
+                let end = self.match_into(dest, block, *scrutinee, arms, span);
+                self.leave_scope(end, outer, span);
+                end
+            }
             ExprKind::Match {
                 scrutinee, arms, ..
             } => self.match_into(dest, block, *scrutinee, arms, span),
