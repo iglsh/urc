@@ -288,8 +288,8 @@ the published packages; that of `roaring` takes too long with both compilers.
 | P1 | Real ecosystem workloads | Build and execute representative CLI, serde/derive, regex, networking, async runtime, database, FFI and large-workspace projects, including their test suites. Record versions, features, commands and failures. |
 | P1 | Diagnostics and failure containment | Unsupported features produce actionable errors with spans; malformed/adversarial input cannot silently miscompile, hang indefinitely or emit a successful artifact after failure. |
 | P1 | Distribution and reproducibility | Installed compiler works outside this checkout with a versioned bundled sysroot/runtime, deterministic artifacts, tested upgrades and explicit compatibility policy. |
-| P2 | Compilation performance | Profile resolution and large-crate emission; use paired clean/edit/no-op measurements. Keep correctness gates enabled and report regressions. |
-| P2 | Generated-code performance and tooling | Benchmark runtime performance, debug information/debuggers, profiling, coverage and developer tooling against stated release targets. |
+| P2 | Compilation performance | Single files, small libraries and a clean build of a medium application (48 crates: clap, serde, regex, tokio) compile faster than with rustc; `check` and a rebuild after an edit are about even with it. Compilers in a build take over cores that others leave free. Open: what's left of imports and macro expansion with dependencies in an image, programs that emit their dependencies' code again although a dynamic library has it (`rustc-main`), memory of very large programs (9 GB for rustc), the first compilation before there is an image. Use paired clean/edit/no-op measurements. Keep correctness gates enabled and report regressions. |
+| P2 | Generated-code performance and tooling | Whole vectors use NEON on arm64. Unoptimized programs are still slower than rustc's in tight loops (base64's tests took 6 times as long, memchr's 4 times). Benchmark runtime performance, debug information/debuggers, profiling, coverage and developer tooling against stated release targets. |
 
 ## Milestones
 
