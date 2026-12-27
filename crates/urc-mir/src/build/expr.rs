@@ -390,8 +390,10 @@ impl<'a, 'h> Builder<'a, 'h> {
                     return (b, Val::Place(p));
                 }
                 let xt = self.expr_ty_adjusted(*x);
-                let (b, p) = if matches!(xt.kind(), TyKind::Adt(..)) {
-                    // `*b` on a `Box`: a built-in deref of its pointer.
+                let written = mutable && matches!(xt.kind(), TyKind::Ref(_, Mutability::Mut));
+                let (b, p) = if written || matches!(xt.kind(), TyKind::Adt(..)) {
+                    // `*b` on a `Box`: a built-in deref of its pointer. And what `**x` writes
+                    // through can take a `deref_mut` of `x` to get to.
                     self.as_place(block, *x, mutable)
                 } else {
                     let (b, op) = self.as_operand(block, *x);
