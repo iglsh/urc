@@ -17,10 +17,13 @@ use crate::ClosureRef;
 use crate::lower_ty::TyLowerer;
 use crate::ty::{AliasKind, AliasTy, Args, GenericArg, Ty, TyKind};
 use crate::{Predicate, TraitRef, TyCtxt};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::{Arc, RwLock};
 use urc_hir::{self as hir, DefId, DefKind, ItemKind, Lifetime, Mutability, Res};
 use urc_span::{FxHashMap, FxHashSet, Symbol};
+
+mod written;
+pub use written::{Callee, Written};
 
 /// A region as a definition has it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -226,6 +229,9 @@ pub struct Regions<'a, 'h> {
     /// The impl that's used for a trait, and its arguments.
     select: &'a dyn Fn(TraitRef) -> Option<(DefId, Args)>,
     flows: &'a dyn Fn(ClosureRef) -> Option<Arc<Flows>>,
+    /// Whether a type is read as a body writes it: a trait object without a lifetime can have
+    /// any there.
+    in_body: Cell<bool>,
 }
 
 impl<'a, 'h> Regions<'a, 'h> {
@@ -242,6 +248,7 @@ impl<'a, 'h> Regions<'a, 'h> {
             normalize,
             select,
             flows,
+            in_body: Cell::new(false),
         }
     }
 
@@ -781,6 +788,14 @@ impl<'a, 'h> Regions<'a, 'h> {
     // ---------------------------------------------------------------------------------------
     // What definitions say
 
+    /// The lifetime of a trait object that doesn't say it, where nothing around it does.
+    fn of_objects(&self) -> Region {
+        match self.in_body.get() {
+            true => Region::Unknown,
+            false => Region::Static,
+        }
+    }
+
     fn unknown(&self, ty: Ty, out: &mut Vec<Region>) {
         out.extend(std::iter::repeat_n(Region::Unknown, self.count(ty)));
     }
@@ -818,11 +833,11 @@ impl<'a, 'h> Regions<'a, 'h> {
             | (hir::TyKind::Slice(inner), TyKind::Slice(of))
             | (hir::TyKind::Array(inner, _), TyKind::Array(of, _))
             | (hir::TyKind::Pat(inner, _), TyKind::Pat(of, _)) => {
-                self.read(owner, inner, of, Region::Static, out);
+                self.read(owner, inner, of, self.of_objects(), out);
             }
             (hir::TyKind::Tup(parts), TyKind::Tuple(types)) => {
                 for (part, &ty) in parts.iter().zip(types.as_slice()) {
-                    self.read(owner, part, ty, Region::Static, out);
+                    self.read(owner, part, ty, self.of_objects(), out);
                 }
             }
             (hir::TyKind::TraitObject(bounds), TyKind::Dynamic(_)) => {
@@ -880,7 +895,9 @@ impl<'a, 'h> Regions<'a, 'h> {
                     };
                     let whole = self.tcx.type_of(def);
                     let mut regions = Vec::new();
+                    let in_body = self.in_body.replace(false);
                     self.read(def, to, whole, Region::Static, &mut regions);
+                    self.in_body.set(in_body);
                     let mut lifetimes = Vec::new();
                     self.read_lifetimes(owner, def, path, &mut lifetimes);
                     let names = self.lifetimes_of(def);
@@ -900,7 +917,7 @@ impl<'a, 'h> Regions<'a, 'h> {
                             };
                             let ty = lowerer.lower(written);
                             let mut regions = Vec::new();
-                            self.read(owner, written, ty, Region::Static, &mut regions);
+                            self.read(owner, written, ty, self.of_objects(), &mut regions);
                             Some(Template { ty, regions })
                         })
                         .collect();
@@ -943,7 +960,7 @@ impl<'a, 'h> Regions<'a, 'h> {
                         // Of what the trait says of `Self`, an object there has its lifetime.
                         let object = match index {
                             0 => Region::Unknown,
-                            _ => Region::Static,
+                            _ => self.of_objects(),
                         };
                         match written {
                             Some(written) => self.read(owner, written, ty, object, out),
@@ -964,7 +981,7 @@ impl<'a, 'h> Regions<'a, 'h> {
                 for (index, arg) in alias.args.as_slice().iter().enumerate() {
                     match *arg {
                         GenericArg::Ty(ty) if index == 0 => {
-                            self.read(owner, base, ty, Region::Static, out);
+                            self.read(owner, base, ty, self.of_objects(), out);
                         }
                         GenericArg::Ty(ty) => self.unknown(ty, out),
                         GenericArg::Const(_) => {}
@@ -981,7 +998,9 @@ impl<'a, 'h> Regions<'a, 'h> {
         let mut regions = Vec::new();
         match self.tcx.hir.get_item(def).map(|item| &item.kind) {
             Some(ItemKind::Impl(item)) => {
+                let in_body = self.in_body.replace(false);
                 self.read(def, &item.self_ty, ty, Region::Static, &mut regions);
+                self.in_body.set(in_body);
             }
             _ => {
                 let own = self.lifetimes_of(def).iter();
@@ -1069,7 +1088,7 @@ impl<'a, 'h> Regions<'a, 'h> {
             let GenericArg::Ty(ty) = *arg else { continue };
             // An object in a type with lifetimes can have one of them.
             let object = match self.lifetimes_of(def).is_empty() {
-                true => Region::Static,
+                true => self.of_objects(),
                 false => Region::Unknown,
             };
             match written.get(index - has_self) {

@@ -141,7 +141,7 @@ impl Checker<'_, '_> {
     ) -> Diag {
         // The last step of those that say the most.
         let interest = |edge: &Edge| match edge.cause.kind {
-            CauseKind::Cast | CauseKind::Assignment => CauseKind::Argument,
+            CauseKind::Cast | CauseKind::Assignment | CauseKind::Written => CauseKind::Argument,
             kind => kind,
         };
         let blamed = path.iter().rev().min_by_key(|edge| interest(edge));
@@ -167,6 +167,7 @@ impl Checker<'_, '_> {
             CauseKind::Argument | CauseKind::Bound => "argument",
             CauseKind::Cast => "coercion",
             CauseKind::Assignment => "assignment",
+            CauseKind::Written => "type annotation",
             _ => "this",
         };
         let label = format!("{what} requires that `{long_name}` must outlive `{short_name}`");

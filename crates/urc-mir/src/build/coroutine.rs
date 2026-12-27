@@ -193,7 +193,7 @@ pub(super) fn built<'a, 'h>(
     tcx: &'a TyCtxt<'h>,
     c: ClosureRef,
     overflow_checks: bool,
-    facts: Option<Facts>,
+    facts: Option<Facts<'h>>,
 ) -> Option<(Built<'a, 'h>, Vec<(BasicBlock, BasicBlock)>)> {
     if c.body == u32::MAX {
         return None;
@@ -209,7 +209,7 @@ fn lowered<'a, 'h>(
     tcx: &'a TyCtxt<'h>,
     c: ClosureRef,
     overflow_checks: bool,
-    facts: Option<Facts>,
+    facts: Option<Facts<'h>>,
 ) -> Builder<'a, 'h> {
     let hb = tcx.hir.body(BodyId(c.body));
     let tr = tcx.typeck(BodyId(c.body));

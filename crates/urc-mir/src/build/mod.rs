@@ -15,6 +15,7 @@ use std::sync::Arc;
 use urc_hir as hir;
 use urc_hir::{BodyId, ClosureId, ExprId, LocalId, LoopId, Mutability};
 use urc_span::{FxHashMap, FxHashSet, Span};
+use urc_ty::regions::{Callee, Written};
 use urc_ty::typeck::{CaptureKind, CaptureProj, TypeckResults};
 use urc_ty::{Args, ClosureRef, Ty, TyCtxt, TyKind};
 
@@ -87,12 +88,12 @@ pub(crate) struct Builder<'a, 'h> {
     /// Constants borrowed in part, whose whole lives forever (`&CONST[i]`).
     promoted_bases: Vec<ExprId>,
     /// What the move checker needs to know, when the body is for it.
-    facts: Option<Facts>,
+    facts: Option<Facts<'h>>,
 }
 
 /// What [`crate::check`] needs to know of a body beyond its MIR.
 #[derive(Default)]
-pub(crate) struct Facts {
+pub(crate) struct Facts<'h> {
     /// The statements that are assignments the program spells out, and what it assigns to.
     pub assigns: FxHashMap<(BasicBlock, usize), Span>,
     /// The statements that borrow for a closure.
@@ -110,6 +111,12 @@ pub(crate) struct Facts {
     pub at_once: FxHashSet<(BasicBlock, usize)>,
     /// The whole expressions of the methods that blocks call.
     pub calls: FxHashMap<BasicBlock, Span>,
+    /// How the functions that blocks call are written.
+    pub callees: FxHashMap<BasicBlock, Callee<'h>>,
+    /// The types that are written for places, and whether they have just those or only fit them.
+    pub types: Vec<(Place, &'h hir::Ty, bool)>,
+    /// The type that's written for the value of an assignment.
+    pub values: FxHashMap<(BasicBlock, usize), Written<'h>>,
 }
 
 /// A body being built, complete but for what [`Builder::finish`] does.
@@ -121,9 +128,9 @@ pub(crate) struct Built<'a, 'h> {
 }
 
 /// A body for [`crate::check`]. A closure's names the variables from outside themselves.
-pub(crate) struct Checkable {
+pub(crate) struct Checkable<'h> {
     pub body: Body,
-    pub facts: Facts,
+    pub facts: Facts<'h>,
     pub entry: BasicBlock,
     /// The variable each local is.
     pub variables: Vec<Option<LocalId>>,
@@ -138,11 +145,11 @@ pub(crate) struct Checkable {
 
 /// The body of a function, constant or static for the move checker, or that of a closure in
 /// it. `None` if there's nothing to check.
-pub(crate) fn checkable(
-    tcx: &TyCtxt<'_>,
+pub(crate) fn checkable<'h>(
+    tcx: &TyCtxt<'h>,
     body_id: BodyId,
     closure: Option<ClosureId>,
-) -> Option<Checkable> {
+) -> Option<Checkable<'h>> {
     let hb = tcx.hir.body(body_id);
     let tr = tcx.typeck(body_id);
     if tr.tainted_by_errors {
@@ -225,7 +232,7 @@ fn built<'a, 'h>(
     tcx: &'a TyCtxt<'h>,
     body_id: BodyId,
     overflow_checks: bool,
-    facts: Option<Facts>,
+    facts: Option<Facts<'h>>,
 ) -> Built<'a, 'h> {
     let hb = tcx.hir.body(body_id);
     let tr = tcx.typeck(body_id);
@@ -342,7 +349,7 @@ fn built_closure<'a, 'h>(
     tcx: &'a TyCtxt<'h>,
     cref: ClosureRef,
     overflow_checks: bool,
-    facts: Option<Facts>,
+    facts: Option<Facts<'h>>,
 ) -> Built<'a, 'h> {
     let body_id = BodyId(cref.body);
     let id = ClosureId(cref.index);
@@ -382,6 +389,10 @@ fn built_closure<'a, 'h>(
     let pats: Vec<hir::PatId> = data.params.iter().map(|(p, _)| *p).collect();
     let param_tys: Vec<Ty> = result.sig.inputs().to_vec();
     let args = b.declare_params(&pats, &param_tys);
+    for (&local, (_, written)) in args.iter().zip(&data.params) {
+        b.note_type(&Place::local(local), written.as_ref(), true);
+    }
+    b.note_type(&Place::ret(), data.ret.as_ref(), true);
     b.bind_captures(&result, &env_place, cref.by_move);
     let start = b.new_block();
     let block = b.bind_params(start, &pats, &args);
@@ -462,6 +473,21 @@ impl<'a, 'h> Builder<'a, 'h> {
         let last = self.blocks[block.index()].stmts.len();
         if let (Some(facts), Some(last)) = (&mut self.facts, last.checked_sub(1)) {
             facts.at_once.insert((block, last));
+        }
+    }
+
+    /// Notes the type that's written for what the last statement of `block` assigns.
+    fn note_value(&mut self, block: BasicBlock, written: Written<'h>) {
+        let last = self.blocks[block.index()].stmts.len();
+        if let (Some(facts), Some(last)) = (&mut self.facts, last.checked_sub(1)) {
+            facts.values.insert((block, last), written);
+        }
+    }
+
+    /// Notes the type that's written for a place, and whether it has just that or only fits it.
+    fn note_type(&mut self, place: &Place, written: Option<&'h hir::Ty>, exact: bool) {
+        if let (Some(facts), Some(written)) = (&mut self.facts, written) {
+            facts.types.push((place.clone(), written, exact));
         }
     }
 

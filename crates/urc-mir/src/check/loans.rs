@@ -586,6 +586,9 @@ impl Checker<'_, '_> {
 
     /// The expression that `at` is the last of.
     pub(super) fn whole_span(&self, at: At) -> Span {
+        if at.block == At::WRITTEN {
+            return self.c.facts.types[at.index].1.span;
+        }
         let block = BasicBlock(at.block as u32);
         let called = (self.c.facts.calls.get(&block)).filter(|_| self.terminator(at).is_some());
         let mut span = called.copied().unwrap_or(self.span_at(at));

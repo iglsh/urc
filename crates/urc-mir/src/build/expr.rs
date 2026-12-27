@@ -8,6 +8,7 @@ use urc_hir::{BinOpKind, BorrowKind, DefKind, ExprId, ExprKind, Mutability, Res}
 use urc_span::Span;
 use urc_syntax::token::LitKind;
 use urc_ty::consteval::is_skipped_space;
+use urc_ty::regions::{Callee, Written};
 use urc_ty::typeck::{Adjust, Adjustment};
 use urc_ty::{Args, Const, ConstKind, Ty, TyKind};
 
@@ -583,7 +584,8 @@ impl<'a, 'h> Builder<'a, 'h> {
     ) -> BasicBlock {
         let span = self.span_of(e);
         let ty = self.expr_ty(e);
-        let expr = &self.hir.expr(e).kind;
+        let hir = self.hir;
+        let expr = &hir.expr(e).kind;
         match expr {
             ExprKind::Lit(_)
             | ExprKind::Field(..)
@@ -618,6 +620,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 let (b, ops) = self.operands(block, &inputs, None);
                 if let Some(facts) = &mut self.facts {
                     facts.calls.insert(b, span);
+                    facts.callees.insert(b, Callee::Method(segment));
                 }
                 let end = self.emit_call(
                     b,
@@ -707,7 +710,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 self.assign(b, dest, Rvalue::UnaryOp(mop, o), span);
                 b
             }
-            ExprKind::Cast(x, _) => {
+            ExprKind::Cast(x, written) => {
                 let to = self.norm(ty);
                 let from = self.expr_ty_adjusted(*x);
                 let (b, o) = self.as_operand(block, *x);
@@ -716,6 +719,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     Some(k) => self.assign(b, dest, Rvalue::Cast(k, o, to), span),
                     None => self.assign(b, dest, Rvalue::Use(o), span),
                 }
+                self.note_value(b, Written::Ty(written));
                 b
             }
             ExprKind::Type(x, _) => self.expr_into(dest, block, *x),
@@ -823,8 +827,8 @@ impl<'a, 'h> Builder<'a, 'h> {
                 self.assign(b, dest, Rvalue::Repeat(o, len), span);
                 b
             }
-            ExprKind::Struct { fields, tail, .. } => {
-                self.struct_into(dest, block, e, fields, tail, ty, span)
+            ExprKind::Struct { path, fields, tail } => {
+                self.struct_into(dest, block, e, (path, fields, tail), ty, span)
             }
             ExprKind::If { cond, then, els } => {
                 let then_block = self.new_block();
@@ -1376,6 +1380,10 @@ impl<'a, 'h> Builder<'a, 'h> {
                 Rvalue::Aggregate(AggregateKind::Adt(adt, v, cargs, None), ops),
                 span,
             );
+            let hir = self.hir;
+            if let ExprKind::Path(path) = &hir.expr(f).kind {
+                self.note_value(b, Written::Path(path));
+            }
             self.leave_scope(b, outer, span);
             return b;
         }
@@ -1434,6 +1442,10 @@ impl<'a, 'h> Builder<'a, 'h> {
             .collect();
         let (b, values) = self.operands(b, &passed, None);
         ops.extend(values);
+        let hir = self.hir;
+        if let (Some(facts), ExprKind::Path(path)) = (&mut self.facts, &hir.expr(f).kind) {
+            facts.callees.insert(b, Callee::Path(path));
+        }
         let end = self.emit_call(b, dest, func, ops, span);
         self.leave_scope(end, outer, span);
         end
@@ -1676,8 +1688,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         dest: Place,
         block: BasicBlock,
         e: ExprId,
-        fields: &[hir::ExprField],
-        tail: &hir::StructTail,
+        (path, fields, tail): (&'h hir::QPath, &[hir::ExprField], &hir::StructTail),
         ty: Ty,
         span: Span,
     ) -> BasicBlock {
@@ -1746,6 +1757,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             Rvalue::Aggregate(AggregateKind::Adt(adt, vidx as u32, args, None), ops),
             span,
         );
+        self.note_value(b, Written::Path(path));
         let last = self.blocks[b.index()].stmts.len();
         if let (Some(facts), Some(last), false) =
             (&mut self.facts, last.checked_sub(1), indices.is_sorted())
@@ -1762,7 +1774,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         &mut self,
         dest: Place,
         block: BasicBlock,
-        blk: &hir::Block,
+        blk: &'h hir::Block,
     ) -> BasicBlock {
         let outer = self.enter_variable_scope();
         let mut b = block;
@@ -1781,18 +1793,23 @@ impl<'a, 'h> Builder<'a, 'h> {
         end
     }
 
-    fn stmt(&mut self, block: BasicBlock, s: &hir::Stmt) -> BasicBlock {
+    fn stmt(&mut self, block: BasicBlock, s: &'h hir::Stmt) -> BasicBlock {
         match &s.kind {
             hir::StmtKind::Let {
                 pat,
+                ty,
                 init,
                 els,
                 super_,
-                ..
             } => {
+                let written = ty.as_ref();
                 let Some(init) = init else {
                     // `let x;`: declared now, assigned later.
                     self.declare_unassigned(block, *pat);
+                    if let hir::PatKind::Binding { local, .. } = self.hir.pat(*pat).kind {
+                        let place = self.var_place(local);
+                        self.note_type(&place, written, true);
+                    }
                     return block;
                 };
                 if *super_ {
@@ -1804,7 +1821,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     if extended.is_some() {
                         self.extend_initializer(*init, Some(*pat), scope);
                     }
-                    let end = self.let_into(block, *pat, *init);
+                    let end = self.let_into(block, *pat, written, *init);
                     self.variables = variables;
                     return end;
                 }
@@ -1813,12 +1830,13 @@ impl<'a, 'h> Builder<'a, 'h> {
                 self.extend_initializer(*init, Some(*pat), scope);
                 let outer = self.enter_scope(false);
                 let Some(els) = els else {
-                    let end = self.let_into(block, *pat, *init);
+                    let end = self.let_into(block, *pat, written, *init);
                     self.leave_scope(end, outer, s.span);
                     return end;
                 };
                 // `let pat = init else { … };`: no temporary is left in the `else` block.
                 let (b, place) = self.matched_place(block, *init, &[*pat]);
+                self.note_type(&place, written, false);
                 let extended = self.scopes[scope][first..].to_vec();
                 let yes = self.new_block();
                 let no = self.new_block();
@@ -1849,7 +1867,13 @@ impl<'a, 'h> Builder<'a, 'h> {
     }
 
     /// Evaluates an initializer and binds an irrefutable pattern to it.
-    fn let_into(&mut self, block: BasicBlock, pat: hir::PatId, init: ExprId) -> BasicBlock {
+    fn let_into(
+        &mut self,
+        block: BasicBlock,
+        pat: hir::PatId,
+        written: Option<&'h hir::Ty>,
+        init: ExprId,
+    ) -> BasicBlock {
         // A plain binding: evaluate straight into the variable.
         if let hir::PatKind::Binding {
             mode: hir::BindingMode::Value { .. },
@@ -1859,6 +1883,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             && !self.tr.pat_adjustments.contains_key(&pat)
         {
             let place = self.var_place(local);
+            self.note_type(&place, written, true);
             let end = self.expr_into(place.clone(), block, init);
             // It's dropped before what it borrows from.
             let scope = &mut self.scopes[self.variables];
@@ -1867,6 +1892,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             return end;
         }
         let (b, place) = self.matched_place(block, init, &[pat]);
+        self.note_type(&place, written, false);
         self.bind_irrefutable(b, pat, place)
     }
 

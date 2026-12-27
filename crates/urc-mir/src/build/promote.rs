@@ -2,13 +2,14 @@
 //! (rustc's `promote_consts`).
 
 use super::Builder;
-use crate::mir::{BinOp, ConstValue, Operand};
+use crate::mir::*;
+use std::cell::RefCell;
 use std::sync::Arc;
 use urc_hir::{
     self as hir, BinOpKind, BorrowKind, DefKind, ExprId, ExprKind, Mutability, PatId, Res,
 };
 use urc_ty::typeck::{Adjust, TypeckResults};
-use urc_ty::{Args, Ty, TyKind};
+use urc_ty::{Args, Ty, TyCtxt, TyKind};
 
 /// What a promoted value must not contain. Decided by the value where it's visible:
 /// `None::<String>` has nothing to drop.
@@ -398,6 +399,7 @@ impl Builder<'_, '_> {
                         let body = hir.body(*value);
                         tr.tainted_by_errors
                             || self.value_has(body, &tr, body.value, obstacle, depth + 1)
+                                && self.computes(*value, obstacle, depth + 1)
                     }
                     // Unit structs and variants.
                     Res::Def(DefKind::Ctor(..) | DefKind::Variant | DefKind::Struct, _)
@@ -407,6 +409,101 @@ impl Builder<'_, '_> {
             }
             _ => true,
         }
+    }
+
+    /// Whether what the body of a constant computes may contain the obstacle, going by which of
+    /// its variables do where.
+    fn computes(&self, constant: hir::BodyId, obstacle: Obstacle, depth: u32) -> bool {
+        thread_local! {
+            /// A constant can need itself, which is an error elsewhere.
+            static COMPUTING: RefCell<Vec<hir::BodyId>> = const { RefCell::new(Vec::new()) };
+        }
+        if COMPUTING.with_borrow(|computing| computing.contains(&constant)) {
+            return true;
+        }
+        let owner = self.tcx.hir.body(constant).owner;
+        COMPUTING.with_borrow_mut(|computing| computing.push(constant));
+        let mir = super::build(self.tcx, constant, false);
+        COMPUTING.with_borrow_mut(|computing| computing.pop());
+        let may = |ty: Ty| {
+            let ty = crate::normalize_in(self.tcx, owner, ty);
+            self.type_may_have(owner, ty, obstacle)
+        };
+        let read = |place: &Place, has: &[bool]| {
+            let through = place.projection.contains(&PlaceElem::Deref);
+            (through || has[place.local.index()]) && may(place_ty(self.tcx, &mir, place))
+        };
+        let operand = |operand: &Operand, has: &[bool]| match operand {
+            Operand::Copy(place) | Operand::Move(place) => read(place, has),
+            Operand::Constant(constant) => {
+                may(constant.ty)
+                    && match constant.kind {
+                        ConstValue::Item(def, _) if depth <= 32 => {
+                            match self.tcx.hir.get_item(def).map(|item| &item.kind) {
+                                Some(hir::ItemKind::Const { body: Some(of), .. }) => {
+                                    self.computes(*of, obstacle, depth + 1)
+                                }
+                                _ => true,
+                            }
+                        }
+                        _ => true,
+                    }
+            }
+        };
+        let mut at_start: Vec<Option<Vec<bool>>> = vec![None; mir.blocks.len()];
+        at_start[0] = Some(vec![false; mir.locals.len()]);
+        let mut pending = vec![BasicBlock(0)];
+        while let Some(block) = pending.pop() {
+            let data = &mir.blocks[block.index()];
+            let mut has = at_start[block.index()].clone().unwrap();
+            for statement in &data.stmts {
+                let StatementKind::Assign(to, value) = &statement.kind else {
+                    continue;
+                };
+                let found = match value {
+                    Rvalue::Use(from) | Rvalue::Repeat(from, _) | Rvalue::Cast(_, from, _) => {
+                        operand(from, &has)
+                    }
+                    Rvalue::CopyForDeref(from) => read(from, &has),
+                    Rvalue::Aggregate(_, parts) => {
+                        self.type_itself_has(place_ty(self.tcx, &mir, to), obstacle)
+                            || parts.iter().any(|part| operand(part, &has))
+                    }
+                    // What's borrowed can be changed.
+                    Rvalue::Ref(Mutability::Mut, of) | Rvalue::RawPtr(_, of) => {
+                        has[of.local.index()] |= may(mir.local_ty(of.local));
+                        false
+                    }
+                    _ => may(place_ty(self.tcx, &mir, to)),
+                };
+                let holds = &mut has[to.local.index()];
+                *holds = found || *holds && !to.is_local();
+            }
+            let Some(terminator) = &data.terminator else {
+                continue;
+            };
+            match &terminator.kind {
+                TerminatorKind::Return if has[Local::RETURN.index()] => return true,
+                TerminatorKind::Call { destination, .. } => {
+                    has[destination.local.index()] |= may(place_ty(self.tcx, &mir, destination));
+                }
+                _ => {}
+            }
+            for next in terminator.kind.successors() {
+                let before = &mut at_start[next.index()];
+                let known = before.is_some();
+                let before = before.get_or_insert_with(|| vec![false; has.len()]);
+                let mut changed = !known;
+                for (before, &has) in before.iter_mut().zip(&has) {
+                    changed |= has && !*before;
+                    *before |= has;
+                }
+                if changed {
+                    pending.push(next);
+                }
+            }
+        }
+        false
     }
 
     fn type_may_have(&self, owner: hir::DefId, ty: Ty, obstacle: Obstacle) -> bool {
@@ -438,4 +535,10 @@ impl Builder<'_, '_> {
                 .any(|name| self.tcx.lang_item(name) == Some(def)),
         }
     }
+}
+
+fn place_ty(tcx: &TyCtxt<'_>, mir: &Body, place: &Place) -> Ty {
+    (place.projection.iter()).fold(mir.local_ty(place.local), |ty, element| {
+        crate::mono::projection_ty(tcx, ty, element)
+    })
 }

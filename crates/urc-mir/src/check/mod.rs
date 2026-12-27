@@ -121,10 +121,15 @@ struct At {
     index: usize,
 }
 
+impl At {
+    /// Instead of a block: the index is that of a type that the program writes for a place.
+    const WRITTEN: usize = usize::MAX;
+}
+
 struct Checker<'a, 'h> {
     tcx: &'a TyCtxt<'h>,
     hir: &'h hir::Body,
-    c: Checkable,
+    c: Checkable<'h>,
     /// For each block that can be reached, how much of it can and what follows.
     flow: Vec<Option<Flow>>,
     /// The blocks that can be reached, in reverse postorder.
@@ -142,7 +147,7 @@ struct Flow {
 }
 
 impl<'a, 'h> Checker<'a, 'h> {
-    fn new(tcx: &'a TyCtxt<'h>, hir: &'h hir::Body, c: Checkable) -> Self {
+    fn new(tcx: &'a TyCtxt<'h>, hir: &'h hir::Body, c: Checkable<'h>) -> Self {
         Checker {
             tcx,
             hir,

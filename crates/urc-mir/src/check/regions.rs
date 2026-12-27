@@ -10,7 +10,9 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use urc_hir::{DefId, Mutability};
 use urc_span::{FxHashMap, FxHashSet, Symbol};
-use urc_ty::regions::{Flows, Known, Region, Regions, STATIC, Signature, Sink, Spot, Typed};
+use urc_ty::regions::{
+    Flows, Known, Region, Regions, STATIC, Signature, Sink, Spot, Typed, Written,
+};
 use urc_ty::traits::{NoClosures, ParamEnv, Solver};
 use urc_ty::{Args, ClosureRef, Ty, TyKind};
 
@@ -78,6 +80,8 @@ pub(super) enum CauseKind {
     Argument,
     Cast,
     Assignment,
+    /// The program writes the type it has.
+    Written,
     /// A bound of the function that's called.
     Bound,
     /// It's assigned to a temporary.
@@ -193,9 +197,11 @@ impl BodyRegions {
                 }
             };
             for edge in self.from(region) {
-                // What the function says holds everywhere.
-                let everywhere =
-                    matches!(edge.cause.kind, CauseKind::Signature | CauseKind::Output);
+                // What the function and the types in it say holds everywhere.
+                let everywhere = matches!(
+                    edge.cause.kind,
+                    CauseKind::Signature | CauseKind::Output | CauseKind::Written
+                );
                 if everywhere || edge.cause.at == at {
                     add(at, edge.shorter);
                 }
@@ -312,6 +318,8 @@ struct Relater<'a, 'b, 'h> {
     locals: Vec<Typed>,
     loans: Vec<(At, u32)>,
     signature: Option<Arc<Signature>>,
+    /// The lifetimes that the function has names for.
+    named: FxHashMap<Region, u32>,
 }
 
 impl Checker<'_, '_> {
@@ -348,6 +356,7 @@ impl Checker<'_, '_> {
             locals: Vec::new(),
             loans: Vec::new(),
             signature: None,
+            named: FxHashMap::default(),
         };
         relater.relate()
     }
@@ -385,6 +394,7 @@ impl Relater<'_, '_, '_> {
         {
             hidden = self.relate_signature(def, &mut universal, &mut known, &mut params);
         }
+        self.relate_written_types();
         for &block in &checker.order {
             for index in 0..=checker.end(block) {
                 let at = At { block, index };
@@ -403,7 +413,7 @@ impl Relater<'_, '_, '_> {
                             ..
                         } = &terminator.kind
                         {
-                            self.relate_call(func, args, destination);
+                            self.relate_call(at, func, args, destination);
                         }
                     }
                     _ => {}
@@ -529,6 +539,7 @@ impl Relater<'_, '_, '_> {
             });
             hidden.push((parts, captured));
         }
+        self.named = named;
         let all: Vec<u32> = (universal.iter().skip(1))
             .map(|&(number, _)| number)
             .collect();
@@ -537,6 +548,38 @@ impl Relater<'_, '_, '_> {
             captured: captured.unwrap_or_else(|| all.clone()),
         });
         hidden.collect()
+    }
+
+    /// The type `ty` with the lifetimes that the program writes for it, if it does.
+    fn written(&mut self, written: Written<'_>, ty: Ty) -> Option<Typed> {
+        let template = (self.regions).written(self.checker.hir.owner, written, ty)?;
+        let regions = template.regions.into_iter();
+        let regions = regions.map(|region| number(&self.named, region, &mut self.graph));
+        Some(Typed {
+            ty,
+            regions: regions.collect(),
+        })
+    }
+
+    /// Has the places that the program writes a type for be of that.
+    fn relate_written_types(&mut self) {
+        let checker = self.checker;
+        for (index, (place, written, exact)) in checker.c.facts.types.iter().enumerate() {
+            let is = self.place(place);
+            if let Some(typed) = self.written(Written::Ty(written), is.ty) {
+                self.graph.cause = Cause {
+                    at: At {
+                        block: At::WRITTEN,
+                        index,
+                    },
+                    kind: CauseKind::Written,
+                };
+                self.regions.relate(&is, &typed, &mut self.graph);
+                if *exact {
+                    self.regions.relate(&typed, &is, &mut self.graph);
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------------------------------
@@ -585,7 +628,34 @@ impl Relater<'_, '_, '_> {
             Operand::Copy(place) | Operand::Move(place) => self.place(place),
             Operand::Constant(constant) => {
                 let ty = (self.normalize)(constant.ty);
-                self.regions.fresh(ty, &mut self.graph)
+                let typed = self.regions.fresh(ty, &mut self.graph);
+                self.relate_constant(&constant.kind, &typed);
+                typed
+            }
+        }
+    }
+
+    /// Has a constant or a pointer to a static be of the type that's declared.
+    fn relate_constant(&mut self, value: &ConstValue, typed: &Typed) {
+        let (def, typed) = match *value {
+            ConstValue::Item(def, _) => (def, Some(typed.clone())),
+            ConstValue::StaticRef(def) => {
+                let to = self.regions.pointee(typed);
+                (def, to.map(|(typed, _)| typed))
+            }
+            _ => return,
+        };
+        let Some(typed) = typed.filter(|typed| !typed.regions.is_empty()) else {
+            return;
+        };
+        let declared = self.regions.of_value(def);
+        let Some(declared) = declared.filter(|of| of.ty == typed.ty) else {
+            return;
+        };
+        for (&region, of) in declared.regions.iter().zip(typed.regions) {
+            if region == Region::Static {
+                self.graph.outlives(STATIC, of);
+                self.graph.outlives(of, STATIC);
             }
         }
     }
@@ -611,9 +681,15 @@ impl Relater<'_, '_, '_> {
         if self.regions.count(self.checker.place_ty(place)) == 0 {
             return;
         }
-        let to = self.place(place);
+        let mut to = self.place(place);
+        let statement = (BasicBlock(at.block as u32), at.index);
+        if let Some(&written) = self.checker.c.facts.values.get(&statement)
+            && let Some(typed) = self.written(written, to.ty)
+        {
+            self.regions.relate(&typed, &to, &mut self.graph);
+            to = typed;
+        }
         match value {
-            Rvalue::Use(Operand::Constant(_)) => {}
             Rvalue::Use(operand) => {
                 let from = self.operand(operand);
                 self.regions.relate(&from, &to, &mut self.graph);
@@ -727,7 +803,7 @@ impl Relater<'_, '_, '_> {
         }
     }
 
-    fn relate_call(&mut self, func: &Operand, args: &[Operand], destination: &Place) {
+    fn relate_call(&mut self, at: At, func: &Operand, args: &[Operand], destination: &Place) {
         let Operand::Constant(func) = func else {
             return;
         };
@@ -745,7 +821,9 @@ impl Relater<'_, '_, '_> {
         let Some(signature) = self.regions.signature(def) else {
             return;
         };
-        if !has_regions && signature.types_outlive.is_empty() {
+        let block = BasicBlock(at.block as u32);
+        let callee = self.checker.c.facts.callees.get(&block).copied();
+        if !has_regions && signature.types_outlive.is_empty() && callee.is_none() {
             return;
         }
         self.graph.cause.kind = CauseKind::Argument;
@@ -758,6 +836,13 @@ impl Relater<'_, '_, '_> {
             self.regions.relate(given, &input, graph);
         }
         let graph = &mut self.graph;
+        if let Some(callee) = callee {
+            let named = &self.named;
+            let owner = self.checker.hir.owner;
+            let called = (def, fn_args, &types[..]);
+            let mut own = |region, sink: &mut dyn Sink| number(named, region, sink);
+            (self.regions).relate_written(owner, callee, called, &mut regions, &mut own, graph);
+        }
         graph.cause.kind = CauseKind::Bound;
         for &(longer, shorter) in &signature.outlives {
             let longer = regions(longer, graph);
@@ -891,5 +976,16 @@ impl Relater<'_, '_, '_> {
             other => *other,
         });
         Args::new(&args.collect::<Vec<_>>())
+    }
+}
+
+/// The number of a region that a body writes.
+fn number(named: &FxHashMap<Region, u32>, region: Region, sink: &mut dyn Sink) -> u32 {
+    match region {
+        Region::Static => STATIC,
+        _ => match named.get(&region) {
+            Some(&number) => number,
+            None => sink.fresh(),
+        },
     }
 }

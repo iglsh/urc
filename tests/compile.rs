@@ -2069,6 +2069,7 @@ fn borrows_go_on_until_a_drop() {
 #[test]
 fn lifetimes_are_what_signatures_say() {
     refused_where_marked("tests/compile-fail/lifetimes_of_signatures.rs");
+    refused_where_marked("tests/compile-fail/written_lifetimes.rs");
 }
 
 /// The errors are those of the lines with `//~ CODE`, or `//~ ERROR` for one without a code, and
