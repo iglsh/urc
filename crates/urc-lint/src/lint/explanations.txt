@@ -106,6 +106,52 @@ let _ = opt().map(|s| s.len());
 let _ = res().map(|s| if s.len() == 42 { 10 } else { 20 });
 let _ = res().map_err(|s| if s.len() == 42 { 10 } else { 20 });
 ```
+clippy::bool_comparison
+### What it does
+Checks for expressions of the form `x == true`,
+`x != true` and order comparisons such as `x < true` (or vice versa) and
+suggest using the variable directly.
+
+### Why is this bad?
+Unnecessary code.
+
+### Example
+```rust
+if x == true {}
+if y == false {}
+```
+use `x` directly:
+```rust
+if x {}
+if !y {}
+```
+clippy::bool_to_int_with_if
+### What it does
+Instead of using an if statement to convert a bool to an int,
+this lint suggests using a `from()` function or an `as` coercion.
+
+### Why is this bad?
+Coercion or `from()` is another way to convert bool to a number.
+Both methods are guaranteed to return 1 for true, and 0 for false.
+
+See <https://doc.rust-lang.org/std/primitive.bool.html#impl-From%3Cbool%3E-for-u8>
+
+### Example
+```rust
+if condition {
+    1_i64
+} else {
+    0
+};
+```
+Use instead:
+```rust
+i64::from(condition);
+```
+or
+```rust
+condition as i64;
+```
 clippy::bytes_count_to_len
 ### What it does
 It checks for `str::bytes().count()` and suggests replacing it with
@@ -315,6 +361,124 @@ Use instead:
 ```rust
 if x == y {}
 ```
+clippy::collapsible_else_if
+### What it does
+Checks for collapsible `else { if ... }` expressions
+that can be collapsed to `else if ...`.
+
+### Why is this bad?
+Each `if`-statement adds one level of nesting, which
+makes code look more complex than it really is.
+
+### Example
+```rust
+
+if x {
+    …
+} else {
+    if y {
+        …
+    }
+}
+```
+
+Should be written:
+
+```rust
+if x {
+    …
+} else if y {
+    …
+}
+```
+clippy::collapsible_if
+### What it does
+Checks for nested `if` statements which can be collapsed
+by `&&`-combining their conditions.
+
+### Why is this bad?
+Each `if`-statement adds one level of nesting, which
+makes code look more complex than it really is.
+
+### Example
+```rust
+if x {
+    if y {
+        // …
+    }
+}
+```
+
+Use instead:
+```rust
+if x && y {
+    // …
+}
+```
+clippy::collapsible_match
+### What it does
+Finds nested `match` or `if let` expressions where the patterns may be "collapsed" together
+without adding any branches.
+
+Note that this lint is not intended to find _all_ cases where nested match patterns can be merged, but only
+cases where merging would most likely make the code more readable.
+
+### Why is this bad?
+It is unnecessarily verbose and complex.
+
+### Example
+```rust
+fn func(opt: Option<Result<u64, String>>) {
+    let n = match opt {
+        Some(n) => match n {
+            Ok(n) => n,
+            _ => return,
+        }
+        None => return,
+    };
+}
+```
+Use instead:
+```rust
+fn func(opt: Option<Result<u64, String>>) {
+    let n = match opt {
+        Some(Ok(n)) => n,
+        _ => return,
+    };
+}
+```
+clippy::comparison_to_empty
+### What it does
+Checks for comparing to an empty slice such as `""` or `[]`,
+and suggests using `.is_empty()` where applicable.
+
+### Why is this bad?
+Some structures can answer `.is_empty()` much faster
+than checking for equality. So it is good to get into the habit of using
+`.is_empty()`, and having it is cheap.
+Besides, it makes the intent clearer than a manual comparison in some contexts.
+
+### Example
+
+```rust
+if s == "" {
+    ..
+}
+
+if arr == [] {
+    ..
+}
+```
+Use instead:
+```rust
+if s.is_empty() {
+    ..
+}
+
+if arr.is_empty() {
+    ..
+}
+```
 clippy::double_comparisons
 ### What it does
 Checks for double comparisons that could be simplified to a single expression.
@@ -387,6 +551,30 @@ Use instead:
 use std::mem;
 fn remove_all(v: &mut Vec<i32>) -> Vec<i32> {
     mem::take(v)
+}
+```
+clippy::equatable_if_let
+### What it does
+Checks for pattern matchings that can be expressed using equality.
+
+### Why is this bad?
+
+* It reads better and has less cognitive load because equality won't cause binding.
+* It is a [Yoda condition](https://en.wikipedia.org/wiki/Yoda_conditions). Yoda conditions are widely
+criticized for increasing the cognitive load of reading the code.
+* Equality is a simple bool expression and can be merged with `&&` and `||` and
+reuse if blocks
+
+### Example
+```rust
+if let Some(2) = x {
+    do_thing();
+}
+```
+Use instead:
+```rust
+if x == Some(2) {
+    do_thing();
 }
 ```
 clippy::eq_op
@@ -845,6 +1033,101 @@ meaning. So it just obscures what's going on. Delete it mercilessly.
 ```rust
 x / 1 + 0 * 1 - 0 | 0;
 ```
+clippy::ifs_same_cond
+### What it does
+Checks for consecutive `if`s with the same condition.
+
+### Why is this bad?
+This is probably a copy & paste error.
+
+### Example
+```rust
+if a == b {
+    …
+} else if a == b {
+    …
+}
+```
+
+Note that this lint ignores all conditions with a function call as it could
+have side effects:
+
+```rust
+if foo() {
+    …
+} else if foo() { // not linted
+    …
+}
+```
+clippy::if_not_else
+### What it does
+Checks for usage of `!` or `!=` in an if condition with an
+else branch.
+
+### Why is this bad?
+Negations reduce the readability of statements.
+
+### Example
+```rust
+if !v.is_empty() {
+    a()
+} else {
+    b()
+}
+```
+
+Could be written:
+
+```rust
+if v.is_empty() {
+    b()
+} else {
+    a()
+}
+```
+clippy::if_same_then_else
+### What it does
+Checks for `if/else` with the same body as the *then* part
+and the *else* part.
+
+### Why is this bad?
+This is probably a copy & paste error.
+
+### Example
+```rust
+let foo = if … {
+    42
+} else {
+    42
+};
+```
+clippy::if_then_some_else_none
+### What it does
+Checks for if-else that could be written using either `bool::then` or `bool::then_some`.
+
+### Why restrict this?
+Looks a little redundant. Using `bool::then` is more concise and incurs no loss of clarity.
+For simple calculations and known values, use `bool::then_some`, which is eagerly evaluated
+in comparison to `bool::then`.
+
+### Example
+```rust
+let a = if v.is_empty() {
+    println!("true!");
+    Some(42)
+} else {
+    None
+};
+```
+
+Could be written:
+
+```rust
+let a = v.is_empty().then(|| {
+    println!("true!");
+    42
+});
+```
 clippy::implicit_clone
 ### What it does
 Checks for the usage of `_.to_owned()`, `vec.to_vec()`, or similar when calling `_.clone()` would be clearer.
@@ -864,6 +1147,28 @@ Use instead:
 let a = vec![1, 2, 3];
 let b = a.clone();
 let c = a.clone();
+```
+clippy::implicit_saturating_sub
+### What it does
+Checks for implicit saturating subtraction.
+
+### Why is this bad?
+Simplicity and readability. Instead we can easily use an builtin function.
+
+### Example
+```rust
+let mut i: u32 = end - start;
+
+if i != 0 {
+    i -= 1;
+}
+```
+
+Use instead:
+```rust
+let mut i: u32 = end - start;
+
+i = i.saturating_sub(1);
 ```
 clippy::ineffective_bit_mask
 ### What it does
@@ -914,6 +1219,36 @@ formatting facilities.
 
 // OK, the specialized impl is used
 ["foo", "bar"].iter().map(|&s| s.to_string());
+```
+clippy::infallible_destructuring_match
+### What it does
+Checks for matches being used to destructure a single-variant enum
+or tuple struct where a `let` will suffice.
+
+### Why is this bad?
+Just readability – `let` doesn't nest, whereas a `match` does.
+
+### Example
+```rust
+enum Wrapper {
+    Data(i32),
+}
+
+let wrapper = Wrapper::Data(42);
+
+let data = match wrapper {
+    Wrapper::Data(i) => i,
+};
+```
+
+The correct use would be:
+```rust
+enum Wrapper {
+    Data(i32),
+}
+
+let wrapper = Wrapper::Data(42);
+let Wrapper::Data(data) = wrapper;
 ```
 clippy::inspect_for_each
 ### What it does
@@ -1010,6 +1345,30 @@ if x >= y + 1 {}
 Use instead:
 ```rust
 if x > y {}
+```
+clippy::inverted_saturating_sub
+### What it does
+Checks for comparisons between integers, followed by subtracting the greater value from the
+lower one.
+
+### Why is this bad?
+This could result in an underflow and is most likely not what the user wants. If this was
+intended to be a saturated subtraction, consider using the `saturating_sub` method directly.
+
+### Example
+```rust
+let a = 12u32;
+let b = 13u32;
+
+let result = if a > b { b - a } else { 0 };
+```
+
+Use instead:
+```rust
+let a = 12u32;
+let b = 13u32;
+
+let result = a.saturating_sub(b);
 ```
 clippy::is_digit_ascii_radix
 ### What it does
@@ -1218,6 +1577,55 @@ Use instead:
 let foo = vec![0, 1, 2, 3];
 let bar: HashSet<usize> = foo.into_iter().collect();
 ```
+clippy::len_without_is_empty
+### What it does
+Checks for items that implement `.len()` but not
+`.is_empty()`.
+
+### Why is this bad?
+It is good custom to have both methods, because for
+some data structures, asking about the length will be a costly operation,
+whereas `.is_empty()` can usually answer in constant time. Also it used to
+lead to false positives on the [`len_zero`](#len_zero) lint – currently that
+lint will ignore such entities.
+
+### Example
+```rust
+impl X {
+    pub fn len(&self) -> usize {
+        ..
+    }
+}
+```
+clippy::len_zero
+### What it does
+Checks for getting the length of something via `.len()`
+just to compare to zero, and suggests using `.is_empty()` where applicable.
+
+### Why is this bad?
+Some structures can answer `.is_empty()` much faster
+than calculating their length. So it is good to get into the habit of using
+`.is_empty()`, and having it is cheap.
+Besides, it makes the intent clearer than a manual comparison in some contexts.
+
+### Example
+```rust
+if x.len() == 0 {
+    ..
+}
+if y.len() != 0 {
+    ..
+}
+```
+instead use
+```rust
+if x.is_empty() {
+    ..
+}
+if !y.is_empty() {
+    ..
+}
+```
 clippy::let_and_return
 ### What it does
 Checks for `let`-bindings, which are subsequently
@@ -1323,6 +1731,28 @@ let x: i32 = 7;
 let y: i32 = 4;
 let div = x.div_ceil(y);
 ```
+clippy::manual_filter
+### What it does
+Checks for usage of `match` which could be implemented using `filter`
+
+### Why is this bad?
+Using the `filter` method is clearer and more concise.
+
+### Example
+```rust
+match Some(0) {
+    Some(x) => if x % 2 == 0 {
+                    Some(x)
+               } else {
+                    None
+                },
+    None => None,
+};
+```
+Use instead:
+```rust
+Some(0).filter(|&x| x % 2 == 0);
+```
 clippy::manual_is_multiple_of
 ### What it does
 Checks for manual implementation of `.is_multiple_of()` on
@@ -1344,6 +1774,45 @@ if a.is_multiple_of(b) {
     println!("{a} is divisible by {b}");
 }
 ```
+clippy::manual_let_else
+### What it does
+
+Warn of cases where `let...else` could be used
+
+### Why is this bad?
+
+`let...else` provides a standard construct for this pattern
+that people can easily recognize. It's also more compact.
+
+### Example
+
+```rust
+let v = if let Some(v) = w { v } else { return };
+```
+
+Could be written:
+
+```rust
+let Some(v) = w else { return };
+```
+clippy::manual_map
+### What it does
+Checks for usage of `match` which could be implemented using `map`
+
+### Why is this bad?
+Using the `map` method is clearer and more concise.
+
+### Example
+```rust
+match Some(0) {
+    Some(x) => Some(x + 1),
+    None => None,
+};
+```
+Use instead:
+```rust
+Some(0).map(|x| x + 1);
+```
 clippy::manual_next_back
 ### What it does
 Checks for `.rev().next()` on a `DoubleEndedIterator`
@@ -1358,6 +1827,32 @@ foo.iter().rev().next();
 Use instead:
 ```rust
 foo.iter().next_back();
+```
+clippy::manual_ok_err
+### What it does
+Checks for manual implementation of `.ok()` or `.err()`
+on `Result` values.
+
+### Why is this bad?
+Using `.ok()` or `.err()` rather than a `match` or
+`if let` is less complex and more readable.
+
+### Example
+```rust
+let a = match func() {
+    Ok(v) => Some(v),
+    Err(_) => None,
+};
+let b = if let Err(v) = func() {
+    Some(v)
+} else {
+    None
+};
+```
+Use instead:
+```rust
+let a = func().ok();
+let b = func().err();
 ```
 clippy::manual_pattern_char_comparison
 ### What it does
@@ -1434,6 +1929,58 @@ let x: String = std::iter::repeat('x').take(10).collect();
 Use instead:
 ```rust
 let x: String = "x".repeat(10);
+```
+clippy::manual_unwrap_or
+### What it does
+Finds patterns that reimplement `Option::unwrap_or` or `Result::unwrap_or`.
+
+### Why is this bad?
+Concise code helps focusing on behavior instead of boilerplate.
+
+### Example
+```rust
+let foo: Option<i32> = None;
+match foo {
+    Some(v) => v,
+    None => 1,
+};
+```
+
+Use instead:
+```rust
+let foo: Option<i32> = None;
+foo.unwrap_or(1);
+```
+clippy::manual_unwrap_or_default
+### What it does
+Checks if a `match` or `if let` expression can be simplified using
+`.unwrap_or_default()`.
+
+### Why is this bad?
+It can be done in one call with `.unwrap_or_default()`.
+
+### Example
+```rust
+let x: Option<String> = Some(String::new());
+let y: String = match x {
+    Some(v) => v,
+    None => String::new(),
+};
+
+let x: Option<Vec<String>> = Some(Vec::new());
+let y: Vec<String> = if let Some(v) = x {
+    v
+} else {
+    Vec::new()
+};
+```
+Use instead:
+```rust
+let x: Option<String> = Some(String::new());
+let y: String = x.unwrap_or_default();
+
+let x: Option<Vec<String>> = Some(Vec::new());
+let y: Vec<String> = x.unwrap_or_default();
 ```
 clippy::map_all_any_identity
 ### What it does
@@ -1660,6 +2207,233 @@ option.is_some_and(|a| a > 10);
 result.map_or_default(|a| vec![a]);
 result.map_or_else(some_function, |a| a + 1);
 ```
+clippy::match_as_ref
+### What it does
+Checks for match which is used to add a reference to an
+`Option` value.
+
+### Why is this bad?
+Using `as_ref()` or `as_mut()` instead is shorter.
+
+### Example
+```rust
+let x: Option<()> = None;
+
+let r: Option<&()> = match x {
+    None => None,
+    Some(ref v) => Some(v),
+};
+```
+
+Use instead:
+```rust
+let x: Option<()> = None;
+
+let r: Option<&()> = x.as_ref();
+```
+clippy::match_bool
+### What it does
+Checks for matches where match expression is a `bool`. It
+suggests to replace the expression with an `if...else` block.
+
+### Why is this bad?
+It makes the code less readable.
+
+### Example
+```rust
+let condition: bool = true;
+match condition {
+    true => foo(),
+    false => bar(),
+}
+```
+Use if/else instead:
+```rust
+let condition: bool = true;
+if condition {
+    foo();
+} else {
+    bar();
+}
+```
+clippy::match_like_matches_macro
+### What it does
+Checks for `match`  or `if let` expressions producing a
+`bool` that could be written using `matches!`
+
+### Why is this bad?
+Readability and needless complexity.
+
+### Known problems
+This lint falsely triggers, if there are arms with
+`cfg` attributes that remove an arm evaluating to `false`.
+
+### Example
+```rust
+let x = Some(5);
+
+let a = match x {
+    Some(0) => true,
+    _ => false,
+};
+
+let a = if let Some(0) = x {
+    true
+} else {
+    false
+};
+```
+
+Use instead:
+```rust
+let x = Some(5);
+let a = matches!(x, Some(0));
+```
+clippy::match_overlapping_arm
+### What it does
+Checks for overlapping match arms.
+
+### Why is this bad?
+It is likely to be an error and if not, makes the code
+less obvious.
+
+### Example
+```rust
+let x = 5;
+match x {
+    1..=10 => println!("1 ... 10"),
+    5..=15 => println!("5 ... 15"),
+    _ => (),
+}
+```
+clippy::match_ref_pats
+### What it does
+Checks for matches where all arms match a reference,
+suggesting to remove the reference and deref the matched expression
+instead. It also checks for `if let &foo = bar` blocks.
+
+### Why is this bad?
+It just makes the code less readable. That reference
+destructuring adds nothing to the code.
+
+### Example
+```rust
+match x {
+    &A(ref y) => foo(y),
+    &B => bar(),
+    _ => frob(&x),
+}
+```
+
+Use instead:
+```rust
+match *x {
+    A(ref y) => foo(y),
+    B => bar(),
+    _ => frob(x),
+}
+```
+clippy::match_same_arms
+### What it does
+Checks for `match` with identical arm bodies.
+
+Note: Does not lint on wildcards if the `non_exhaustive_omitted_patterns_lint` feature is
+enabled and disallowed.
+
+### Why is this bad?
+This is probably a copy & paste error. If arm bodies
+are the same on purpose, you can factor them
+[using `|`](https://doc.rust-lang.org/book/patterns.html#multiple-patterns).
+
+### Example
+```rust
+match foo {
+    Bar => bar(),
+    Quz => quz(),
+    Baz => bar(), // <= oops
+}
+```
+
+This should probably be
+```rust
+match foo {
+    Bar => bar(),
+    Quz => quz(),
+    Baz => baz(), // <= fixed
+}
+```
+
+or if the original code was not a typo:
+```rust
+match foo {
+    Bar | Baz => bar(), // <= shows the intent better
+    Quz => quz(),
+}
+```
+clippy::match_single_binding
+### What it does
+Checks for useless match that binds to only one value.
+
+### Why is this bad?
+Readability and needless complexity.
+
+### Known problems
+ Suggested replacements may be incorrect when `match`
+is actually binding temporary value, bringing a 'dropped while borrowed' error.
+
+### Example
+```rust
+match (a, b) {
+    (c, d) => {
+        // useless match
+    }
+}
+```
+
+Use instead:
+```rust
+let (c, d) = (a, b);
+```
+clippy::match_str_case_mismatch
+### What it does
+Checks for `match` expressions modifying the case of a string with non-compliant arms
+
+### Why is this bad?
+The arm is unreachable, which is likely a mistake
+
+### Example
+```rust
+match &*text.to_ascii_lowercase() {
+    "foo" => {},
+    "Bar" => {},
+    _ => {},
+}
+```
+Use instead:
+```rust
+match &*text.to_ascii_lowercase() {
+    "foo" => {},
+    "bar" => {},
+    _ => {},
+}
+```
+clippy::match_wild_err_arm
+### What it does
+Checks for arm which matches all errors with `Err(_)`
+and take drastic actions like `panic!`.
+
+### Why is this bad?
+It is generally a bad practice, similar to
+catching all exceptions in java with `catch(Exception)`
+
+### Example
+```rust
+let x: Result<i32, &str> = Ok(3);
+match x {
+    Ok(_) => println!("ok"),
+    Err(_) => panic!("err"),
+}
+```
 clippy::misrefactored_assign_op
 ### What it does
 Checks for `a op= a op b` or `a op= b op a` patterns.
@@ -1722,6 +2496,107 @@ Use instead:
 ```rust
 let (x,y) = (true, false);
 if x && !y {}
+```
+clippy::needless_bool
+### What it does
+Checks for expressions of the form `if c { true } else {
+false }` (or vice versa) and suggests using the condition directly.
+
+This also covers the early-return guard form, where a condition returns a
+tuple-like based on it.
+
+### Why is this bad?
+Redundant code.
+
+### Known problems
+Maybe false positives: Sometimes, the two branches are
+painstakingly documented (which we, of course, do not detect), so they *may*
+have some value. Even then, the documentation can be rewritten to match the
+shorter code.
+
+### Example
+```rust
+if x {
+    false
+} else {
+    true
+}
+```
+
+Use instead:
+```rust
+!x
+```
+
+Or, for the early-return guard form:
+```rust
+if c {
+    return Ok(true);
+}
+Ok(false)
+```
+
+Use instead:
+```rust
+Ok(c)
+```
+clippy::needless_bool_assign
+### What it does
+Checks for expressions of the form `if c { x = true } else { x = false }`
+(or vice versa) and suggest assigning the variable directly from the
+condition.
+
+### Why is this bad?
+Redundant code.
+
+### Example
+```rust
+if must_keep(x, y) {
+    skip = false;
+} else {
+    skip = true;
+}
+```
+Use instead:
+```rust
+skip = !must_keep(x, y);
+```
+clippy::needless_match
+### What it does
+Checks for unnecessary `match` or match-like `if let` returns for `Option` and `Result`
+when function signatures are the same.
+
+### Why is this bad?
+This `match` block does nothing and might not be what the coder intended.
+
+### Example
+```rust
+fn foo() -> Result<(), i32> {
+    match result {
+        Ok(val) => Ok(val),
+        Err(err) => Err(err),
+    }
+}
+
+fn bar() -> Option<i32> {
+    if let Some(val) = option {
+        Some(val)
+    } else {
+        None
+    }
+}
+```
+
+Could be replaced as
+
+```rust
+fn foo() -> Result<(), i32> {
+    result
+}
+
+fn bar() -> Option<i32> {
+    option
+}
 ```
 clippy::needless_option_as_deref
 ### What it does
@@ -1888,6 +2763,53 @@ Can be written as
 ```rust
 opt.as_deref()
 ```
+clippy::option_if_let_else
+### What it does
+Lints usage of `if let Some(v) = ... { y } else { x }` and
+`match .. { Some(v) => y, None/_ => x }` which are more
+idiomatically done with `Option::map_or` (if the else bit is a pure
+expression) or `Option::map_or_else` (if the else bit is an impure
+expression).
+
+### Why is this bad?
+Using the dedicated functions of the `Option` type is clearer and
+more concise than an `if let` expression.
+
+### Notes
+This lint uses a deliberately conservative metric for checking if the
+inside of either body contains loop control expressions `break` or
+`continue` (which cannot be used within closures). If these are found,
+this lint will not be raised.
+
+### Example
+```rust
+let _ = if let Some(foo) = optional {
+    foo
+} else {
+    5
+};
+let _ = match optional {
+    Some(val) => val + 1,
+    None => 5
+};
+let _ = if let Some(foo) = optional {
+    foo
+} else {
+    let y = do_complicated_function();
+    y*y
+};
+```
+
+should be
+
+```rust
+let _ = optional.map_or(5, |foo| foo);
+let _ = optional.map_or(5, |val| val + 1);
+let _ = optional.map_or_else(||{
+    let y = do_complicated_function();
+    y*y
+}, |foo| foo);
+```
 clippy::option_map_or_none
 ### What it does
 Checks for usage of `_.map_or(None, _)`.
@@ -2002,6 +2924,44 @@ fn foo(f: Option<u32>) -> &'static str {
     if f.is_some() { "yay" } else { "nay" }
 }
 ```
+clippy::question_mark
+### What it does
+Checks for expressions that could be replaced by the `?` operator.
+
+### Why is this bad?
+Using the `?` operator is shorter and more idiomatic.
+
+### Example
+```rust
+if option.is_none() {
+    return None;
+}
+```
+
+Could be written:
+
+```rust
+option?;
+```
+clippy::question_mark_used
+### What it does
+Checks for expressions that use the `?` operator and rejects them.
+
+### Why restrict this?
+Sometimes code wants to avoid the `?` operator because for instance a local
+block requires a macro to re-throw errors to attach additional information to the
+error.
+
+### Example
+```rust
+let result = expr?;
+```
+
+Could be written:
+
+```rust
+utility_macro!(expr);
+```
 clippy::range_zip_with_len
 ### What it does
 Checks for zipping a collection with the range of
@@ -2018,6 +2978,30 @@ let _ = x.iter().zip(0..x.len());
 Use instead:
 ```rust
 let _ = x.iter().enumerate();
+```
+clippy::redundant_guards
+### What it does
+Checks for unnecessary guards in match expressions.
+
+### Why is this bad?
+It's more complex and much less readable. Making it part of the pattern can improve
+exhaustiveness checking as well.
+
+### Example
+```rust
+match x {
+    Some(x) if matches!(x, Some(1)) => ..,
+    Some(x) if x == Some(2) => ..,
+    _ => todo!(),
+}
+```
+Use instead:
+```rust
+match x {
+    Some(Some(1)) => ..,
+    Some(Some(2)) => ..,
+    _ => todo!(),
+}
 ```
 clippy::redundant_iter_cloned
 ### What it does
@@ -2037,6 +3021,60 @@ Use instead:
 ```rust
 let x = vec![String::new()];
 let _ = x.iter().map(|x| x.len());
+```
+clippy::redundant_pattern_matching
+### What it does
+Lint for redundant pattern matching over `Result`, `Option`,
+`std::task::Poll`, `std::net::IpAddr` or `bool`s
+
+### Why is this bad?
+It's more concise and clear to just use the proper
+utility function or using the condition directly
+
+### Known problems
+For suggestions involving bindings in patterns, this will change the drop order for the matched type.
+Both `if let` and `while let` will drop the value at the end of the block, both `if` and `while` will drop the
+value before entering the block. For most types this change will not matter, but for a few
+types this will not be an acceptable change (e.g. locks). See the
+[reference](https://doc.rust-lang.org/reference/destructors.html#drop-scopes) for more about
+drop order.
+
+### Example
+```rust
+if let Ok(_) = Ok::<i32, i32>(42) {}
+if let Err(_) = Err::<i32, i32>(42) {}
+if let None = None::<()> {}
+if let Some(_) = Some(42) {}
+if let Poll::Pending = Poll::Pending::<()> {}
+if let Poll::Ready(_) = Poll::Ready(42) {}
+if let IpAddr::V4(_) = IpAddr::V4(Ipv4Addr::LOCALHOST) {}
+if let IpAddr::V6(_) = IpAddr::V6(Ipv6Addr::LOCALHOST) {}
+match Ok::<i32, i32>(42) {
+    Ok(_) => true,
+    Err(_) => false,
+};
+
+let cond = true;
+if let true = cond {}
+matches!(cond, true);
+```
+
+The more idiomatic use would be:
+
+```rust
+if Ok::<i32, i32>(42).is_ok() {}
+if Err::<i32, i32>(42).is_err() {}
+if None::<()>.is_none() {}
+if Some(42).is_some() {}
+if Poll::Pending::<()>.is_pending() {}
+if Poll::Ready(42).is_ready() {}
+if IpAddr::V4(Ipv4Addr::LOCALHOST).is_ipv4() {}
+if IpAddr::V6(Ipv6Addr::LOCALHOST).is_ipv6() {}
+Ok::<i32, i32>(42).is_ok();
+
+let cond = true;
+if cond {}
+cond;
 ```
 clippy::repeat_once
 ### What it does
@@ -2103,6 +3141,48 @@ if let Ok(msg) = x {
 if let Ok(msg) = x {
     log_err_msg(format_msg(msg));
 };
+```
+clippy::same_functions_in_if_condition
+### What it does
+Checks for consecutive `if`s with the same function call.
+
+### Why is this bad?
+This is probably a copy & paste error.
+Despite the fact that function can have side effects and `if` works as
+intended, such an approach is implicit and can be considered a "code smell".
+
+### Example
+```rust
+if foo() == bar {
+    …
+} else if foo() == bar {
+    …
+}
+```
+
+This probably should be:
+```rust
+if foo() == bar {
+    …
+} else if foo() == baz {
+    …
+}
+```
+
+or if the original code was not a typo and called function mutates a state,
+consider move the mutation out of the `if` condition to avoid similarity to
+a copy & paste error:
+
+```rust
+let first = foo();
+if first == bar {
+    …
+} else {
+    let second = foo();
+    if second == bar {
+    …
+    }
+}
 ```
 clippy::search_is_some
 ### What it does
@@ -2206,6 +3286,63 @@ _.split("x");
 Use instead:
 ```rust
 _.split('x');
+```
+clippy::single_match
+### What it does
+Checks for matches with a single arm where an `if let`
+will usually suffice.
+
+This intentionally does not lint if there are comments
+inside of the other arm, so as to allow the user to document
+why having another explicit pattern with an empty body is necessary,
+or because the comments need to be preserved for other reasons.
+
+### Why is this bad?
+Just readability – `if let` nests less than a `match`.
+
+### Example
+```rust
+match x {
+    Some(ref foo) => bar(foo),
+    _ => (),
+}
+```
+
+Use instead:
+```rust
+if let Some(ref foo) = x {
+    bar(foo);
+}
+```
+clippy::single_match_else
+### What it does
+Checks for matches with two arms where an `if let else` will
+usually suffice.
+
+### Why is this bad?
+Just readability – `if let` nests less than a `match`.
+
+### Known problems
+Personal style preferences may differ.
+
+### Example
+Using `match`:
+
+```rust
+match x {
+    Some(ref foo) => bar(foo),
+    _ => bar(&other_ref),
+}
+```
+
+Using `if let` with `else`:
+
+```rust
+if let Some(ref foo) = x {
+    bar(foo);
+} else {
+    bar(&other_ref);
+}
 ```
 clippy::skip_while_next
 ### What it does
@@ -2720,6 +3857,29 @@ Use instead:
 ```rust
 if x.trailing_zeros() >= 4 { }
 ```
+clippy::wildcard_in_or_patterns
+### What it does
+Checks for wildcard pattern used with others patterns in same match arm.
+
+### Why is this bad?
+Wildcard pattern already covers any other pattern as it will match anyway.
+It makes the code less readable, especially to spot wildcard pattern use in match arm.
+
+### Example
+```rust
+match s {
+    "a" => {},
+    "bar" | _ => {},
+}
+```
+
+Use instead:
+```rust
+match s {
+    "a" => {},
+    _ => {},
+}
+```
 clippy::zero_divided_by_zero
 ### What it does
 Checks for `0.0 / 0.0`.
@@ -2736,6 +3896,8 @@ Use instead:
 ```rust
 let nan = f32::NAN;
 ```
+non_exhaustive_omitted_patterns
+detect when patterns of types marked `non_exhaustive` are missed.
 unfulfilled_lint_expectations
 unfulfilled lint expectation.
 unknown_lints

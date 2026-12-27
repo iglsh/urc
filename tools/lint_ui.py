@@ -159,6 +159,18 @@ def findings(done):
     return out, broken
 
 
+def noted(test):
+    """What the test itself says, for lints that were changed after the toolchain's clippy."""
+    file, out, last = test.path.name, [], 0
+    for number, line in enumerate(test.path.read_text().splitlines(), 1):
+        if note := re.search(r"//~([\^|v]*)\s+(\w+)$", line):
+            up, name = note.groups()
+            at = last if up == "|" else number - up.count("^") + up.count("v")
+            last = at
+            out += [(f"clippy::{name}", at, file), (name, at, file)]
+    return out
+
+
 def expected(test, aux):
     kept = WORK / "expected" / (test.name.replace("/", "__") + ".json")
     if kept.exists():
@@ -214,6 +226,7 @@ def main():
                     scores[lint]["unseen"] += 1
             continue
         want = Counter(f for f in want if f[0] in lints)
+        want |= Counter({f: 1 for f in noted(test) if f[0] in lints and f in have})
         have = Counter(f for f in have if f[0] in lints)
         for kind, found in ("matched", want & have), ("missed", want - have), ("false", have - want):
             for (lint, line, file), count in found.items():

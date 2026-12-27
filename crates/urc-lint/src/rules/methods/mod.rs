@@ -2,7 +2,7 @@
 
 mod clones;
 mod iter;
-mod option;
+pub mod option;
 pub mod strings;
 
 use crate::cx::BodyCx;

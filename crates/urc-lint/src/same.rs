@@ -9,6 +9,7 @@ use urc_hir::*;
 pub struct Same<'b, 'a> {
     cx: &'b BodyCx<'a>,
     bound: RefCell<Vec<(LocalId, LocalId)>>,
+    loops: RefCell<Vec<(LoopId, LoopId)>>,
     /// Whether calls and the like, that could give something else each time, can be the same.
     pub effects: bool,
 }
@@ -18,6 +19,7 @@ impl<'b, 'a> Same<'b, 'a> {
         Same {
             cx,
             bound: RefCell::default(),
+            loops: RefCell::default(),
             effects: true,
         }
     }
@@ -29,11 +31,32 @@ impl<'b, 'a> Same<'b, 'a> {
         }
     }
 
+    /// Makes the locals of two patterns with the same names and types count as the same. Gives
+    /// back whether they are all paired up.
+    pub fn bind(&self, a: PatId, b: PatId) -> bool {
+        let (a, b) = (self.cx.bindings(a), self.cx.bindings(b));
+        let name = |local: LocalId| self.cx.body.local(local).name.name;
+        let ty = |local: LocalId| self.cx.types.local_tys[local.index()];
+        a.len() == b.len()
+            && a.iter().all(|&a| {
+                let other = b.iter().find(|&&b| name(a) == name(b) && ty(a) == ty(b));
+                self.bound.borrow_mut().extend(other.map(|&b| (a, b)));
+                other.is_some()
+            })
+    }
+
     fn all(&self, a: &[ExprId], b: &[ExprId]) -> bool {
         a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| self.exprs(a, b))
     }
 
-    fn maybe(&self, a: Option<ExprId>, b: Option<ExprId>) -> bool {
+    fn targets(&self, a: &Option<LoopId>, b: &Option<LoopId>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => a == b || self.loops.borrow().contains(&(*a, *b)),
+            (a, b) => a == b,
+        }
+    }
+
+    pub fn maybe(&self, a: Option<ExprId>, b: Option<ExprId>) -> bool {
         match (a, b) {
             (Some(a), Some(b)) => self.exprs(a, b),
             (None, None) => true,
@@ -58,6 +81,12 @@ impl<'b, 'a> Same<'b, 'a> {
             (K::Unary(o, x), K::Unary(p, y)) => o == p && self.exprs(*x, *y),
             (K::Binary(o, x1, x2), K::Binary(p, y1, y2)) => {
                 o == p && self.exprs(*x1, *y1) && self.exprs(*x2, *y2)
+                    || o.is_comparison()
+                        && crate::rules::operators::mirror(*o) == *p
+                        && self.cx.is_pure(*x1)
+                        && self.cx.is_pure(*x2)
+                        && self.exprs(*x1, *y2)
+                        && self.exprs(*x2, *y1)
             }
             (K::AssignOp(o, x1, x2), K::AssignOp(p, y1, y2)) => {
                 self.effects && o == p && self.exprs(*x1, *y1) && self.exprs(*x2, *y2)
@@ -88,7 +117,7 @@ impl<'b, 'a> Same<'b, 'a> {
                     args: w,
                 },
             ) => {
-                (self.effects || (self.cx.is_pure(a) && self.cx.is_pure(b)))
+                self.effects
                     && s.ident.name == t.ident.name
                     && s.args.is_none()
                     && t.args.is_none()
@@ -133,6 +162,13 @@ impl<'b, 'a> Same<'b, 'a> {
                             && self.exprs(a.body, b.body)
                     })
             }
+            (
+                K::Loop { body: x, source: s, id: i, .. },
+                K::Loop { body: y, source: t, id: j, .. },
+            ) => {
+                self.loops.borrow_mut().push((*i, *j));
+                s == t && self.blocks(x, y)
+            }
             (K::Return(x), K::Return(y)) => self.effects && self.maybe(*x, *y),
             (
                 K::Break {
@@ -143,8 +179,8 @@ impl<'b, 'a> Same<'b, 'a> {
                     target: u,
                     value: y,
                 },
-            ) => t == u && self.maybe(*x, *y),
-            (K::Continue { target: t }, K::Continue { target: u }) => t == u,
+            ) => self.targets(t, u) && self.maybe(*x, *y),
+            (K::Continue { target: t }, K::Continue { target: u }) => self.targets(t, u),
             (
                 K::Struct {
                     path: p,

@@ -1,7 +1,11 @@
 //! The rules, a module per family. These functions say what is looked at by which.
 
+mod ifs;
+mod len;
+mod matches;
 mod methods;
-mod operators;
+pub mod operators;
+mod question;
 mod returns;
 
 use crate::cx::{BodyCx, Cx};
@@ -32,7 +36,9 @@ pub fn early_expr(_cx: &mut EarlyCx<'_>, _e: &Expr) {}
 
 pub fn late_crate(_cx: &Cx<'_>, _defs: &[hir::DefId], _bodies: &[hir::BodyId]) {}
 
-pub fn late_item(_cx: &Cx<'_>, _item: &hir::Item) {}
+pub fn late_item(cx: &Cx<'_>, item: &hir::Item) {
+    len::item(cx, item);
+}
 
 pub fn late_body(cx: &BodyCx<'_>) {
     returns::body(cx);
@@ -41,15 +47,48 @@ pub fn late_body(cx: &BodyCx<'_>) {
 pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
     use hir::ExprKind;
     match cx.kind(e) {
-        ExprKind::Block(block, _) => returns::block(cx, e, block),
-        ExprKind::Binary(op, a, b) => operators::binary(cx, e, *op, *a, *b),
+        ExprKind::Block(block, _) => {
+            returns::block(cx, e, block);
+            ifs::needless_bool_end(cx, e, block);
+            block.stmts.iter().for_each(|stmt| statement(cx, stmt));
+        }
+        ExprKind::Loop { body, .. } => body.stmts.iter().for_each(|stmt| statement(cx, stmt)),
+        ExprKind::Binary(op, a, b) => {
+            operators::binary(cx, e, *op, *a, *b);
+            if !cx.span(e).from_expansion() {
+                ifs::bool_comparison(cx, e, *op, *a, *b);
+                len::compared(cx, e, *op, *a, *b);
+            }
+        }
+        ExprKind::Let { pat, init } => {
+            len::let_empty(cx, e, *pat, *init);
+            matches::let_(cx, e, *pat, *init);
+        }
+        ExprKind::If { cond, then, els } => {
+            ifs::check(cx, e, *cond, *then, *els);
+            matches::if_let(cx, e, *cond, *then, *els);
+            if let Some(els) = els {
+                question::if_let_else(cx, e, *cond, *then, *els);
+            }
+        }
         ExprKind::Unary(op, inner) => operators::unary(cx, e, *op, *inner),
         ExprKind::Assign(a, b) => operators::assign(cx, e, *a, *b),
         ExprKind::AssignOp(op, a, b) => operators::assign_op(cx, e, *op, *a, *b),
         ExprKind::MethodCall { .. } => methods::check(cx, e),
+        ExprKind::Match { scrutinee, arms, source } => {
+            operators::assertion(cx, e, *scrutinee);
+            if *source == hir::MatchSource::Normal {
+                question::match_(cx, e, *scrutinee, arms);
+                matches::check(cx, e, *scrutinee, arms);
+            }
+        }
         ExprKind::Closure(id) => returns::closure(cx, &cx.body.closures[id.index()]),
         _ => {}
     }
+}
+
+fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt) {
+    question::let_else(cx, stmt);
 }
 
 pub fn late_pat(_cx: &BodyCx<'_>, _p: hir::PatId) {}

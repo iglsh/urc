@@ -248,7 +248,10 @@ fn needless_bytes(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     };
     let is_text = cx.peel_refs(cx.ty_adjusted(bytes.receiver)) == Type::STR
         || cx.is(cx.peel_refs(cx.ty(bytes.receiver)), "String");
-    if matches!(cx.std_call(m.receiver), Some("str::as_bytes" | "String::as_bytes")) && is_text {
+    if matches!(cx.std_call(m.receiver), Some("str::as_bytes" | "String::as_bytes" | "str::bytes"))
+        && is_text
+        && !cx.is_macro(bytes.receiver)
+    {
         let base = cx.text_at(bytes.receiver, Prec::Postfix, cx.span(e));
         cx.replace(
             NEEDLESS_AS_BYTES,
@@ -367,7 +370,7 @@ fn manual_char_comparison(cx: &BodyCx<'_>, e: ExprId, arg: ExprId) {
         }
     }
     let mut found = Vec::new();
-    if cx.span(cx.peel_blocks(body)).from_expansion() || !chars(cx, body, local, &mut found) {
+    if cx.is_macro(cx.peel_blocks(body)) || !chars(cx, body, local, &mut found) {
         return;
     }
     let span = cx.span(arg);

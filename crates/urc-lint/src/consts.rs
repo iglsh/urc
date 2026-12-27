@@ -94,13 +94,6 @@ impl BodyCx<'_> {
                 let (a, b) = (self.eval(*a, paths), self.eval(*b, paths));
                 self.eval_binary(*op, ty, a?, b?)
             }
-            ExprKind::Cast(inner, _) if ty.is_integral() => match self.eval(*inner, paths)? {
-                Value::Int(value) if self.fits(value, ty) => Some(Value::Int(value)),
-                Value::Big(value) if self.int_range(ty)?.1 >= value => Some(Value::Big(value)),
-                Value::Bool(value) => Some(Value::Int(value.into())),
-                Value::Char(value) => Some(Value::Int(value.into())),
-                _ => None,
-            },
             ExprKind::Path(_) if paths => self.eval_path(e, ty),
             _ => None,
         }
@@ -118,13 +111,15 @@ impl BodyCx<'_> {
         if self.tcx.generics_of(def).count() != 0 {
             return None;
         }
-        if !ty.is_integral() && ty != Type::BOOL && ty != Type::F64 {
+        if !ty.is_integral() && ty != Type::BOOL && !ty.is_float() {
             return None;
         }
         let bits = self.tcx.eval_const_body(*body, ty, urc_ty::Args::EMPTY).try_to_bits()?;
         Some(match ty {
             Type::BOOL => Value::Bool(bits != 0),
             Type::F64 => Value::Float(f64::from_bits(bits as u64)),
+            Type::F32 => Value::Float(f32::from_bits(bits as u32).into()),
+            _ if ty.is_float() => return None,
             _ if ty.is_signed() => Value::Int(sext(bits, ty, self.tcx.pointer_width)),
             _ => i128::try_from(bits).map_or(Value::Big(bits), Value::Int),
         })

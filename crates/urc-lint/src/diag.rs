@@ -108,6 +108,15 @@ impl Finding {
         let ctxt = self.span.ctxt;
         let edits_source = |(span, _): &(Span, String)| span.ctxt == ctxt && !span.is_dummy();
         if edits.iter().all(edits_source) {
+            // Nobody wants to lose what's in a comment.
+            let loses_comment = |(span, text): &(Span, String)| {
+                let old = source_map().snippet(*span).unwrap_or_default();
+                crate::cx::comments(old).iter().any(|comment| !text.contains(comment))
+            };
+            let applicability = match applicability {
+                Applicability::Exact if edits.iter().any(loses_comment) => Applicability::Maybe,
+                applicability => applicability,
+            };
             self.children.push(Child::Suggestion {
                 message: message.into(),
                 edits,

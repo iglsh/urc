@@ -180,6 +180,35 @@ impl<'a> Cx<'a> {
         (ty != alias && !ty.has_infer()).then_some(ty)
     }
 
+    /// A type's own function with this name.
+    pub fn inherent_method(&self, ty: Type, name: &str) -> Option<DefId> {
+        let name = Symbol::intern(name);
+        let shape = urc_ty::collect::simplify(ty)?;
+        let found = self.tcx.inherent_impls(shape, name).next()?;
+        self.tcx.assoc_item(found, name, true)
+    }
+
+    /// A trait and those that it requires.
+    pub fn traits_above(&self, def: DefId) -> Vec<DefId> {
+        let mut found = vec![def];
+        let mut at = 0;
+        while let Some(&def) = found.get(at) {
+            at += 1;
+            let Some(ItemKind::Trait(item)) = self.hir.get_item(def).map(|item| &item.kind) else {
+                continue;
+            };
+            for bound in &item.supertraits {
+                if let GenericBound::Trait { trait_ref, maybe: false, .. } = bound
+                    && let Res::Def(_, def) = trait_ref.path.res
+                    && !found.contains(&def)
+                {
+                    found.push(def);
+                }
+            }
+        }
+        found
+    }
+
     /// Size in bytes, for types without parameters.
     pub fn size_of(&self, ty: Type) -> Option<u64> {
         if ty.has_params() || ty.has_errors() || ty.has_infer() {
@@ -298,8 +327,14 @@ fn has_all_args(segment: &PathSegment) -> bool {
 }
 
 pub fn has_comment(text: &str) -> bool {
+    !comments(text).is_empty()
+}
+
+/// The comments in source text.
+pub fn comments(text: &str) -> Vec<&str> {
+    let mut found = Vec::new();
     if !text.contains("//") && !text.contains("/*") {
-        return false;
+        return found;
     }
     let bytes = text.as_bytes();
     let mut at = 0;
@@ -324,12 +359,21 @@ pub fn has_comment(text: &str) -> bool {
             }
             b'\'' if bytes.get(at + 1) == Some(&b'\\') => at += 2,
             b'\'' if bytes.get(at + 2) == Some(&b'\'') => at += 2,
-            b'/' if matches!(bytes.get(at + 1), Some(b'/' | b'*')) => return true,
+            b'/' if bytes.get(at + 1) == Some(&b'/') => {
+                let end = text[at..].find('\n').map_or(text.len(), |length| at + length);
+                found.push(text[at..end].trim_end());
+                at = end;
+            }
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                let end = text[at..].find("*/").map_or(text.len(), |length| at + length + 2);
+                found.push(&text[at..end]);
+                at = end - 1;
+            }
             _ => {}
         }
         at += 1;
     }
-    false
+    found
 }
 
 /// For the rules about a body.
@@ -388,6 +432,11 @@ impl<'a> BodyCx<'a> {
 
     pub fn span(&self, e: ExprId) -> Span {
         self.body.expr(e).span
+    }
+
+    /// Whether a macro wrote it, or put it together.
+    pub fn is_macro(&self, e: ExprId) -> bool {
+        self.span(e).from_expansion() || self.levels.is_mixed(self.span(e))
     }
 
     pub fn pat(&self, p: PatId) -> &'a PatKind {
@@ -686,6 +735,44 @@ impl<'a> BodyCx<'a> {
         }
     }
 
+    /// The locals that a pattern binds.
+    pub fn bindings(&self, p: PatId) -> Vec<LocalId> {
+        let mut found = Vec::new();
+        let mut left = vec![p];
+        while let Some(p) = left.pop() {
+            if let PatKind::Binding { local, .. } = self.pat(p) {
+                found.push(*local);
+            }
+            left.extend(self.body.pat_children(p));
+        }
+        found
+    }
+
+    /// Whether a pattern doesn't fit every value of its type. Names of constants and of
+    /// variants count.
+    pub fn is_refutable(&self, p: PatId) -> bool {
+        match self.pat(p) {
+            PatKind::Lit(_) | PatKind::Range { .. } => true,
+            PatKind::Path(path) => !self.is_struct(path),
+            PatKind::TupleStruct { path, .. } | PatKind::Struct { path, .. } if !self.is_struct(path) => true,
+            PatKind::Slice { before, after, has_rest, .. } => {
+                !has_rest || !before.is_empty() || !after.is_empty()
+            }
+            _ => self.body.pat_children(p).into_iter().any(|p| self.is_refutable(p)),
+        }
+    }
+
+    fn is_struct(&self, path: &QPath) -> bool {
+        let QPath::Resolved(_, path) = path else { return false };
+        match path.res {
+            Res::Def(DefKind::Struct, _) | Res::SelfCtor(_) | Res::SelfTyAlias { .. } => true,
+            Res::Def(DefKind::Ctor(..), def) => {
+                self.hir.parent(def).is_some_and(|of| self.hir.def_kind(of) == DefKind::Struct)
+            }
+            _ => false,
+        }
+    }
+
     pub fn unit_pat(&self, p: PatId) -> Option<&'static str> {
         match self.pat(p) {
             PatKind::Path(path) => self.variant(path),
@@ -928,6 +1015,18 @@ impl<'a> BodyCx<'a> {
         }
     }
 
+    /// Whether something generic is called in it that may only be told by its use what to give.
+    pub fn hangs_on_use(&self, e: ExprId) -> bool {
+        !self.is_certain(e)
+            && tree::any(self.body, e, &mut |e| {
+                self.callee(e).is_some_and(|def| {
+                    !matches!(self.hir.def_kind(def), DefKind::Ctor(..))
+                        && self.tcx.generics_of(def).own_count() != 0
+                        && !matches!(self.kind(e), ExprKind::MethodCall { segment, .. } if segment.args.is_some())
+                })
+            })
+    }
+
     pub fn is_local_certain(&self, local: LocalId) -> bool {
         let pat = self.body.local(local).pat;
         if self.body.kind == BodyKind::Fn && self.body.params.contains(&pat) {
@@ -940,6 +1039,57 @@ impl<'a> BodyCx<'a> {
             };
         }
         false
+    }
+
+    /// The span of the `let` that an expression is the initializer of.
+    pub fn stmt_of(&self, e: ExprId) -> Option<Span> {
+        let (ExprKind::Block(block, _) | ExprKind::Loop { body: block, .. }) =
+            self.kind(self.parent(e)?)
+        else {
+            return None;
+        };
+        block.stmts.iter().find_map(|stmt| match stmt.kind {
+            StmtKind::Let { init, .. } if init == Some(e) => Some(stmt.span),
+            StmtKind::Expr(own) if own == e => Some(stmt.span),
+            _ => None,
+        })
+    }
+
+    /// Whether a pattern in `whole` is written as a field's name alone.
+    pub fn is_short_field(&self, whole: PatId, p: PatId) -> bool {
+        if let PatKind::Struct { fields, .. } = self.pat(whole)
+            && let Some(field) = fields.iter().find(|field| field.pat == p)
+        {
+            return field.name.span.lo == self.pat_span(p).lo;
+        }
+        self.body.pat_children(whole).into_iter().any(|child| self.is_short_field(child, p))
+    }
+
+    /// Whether a local is changed, or borrowed to be.
+    pub fn uses_mutably(&self, e: ExprId, local: LocalId) -> bool {
+        tree::any(self.body, e, &mut |e| {
+            if self.local(e) != Some(local) {
+                return false;
+            }
+            let steps = self.types.adjustments.get(&e).into_iter().flatten();
+            let is_borrowed = steps.into_iter().any(|step| {
+                matches!(step.kind, urc_ty::typeck::Adjust::Borrow(Mutability::Mut))
+            });
+            is_borrowed
+                || match (self.parent(e).map(|parent| self.kind(parent)), self.role(e)) {
+                    (Some(ExprKind::Assign(..) | ExprKind::AssignOp(..)), Role::Left) => true,
+                    (Some(ExprKind::AddrOf(_, Mutability::Mut, _)), _) => true,
+                    _ => false,
+                }
+        })
+    }
+
+    pub fn is_unsafe_fn(&self, f: ExprId) -> bool {
+        match *self.ty(f).kind() {
+            Kind::FnDef(def, _) => self.tcx.fn_sig(def).unsafe_,
+            Kind::FnPtr(sig) => sig.unsafe_,
+            _ => false,
+        }
     }
 
     /// The initializer and type of the `let` whose pattern this is.
@@ -1094,6 +1244,42 @@ impl<'a> BodyCx<'a> {
         })
     }
 
+    /// Whether the value would be converted to another type if it didn't have to be this one.
+    pub fn has_coercion(&self, value: ExprId) -> bool {
+        tree::any(self.body, value, &mut |e| {
+            let is_told = e == value
+                || match self.role(e) {
+                    Role::Part | Role::Arm | Role::Tail | Role::Then | Role::Else => true,
+                    Role::Operand => matches!(self.parent(e).map(|p| self.kind(p)), Some(ExprKind::AddrOf(..))),
+                    Role::Arg(_) => self.parent(e).is_some_and(|call| match self.kind(call) {
+                        ExprKind::Call(f, _) => match *self.ty(*f).kind() {
+                            Kind::FnDef(def, _) => self.tcx.generics_of(def).count() != 0
+                                || matches!(self.path_res(*f), Some(Res::Def(DefKind::Ctor(..), _))),
+                            _ => true,
+                        },
+                        _ => false,
+                    }),
+                    _ => false,
+                };
+            is_told && self.is_adjusted(e)
+        })
+    }
+
+    /// Whether two pieces of code are written the same but for spaces and comments. Only
+    /// that says whether macros in them that expand to nothing are the same.
+    pub fn same_macros(&self, a: ExprId, b: ExprId) -> bool {
+        let (a, b) = (self.text(a), self.text(b));
+        let plain = |text: &str| {
+            let mut plain = text.to_owned();
+            for comment in comments(text) {
+                plain = plain.replacen(comment, "", 1);
+            }
+            plain.retain(|c| !c.is_whitespace() && c != ';' && c != '{' && c != '}');
+            plain
+        };
+        !a.contains('!') && !b.contains('!') || plain(a) == plain(b)
+    }
+
     /// Whether an expression has no effects and always gives the same (or can't fail).
     pub fn is_pure(&self, e: ExprId) -> bool {
         !tree::any(self.body, e, &mut |e| match self.kind(e) {
@@ -1131,6 +1317,11 @@ impl<'a> BodyCx<'a> {
     /// The text of an expression as somebody reading `ctxt`'s code sees it: the macro call it
     /// comes from, if it isn't written there.
     pub fn text_in(&self, e: ExprId, outer: Span) -> &'static str {
+        self.snippet(self.span_in(e, outer))
+    }
+
+    /// Where that is.
+    pub fn span_in(&self, e: ExprId, outer: Span) -> Span {
         let mut span = self.span(e);
         while span.ctxt != outer.ctxt {
             let origin = span.ctxt.outer_expn().data().call_site;
@@ -1139,7 +1330,7 @@ impl<'a> BodyCx<'a> {
             }
             span = origin;
         }
-        self.snippet(span)
+        span
     }
 
     pub fn text(&self, e: ExprId) -> &'static str {

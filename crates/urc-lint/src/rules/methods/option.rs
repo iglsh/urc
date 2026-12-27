@@ -261,6 +261,12 @@ fn unwrap_or(cx: &BodyCx<'_>, e: ExprId, of: &str, m: Method<'_>) {
 /// Whether an expression makes the same as `Default::default()`.
 pub fn is_default(cx: &BodyCx<'_>, e: ExprId) -> bool {
     let e = cx.peel_blocks(e);
+    if let Some(value) = cx.value(e) {
+        return value.is_zero() || value == crate::consts::Value::Bool(false);
+    }
+    if let ExprKind::Lit(lit) = cx.kind(e) {
+        return matches!(lit.kind, urc_syntax::token::LitKind::Str) && lit.symbol.as_str().is_empty();
+    }
     match cx.std_call(e) {
         Some("Default::default") => return true,
         Some(
