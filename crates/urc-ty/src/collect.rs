@@ -315,6 +315,9 @@ const Q_PREDICATES: u8 = 2;
 const Q_SIG: u8 = 3;
 const Q_ADT: u8 = 4;
 const Q_ITEM_BOUNDS: u8 = 5;
+const Q_IMPL_TRAIT: u8 = 7;
+/// And the parameter's index.
+const Q_CONST_PARAM: u8 = 128;
 
 impl<'h> TyCtxt<'h> {
     fn hir_generics(&self, def: DefId) -> Option<&'h hir::Generics> {
@@ -439,7 +442,18 @@ impl<'h> TyCtxt<'h> {
                     if p.index == index
                         && let hir::GenericParamKind::Const { ty, .. } = &p.kind
                     {
-                        return TyLowerer::of_const_param(self, d, index).lower(ty);
+                        let on_cycle = || {
+                            let message = format!(
+                                "cycle detected when computing type of `{}::{}`",
+                                self.def_path(d),
+                                p.name.as_str()
+                            );
+                            self.emit(Diag_cycle(ty.span, message));
+                            Ty::ERROR
+                        };
+                        return self.guarded(Q_CONST_PARAM | index as u8, d, on_cycle, || {
+                            TyLowerer::of_const_param(self, d, index).lower(ty)
+                        });
                     }
                 }
                 cur = hg.parent;
@@ -1058,8 +1072,19 @@ impl<'h> TyCtxt<'h> {
 
     /// The trait an impl implements, with the impl's self type as `Self`.
     pub fn impl_trait_ref(&self, def: DefId) -> Option<TraitRef> {
-        *self.q.impl_trait_ref[def.0 as usize].get_or_init(|| {
-            let _query = crate::QueryScope::enter();
+        let cached = &self.q.impl_trait_ref[def.0 as usize];
+        if let Some(&known) = cached.get() {
+            return known;
+        }
+        let on_cycle = || {
+            let message = format!(
+                "cycle detected when computing trait implemented by `{}`",
+                self.def_path(def)
+            );
+            self.emit(Diag_cycle(self.hir.span(def), message));
+            None
+        };
+        let found = self.guarded(Q_IMPL_TRAIT, def, on_cycle, || {
             let item = self.hir.get_item(def)?;
             let hir::ItemKind::Impl(imp) = &item.kind else {
                 return None;
@@ -1069,7 +1094,8 @@ impl<'h> TyCtxt<'h> {
             let lowerer = TyLowerer::new(self, def);
             let mut projections = Vec::new();
             lowerer.lower_trait_ref(&t.path, self_ty, &mut projections)
-        })
+        });
+        *cached.get_or_init(|| found)
     }
 
     /// An associated item of a trait or impl, by name; `value`: functions and consts (or

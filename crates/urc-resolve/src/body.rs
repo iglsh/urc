@@ -159,13 +159,14 @@ impl BodyExpander<'_, '_> {
             );
             return None;
         }
+        // Once it's reached, there's no end to what else there is to expand.
+        if self.r.has_no_end {
+            return None;
+        }
         self.depth += 1;
-        if self.depth > self.r.recursion_limit.max(256) {
-            self.r.sess.dcx.emit(
-                Diag::error("recursion limit reached while expanding macros")
-                    .span(mac.path.span, "")
-                    .help("consider increasing the recursion limit by adding a `#![recursion_limit = \"512\"]` attribute"),
-            );
+        if self.depth > self.r.deepest_expansion() {
+            let error = self.r.too_deep(mac.path.span);
+            self.r.sess.dcx.emit(error);
             self.depth -= 1;
             return None;
         }

@@ -279,10 +279,13 @@ impl Obligation {
         }
     }
 
-    /// Whether this is needed for `goal` itself.
-    fn comes_from(&self, goal: (DefId, Args)) -> bool {
-        let origins = std::iter::successors(self.origin.as_deref(), |o| o.origin.as_deref());
-        origins.into_iter().any(|origin| origin.goal == goal)
+    fn origins(&self) -> impl Iterator<Item = &Origin> {
+        std::iter::successors(self.origin.as_deref(), |o| o.origin.as_deref())
+    }
+
+    /// How often this is needed for `goal` itself.
+    fn comes_from(&self, goal: (DefId, Args)) -> usize {
+        self.origins().filter(|origin| origin.goal == goal).count()
     }
 }
 
@@ -292,6 +295,11 @@ struct Origin {
     goal: (DefId, Args),
     origin: Option<std::rc::Rc<Origin>>,
 }
+
+/// How many goals can come of one another.
+const MOST_ORIGINS: usize = 512;
+/// More goals than any function has at once after some of them were replaced a few times.
+const MOST_PENDING: usize = 50_000;
 
 pub(crate) struct FnCtxt<'a, 'h> {
     pub tcx: &'a TyCtxt<'h>,
@@ -335,6 +343,8 @@ pub(crate) struct FnCtxt<'a, 'h> {
     pub traits_in_scope: Vec<DefId>,
     /// While looking for what a failed lookup would have found.
     ignore_privacy: std::cell::Cell<bool>,
+    /// Whether a type that dereferences to ever more was reported.
+    derefs_forever: Cell<bool>,
     method_candidates:
         RefCell<FxHashMap<(Option<DefId>, Symbol), std::sync::Arc<[method::TraitMethodCandidate]>>>,
 }
@@ -410,6 +420,7 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
         block_scopes: RefCell::new(Vec::new()),
         traits_in_scope,
         ignore_privacy: std::cell::Cell::new(false),
+        derefs_forever: Cell::new(false),
         method_candidates: RefCell::new(FxHashMap::default()),
     };
     fcx.check();
@@ -604,6 +615,16 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     // ---------------------------------------------------------------------------------------
     // Obligations
 
+    /// What `f` does counts only if it's `Ok`, also what it found out has to hold.
+    pub(crate) fn attempt<T, E>(&self, f: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+        let obligations = self.obligations.borrow().clone();
+        let result = self.infcx.commit_if_ok(f);
+        if result.is_err() {
+            *self.obligations.borrow_mut() = obligations;
+        }
+        result
+    }
+
     /// Processes the obligation queue until nothing more can be decided.
     pub(crate) fn select_where_possible(&self) {
         self.record_closures();
@@ -623,6 +644,11 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 return;
             }
             let n = pending.len();
+            // `W<?A>: Trait` for `W<(W<?A>, W<?B>)>: Trait`: ever more of them.
+            if n > MOST_PENDING && rounds > 12 {
+                self.report_overflow(pending.last().unwrap());
+                return;
+            }
             let mut progress = false;
             let mut keep = Vec::new();
             for mut obligation in pending {
@@ -649,7 +675,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 };
                 if let Some(goal) = goal
                     && let Some(&answer) = known.get(&goal)
-                    && !obligation.comes_from(goal)
+                    && obligation.comes_from(goal) == 0
                 {
                     let same = match (p, answer) {
                         (Predicate::Projection(_, ty), Some(answer)) => {
@@ -662,6 +688,19 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         progress = true;
                         continue;
                     }
+                }
+                // It needs itself, or ever more.
+                let is_endless = goal.is_some_and(|goal| {
+                    let most = match p {
+                        Predicate::Trait(_) => 0,
+                        _ => 2,
+                    };
+                    obligation.comes_from(goal) > most
+                }) || obligation.origins().count() > MOST_ORIGINS;
+                if is_endless {
+                    self.report_overflow(&obligation);
+                    self.obligations.borrow_mut().clear();
+                    return;
                 }
                 let unfinished = crate::UNFINISHED.get();
                 match self.process_obligation(p, span) {
@@ -711,6 +750,35 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             if obligations.len() == n && !added && !progress {
                 return;
             }
+        }
+    }
+
+    fn report_overflow(&self, obligation: &Obligation) {
+        let first = obligation.origins().last().map(|origin| origin.goal);
+        let of_trait = |(def, args)| TraitRef::new(def, args);
+        let what = match (first, obligation.predicate) {
+            (Some(goal), _) if self.tcx.is_trait(goal.0) => Some(of_trait(goal)),
+            (None, Predicate::Trait(tr)) => Some(self.infcx.resolve_trait_ref(tr)),
+            _ => None,
+        };
+        let what = match what {
+            Some(tr) => format!("{}: {}", tr.self_ty(), self.trait_name(tr)),
+            None => crate::traits::pred_to_string(self.tcx, obligation.predicate),
+        };
+        let message = format!("overflow evaluating the requirement `{what}`");
+        self.emit(Diag::error(message).code("E0275").span(obligation.span, ""));
+    }
+
+    /// `Trait<A, B>`: with the arguments after `Self`.
+    fn trait_name(&self, tr: TraitRef) -> String {
+        let name = self.tcx.def_path(tr.def);
+        let rest = tr.args.as_slice().iter().skip(1).map(|arg| match arg {
+            GenericArg::Ty(ty) => ty.to_string(),
+            GenericArg::Const(c) => format!("{c:?}"),
+        });
+        match rest.collect::<Vec<_>>() {
+            rest if rest.is_empty() => name,
+            rest => format!("{name}<{}>", rest.join(", ")),
         }
     }
 
@@ -843,21 +911,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     self.emit(self.tcx.unsafe_future(tr).span(span, ""));
                     return;
                 }
-                // `Trait<A, B>`: the arguments after `Self`.
-                let mut trait_name = self.tcx.def_path(tr.def);
-                let rest: Vec<String> = tr
-                    .args
-                    .as_slice()
-                    .iter()
-                    .skip(1)
-                    .map(|a| match a {
-                        GenericArg::Ty(t) => t.to_string(),
-                        GenericArg::Const(c) => format!("{c:?}"),
-                    })
-                    .collect();
-                if !rest.is_empty() {
-                    trait_name = format!("{trait_name}<{}>", rest.join(", "));
-                }
+                let trait_name = self.trait_name(tr);
                 let msg = if Some(tr.def) == self.tcx.lang_item("sized") {
                     format!(
                         "the size for values of type `{self_ty}` cannot be known at compilation time"

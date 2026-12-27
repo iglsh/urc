@@ -477,6 +477,29 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
     /// Find a declaring supertrait without querying its full where-clause set.
     /// Those clauses can themselves contain `Self::Assoc` and be in progress.
     fn find_assoc_ty(&self, tr: TraitRef, name: Symbol) -> Option<(DefId, Args)> {
+        thread_local! {
+            /// `trait A: B + C<Self::Of>` looks for `Of` in `C<Self::Of>` too.
+            static LOOKING: std::cell::RefCell<Vec<(DefId, Symbol)>> =
+                const { std::cell::RefCell::new(Vec::new()) };
+        }
+        let looking = (tr.def, name);
+        if LOOKING.with_borrow(|all| all.iter().filter(|&&of| of == looking).count() > 1) {
+            let message = format!(
+                "cycle detected when computing the super predicates of `{}`",
+                self.tcx.def_path(tr.def)
+            );
+            let span = self.tcx.hir.def_spans[tr.def.0 as usize];
+            self.tcx
+                .emit(Diag::error(message).code("E0391").span(span, ""));
+            return None;
+        }
+        LOOKING.with_borrow_mut(|all| all.push(looking));
+        let found = self.look_for_assoc_ty(tr, name);
+        LOOKING.with_borrow_mut(|all| all.pop());
+        found
+    }
+
+    fn look_for_assoc_ty(&self, tr: TraitRef, name: Symbol) -> Option<(DefId, Args)> {
         let mut pending = vec![tr];
         let mut seen = urc_span::FxHashSet::default();
         while let Some(tr) = pending.pop() {

@@ -546,6 +546,12 @@ pub struct Solver<'a, 'h> {
     answers: Answers,
     /// How often a goal wasn't looked into: a limit was reached, or it's being decided.
     gave_up: std::cell::Cell<u32>,
+    /// What opaque types hide in normal form, also their hidden types if that's set.
+    revealed: std::cell::RefCell<FxHashMap<(AliasTy, bool), Ty>>,
+    /// Those being looked into.
+    revealing: std::cell::RefCell<Vec<AliasTy>>,
+    /// How often a goal needed itself.
+    cycles: std::cell::Cell<u32>,
     shared_cache: Option<&'a SolverCache>,
     /// After type checking, `impl Trait` types are what they hide, also in what others need.
     reveal: bool,
@@ -590,6 +596,9 @@ impl<'a, 'h> Solver<'a, 'h> {
             projection_cache: std::cell::RefCell::new(FxHashMap::default()),
             answers: Default::default(),
             gave_up: Default::default(),
+            cycles: Default::default(),
+            revealed: Default::default(),
+            revealing: Default::default(),
             shared_cache: None,
             reveal: false,
         }
@@ -985,6 +994,31 @@ impl<'a, 'h> Solver<'a, 'h> {
         tr.args.as_slice().iter().any(open)
             && (self.goals.borrow().iter())
                 .any(|goal| goal.def == tr.def && every(tr.args, goal.args))
+    }
+
+    /// Whether `tr`, about which everything is known, is being decided.
+    fn is_open_goal(&self, tr: TraitRef) -> bool {
+        if self.goals.borrow().is_empty()
+            || self.tcx.is_auto_trait(tr.def)
+            || self.is_lang(tr.def, "sized")
+        {
+            return false;
+        }
+        let tr = self.infcx.resolve_trait_ref(tr);
+        !tr.args.has_infer() && self.goals.borrow().contains(&tr)
+    }
+
+    fn open(&self, tr: TraitRef) -> impl Drop {
+        struct Open<'a>(&'a std::cell::RefCell<Vec<TraitRef>>);
+        impl Drop for Open<'_> {
+            fn drop(&mut self) {
+                self.0.borrow_mut().pop();
+            }
+        }
+        self.goals
+            .borrow_mut()
+            .push(self.infcx.resolve_trait_ref(tr));
+        Open(&self.goals)
     }
 
     /// Whether what a candidate asks for can still hold.
@@ -2316,7 +2350,12 @@ impl<'a, 'h> Solver<'a, 'h> {
         if let Some(&answer) = self.answers_about(p).closed.borrow().get(&p) {
             return answer;
         }
+        let cycles = self.cycles.get();
         let answer = self.evaluate_uncached(p, depth);
+        // It may hold where what it needs isn't being decided.
+        if answer == Eval::Fails && self.cycles.get() != cycles && !self.goals.borrow().is_empty() {
+            return answer;
+        }
         // Inside the proof of an auto trait, an answer can assume what is being proven.
         if answer != Eval::Ambiguous && self.auto_stack.borrow().is_empty() {
             self.answers_about(p).closed.borrow_mut().insert(p, answer);
@@ -2579,8 +2618,15 @@ impl<'a, 'h> Solver<'a, 'h> {
                 self.gave_up.set(self.gave_up.get() + 1);
                 Eval::Ambiguous
             }
+            // What needs itself doesn't hold.
+            Predicate::Trait(tr) if self.is_open_goal(tr) => {
+                self.gave_up.set(self.gave_up.get() + 1);
+                self.cycles.set(self.cycles.get() + 1);
+                Eval::Fails
+            }
             Predicate::Trait(tr) => match self.select_depth(tr, depth) {
                 SelectResult::Ok(sel) => {
+                    let _goal = self.open(tr);
                     let mut nested = sel.nested;
                     for _ in 0..4 {
                         let mut progress = false;
@@ -3177,16 +3223,8 @@ impl TypeFolder for Normalizer<'_, '_, '_> {
             return t;
         }
         let t = crate::fold::super_fold_ty(t, self);
-        if let TyKind::Alias(AliasKind::Opaque, a) = *t.kind()
-            && self.depth <= 32
-        {
-            let Some(hidden) = self.s.reveal_opaque(a, self.reveal) else {
-                return t;
-            };
-            self.depth += 1;
-            let r = self.fold_ty(hidden);
-            self.depth -= 1;
-            return r;
+        if let TyKind::Alias(AliasKind::Opaque, a) = *t.kind() {
+            return self.reveal(a, t);
         }
         if let TyKind::Alias(AliasKind::Projection, alias) = *t.kind() {
             if self.depth > MOST_PROJECTIONS {
@@ -3232,6 +3270,37 @@ impl TypeFolder for Normalizer<'_, '_, '_> {
             }
         }
         t
+    }
+}
+
+impl Normalizer<'_, '_, '_> {
+    /// What the opaque type `t` hides, in normal form.
+    fn reveal(&mut self, alias: AliasTy, t: Ty) -> Ty {
+        let key = (alias, self.reveal);
+        if let Some(&known) = self.s.revealed.borrow().get(&key) {
+            return known;
+        }
+        let Some(hidden) = self.s.reveal_opaque(alias, self.reveal) else {
+            return t;
+        };
+        // `fn f() -> impl Sized { (f(),) }`
+        let depth = self.s.revealing.borrow().len();
+        if self.reveal && (depth > 256 || self.s.revealing.borrow().contains(&alias)) {
+            self.s.tcx.report_endless_opaque(alias.def);
+            return Ty::ERROR;
+        } else if depth > 256 {
+            return t;
+        }
+        self.s.revealing.borrow_mut().push(alias);
+        self.depth += 1;
+        let pending = self.pending.len();
+        let revealed = self.fold_ty(hidden);
+        self.depth -= 1;
+        self.s.revealing.borrow_mut().pop();
+        if !alias.args.has_infer() && !revealed.has_infer() && self.pending.len() == pending {
+            self.s.revealed.borrow_mut().insert(key, revealed);
+        }
+        revealed
     }
 }
 

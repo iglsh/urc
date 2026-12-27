@@ -765,6 +765,28 @@ impl<'a> InferCtxt<'a> {
         Ok(())
     }
 
+    /// Whether the variable `v` is in the expression that's either of `a` and `b`.
+    fn const_occurs(&self, v: u32, a: Const, b: Const) -> bool {
+        [a, b].iter().any(|c| {
+            let ConstKind::Unevaluated { args, .. } = c.kind() else {
+                return false;
+            };
+            args.has_infer()
+                && self
+                    .resolve_args(args)
+                    .as_slice()
+                    .iter()
+                    .any(|arg| match arg {
+                        GenericArg::Const(c) => {
+                            let is_var =
+                                matches!(c.kind(), ConstKind::Infer(w) if self.find_const(w) == v);
+                            is_var || self.const_occurs(v, *c, *c)
+                        }
+                        _ => false,
+                    })
+        })
+    }
+
     pub fn unify_const(&self, a: Const, b: Const) -> Result<(), TypeError> {
         let a = self.shallow_resolve_const(a);
         let b = self.shallow_resolve_const(b);
@@ -779,6 +801,12 @@ impl<'a> InferCtxt<'a> {
                     self.set_const(x, VarState::Redirect(y));
                 }
                 Ok(())
+            }
+            // `N` can't be `N + 1`.
+            (ConstKind::Infer(x), _) | (_, ConstKind::Infer(x))
+                if self.const_occurs(self.find_const(x), a, b) =>
+            {
+                Err(TypeError::ConstMismatch(a, b))
             }
             (ConstKind::Infer(x), _) => {
                 self.set_const(self.find_const(x), VarState::Known(b));

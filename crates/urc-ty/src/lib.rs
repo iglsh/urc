@@ -8,6 +8,7 @@
 mod check;
 pub mod collect;
 pub mod consteval;
+mod flights;
 pub mod fold;
 pub mod infer;
 pub mod intern;
@@ -92,6 +93,9 @@ pub struct TyCtxt<'h> {
     pub common_lang: CommonLangItems,
     q: collect::Queries,
     typeck: Vec<OnceLock<Arc<typeck::TypeckResults>>>,
+    flights: flights::Flights,
+    /// The functions with an opaque type that has itself in it.
+    endless_opaques: urc_span::sync::Mutex<urc_span::FxHashSet<DefId>>,
     named_opaque_bodies: FxHashMap<DefId, Vec<BodyId>>,
     /// Where the bodies and impls start that aren't those of a crate this one goes on from.
     first_item: usize,
@@ -184,10 +188,8 @@ impl<'h> TyCtxt<'h> {
                     if !adt.is_struct() {
                         return Some(ty);
                     }
-                    adt.non_enum_variant()
-                        .fields
-                        .last()
-                        .map(|field| field.ty.subst(args))
+                    // There's none in one that's defined by itself.
+                    (adt.variants.first()?.fields.last()).map(|field| field.ty.subst(args))
                 }
                 TyKind::Tuple(fields) => fields.as_slice().last().copied(),
                 _ => return Some(ty),
@@ -272,6 +274,8 @@ impl<'h> TyCtxt<'h> {
             owned_box: get("owned_box"),
         };
         TyCtxt {
+            flights: Default::default(),
+            endless_opaques: Default::default(),
             paths,
             hir,
             dcx,
@@ -470,10 +474,15 @@ impl<'h> TyCtxt<'h> {
             return results.clone();
         }
         let key = (self as *const Self as usize, body);
-        if ACTIVE_BODIES.with(|active| active.borrow().contains(&key)) {
+        let is_active = ACTIVE_BODIES.with(|active| active.borrow().contains(&key));
+        let flight = match is_active {
+            true => None,
+            false => self.flights.enter(body, || results.get().is_some()),
+        };
+        let Some(_flight) = flight else {
             CYCLES.set(CYCLES.get() + 1);
             return Arc::new(typeck::TypeckResults::unknown(self.hir.body(body)));
-        }
+        };
         results
             .get_or_init(|| {
                 ACTIVE_BODIES.with(|active| active.borrow_mut().push(key));
@@ -663,6 +672,14 @@ impl<'h> TyCtxt<'h> {
                 .code("E0658")
                 .span(span, ""),
         );
+    }
+
+    pub(crate) fn report_endless_opaque(&self, def: DefId) {
+        if self.endless_opaques.lock().unwrap().insert(def) {
+            let span = self.hir.def_spans[def.0 as usize];
+            let error = urc_span::Diag::error("cannot resolve opaque type");
+            self.emit(error.code("E0720").span(span, "it's part of itself"));
+        }
     }
 
     /// Every defining use of a named opaque alias must agree on one hidden type.

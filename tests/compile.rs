@@ -200,6 +200,10 @@ fn compile(source: &str) -> std::process::Output {
 }
 
 fn compile_with_edition(source: &str, edition: &str) -> std::process::Output {
+    compile_to(source, edition, "metadata")
+}
+
+fn compile_to(source: &str, edition: &str, emit: &str) -> std::process::Output {
     // Metadata fixtures must not leave artifacts in the repository root.
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let out_dir = std::env::temp_dir().join(format!(
@@ -211,7 +215,7 @@ fn compile_with_edition(source: &str, edition: &str) -> std::process::Output {
     let output = support::output(
         Command::new(env!("CARGO_BIN_EXE_urc"))
             .env("RUSTC_BOOTSTRAP", "1")
-            .args(["--edition", edition, "--emit", "metadata"])
+            .args(["--edition", edition, "--emit", emit])
             .arg("--out-dir")
             .arg(&out_dir)
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join(source)),
@@ -2028,6 +2032,13 @@ fn type_parameters_live_long_enough() {
 }
 
 #[test]
+fn what_never_ends_is_refused() {
+    refused_where_marked("tests/compile-fail/what_never_ends.rs");
+    refused_where_marked("tests/compile-fail/opaque_in_itself.rs");
+    refused_where_marked("tests/compile-fail/macros_without_end.rs");
+}
+
+#[test]
 fn borrows_go_on_until_a_drop() {
     refused_where_marked("tests/compile-fail/borrows_until_drop.rs");
 }
@@ -2040,13 +2051,17 @@ fn lifetimes_are_what_signatures_say() {
 /// The errors are those of the lines with `//~ CODE`, or `//~ ERROR` for one without a code, and
 /// no others.
 fn refused_where_marked(fixture: &str) {
+    refused_where_marked_as(fixture, "metadata");
+}
+
+fn refused_where_marked_as(fixture: &str, emit: &str) {
     let source = std::fs::read_to_string(fixture).unwrap();
     let expected: Vec<(usize, &str)> = (1..)
         .zip(source.lines())
         .filter_map(|(line, text)| Some((line, text.split_once("//~ ")?.1)))
         .flat_map(|(line, codes)| codes.split(' ').map(move |code| (line, code)))
         .collect();
-    let output = compile(fixture);
+    let output = compile_to(fixture, "2021", emit);
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);
     let mut found = Vec::new();

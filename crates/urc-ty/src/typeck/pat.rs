@@ -159,6 +159,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     _ => break,
                 };
                 peeled.push(t);
+                if peeled.len() > self.tcx.hir.recursion_limit.max(128) as usize {
+                    let message = "reached the recursion limit while auto-dereferencing";
+                    let message = format!("{message} `{}`", self.resolve(t));
+                    self.emit(Diag::error(message).code("E0055").span(span, ""));
+                    break;
+                }
                 t = self.structurally_resolve(inner);
             }
             if !peeled.is_empty() {
@@ -483,7 +489,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 }
             }
             Some(pos) => {
-                let tail = pats.len() - pos;
+                let tail = pats.len().saturating_sub(pos);
                 for (i, &sp) in pats.iter().enumerate() {
                     let fi = if i < pos {
                         i

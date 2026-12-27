@@ -513,7 +513,10 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
     pub fn pointee_metadata(&self, pointee: Ty) -> Option<Scalar> {
         let mut tail = self.tcx.pointee_tail(pointee)?;
         // The last field can have the type that a projection stands for.
-        while matches!(tail.kind(), TyKind::Alias(..)) {
+        for _ in 0..64 {
+            if !matches!(tail.kind(), TyKind::Alias(..)) {
+                break;
+            }
             let known = crate::normalize_erasing(self.tcx, tail);
             if known == tail {
                 break;

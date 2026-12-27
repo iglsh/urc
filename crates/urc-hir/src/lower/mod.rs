@@ -1769,7 +1769,13 @@ impl<'a, 's> LowerCtx<'a, 's> {
                         }
                     }
                 }
-                _ => Res::Err,
+                Res::Err => Res::Err,
+                other => {
+                    let message = format!("expected trait, found {}", other.descr());
+                    let span = segs[q.position - 1].ident.span;
+                    self.emit(err(span, message).code("E0404"));
+                    Res::Err
+                }
             };
             let left_out = match ns {
                 Ns::Type => self.check_lifetimes_of(item_res, path, q.position + 1),

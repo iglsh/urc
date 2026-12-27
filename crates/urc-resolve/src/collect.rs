@@ -62,6 +62,8 @@ fn empty_resolver(sess: &Session, crate_name: Symbol) -> Resolver<'_> {
         no_core: false,
         no_main: false,
         recursion_limit: 0,
+        has_no_end: false,
+        open_files: Vec::new(),
         imports: Vec::new(),
         pending_imports: Vec::new(),
         imports_seen: 0,
@@ -323,6 +325,7 @@ pub(crate) fn new_resolver<'s>(
     std::mem::swap(&mut r.loader, &mut loader);
     let dir = ModDir::owned_by_file(root_file);
     r.record_source_file(root_file);
+    r.open_files.extend(root_file.canonicalize());
     let Some(parsed) = parsed else {
         sess.dcx.emit(Diag::error(format!(
             "couldn't read `{}`",
@@ -1058,6 +1061,7 @@ impl<'s> Resolver<'s> {
         let ItemKind::Mod(_, kind) = &mut item.kind else {
             unreachable!()
         };
+        let mut open_file = None;
         let (items, dir) = match std::mem::replace(kind, ModKind::Unloaded) {
             ModKind::Loaded {
                 items,
@@ -1103,6 +1107,15 @@ impl<'s> Resolver<'s> {
                     );
                     return scope;
                 };
+                let file = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if let Some(from) = self.open_files.iter().position(|open| *open == file) {
+                    let around = self.open_files[from..].iter().chain([&file]);
+                    let around: Vec<_> = around.map(|file| file.display().to_string()).collect();
+                    let message = format!("circular modules: {}", around.join(" -> "));
+                    (self.sess.dcx).emit(Diag::error(message).span(item.span, ""));
+                    return scope;
+                }
+                open_file = Some(file);
                 // `cfg_if! { … mod x; … }`: the file isn't the macro's.
                 let Some(parsed) = self.loader.take(
                     &path,
@@ -1151,7 +1164,12 @@ impl<'s> Resolver<'s> {
         self.item_scopes.insert(id, scope);
         self.item_expns.insert(id, expn);
         self.nodes[id.0 as usize] = ItemNode::Item(item);
+        let is_file = open_file.is_some();
+        self.open_files.extend(open_file);
         let end = self.collect_items(id, items, scope, expn);
+        if is_file {
+            self.open_files.pop();
+        }
         if macro_use { end } else { scope }
     }
 

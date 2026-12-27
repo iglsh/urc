@@ -708,6 +708,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         };
         let adt_def = self.tcx.adt_def(adt);
         let idx = adt_def.variant_index(variant_def).unwrap_or(0);
+        if adt_def.is_enum() && variant_def == adt || adt_def.variants.is_empty() {
+            let ty = Ty::adt(adt, args);
+            let message = format!("expected struct, variant or union type, found `{ty}`");
+            self.emit(Diag::error(message).code("E0071").span(span, ""));
+            return None;
+        }
         Some((Ty::adt(adt, args), variant_def, idx))
     }
 }

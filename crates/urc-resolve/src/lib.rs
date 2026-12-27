@@ -265,6 +265,10 @@ pub struct Resolver<'s> {
     pub no_main: bool,
     /// The largest `#![recursion_limit]` of the crates being compiled.
     pub recursion_limit: u32,
+    /// Whether expanding macros reached it.
+    pub(crate) has_no_end: bool,
+    /// The files of the modules around the one being collected.
+    pub(crate) open_files: Vec<std::path::PathBuf>,
 
     pub(crate) imports: Vec<imports::Import>,
     pending_imports: Vec<usize>,

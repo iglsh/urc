@@ -196,24 +196,16 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let mut args = Args::from_tys(&[lt, rt]);
         let mut tr = TraitRef::new(trait_, args);
         if self.evaluate(Predicate::Trait(tr)) == Eval::Fails {
-            let coerced = if self
-                .infcx
-                .commit_if_ok(|| self.try_coerce(r, rt, lt))
-                .is_ok()
-            {
+            let coerced = if self.attempt(|| self.try_coerce(r, rt, lt)).is_ok() {
                 rt = lt;
                 true
-            } else if self
-                .infcx
-                .commit_if_ok(|| self.try_coerce(l, lt, rt))
-                .is_ok()
-            {
+            } else if self.attempt(|| self.try_coerce(l, lt, rt)).is_ok() {
                 lt = rt;
                 true
             } else {
                 let mut matched = None;
                 for imp in self.operator_impls(trait_) {
-                    let res = self.infcx.commit_if_ok(|| {
+                    let res = self.attempt(|| {
                         let imp_args = self.solver().fresh_args(imp);
                         let imp_tr = self.tcx.impl_trait_ref(imp).ok_or(())?.subst(imp_args);
                         if imp_tr.args.len() < 2 {
@@ -324,7 +316,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         if self.evaluate(Predicate::Trait(tr)) == Eval::Fails {
             let mut matched = None;
             for imp in self.operator_impls(trait_) {
-                let res = self.infcx.commit_if_ok(|| {
+                let res = self.attempt(|| {
                     let imp_args = self.solver().fresh_args(imp);
                     let imp_tr = self.tcx.impl_trait_ref(imp).ok_or(())?.subst(imp_args);
                     if imp_tr.args.len() < 2 {
@@ -503,11 +495,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 && !is_numeric(from_s)
                 && !is_numeric(to_s))
         {
-            if self
-                .infcx
-                .commit_if_ok(|| self.try_coerce(x, from_s, to_s))
-                .is_ok()
-            {
+            if self.attempt(|| self.try_coerce(x, from_s, to_s)).is_ok() {
                 self.r.borrow_mut().casts.push((e, to_s, to_s));
                 return;
             }

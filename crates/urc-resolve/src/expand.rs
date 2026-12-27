@@ -409,6 +409,26 @@ impl Resolver<'_> {
         expn
     }
 
+    pub(crate) fn deepest_expansion(&self) -> u32 {
+        self.recursion_limit.max(256)
+    }
+
+    fn is_too_deep(&self, expn: ExpnId) -> bool {
+        let around = std::iter::successors(Some(expn), |expn| {
+            (*expn != ExpnId::ROOT).then(|| expn.data().parent)
+        });
+        around.count() > self.deepest_expansion() as usize
+    }
+
+    /// The error for macros that call each other too deeply. Nothing more is expanded then.
+    pub(crate) fn too_deep(&mut self, span: Span) -> Diag {
+        self.has_no_end = true;
+        let help = "consider increasing the recursion limit by adding a `#![recursion_limit = \"512\"]` attribute";
+        Diag::error("recursion limit reached while expanding macros")
+            .span(span, "")
+            .help(help)
+    }
+
     /// Expands a function-like macro call: the tokens of its expansion.
     pub(crate) fn expand_bang(
         &mut self,
@@ -421,6 +441,13 @@ impl Resolver<'_> {
     ) -> Expansion {
         let (kind, macro_2_0, _, _) = self.macro_impl(def);
         let span = mac.path.span.to(mac.args.close);
+        // Once it's reached, there's no end to what else there is to expand.
+        if self.has_no_end {
+            return Ok(Vec::new());
+        }
+        if self.is_too_deep(expn) {
+            return Err(self.too_deep(mac.path.span));
+        }
         match kind {
             MacroImpl::Rules(rules) => {
                 let t = self.macro_transparency(def, macro_2_0);
@@ -523,6 +550,7 @@ impl Resolver<'_> {
                 });
                 attribute_input = item;
                 let result = match self.macro_impl(def).0 {
+                    _ if self.is_too_deep(expn) => Err(self.too_deep(call_site)),
                     MacroImpl::Procedural { library, name } => body.and_then(|body| {
                         self.expand_procedural(&library, &name, &body, Some(&args), call_site, expn)
                     }),

@@ -52,7 +52,15 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     fn autoderef_steps_with(&self, ty: Ty, span: Span, guess: bool) -> Vec<Step> {
         let mut steps: Vec<Step> = vec![(ty, None)];
         let mut cur = ty;
-        for _ in 0..16 {
+        for step in 0.. {
+            if step == self.tcx.hir.recursion_limit.max(128) {
+                let message = "reached the recursion limit while auto-dereferencing";
+                let message = format!("{message} `{}`", self.resolve(cur));
+                if !self.derefs_forever.replace(true) {
+                    self.emit(Diag::error(message).code("E0055").span(span, ""));
+                }
+                break;
+            }
             let c = self.structurally_resolve(cur);
             if c.is_ty_var() || c.is_error() {
                 break;
@@ -124,7 +132,6 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 })),
             ));
             cur = t;
-            let _ = span;
         }
         steps
     }
