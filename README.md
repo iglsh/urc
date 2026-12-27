@@ -2,7 +2,7 @@
 
 `urc` is a high-throughput Rust compiler built for one job: making [Igel](https://github.com/runepm/igel)'s edit-compile-test loop as fast as physically possible.
 
-It emits native instructions directly without LLVM. **Hyprlift** supplies bounded function-local optimization in debug and release builds; compatible Igel builds share one frontend across their target crates. A generated 202-package native debug build fell from **25.79 s to 1.99 s**, versus Cargo/rustc's **4.36 s** on this machine. See the [measurements and limitations](docs/native-workspace-performance.md) and [architecture](docs/hyprlift.md). It remains experimental: full native Igel self-builds and complete language coverage are unproven. Use `igl check --compiler rustc` and CI for full borrow and lifetime checking.
+It emits native instructions directly without LLVM. **Hyprlift** supplies bounded function-local optimization in debug and release builds; compatible Igel builds share one frontend across their target crates. A generated 202-package native debug build fell from **25.79 s to 1.99 s**, versus Cargo/rustc's **4.36 s** on this machine. See the [measurements and limitations](docs/native-workspace-performance.md) and [architecture](docs/hyprlift.md). It remains experimental: full native Igel self-builds and complete language coverage are unproven. Borrows and lifetimes are checked, but not yet everything rustc refuses is: use `igl check --compiler rustc` in CI.
 
 Release progress and open blockers: [urc release-readiness roadmap](ROADMAP.md).
 It separates verified native behavior from the language, safety, standard-library
@@ -10,8 +10,8 @@ and platform work still needed for broad Rust compatibility.
 
 Programs use the standard library of the installed toolchain, compiled from its `rust-src`.
 Panics unwind, and build scripts and procedural macros are compiled with `urc` as well. rustc's
-own source, Bun's Rust source and 280 of the most used crates, dependencies included, compile without errors; what's
-still missing, the checking of how lifetimes relate above all, is in the roadmap.
+own source, Bun's Rust source and 280 of the most used crates, dependencies included, compile without errors and
+with all checks, borrow checking among them. What's still missing is in the roadmap.
 
 ## Why `rustc` debug builds are slow, and what `urc` does about it
 
@@ -30,7 +30,7 @@ When running `cargo build` in debug mode, time is lost in two bottlenecks:
   - Parallel file discovery and parsing across all available cores using `rayon`.
   - Arena-allocated HIR (`ExprId`, `PatId`) with desugared control flow (`for`, `while let`, `?`, `async`).
   - Fast unification-based type checking and trait solver with eager projection normalization.
-- **Safety work remains required**: `urc` validates types, shapes, trait bounds, and unsafe operations, but lacks full ownership and lifetime analysis and general scope cleanup. Neither debug nor release currently provides all Rust safety guarantees. The architecture requires independent safety checking before optimization; use `igl check --compiler rustc` for full checking today.
+- **Safety checks**: `urc` checks types, trait bounds, unsafe operations, moves, borrows, lifetimes and destructors before it optimizes. Some programs that rustc refuses are still accepted; the [roadmap](ROADMAP.md#release-blockers-in-priority-order) lists which. Use `igl check --compiler rustc` for full checking today.
 
 ## Performance Snapshot
 
@@ -192,7 +192,8 @@ Supported flags include:
 - [x] Milestone 8: Native AArch64 machine code generation on macOS.
 - [x] Demand-driven native emission and initial hyprlift optimization tier, including native staticlib output.
 - [x] Automatic lexical cleanup and unwinding.
-- [ ] Full ownership/lifetime checking.
+- [x] Borrow and lifetime checking through calls, closures and destructors.
+- [ ] The rest of rustc's lifetime checking: annotations in bodies, function pointers, async bodies.
 - [ ] Content-addressed per-function machine code cache and serialized checked interfaces.
 
 ## License

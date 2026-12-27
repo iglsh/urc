@@ -53,12 +53,21 @@ succeed. Producer flags, environments and dependency closures stay separate; see
 
 ## Safety and compatibility status
 
-The frontend erases lifetimes. What doesn't need them is checked:
+Types are without lifetimes, which keeps them small and few. The HIR has those that are
+written, and the checks read them where they need them:
 
-- `urc-mir/src/check`: moves, initialization, `mut`, conflicting borrows of the
-  variables of a body, and references to those that are gone, on MIR built for it. A
-  reference is followed through copies, reborrows and the values made of it, but not into
-  calls.
+- `urc-mir/src/check`: moves, initialization, `mut`, borrows and lifetimes, on MIR built for
+  it. It's rustc's NLL in outline:
+  - `urc-ty/src/regions.rs` gives every place of a type where a lifetime can be a region of
+    its own: signatures, fields, impls and associated types are read with theirs, and
+    variances, implied bounds and what destructors look at (`#[may_dangle]`) derived.
+  - `check/regions.rs` relates the regions of a body's locals by what the body does. Closures
+    are looked at first: which of what they capture or are given gets where (`Flows`).
+    That's applied where they are called or passed on.
+  - `check/loans.rs` follows each borrow for as long as a local it can have got to is read
+    later, or dropped with a destructor that could look at it. With a nightly toolchain an
+    error counts only if the borrow gets there on that very way (rustc's `-Zpolonius=next`).
+  - `check/lifetimes.rs` compares what has to outlive what with what the signature says.
 - `urc-hir/src/lower/lifetimes.rs`: that lifetimes are declared, and those that are left
   out are clear, by the rules of rustc's resolver.
 - `urc-ty/src/check`: that matches are exhaustive, impls fit their traits and may exist,
@@ -66,19 +75,9 @@ The frontend erases lifetimes. What doesn't need them is checked:
 - `check_constants` in `urc-codegen`: that the constants of the crate have a value.
 
 These accept what they can't judge, and don't run for published packages, which passed
-them before (`URC_CHECK_ALL=1` checks those too). Lifetimes that don't fit each other
-aren't noticed. Neither debug nor optimized output currently offers
-Rust's complete safety guarantee for a program rustc would refuse. The optimizer does not repair those omissions.
-The new architecture requires those checks before a body can receive a reusable
-safety certificate; implementing that checker is outstanding. See Rust's
-[borrow checker responsibilities](https://rustc-dev-guide.rust-lang.org/borrow_check.html)
-and [drop checking](https://rustc-dev-guide.rust-lang.org/borrow-check/drop-check.html).
-
-Existing crates and the full standard library do not yet compile universally.
-Build scripts and procedural macros still use the existing rustc host integration;
-there is no new silent fallback for target compilation. Full borrow/lifetime
-validation remains available through `igl check --compiler rustc` while the
-independent checker is developed.
+them before (`URC_CHECK_ALL=1` checks those too). Some programs that rustc refuses are still
+accepted: the [roadmap](../ROADMAP.md#release-blockers-in-priority-order) has the list. Full
+checking is available through `igl check --compiler rustc`.
 
 The component notes below describe existing implementations, not a declaration
 that all Rust programs or safety rules are supported.
