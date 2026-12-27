@@ -126,6 +126,12 @@ impl Asm {
     pub fn push_bytes(&self) -> i32 {
         if matches!(self, Self::Arm(_)) { 16 } else { 8 }
     }
+    /// Uses that the frame has this size. Comes before `finish`.
+    pub fn shorten(&mut self, frame: i32) {
+        if let Self::Arm(a) = self {
+            a.shorten(frame);
+        }
+    }
     /// Return false when the target needs the scalar lane fallback.
     pub fn simd_shift(
         &mut self,
@@ -140,6 +146,82 @@ impl Asm {
             Self::Arm(a) => a.simd_shift(dst, left, right, bytes, lane, op),
             Self::X86(_) => false,
         }
+    }
+    /// The operation of the intrinsic `name` on whole vectors, if there's an instruction.
+    pub fn simd_lanes(
+        &mut self,
+        name: &str,
+        (dst, left, right): (Mem, Mem, Mem),
+        bytes: u64,
+        lane: Lane,
+    ) -> bool {
+        let Self::Arm(a) = self else {
+            return false;
+        };
+        if !(bytes.is_multiple_of(16) || (bytes == 8 && lane.size < 8)) {
+            return false;
+        }
+        let of = |signed: u32, unsigned: u32| if lane.signed { signed } else { unsigned };
+        let (opcode, sized, swap) = match (name, lane.float) {
+            ("simd_and", false) => (0x0e201c00, false, false),
+            ("simd_or", false) => (0x0ea01c00, false, false),
+            ("simd_xor", false) => (0x2e201c00, false, false),
+            ("simd_add", false) => (0x0e208400, true, false),
+            ("simd_sub", false) => (0x2e208400, true, false),
+            ("simd_mul", false) if lane.size < 8 => (0x0e209c00, true, false),
+            ("simd_eq" | "simd_ne", false) => (0x2e208c00, true, false),
+            ("simd_gt", false) => (of(0x0e203400, 0x2e203400), true, false),
+            ("simd_ge", false) => (of(0x0e203c00, 0x2e203c00), true, false),
+            ("simd_lt", false) => (of(0x0e203400, 0x2e203400), true, true),
+            ("simd_le", false) => (of(0x0e203c00, 0x2e203c00), true, true),
+            ("simd_saturating_add", false) => (of(0x0e200c00, 0x2e200c00), true, false),
+            ("simd_saturating_sub", false) => (of(0x0e202c00, 0x2e202c00), true, false),
+            ("simd_add", true) => (0x0e20d400, false, false),
+            ("simd_sub", true) => (0x0ea0d400, false, false),
+            ("simd_mul", true) => (0x2e20dc00, false, false),
+            _ => return false,
+        };
+        let width = match lane.float {
+            true => u32::from(lane.size == 8) << 22,
+            false if sized => lane.size.trailing_zeros() << 22,
+            false => 0,
+        };
+        let (left, right) = if swap { (right, left) } else { (left, right) };
+        a.simd_lanes((dst, left, right), bytes, opcode | width, name == "simd_ne");
+        true
+    }
+    pub fn simd_splat(&mut self, dst: Mem, src: Reg, bytes: u64, lane: u64) -> bool {
+        match self {
+            Self::Arm(a) if bytes.is_multiple_of(16) || (bytes == 8 && lane < 8) => {
+                a.simd_splat(dst, src, bytes, lane);
+                true
+            }
+            _ => false,
+        }
+    }
+    /// The smallest or largest lane of a vector.
+    pub fn simd_extreme(
+        &mut self,
+        dst: Reg,
+        src: Mem,
+        bytes: u64,
+        lane: Lane,
+        largest: bool,
+    ) -> bool {
+        let Self::Arm(a) = self else {
+            return false;
+        };
+        if bytes != 16 || lane.size == 8 || lane.float {
+            return false;
+        }
+        let opcode = match (largest, lane.signed) {
+            (true, true) => 0x0e30a800,
+            (true, false) => 0x2e30a800,
+            (false, true) => 0x0e31a800,
+            (false, false) => 0x2e31a800,
+        };
+        a.simd_across(dst, src, opcode | (lane.size.trailing_zeros() << 22));
+        true
     }
     forward! {
         new_label() -> Label;
@@ -200,4 +282,12 @@ impl Asm {
         movq_to_xmm(wide: bool, dst: Xmm, src: Reg);
         movq_from_xmm(wide: bool, dst: Reg, src: Xmm);
     }
+}
+
+/// What a lane of a vector is.
+#[derive(Clone, Copy)]
+pub struct Lane {
+    pub size: u64,
+    pub signed: bool,
+    pub float: bool,
 }

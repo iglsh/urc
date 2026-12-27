@@ -285,6 +285,19 @@ pub struct Asm {
     labels: Vec<Option<usize>>,
     fixups: Vec<(usize, Label, bool)>,
     flags: Flags,
+    /// The accesses that had to compute their address from the frame pointer.
+    far: Vec<Far>,
+    /// How many registers are on the stack: it's not at the end of the frame then.
+    pushed: i32,
+}
+
+/// An access of the frame that is too far from the frame pointer for one instruction.
+struct Far {
+    /// Where its address is computed, and the access that follows.
+    at: usize,
+    access: usize,
+    disp: i32,
+    size: u32,
 }
 
 impl Asm {
@@ -393,6 +406,56 @@ impl Asm {
             self.emit(instruction | 30);
         }
         true
+    }
+    /// Applies an instruction on three vectors of the same shape, which `opcode` is without its
+    /// width. `invert`: and turns all bits of the result around.
+    pub fn simd_lanes(
+        &mut self,
+        (dst, left, right): (Mem, Mem, Mem),
+        bytes: u64,
+        opcode: u32,
+        invert: bool,
+    ) {
+        let (chunk, q) = if bytes >= 16 { (16, 1 << 30) } else { (8, 0) };
+        for offset in (0..bytes as i32).step_by(chunk as usize) {
+            let at = |m: Mem| Mem {
+                disp: m.disp + offset,
+                ..m
+            };
+            let load = if chunk == 16 { 0x3dc00000 } else { 0xfd400000 };
+            let instruction = self.memory(load, chunk, at(left));
+            self.emit(instruction | 30);
+            let instruction = self.memory(load, chunk, at(right));
+            self.emit(instruction | 31);
+            self.emit(opcode | q | (31 << 16) | (30 << 5) | 30);
+            if invert {
+                self.emit(0x2e205800 | q | (30 << 5) | 30); // NOT
+            }
+            let store = if chunk == 16 { 0x3d800000 } else { 0xfd000000 };
+            let instruction = self.memory(store, chunk, at(dst));
+            self.emit(instruction | 30);
+        }
+    }
+    /// Fills `bytes` with the lowest lane of `src`.
+    pub fn simd_splat(&mut self, dst: Mem, src: Reg, bytes: u64, lane: u64) {
+        let (chunk, q) = if bytes >= 16 { (16, 1 << 30) } else { (8, 0) };
+        self.emit(0x0e000c00 | q | ((lane as u32) << 16) | (reg(src) << 5) | 30); // DUP
+        for offset in (0..bytes as i32).step_by(chunk as usize) {
+            let to = Mem {
+                disp: dst.disp + offset,
+                ..dst
+            };
+            let store = if chunk == 16 { 0x3d800000 } else { 0xfd000000 };
+            let instruction = self.memory(store, chunk, to);
+            self.emit(instruction | 30);
+        }
+    }
+    /// The smallest or largest lane of 16 bytes, by the instruction `opcode`.
+    pub fn simd_across(&mut self, dst: Reg, src: Mem, opcode: u32) {
+        let instruction = self.memory(0x3dc00000, 16, src);
+        self.emit(instruction | 30);
+        self.emit(opcode | (1 << 30) | (30 << 5) | 30);
+        self.emit(0x1e260000 | (30 << 5) | reg(dst)); // FMOV w, s30
     }
     pub fn leading_zeros(&mut self, dst: Reg, src: Reg) {
         self.emit(0xdac01000 | (reg(src) << 5) | reg(dst)); // CLZ dst, src
@@ -745,8 +808,59 @@ impl Asm {
         } else if (-256..256).contains(&m.disp) {
             (opcode & !0x01000000) | ((m.disp as u32 & 0x1ff) << 12) | (reg(m.base) << 5)
         } else {
+            let at = self.code.len();
             let base = self.address(m);
+            if m.base == Reg::Rbp && self.pushed == 0 {
+                self.far.push(Far {
+                    at,
+                    access: self.code.len(),
+                    disp: m.disp,
+                    size: size as u32,
+                });
+            }
             opcode | (base << 5)
+        }
+    }
+    /// Has what's far from the frame pointer be accessed from the stack pointer, `frame` bytes
+    /// below, where that takes fewer instructions. Comes before `finish`.
+    pub fn shorten(&mut self, frame: i32) {
+        let mut far = std::mem::take(&mut self.far);
+        far.retain(|far| {
+            let offset = (frame + far.disp) as u32;
+            far.disp < 0 && offset.is_multiple_of(far.size) && offset / far.size < 4096
+        });
+        if far.is_empty() {
+            return;
+        }
+        // How much is gone after each.
+        let mut gone = Vec::with_capacity(far.len());
+        let (mut to, mut from) = (far[0].at, far[0].at);
+        for far in &far {
+            self.code.copy_within(from..far.at, to);
+            to += far.at - from;
+            let word = self.code[far.access..far.access + 4].try_into().unwrap();
+            let offset = (frame + far.disp) as u32 / far.size;
+            let access = u32::from_le_bytes(word) & !(31 << 5) | (31 << 5) | (offset << 10);
+            self.patch(to, access);
+            to += 4;
+            from = far.access + 4;
+            gone.push(from - to);
+        }
+        let end = self.code.len();
+        self.code.copy_within(from..end, to);
+        self.code.truncate(to + end - from);
+        let moved = |old: usize| match far.partition_point(|far| far.at < old) {
+            0 => old,
+            before => old - gone[before - 1],
+        };
+        for label in self.labels.iter_mut().flatten() {
+            *label = moved(*label);
+        }
+        for (at, _, _) in &mut self.fixups {
+            *at = moved(*at);
+        }
+        for relocation in &mut self.relocs {
+            relocation.offset = moved(relocation.offset as usize) as u64;
         }
     }
     pub fn load(&mut self, s: Size, dst: Reg, m: Mem) {
@@ -1181,9 +1295,11 @@ impl Asm {
     }
     pub fn push(&mut self, r: Reg) {
         self.emit(0xf81f0fe0 | reg(r));
+        self.pushed += 1;
     }
     pub fn pop(&mut self, r: Reg) {
         self.emit(0xf84107e0 | reg(r));
+        self.pushed -= 1;
     }
     pub fn ud2(&mut self) {
         self.emit(0xd4200000);

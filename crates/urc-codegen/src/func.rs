@@ -536,12 +536,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
         }
         let sites = self.landing_pads(nounwind);
-        self.a.finish();
-        let unwind = unwinding.then(|| crate::unwind::call_sites(&self.a, &sites, self.a.len()));
         if self.max_frame > MAX_FRAME - self.max_outgoing as i32 {
             return Err("its local variables are too big for the stack".into());
         }
         let frame = align_up(self.max_frame + self.max_outgoing as i32, 16);
+        self.a.shorten(frame);
+        self.a.finish();
+        let unwind = unwinding.then(|| crate::unwind::call_sites(&self.a, &sites, self.a.len()));
         let guard = match &*self.cx.target.os {
             "macos" if self.arm() => 16384,
             _ => 4096,
@@ -4674,6 +4675,17 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let result = self.alloc(total, 16);
                 self.store_operand(mem(Reg::Rbp, left), &args[0], total)?;
                 self.store_operand(mem(Reg::Rbp, right), &args[1], total)?;
+                let lanes = Lane {
+                    size,
+                    signed: element.is_signed(),
+                    float: !element.is_integral(),
+                };
+                let places = [result, left, right].map(|at| mem(Reg::Rbp, at));
+                if self.a.simd_lanes(name, places.into(), total, lanes) {
+                    let d = self.place(dest, DEST)?;
+                    self.copy_mem(d.mem(0), mem(Reg::Rbp, result), total);
+                    return Ok(());
+                }
                 for lane in 0..count {
                     let offset = (lane * size) as i32;
                     let src = mem(Reg::Rbp, left + offset);
@@ -4885,6 +4897,17 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let result = self.alloc(total, 16);
                 self.store_operand(mem(Reg::Rbp, left), &args[0], total)?;
                 self.store_operand(mem(Reg::Rbp, right), &args[1], total)?;
+                let lanes = Lane {
+                    size,
+                    signed: element.is_signed(),
+                    float: !element.is_integral(),
+                };
+                let places = [result, left, right].map(|at| mem(Reg::Rbp, at));
+                if self.a.simd_lanes(name, places.into(), total, lanes) {
+                    let d = self.place(dest, DEST)?;
+                    self.copy_mem(d.mem(0), mem(Reg::Rbp, result), total);
+                    return Ok(());
+                }
                 for lane in 0..count {
                     let offset = (lane * size) as i32;
                     self.load_sized(Reg::Rax, mem(Reg::Rbp, left + offset), size);
@@ -5009,12 +5032,14 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let result = self.alloc(size * count, 16);
                 self.store_operand(mem(Reg::Rbp, value), &args[0], size)?;
                 self.load_sized(Reg::Rax, mem(Reg::Rbp, value), size);
-                for lane in 0..count {
-                    self.a.store(
-                        Size::from_bytes(size),
-                        mem(Reg::Rbp, result + (lane * size) as i32),
-                        Reg::Rax,
-                    );
+                if !(self.a).simd_splat(mem(Reg::Rbp, result), Reg::Rax, size * count, size) {
+                    for lane in 0..count {
+                        self.a.store(
+                            Size::from_bytes(size),
+                            mem(Reg::Rbp, result + (lane * size) as i32),
+                            Reg::Rax,
+                        );
+                    }
                 }
                 let d = self.place(dest, DEST)?;
                 self.copy_mem(d.mem(0), mem(Reg::Rbp, result), size * count);
@@ -5035,6 +5060,17 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let right = self.alloc(total, 16);
                 self.store_operand(mem(Reg::Rbp, left), &args[0], total)?;
                 self.store_operand(mem(Reg::Rbp, right), &args[1], total)?;
+                let lanes = Lane {
+                    size,
+                    signed: element.is_signed(),
+                    float: !element.is_integral(),
+                };
+                let places = [left, left, right].map(|at| mem(Reg::Rbp, at));
+                if self.a.simd_lanes(name, places.into(), total, lanes) {
+                    let d = self.place(dest, DEST)?;
+                    self.copy_mem(d.mem(0), mem(Reg::Rbp, left), total);
+                    return Ok(());
+                }
                 let signed = element.is_signed();
                 let add = name == "simd_saturating_add";
                 let width = Size::from_bytes(size);
@@ -5071,6 +5107,16 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 };
                 let value = self.alloc(count * size, 16);
                 self.store_operand(mem(Reg::Rbp, value), &args[0], count * size)?;
+                let lanes = Lane {
+                    size,
+                    signed: element.is_signed(),
+                    float: !element.is_integral(),
+                };
+                let from = mem(Reg::Rbp, value);
+                let largest = name == "simd_reduce_max";
+                if (self.a).simd_extreme(Reg::Rax, from, count * size, lanes, largest) {
+                    return self.store_result(dest, size);
+                }
                 self.load_sized(Reg::Rax, mem(Reg::Rbp, value), size);
                 for lane in 1..count {
                     self.load_sized(Reg::Rcx, mem(Reg::Rbp, value + (lane * size) as i32), size);
