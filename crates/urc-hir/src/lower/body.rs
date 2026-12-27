@@ -1,6 +1,7 @@
 //! Lowering bodies: expressions, statements, patterns, with local name resolution and the
 //! desugarings rustc does (`for`, `while`, `?`, ranges, destructuring assignment).
 
+use super::lifetimes::{IN_BODY, Rib as LifetimeRib};
 use super::{LowerCtx, err, strip_block};
 use crate::hir::*;
 use urc_resolve::{Lookup, Ns};
@@ -121,6 +122,7 @@ impl LowerCtx<'_, '_> {
         // A body inside a body (an array length, a const block) sees the items of the
         // blocks around it.
         let scopes = self.body_scope().into_iter().collect();
+        self.enter_body();
         self.body_stack.push(BodyBuilder {
             ribs: vec![Rib::default()],
             scopes,
@@ -135,6 +137,7 @@ impl LowerCtx<'_, '_> {
         value: ExprId,
         span: Span,
     ) -> BodyId {
+        self.leave_body();
         let mut b = self.body_stack.pop().expect("body started");
         b.exprs.shrink_to_fit();
         b.pats.shrink_to_fit();
@@ -812,6 +815,12 @@ impl LowerCtx<'_, '_> {
                 let saved_tries = std::mem::take(&mut self.b().try_blocks);
                 let first_param = self.b().locals.len() as u32;
                 let mut params = Vec::new();
+                // With a `for<…>`, no lifetime can be left out.
+                self.declare(&c.binder);
+                self.push_rib_of_lifetimes(match c.binder.is_empty() {
+                    true => LifetimeRib::Fresh { strict: false },
+                    false => LifetimeRib::Refused,
+                });
                 for p in &c.fn_decl.inputs {
                     let pat = self.lower_pat_top(&p.pat);
                     self.commit_bindings();
@@ -826,10 +835,15 @@ impl LowerCtx<'_, '_> {
                 self.check_bindings(&pats);
                 let ret = match &c.fn_decl.output {
                     ast::FnRetTy::Default(_) => None,
-                    ast::FnRetTy::Ty(t) => Some(self.lower_ty(t)),
+                    ast::FnRetTy::Ty(t) => Some(match c.binder.is_empty() {
+                        true => self.in_rib(IN_BODY, |cx| cx.lower_ty(t)),
+                        false => self.lower_ty(t),
+                    }),
                 };
+                self.push_rib_of_lifetimes(IN_BODY);
                 let body_start = self.b().locals.len() as u32;
                 let mut body = self.lower_expr(&c.body);
+                self.pop_ribs_of_lifetimes(3);
                 self.b().labels = saved_labels;
                 self.b().try_blocks = saved_tries;
                 self.pop_rib();

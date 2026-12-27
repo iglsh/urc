@@ -233,6 +233,7 @@ impl<'s> Resolver<'s> {
     /// Makes a resolver of the sysroot one for the crate `sess` is about.
     fn begin(&mut self, sess: &'s Session, crate_name: Symbol) {
         self.sess = sess;
+        self.validate = sess.opts.validates();
         let edition = self.sess.edition();
         self.edition = edition;
         self.crate_name = crate_name;
