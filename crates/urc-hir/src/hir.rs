@@ -502,6 +502,8 @@ pub struct FnItem {
     pub sig: FnSig,
     pub generics: Generics,
     pub body: Option<BodyId>,
+    /// Whether it's written with a body. That of another crate's function may be left out.
+    pub provided: bool,
     /// An associated fn's container (trait or impl), or `None` for free and foreign fns.
     pub container: Option<DefId>,
     /// In an `extern` block.
@@ -597,6 +599,8 @@ pub struct Generics {
     /// The parameters this item declares (not its parent's), lifetimes excluded: urc
     /// erases lifetimes.
     pub params: Vec<GenericParam>,
+    /// Whether a parameter is `#[may_dangle]`.
+    pub may_dangle: bool,
     /// How many lifetimes this item declares: `type_name` writes `'_` for each.
     pub lifetimes: u32,
     pub predicates: Vec<WherePredicate>,

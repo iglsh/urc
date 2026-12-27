@@ -3,13 +3,16 @@
 //! They run for the crates being compiled, and not for published packages, which passed them
 //! before (see [`TyCtxt::validate`]). In doubt a program is accepted.
 
+mod impls;
 mod patterns;
 
 use crate::TyCtxt;
 use crate::infer::InferCtxt;
-use crate::traits::{NoClosures, ParamEnv, Solver};
+use crate::traits::{Eval, NoClosures, ParamEnv, Solver};
 use crate::ty::*;
-use urc_hir::{BodyId, DefId};
+use std::sync::Arc;
+use urc_hir::{BodyId, DefId, DefKind, ItemKind};
+use urc_span::Span;
 
 impl TyCtxt<'_> {
     /// What can be wrong with a body whose types are right.
@@ -17,6 +20,48 @@ impl TyCtxt<'_> {
         if self.validate {
             patterns::check_body(self, id, &self.typeck(id));
         }
+    }
+
+    /// What can be wrong with items, apart from their bodies.
+    pub(crate) fn validate_items(&self) {
+        use rayon::prelude::*;
+        if !self.validate {
+            return;
+        }
+        (self.first_item..self.hir.items.len())
+            .into_par_iter()
+            .with_min_len(64)
+            .for_each(|index| {
+                let def = DefId(index as u32);
+                if let Some(item) = self.hir.get_item(def)
+                    && self.hir.is_checked(def)
+                {
+                    self.validate_item(item);
+                }
+            });
+    }
+
+    fn validate_item(&self, item: &urc_hir::Item) {
+        if let ItemKind::Impl(header) = &item.kind {
+            impls::check(self, item.def, header);
+        }
+    }
+}
+
+/// The bounds in scope of an item.
+struct Env<'a, 'h> {
+    tcx: &'a TyCtxt<'h>,
+    env: Arc<ParamEnv>,
+}
+
+impl<'a, 'h> Env<'a, 'h> {
+    fn of(tcx: &'a TyCtxt<'h>, def: DefId) -> Self {
+        let env = ParamEnv::for_item(tcx, def);
+        Env { tcx, env }
+    }
+
+    fn normalize(&self, ty: Ty) -> Ty {
+        normalize(self.tcx, &self.env, ty)
     }
 }
 
@@ -34,30 +79,161 @@ fn normalize(tcx: &TyCtxt<'_>, env: &ParamEnv, ty: Ty) -> Ty {
     if normal.has_infer() { ty } else { normal }
 }
 
-/// The path of a definition as messages write it: without the name of the crate itself.
-fn def_name(tcx: &TyCtxt<'_>, def: DefId) -> String {
-    let path = tcx.def_path(def);
-    if tcx.hir.is_local(def)
-        && let Some(rest) = path.strip_prefix(tcx.hir.crate_name.as_str())
-        && let Some(rest) = rest.strip_prefix("::")
-    {
-        return rest.to_owned();
-    }
-    public_name(path)
+fn eval(tcx: &TyCtxt<'_>, env: &ParamEnv, goal: Predicate) -> Eval {
+    let infcx = InferCtxt::new(tcx);
+    Solver::new(tcx, &infcx, env, &NoClosures).evaluate(goal)
 }
 
-/// What a path of the standard library's is called in programs.
-fn public_name(path: String) -> String {
-    for hidden in ["core::", "alloc::"] {
-        if let Some(rest) = path.strip_prefix(hidden) {
-            return format!("std::{rest}");
-        }
+/// Whether two normalized types are different for sure, whatever their parameters are.
+fn unequal(a: Ty, b: Ty) -> bool {
+    if a == b {
+        return false;
     }
-    path
+    let args = |a: Args, b: Args| {
+        (a.as_slice().iter().zip(b.as_slice())).any(|(a, b)| match (*a, *b) {
+            (GenericArg::Ty(a), GenericArg::Ty(b)) => unequal(a, b),
+            (GenericArg::Const(a), GenericArg::Const(b)) => unequal_consts(a, b),
+            _ => false,
+        })
+    };
+    let lists = |a: TyList, b: TyList| {
+        let (a, b) = (a.as_slice(), b.as_slice());
+        a.len() != b.len() || a.iter().zip(b).any(|(&a, &b)| unequal(a, b))
+    };
+    match (*a.kind(), *b.kind()) {
+        (TyKind::Alias(..) | TyKind::Error | TyKind::Infer(_) | TyKind::Pat(..), _)
+        | (_, TyKind::Alias(..) | TyKind::Error | TyKind::Infer(_) | TyKind::Pat(..)) => false,
+        (TyKind::Adt(a, x), TyKind::Adt(b, y)) => a != b || args(x, y),
+        (TyKind::Param(a, _), TyKind::Param(b, _)) => a != b,
+        (TyKind::Array(a, n), TyKind::Array(b, m)) => unequal(a, b) || unequal_consts(n, m),
+        (TyKind::Slice(a), TyKind::Slice(b)) => unequal(a, b),
+        (TyKind::RawPtr(a, m), TyKind::RawPtr(b, n)) | (TyKind::Ref(a, m), TyKind::Ref(b, n)) => {
+            m != n || unequal(a, b)
+        }
+        (TyKind::Tuple(a), TyKind::Tuple(b)) => lists(a, b),
+        (TyKind::FnPtr(a), TyKind::FnPtr(b)) => {
+            a.abi != b.abi
+                || a.unsafe_ != b.unsafe_
+                || a.c_variadic != b.c_variadic
+                || lists(a.inputs_and_output, b.inputs_and_output)
+        }
+        (TyKind::Dynamic(a), TyKind::Dynamic(b)) => match (a.principal(), b.principal()) {
+            (Some((a, x)), Some((b, y))) => a != b || args(x, y),
+            (a, b) => a.is_some() != b.is_some(),
+        },
+        (TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::FnDef(..), _)
+        | (_, TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::FnDef(..)) => false,
+        // Equal simple types have the same number.
+        _ => true,
+    }
+}
+
+fn unequal_consts(a: Const, b: Const) -> bool {
+    match (a.kind(), b.kind()) {
+        (ConstKind::Value(a), ConstKind::Value(b)) => a != b,
+        (ConstKind::Param(a, _), ConstKind::Param(b, _)) => a != b,
+        (ConstKind::Param(..), ConstKind::Value(_))
+        | (ConstKind::Value(_), ConstKind::Param(..)) => true,
+        _ => false,
+    }
+}
+
+/// `impl Trait for Type`, without what's in it.
+fn header_span(tcx: &TyCtxt<'_>, imp: DefId) -> Span {
+    let item = tcx.hir.item(imp);
+    let ItemKind::Impl(header) = &item.kind else {
+        return item.span;
+    };
+    let end = header.self_ty.span;
+    if end.is_dummy() || end.ctxt != item.span.ctxt || end.hi < item.span.lo {
+        return item.span;
+    }
+    Span {
+        hi: end.hi,
+        ..item.span
+    }
+}
+
+/// The path of a definition as messages write it: only its name if nothing else has it,
+/// otherwise without the name of the crate itself.
+fn def_name(tcx: &TyCtxt<'_>, def: DefId) -> String {
+    trimmed(tcx, &tcx.def_path(def))
 }
 
 /// A type as messages write it.
 fn type_name(tcx: &TyCtxt<'_>, ty: Ty) -> String {
-    let prefix = format!("{}::", tcx.hir.crate_name);
-    ty.to_string().replace(&prefix, "")
+    trimmed(tcx, &ty.to_string())
+}
+
+/// `T: Trait<U>`.
+fn pred_name(tcx: &TyCtxt<'_>, predicate: Predicate) -> String {
+    let Predicate::Trait(tr) = predicate else {
+        return String::new();
+    };
+    let rest: Vec<String> = (tr.args.as_slice().iter().skip(1))
+        .map(|arg| match *arg {
+            GenericArg::Ty(ty) => type_name(tcx, ty),
+            GenericArg::Const(value) => crate::print::const_to_string(value),
+        })
+        .collect();
+    let args = if rest.is_empty() {
+        String::new()
+    } else {
+        format!("<{}>", rest.join(", "))
+    };
+    let self_ty = type_name(tcx, tr.self_ty());
+    format!("{self_ty}: {}{args}", def_name(tcx, tr.def))
+}
+
+/// Shortens the paths in a message.
+fn trimmed(tcx: &TyCtxt<'_>, text: &str) -> String {
+    let mut out = String::new();
+    let is_path = |c: char| c == ':' || c == '_' || c.is_alphanumeric();
+    let mut rest = text;
+    while let Some(start) = rest.find(is_path) {
+        out.push_str(&rest[..start]);
+        rest = &rest[start..];
+        let end = rest.find(|c| !is_path(c)).unwrap_or(rest.len());
+        // `x: T` has a colon of its own.
+        let path = rest[..end].trim_end_matches(':');
+        out.push_str(&trimmed_path(tcx, path));
+        out.push_str(&rest[path.len()..end]);
+        rest = &rest[end..];
+    }
+    out + rest
+}
+
+fn trimmed_path(tcx: &TyCtxt<'_>, path: &str) -> String {
+    let parts: Vec<&str> = path.split("::").collect();
+    if parts.len() < 2 {
+        return path.to_owned();
+    }
+    // The type or trait in the path, whose name can be enough.
+    let is_type = |kind: DefKind| {
+        matches!(
+            kind,
+            DefKind::Struct
+                | DefKind::Enum
+                | DefKind::Union
+                | DefKind::Trait
+                | DefKind::TyAlias
+                | DefKind::ForeignTy
+        )
+    };
+    for (index, part) in parts.iter().enumerate().skip(1) {
+        let name = urc_span::Symbol::intern(part);
+        let named = (tcx.hir.def_names.iter().zip(&tcx.hir.def_kinds))
+            .filter(|&(&other, &kind)| other == name && is_type(kind))
+            .take(2)
+            .count();
+        if named == 1 {
+            return parts[index..].join("::");
+        }
+    }
+    let local = parts[0] == tcx.hir.crate_name.as_str();
+    match parts[0] {
+        _ if local => parts[1..].join("::"),
+        "core" | "alloc" => format!("std::{}", parts[1..].join("::")),
+        _ => path.to_owned(),
+    }
 }

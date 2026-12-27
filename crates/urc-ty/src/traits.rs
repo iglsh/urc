@@ -57,91 +57,8 @@ impl ParamEnv {
             def,
             || None,
             || {
-                Some({
-                    let mut preds: Vec<Predicate> =
-                        tcx.predicates_of(def).iter().copied().collect();
-                    elaborate(tcx, &mut preds);
-                    let env = ParamEnv {
-                        def: Some(def),
-                        preds,
-                    };
-                    if !env.preds.iter().any(pred_has_aliases) {
-                        std::sync::Arc::new(env)
-                    } else {
-                        let infcx = InferCtxt::new(tcx);
-                        let solver = Solver::new(tcx, &infcx, &env, &NoClosures);
-                        // Variables of this temporary context must not leak into the environment:
-                        // resolved, or the predicate stays as written.
-                        let mut pending = Vec::new();
-                        let normalized: Vec<Predicate> = env
-                            .preds
-                            .iter()
-                            .map(|&p| solver.normalize_predicate(p, &mut pending))
-                            .collect();
-                        // What a projection's value depends on (`type Item = B` with `B` fixed by the
-                        // impl's `F: FnMut(I::Item) -> Option<B>`): worked out from the same
-                        // where-clauses.
-                        for _ in 0..8 {
-                            if pending.is_empty() {
-                                break;
-                            }
-                            let mut next = Vec::new();
-                            for o in pending.drain(..) {
-                                match o {
-                                    Predicate::Trait(tr) => {
-                                        if let SelectResult::Ok(sel) = solver.select(tr) {
-                                            next.extend(sel.nested);
-                                        }
-                                    }
-                                    Predicate::Projection(a, t) => {
-                                        if let Projected::Normalized(n, nested) = solver.project(a)
-                                        {
-                                            let _ = infcx.unify(n, t);
-                                            next.extend(nested);
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            pending = next;
-                        }
-                        let preds: Vec<Predicate> = env
-                            .preds
-                            .iter()
-                            .zip(normalized)
-                            .map(|(&p, n)| {
-                                let n = match n {
-                                    Predicate::Trait(t) => {
-                                        Predicate::Trait(infcx.resolve_trait_ref(t))
-                                    }
-                                    Predicate::Projection(a, t) => Predicate::Projection(
-                                        AliasTy {
-                                            args: infcx.resolve_args(a.args),
-                                            ..a
-                                        },
-                                        infcx.resolve_vars(t),
-                                    ),
-                                    other => other,
-                                };
-                                if pred_has_infer(&n) { p } else { n }
-                            })
-                            .collect();
-                        // `URC_DEBUG_ENV=<part of a path>`: show what an item's where-clauses become.
-                        if let Ok(filter) = std::env::var("URC_DEBUG_ENV")
-                            && tcx.def_path(def).contains(&filter)
-                        {
-                            eprintln!("param env of `{}`:", tcx.def_path(def));
-                            let show = |p: &Predicate| pred_to_string(tcx, *p);
-                            for (before, after) in env.preds.iter().zip(&preds) {
-                                eprintln!("  {}\n    => {}", show(before), show(after));
-                            }
-                        }
-                        std::sync::Arc::new(ParamEnv {
-                            def: Some(def),
-                            preds,
-                        })
-                    }
-                })
+                let preds = tcx.predicates_of(def).iter().copied().collect();
+                Some(Self::of_predicates(tcx, Some(def), preds))
             },
         )?;
         // Other workers may compute the same environment. Only complete
@@ -149,6 +66,96 @@ impl ParamEnv {
         // requesting another query that might depend on it.
         let _ = cache.set(env);
         Some(cache.get().unwrap().clone())
+    }
+
+    /// Where-clauses with what they imply, normalized.
+    pub(crate) fn of_predicates(
+        tcx: &TyCtxt<'_>,
+        def: Option<DefId>,
+        mut preds: Vec<Predicate>,
+    ) -> std::sync::Arc<ParamEnv> {
+        elaborate(tcx, &mut preds);
+        let env = ParamEnv {
+            def,
+            preds,
+        };
+        if !env.preds.iter().any(pred_has_aliases) {
+            std::sync::Arc::new(env)
+        } else {
+            let infcx = InferCtxt::new(tcx);
+            let solver = Solver::new(tcx, &infcx, &env, &NoClosures);
+            // Variables of this temporary context must not leak into the environment:
+            // resolved, or the predicate stays as written.
+            let mut pending = Vec::new();
+            let normalized: Vec<Predicate> = env
+                .preds
+                .iter()
+                .map(|&p| solver.normalize_predicate(p, &mut pending))
+                .collect();
+            // What a projection's value depends on (`type Item = B` with `B` fixed by the
+            // impl's `F: FnMut(I::Item) -> Option<B>`): worked out from the same
+            // where-clauses.
+            for _ in 0..8 {
+                if pending.is_empty() {
+                    break;
+                }
+                let mut next = Vec::new();
+                for o in pending.drain(..) {
+                    match o {
+                        Predicate::Trait(tr) => {
+                            if let SelectResult::Ok(sel) = solver.select(tr) {
+                                next.extend(sel.nested);
+                            }
+                        }
+                        Predicate::Projection(a, t) => {
+                            if let Projected::Normalized(n, nested) = solver.project(a)
+                            {
+                                let _ = infcx.unify(n, t);
+                                next.extend(nested);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                pending = next;
+            }
+            let preds: Vec<Predicate> = env
+                .preds
+                .iter()
+                .zip(normalized)
+                .map(|(&p, n)| {
+                    let n = match n {
+                        Predicate::Trait(t) => {
+                            Predicate::Trait(infcx.resolve_trait_ref(t))
+                        }
+                        Predicate::Projection(a, t) => Predicate::Projection(
+                            AliasTy {
+                                args: infcx.resolve_args(a.args),
+                                ..a
+                            },
+                            infcx.resolve_vars(t),
+                        ),
+                        other => other,
+                    };
+                    if pred_has_infer(&n) { p } else { n }
+                })
+                .collect();
+            // `URC_DEBUG_ENV=<part of a path>`: show what an item's where-clauses become.
+            if let Ok(filter) = std::env::var("URC_DEBUG_ENV")
+                && let Some(def) = def
+            && tcx.def_path(def).contains(&filter)
+            {
+                eprintln!("param env of `{}`:", tcx.def_path(def));
+                let show = |p: &Predicate| pred_to_string(tcx, *p);
+                for (before, after) in env.preds.iter().zip(&preds) {
+                    eprintln!("  {}\n    => {}", show(before), show(after));
+                }
+            }
+            std::sync::Arc::new(ParamEnv {
+                def,
+                preds,
+            })
+        }
     }
 }
 

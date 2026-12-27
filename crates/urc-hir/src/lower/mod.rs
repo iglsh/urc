@@ -538,6 +538,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
         };
         let mut index = parent_count + has_self as u32;
         for p in &g.params {
+            out.may_dangle |= p.attrs.iter().any(|attr| attr.has_name(Symbol::intern("may_dangle")));
             let kind = match &p.kind {
                 ast::GenericParamKind::Lifetime => {
                     out.lifetimes += 1;
@@ -964,6 +965,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
             sig,
             generics,
             body,
+            provided: f.body.is_some(),
             container,
             foreign,
             defaultness_default: matches!(f.defaultness, ast::Defaultness::Default(_)),

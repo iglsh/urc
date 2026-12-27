@@ -231,6 +231,11 @@ impl Queries {
         self.param_env.reserve_exact(urc_span::ROOM);
     }
 
+    /// How many items there are answers about.
+    pub(crate) fn items(&self) -> usize {
+        self.generics.len()
+    }
+
     pub(crate) fn indexed(&self) -> usize {
         self.indexed
     }

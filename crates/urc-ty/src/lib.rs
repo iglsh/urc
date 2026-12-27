@@ -85,6 +85,7 @@ pub struct TyCtxt<'h> {
     typeck: Vec<OnceLock<Arc<typeck::TypeckResults>>>,
     named_opaque_bodies: FxHashMap<DefId, Vec<BodyId>>,
     /// Where the bodies and impls start that aren't those of a crate this one goes on from.
+    first_item: usize,
     first_body: usize,
     first_impl: usize,
     const_values: RwLock<FxHashMap<(BodyId, Ty, Args, bool), Const>>,
@@ -209,6 +210,7 @@ impl<'h> TyCtxt<'h> {
             Some(paths) => hir.extend_definition_paths(paths),
             None => paths = Arc::new(hir.definition_paths()),
         }
+        let first_item = q.items();
         let (first_body, first_impl) = (typeck.len(), q.indexed());
         q.extend(hir);
         typeck.resize_with(hir.bodies.len(), OnceLock::new);
@@ -269,6 +271,7 @@ impl<'h> TyCtxt<'h> {
             common_lang,
             q,
             typeck,
+            first_item,
             first_body,
             first_impl,
             named_opaque_bodies,
@@ -586,6 +589,7 @@ impl<'h> TyCtxt<'h> {
     pub fn typeck_all(&self) {
         use rayon::prelude::*;
         self.validate_coerce_pointee();
+        self.validate_items();
         for &(owner, def, span) in &self.hir.library_uses {
             self.check_stability(owner, def, span);
         }
@@ -716,6 +720,7 @@ impl<'h> TyCtxt<'h> {
         use rayon::prelude::*;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         self.validate_coerce_pointee();
+        self.validate_items();
         for &(owner, def, span) in &self.hir.library_uses {
             self.check_stability(owner, def, span);
         }
