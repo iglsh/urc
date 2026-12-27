@@ -421,11 +421,6 @@ struct AutoProof {
 struct AmbiguousAutoGoal {
     goal: TraitRef,
     state: u64,
-    depth: u32,
-    nesting: u32,
-    ancestors: Vec<TraitRef>,
-    stable_proofs: usize,
-    conditional_proofs: Vec<AutoProof>,
 }
 
 /// Answers that survive individual solver calls in one body and parameter
@@ -955,11 +950,15 @@ impl<'a, 'h> Solver<'a, 'h> {
             return SelectResult::Err;
         }
         // Where-clauses win over impls (rustc's winnowing), when they apply at all. One that
-        // says nothing about parameters (`where String: Clone`) adds nothing to an impl.
+        // says nothing about parameters (`where String: Clone`) adds nothing to an impl. What
+        // an `impl Into<u32>` promises isn't such a clause.
+        let is_alias = |ty: Ty| matches!(self.infcx.shallow_resolve(ty).kind(), TyKind::Alias(..));
         if candidates.len() > 1
             && candidates.iter().any(|c| matches!(c, Candidate::Impl(_)))
             && candidates.iter().all(|c| match c {
-                Candidate::Param(p) => !p.args.has_params() && !p.args.has_infer(),
+                Candidate::Param(p) => {
+                    !p.args.has_params() && !p.args.has_infer() && !is_alias(p.self_ty())
+                }
                 Candidate::Impl(_) => self.can_confirm(tr, c, depth),
                 _ => false,
             })
@@ -1210,7 +1209,8 @@ impl<'a, 'h> Solver<'a, 'h> {
             if checking_owner.is_some_and(|owner| !self.tcx.hir.impl_visible_from(imp, owner)) {
                 return;
             }
-            let fits = self.infcx.probe(|| {
+            // Nor does an implementation: `&mut I` isn't what an `impl Iterator` hides.
+            let matches = || {
                 let args = self.fresh_args(imp);
                 let Some(impl_tr) = self.tcx.impl_trait_ref(imp) else {
                     return false;
@@ -1230,7 +1230,8 @@ impl<'a, 'h> Solver<'a, 'h> {
                     }
                 }
                 false
-            });
+            };
+            let fits = (self.infcx).with_opaque_types(|| self.infcx.probe(matches));
             if fits {
                 let item = self.tcx.hir.get_item(imp);
                 if item.is_some_and(|i| {
@@ -2151,42 +2152,35 @@ impl<'a, 'h> Solver<'a, 'h> {
     }
 
     fn evaluate_uncached(&self, p: Predicate, depth: u32) -> Eval {
-        // An ambiguous proof has no inference effects, but is only reusable
-        // in the exact same inference state, recursion budget and coinductive
-        // context. In particular, fresh impl variables from rolled-back probes
-        // must never share cached answers with a different speculative branch.
+        // An ambiguous proof has no inference effects, but is only reusable in the exact same
+        // inference state and for what the same goal at the bottom of the stack needs: that
+        // one can't hold then either, whatever was assumed on the way. In particular, fresh
+        // impl variables from rolled-back probes must never share cached answers with a
+        // different speculative branch.
+        if self.auto_stack.borrow().is_empty() {
+            self.auto_ambiguous.borrow_mut().clear();
+        }
         let ambiguous_key = match p {
             Predicate::Trait(tr) if self.tcx.is_auto_trait(tr.def) => {
                 let tr = self.infcx.resolve_trait_ref(tr);
                 (tr.args.flags() & flags::NEEDS_CLOSURE_INFO == 0).then(|| AmbiguousAutoGoal {
                     goal: tr,
                     state: self.infcx.state(),
-                    depth,
-                    nesting: self.nesting.get(),
-                    ancestors: self
-                        .auto_stack
-                        .borrow()
-                        .iter()
-                        .map(|proof| proof.goal)
-                        .collect(),
-                    stable_proofs: self.auto_proven_stable.borrow().len(),
-                    conditional_proofs: self.auto_proven.borrow().clone(),
                 })
             }
             _ => None,
         };
+        // `Node<{integer}>: Send` can need itself too.
         let auto_goal = match p {
             Predicate::Trait(tr) if self.tcx.is_auto_trait(tr.def) => {
-                let tr = self.infcx.resolve_trait_ref(tr);
-                if !tr.args.has_infer() { Some(tr) } else { None }
+                Some(self.infcx.resolve_trait_ref(tr))
             }
             _ => None,
         };
+        // Variables are this body's, and get reused after a probe.
+        let shared = |goal: &TraitRef| self.shared_cache.filter(|_| !goal.args.has_infer());
         if let Some(goal) = auto_goal {
-            if self
-                .shared_cache
-                .is_some_and(|cache| cache.auto_proven.borrow().contains(&goal))
-            {
+            if shared(&goal).is_some_and(|cache| cache.auto_proven.borrow().contains(&goal)) {
                 return Eval::Holds;
             }
             if self.auto_proven_stable.borrow().contains(&goal) {
@@ -2246,7 +2240,7 @@ impl<'a, 'h> Solver<'a, 'h> {
                     // Keeping independent answers avoids rewalking large Send/
                     // Sync graphs whenever an unrelated projection is unresolved.
                     self.auto_proven_stable.borrow_mut().insert(proof.goal);
-                    if let Some(cache) = self.shared_cache {
+                    if let Some(cache) = shared(&proof.goal) {
                         cache.auto_proven.borrow_mut().insert(proof.goal);
                     }
                     // Close the whole coinductive component, not just its root.
@@ -2254,7 +2248,7 @@ impl<'a, 'h> Solver<'a, 'h> {
                     let mut stable = self.auto_proven_stable.borrow_mut();
                     for child in self.auto_proven.borrow_mut().drain(proven_before..) {
                         stable.insert(child.goal);
-                        if let Some(cache) = self.shared_cache {
+                        if let Some(cache) = shared(&child.goal) {
                             cache.auto_proven.borrow_mut().insert(child.goal);
                         }
                     }

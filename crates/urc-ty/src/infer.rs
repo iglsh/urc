@@ -709,8 +709,21 @@ impl<'a> InferCtxt<'a> {
 
     /// Unifies types that differ but for what opaque types defined here hide.
     fn unify_hidden(&self, a: Ty, b: Ty) -> Result<(), TypeError> {
+        let unsized_ = |ty: Ty| {
+            matches!(
+                ty.kind(),
+                TyKind::Dynamic(_) | TyKind::Slice(_) | TyKind::Str
+            )
+        };
         match (self.hidden_here(a), self.hidden_here(b)) {
             (None, None) => Err(TypeError::Mismatch(a, b)),
+            // `impl Trait` is sized: a `Box` of it unsizes to a `Box<dyn Trait>` instead.
+            (Some(x), None) if unsized_(b) && self.shallow_resolve(x).is_ty_var() => {
+                Err(TypeError::Mismatch(a, b))
+            }
+            (None, Some(y)) if unsized_(a) && self.shallow_resolve(y).is_ty_var() => {
+                Err(TypeError::Mismatch(a, b))
+            }
             (x, y) => self.unify(x.unwrap_or(a), y.unwrap_or(b)),
         }
     }

@@ -537,7 +537,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             // Normalized here, not through the body's obligations: this is only a probe.
             let mut pending = Vec::new();
             let first = solver.normalize(self.resolve(first), &mut pending);
-            if self.infcx.unify(first, adjusted).is_err() {
+            // An `impl Trait` of this function has the methods of its bounds, not of what it hides.
+            let unified = (self.infcx).with_opaque_types(|| self.infcx.unify(first, adjusted));
+            if unified.is_err() {
                 return None;
             }
             if pending.iter().any(|p| self.evaluate(*p) == Eval::Fails) {

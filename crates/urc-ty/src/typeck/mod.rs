@@ -585,6 +585,9 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     pub(crate) fn select_where_possible(&self) {
         self.record_closures();
         let mut rounds = 0;
+        // Auto traits already replaced by what they need. `Node<{integer}>: Send` can need itself
+        // by way of an `Arc<Node<{integer}>>`, which then holds if everything else does.
+        let mut expanded = urc_span::FxHashSet::default();
         loop {
             rounds += 1;
             let pending = std::mem::take(&mut *self.obligations.borrow_mut());
@@ -602,10 +605,21 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     keep.push(obligation);
                     continue;
                 }
+                let auto_goal = match p {
+                    Predicate::Trait(tr) if self.tcx.is_auto_trait(tr.def) => {
+                        Some(self.infcx.resolve_trait_ref(tr))
+                    }
+                    _ => None,
+                };
+                if auto_goal.is_some_and(|goal| expanded.contains(&goal)) {
+                    progress = true;
+                    continue;
+                }
                 let unfinished = crate::UNFINISHED.get();
                 match self.process_obligation(p, span) {
                     ObligationResult::Done(nested) => {
                         progress = true;
+                        expanded.extend(auto_goal);
                         if unfinished != crate::UNFINISHED.get()
                             && let Predicate::Trait(goal) = p
                         {
