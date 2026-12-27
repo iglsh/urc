@@ -11,7 +11,7 @@ and platform work still needed for broad Rust compatibility.
 Programs use the standard library of the installed toolchain, compiled from its `rust-src`.
 Panics unwind, and build scripts and procedural macros are compiled with `urc` as well. rustc's
 own source, Bun's Rust source and 280 of the most used crates, dependencies included, compile without errors; what's
-still missing, borrow checking above all, is in the roadmap.
+still missing, the checking of lifetimes above all, is in the roadmap.
 
 ## Why `rustc` debug builds are slow, and what `urc` does about it
 

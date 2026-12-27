@@ -53,9 +53,19 @@ succeed. Producer flags, environments and dependency closures stay separate; see
 
 ## Safety and compatibility status
 
-The frontend still erases lifetimes and lacks full borrow checking, move checking
-and automatic lexical cleanup. Neither debug nor optimized output currently offers
-Rust's complete safety guarantee. The optimizer does not repair those omissions.
+The frontend erases lifetimes. What doesn't need them is checked:
+
+- `urc-mir/src/check`: moves, initialization, `mut`, and conflicting borrows of the
+  variables of a body, on MIR built for it. A reference is followed through copies,
+  reborrows and the values made of it, but not into calls.
+- `urc-ty/src/check`: that matches are exhaustive, impls fit their traits and may exist,
+  the types that items and bodies name can be, and what constants call.
+- `check_constants` in `urc-codegen`: that the constants of the crate have a value.
+
+These accept what they can't judge, and don't run for published packages, which passed
+them before (`URC_CHECK_ALL=1` checks those too). A reference that outlives what it points
+to isn't noticed. Neither debug nor optimized output currently offers
+Rust's complete safety guarantee for a program rustc would refuse. The optimizer does not repair those omissions.
 The new architecture requires those checks before a body can receive a reusable
 safety certificate; implementing that checker is outstanding. See Rust's
 [borrow checker responsibilities](https://rustc-dev-guide.rust-lang.org/borrow_check.html)
@@ -105,8 +115,7 @@ Function bodies are lowered into per-body arenas (`ExprId`, `PatId`) with `for`,
 session; generic arguments are substituted lazily. Type checking runs per body in parallel:
 unification with integer/float variables, method resolution with autoderef and autoref,
 coercions, closures, match ergonomics, and a trait solver for impl selection and associated
-type normalization. Lifetimes are erased: without borrow checking they don't change what code
-is generated.
+type normalization. Lifetimes are erased: they don't change what code is generated.
 
 Key trait engine designs implemented for full standard library compilation:
 - **Impl header normalization**: Impls where the self type includes projection aliases (e.g.
