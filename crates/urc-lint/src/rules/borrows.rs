@@ -383,8 +383,9 @@ fn stability(cx: &BodyCx<'_>, site: &Site<'_>) -> Stability {
             let at = fields.iter().position(|field| field.expr == site.child);
             let field = (|| {
                 let index = *cx.types.struct_fields.get(&parent)?.get(at?)?;
-                let (def, variant) = cx.types.variant_of_expr(parent)?;
-                cx.tcx.adt_def(def).variants.get(variant)?.fields.get(index).map(|field| field.ty)
+                let (_, variant) = cx.types.variant_of_expr(parent)?;
+                let Kind::Adt(def, _) = cx.ty(parent).kind() else { return None };
+                cx.tcx.adt_def(*def).variants.get(variant)?.fields.get(index).map(|field| field.ty)
             })();
             field.map_or(Stability::None, |ty| of_type(ty, false))
         }

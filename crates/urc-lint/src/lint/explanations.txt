@@ -8646,6 +8646,8 @@ let a = std::ptr::null::<u32>();
 detects anonymous parameters.
 bare_trait_objects
 suggest using `dyn Trait` for trait objects.
+dead_code
+detect unused, unexported items.
 double_negations
 detects expressions of the form `--x`.
 ellipsis_inclusive_range_patterns

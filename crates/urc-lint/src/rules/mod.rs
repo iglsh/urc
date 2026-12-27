@@ -5,6 +5,7 @@ mod borrows;
 mod casts;
 mod closures;
 mod conversions;
+mod dead;
 mod delimiters;
 mod docs;
 mod functions;
@@ -164,7 +165,9 @@ pub fn early_expr(cx: &mut EarlyCx<'_>, e: &Expr) {
     plain::expression(cx, e);
 }
 
-pub fn late_crate(_cx: &Cx<'_>, _defs: &[hir::DefId], _bodies: &[hir::BodyId]) {}
+pub fn late_crate(cx: &Cx<'_>) {
+    dead::check(cx);
+}
 
 pub fn late_item(cx: &Cx<'_>, item: &hir::Item) {
     len::item(cx, item);

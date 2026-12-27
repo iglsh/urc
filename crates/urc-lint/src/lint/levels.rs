@@ -286,6 +286,10 @@ impl Levels {
         self.resolve_spec(set, id).level != Level::Allow
     }
 
+    pub fn level(&self, set: SetId, id: LintId) -> Level {
+        self.resolve_spec(set, id).level
+    }
+
     /// The `#[expect]`s that nothing met, as far as the rules here can tell.
     pub fn unmet(&self) -> impl Iterator<Item = (Span, SetId, Option<Symbol>)> {
         self.expectations.iter().filter_map(|expectation| {

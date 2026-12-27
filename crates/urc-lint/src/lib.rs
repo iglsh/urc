@@ -116,6 +116,13 @@ fn exported(inputs: &Inputs<'_>) -> FxHashSet<DefId> {
             _ => {}
         }
     }
+    // `pub use … as _;` has no name.
+    left.extend(r.nameless_exports());
+    while let Some(def) = left.pop() {
+        if r.def(def).krate == inputs.krate && found.insert(def) && matches!(r.def_kind(def), DefKind::Enum | DefKind::Trait) {
+            left.extend(r.children(def));
+        }
+    }
     // The items of impls of what's exported.
     for (index, def) in r.defs.iter().enumerate().skip(r.base.defs) {
         let id = DefId(index as u32);

@@ -44,7 +44,7 @@ pub fn run(inputs: &Inputs<'_>, levels: &Levels) -> Vec<Report> {
     });
     reports.par_extend(of_items);
     let cx = Cx::new(inputs, levels, inputs.root);
-    rules::late_crate(&cx, &defs, &bodies);
+    rules::late_crate(&cx);
     reports.extend(cx.reports.into_inner());
     reports
 }

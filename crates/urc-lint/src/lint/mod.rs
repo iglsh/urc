@@ -185,6 +185,9 @@ pub fn find(name: &str) -> Named {
     static NAMES: OnceLock<FxHashMap<String, LintId>> = OnceLock::new();
     let names = NAMES.get_or_init(|| LintId::all().map(|id| (id.full_name(), id)).collect());
     let name = name.replace('-', "_");
+    if name == "warnings" {
+        return Named::Warnings;
+    }
     if let Some(&id) = names.get(&name) {
         return Named::Lints(vec![id]);
     }
@@ -203,7 +206,6 @@ pub fn find(name: &str) -> Named {
             Some(&group) => of_groups(&|g| g == group),
             None => Named::Unknown,
         },
-        None if name == "warnings" => Named::Warnings,
         None => match RUSTC_GROUPS.iter().find(|(group, _)| *group == name) {
             Some((_, members)) => {
                 Named::Group(members.iter().filter_map(|m| names.get(*m).copied()).collect())

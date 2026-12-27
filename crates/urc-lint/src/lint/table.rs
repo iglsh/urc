@@ -880,7 +880,7 @@ lints! {
     DANGEROUS_IMPLICIT_AUTOREFS RustcDeny false dangerous_implicit_autorefs,
     DANGLING_POINTERS_FROM_LOCALS RustcWarn false dangling_pointers_from_locals,
     DANGLING_POINTERS_FROM_TEMPORARIES RustcWarn false dangling_pointers_from_temporaries,
-    DEAD_CODE RustcWarn false dead_code,
+    DEAD_CODE RustcWarn true dead_code,
     DEAD_CODE_PUB_IN_BINARY RustcAllow false dead_code_pub_in_binary,
     DEFAULT_OVERRIDES_DEFAULT_FIELDS RustcDeny false default_overrides_default_fields,
     DEPENDENCY_ON_UNIT_NEVER_TYPE_FALLBACK RustcDeny false dependency_on_unit_never_type_fallback,
