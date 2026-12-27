@@ -69,6 +69,8 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
     }
     let slow = std::env::var("URC_SLOW_TYPECK").ok();
     let slow: Option<u128> = slow.and_then(|ms| ms.parse().ok());
+    let known = std::sync::Arc::new(constant::KnownConstants::default());
+    let _ = tcx.known_constants.set(known);
     let pool = bodies.len().div_ceil(rayon::current_num_threads().max(1));
     let found: Vec<_> = (bodies.par_chunks(pool.clamp(1, 64)))
         .flat_map_iter(|bodies| {
@@ -77,13 +79,19 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
             for &body in bodies {
                 *cx.const_failure.lock().unwrap() = None;
                 let value = tcx.hir.body(body).value;
+                let ty = tcx.constant_type(body);
                 // What isn't supported is for where the constant is used.
                 let start = std::time::Instant::now();
-                let (result, muted) = urc_span::muted(|| cx.compute(body, value));
+                let (result, muted) = urc_span::muted(|| cx.compute(body, value, ty));
                 // `URC_SLOW_TYPECK=<ms>` reports slow constants as well.
                 if slow.is_some_and(|ms| start.elapsed().as_millis() >= ms) {
                     let owner = tcx.def_path(tcx.hir.body(body).owner);
                     eprintln!("urc: {:?} to evaluate `{owner}`", start.elapsed());
+                }
+                if let Ok(value) = &result
+                    && let Some(bits) = value.bits()
+                {
+                    tcx.know_constant(body, ty, bits);
                 }
                 if result.is_err()
                     && !muted
@@ -176,6 +184,8 @@ pub struct CodegenCx<'a, 'h> {
     requested_statics: Mutex<RequestedStatics>,
     done: Mutex<Vec<Instance>>,
     constants: Mutex<constant::Pool>,
+    known: Option<std::sync::Arc<constant::KnownConstants>>,
+    exchange: Mutex<constant::Exchange>,
     /// Why the last constant can't be computed, if that's the program's fault.
     const_failure: Mutex<Option<(urc_span::Span, String)>>,
     vtables: Mutex<Named<(Ty, urc_ty::PredList), VTable>>,
@@ -197,6 +207,7 @@ struct Named<K, V> {
 #[derive(Default)]
 struct Rodata {
     names: FxHashMap<Vec<u8>, Name>,
+    indices: FxHashMap<Name, usize>,
     bytes: Vec<u8>,
     /// Name, offset and size of what `bytes` has.
     new: Vec<(Name, u64, u64)>,
@@ -218,7 +229,14 @@ impl Rodata {
         }
         let offset = self.bytes.len() as u64;
         self.bytes.extend_from_slice(bytes);
+        self.indices.insert(name, self.new.len());
         self.new.push((name, offset, bytes.len() as u64));
+    }
+
+    /// The bytes with a name, unless they were there before this crate.
+    fn get(&self, name: Name) -> Option<&[u8]> {
+        let (_, offset, size) = self.new[*self.indices.get(&name)?];
+        self.bytes.get(offset as usize..(offset + size) as usize)
     }
 }
 
@@ -329,6 +347,8 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             requested_statics: Mutex::default(),
             done: Mutex::new(Vec::new()),
             constants: Mutex::new(cache.constants),
+            known: (tcx.known_constants.get()).and_then(|known| known.clone().downcast().ok()),
+            exchange: Mutex::default(),
             const_failure: Mutex::default(),
             vtables: named(cache.vtables),
             drop_glues: named(cache.drop_glues),
@@ -1954,6 +1974,7 @@ pub fn codegen(
             names: std::mem::take(&mut rodata.names),
             bytes: rodata.bytes.clone(),
             new: rodata.new.clone(),
+            indices: FxHashMap::default(),
         };
     }
     let mut tables = std::mem::take(&mut cx.vtables.lock().unwrap().new);

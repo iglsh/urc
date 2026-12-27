@@ -4,6 +4,9 @@ use super::*;
 use hir::{BodyId, ExprId, ExprKind, LocalId, PatKind, QPath, Res};
 use std::sync::Arc;
 mod interpreter;
+mod known;
+
+pub(crate) use known::{Exchange, KnownConstants};
 
 /// IEEE arithmetic shared by promoted HIR allocations and MIR const execution.
 fn float_binary_bits(op: urc_mir::mir::BinOp, ty: Ty, a: u128, b: u128) -> Result<u128, String> {
@@ -549,6 +552,9 @@ impl CodegenCx<'_, '_> {
         {
             return Ok(value);
         }
+        if let Some(value) = self.known_constant(key) {
+            return Ok(value);
+        }
         let source = self.tcx.hir.body(body);
         let promoted_borrow = matches!(
             &source.expr(expr).kind,
@@ -566,6 +572,7 @@ impl CodegenCx<'_, '_> {
         if value.bytes.len() != self.empty_image(ty)?.bytes.len() {
             return Err("constant expression size mismatch".into());
         }
+        self.share_constant(key, &value);
         self.constants
             .lock()
             .unwrap()
@@ -596,12 +603,16 @@ impl CodegenCx<'_, '_> {
         {
             return Ok(value);
         }
+        if let Some(value) = self.known_constant(key) {
+            return Ok(value);
+        }
         let value = self
             .image_expr(body, expr, ty, args, &Locals::default(), depth + 1)
             .or_else(|_| self.interpret_const_expr(body, expr, true, args, depth + 1))?;
         if value.bytes.len() != self.empty_image(ty)?.bytes.len() {
             return Err("constant expression size mismatch".into());
         }
+        self.share_constant(key, &value);
         self.constants
             .lock()
             .unwrap()

@@ -45,8 +45,14 @@ struct Frame<'c, 'a, 'h, 'b> {
 
 impl CodegenCx<'_, '_> {
     /// Runs a constant without parameters, as the program would.
-    pub(crate) fn compute(&self, body: BodyId, value: ExprId) -> Result<Image, String> {
-        self.interpret_const_expr(body, value, true, Args::EMPTY, 0)
+    pub(crate) fn compute(&self, body: BodyId, value: ExprId, ty: Ty) -> Result<Image, String> {
+        let key = (body, value, Args::EMPTY, ty);
+        if let Some(value) = self.known_constant(key) {
+            return Ok(value);
+        }
+        let value = self.interpret_const_expr(body, value, true, Args::EMPTY, 0)?;
+        self.share_constant(key, &value);
+        Ok(value)
     }
 
     pub(super) fn interpret_const_expr(

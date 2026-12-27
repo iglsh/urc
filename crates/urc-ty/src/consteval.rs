@@ -1408,6 +1408,22 @@ impl TyCtxt<'_> {
         )
     }
 
+    /// Notes the value of a constant without parameters that was evaluated elsewhere.
+    pub fn know_constant(&self, body: BodyId, ty: Ty, bits: u128) {
+        if matches!(
+            ty.kind(),
+            TyKind::Int(_) | TyKind::Uint(_) | TyKind::Bool | TyKind::Char
+        ) {
+            let value = Const::new(ty, ConstKind::Value(mask(bits, ty, self.pointer_width)));
+            let mut values = self.const_values.write().unwrap();
+            for with_layout in [false, true] {
+                values
+                    .entry((body, ty, Args::EMPTY, with_layout))
+                    .or_insert(value);
+            }
+        }
+    }
+
     /// The value of a constant that needs the MIR interpreter.
     fn interpret_const(&self, body: BodyId, ty: Ty, args: Args) -> Option<Const> {
         let interpreter = self.interpreter.as_ref()?;

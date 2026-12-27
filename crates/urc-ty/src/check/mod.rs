@@ -68,6 +68,15 @@ impl TyCtxt<'_> {
             .then(|| repr.map_or(Ty::ISIZE, crate::lower_ty::prim_ty))
     }
 
+    /// The type of one of the [`Self::validated_constants`].
+    pub fn constant_type(&self, id: BodyId) -> Ty {
+        let body = self.hir.body(id);
+        match body.kind {
+            BodyKind::AnonConst => self.anon_const_type(id).unwrap_or(Ty::ERROR),
+            _ => self.type_of(body.owner),
+        }
+    }
+
     /// The constants without parameters that have to have a value.
     pub fn validated_constants(&self) -> impl Iterator<Item = BodyId> + '_ {
         (self.first_body..self.hir.bodies.len()).filter_map(|index| {
@@ -82,10 +91,10 @@ impl TyCtxt<'_> {
                 BodyKind::Const | BodyKind::Static | BodyKind::AnonConst => {}
                 BodyKind::Fn | BodyKind::FieldDefault { .. } => return None,
             }
-            let ty = match body.kind {
-                BodyKind::AnonConst => self.anon_const_type(id)?,
-                _ => self.type_of(body.owner),
-            };
+            if body.kind == BodyKind::AnonConst && self.anon_const_type(id).is_none() {
+                return None;
+            }
+            let ty = self.constant_type(id);
             let results = self.typeck(id);
             let is_known = !results.tainted_by_errors && !ty.has_errors() && !ty.has_params();
             is_known.then_some(id)

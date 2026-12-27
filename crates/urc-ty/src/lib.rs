@@ -99,6 +99,8 @@ pub struct TyCtxt<'h> {
     /// more than the evaluator in `consteval` handles. The driver sets it: the interpreter
     /// needs MIR and layouts, which are built on this crate.
     pub interpreter: Option<ConstInterpreter>,
+    /// The constants with values that aren't scalars, as code generation has them.
+    pub known_constants: std::sync::OnceLock<Arc<dyn std::any::Any + Send + Sync>>,
     /// The types of what a coroutine keeps while it's suspended, besides its captures. Set
     /// by the driver as well: which these are is only known in MIR.
     pub kept_types: Option<fn(&TyCtxt<'_>, ty::ClosureRef) -> Option<Vec<Ty>>>,
@@ -286,6 +288,7 @@ impl<'h> TyCtxt<'h> {
             named_opaque_bodies,
             const_values,
             interpreter: None,
+            known_constants: Default::default(),
             kept_types: None,
             kept: RwLock::default(),
             failed_consts,
