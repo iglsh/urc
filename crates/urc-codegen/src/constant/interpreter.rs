@@ -20,6 +20,11 @@ struct Frame<'c, 'a, 'h, 'b> {
 }
 
 impl CodegenCx<'_, '_> {
+    /// Runs a constant without parameters, as the program would.
+    pub(crate) fn compute(&self, body: BodyId, value: ExprId) -> Result<Image, String> {
+        self.interpret_const_expr(body, value, true, Args::EMPTY, 0)
+    }
+
     pub(super) fn interpret_const_expr(
         &self,
         body: BodyId,
@@ -142,6 +147,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                         .bits()
                         .ok_or("non-scalar constant assertion")?;
                     if (bits != 0) != *expected {
+                        frame.fail(msg, data, term.span);
                         return Err(format!("constant assertion failed: {msg:?}"));
                     }
                     *target
@@ -181,6 +187,101 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 _ => return Err("unsupported constant control flow".into()),
             };
         }
+    }
+
+    /// Notes why the program can't go on, as it's said to the user.
+    fn fail(&mut self, msg: &AssertKind, data: &urc_mir::mir::BasicBlockData, span: urc_span::Span) {
+        let message = match msg {
+            AssertKind::BoundsCheck { len, index } => {
+                let bits = |frame: &mut Self, op| frame.operand(op).ok().and_then(|v| v.bits());
+                match (bits(self, len), bits(self, index)) {
+                    (Some(len), Some(index)) => {
+                        format!("index out of bounds: the length is {len} but the index is {index}")
+                    }
+                    _ => "index out of bounds".to_owned(),
+                }
+            }
+            AssertKind::Overflow(op) => {
+                let operands = data.stmts.iter().rev().find_map(|stmt| match &stmt.kind {
+                    StatementKind::Assign(_, Rvalue::CheckedBinaryOp(own, a, b)) if own == op => {
+                        Some((a, b))
+                    }
+                    _ => None,
+                });
+                let mut name = |op: &Operand| {
+                    let ty = self.operand_ty(op);
+                    let bits = self.operand(op).ok()?.bits()?;
+                    Some(number(bits, ty, self.cx.tcx.pointer_width))
+                };
+                let names = operands.and_then(|(a, b)| Some((name(a)?, name(b)?)));
+                match (op, names) {
+                    (BinOp::Shl | BinOp::Shr, names) => {
+                        let direction = if *op == BinOp::Shl { "left" } else { "right" };
+                        let by = names.map_or_else(String::new, |(_, by)| format!(" by `{by}`"));
+                        format!("attempt to shift {direction}{by}, which would overflow")
+                    }
+                    (_, Some((a, b))) => {
+                        let sign = match op {
+                            BinOp::Add => "+",
+                            BinOp::Sub => "-",
+                            BinOp::Mul => "*",
+                            BinOp::Div => "/",
+                            _ => "%",
+                        };
+                        format!("attempt to compute `{a} {sign} {b}`, which would overflow")
+                    }
+                    _ => "attempt to compute a value that would overflow".to_owned(),
+                }
+            }
+            AssertKind::OverflowNeg => "attempt to negate a value, which would overflow".to_owned(),
+            AssertKind::DivisionByZero | AssertKind::RemainderByZero => {
+                let TerminatorKind::Assert { target, .. } =
+                    &data.terminator.as_ref().expect("it's what failed").kind
+                else {
+                    return;
+                };
+                let dividend = (self.body.blocks[target.index()].stmts.iter())
+                    .find_map(|stmt| match &stmt.kind {
+                        StatementKind::Assign(_, Rvalue::BinaryOp(op, a, _))
+                            if matches!(op, BinOp::Div | BinOp::Rem) =>
+                        {
+                            Some(a)
+                        }
+                        _ => None,
+                    });
+                let dividend = dividend.and_then(|op| {
+                    let ty = self.operand_ty(op);
+                    let bits = self.operand(op).ok()?.bits()?;
+                    Some(format!(" `{}`", number(bits, ty, self.cx.tcx.pointer_width)))
+                });
+                let of = dividend.unwrap_or_default();
+                if matches!(msg, AssertKind::DivisionByZero) {
+                    format!("attempt to divide{of} by zero")
+                } else {
+                    format!(
+                        "attempt to calculate the remainder of{of} with a divisor of zero"
+                    )
+                }
+            }
+            // Others are about what the program does with memory.
+            _ => return,
+        };
+        let mut failure = self.cx.const_failure.lock().unwrap();
+        failure.get_or_insert((span, message));
+    }
+
+    /// The message of `panic!` if it has no arguments: a string's address, and twice its length
+    /// plus one.
+    fn panic_text(&self, arguments: &Image) -> Option<String> {
+        let rest: [u8; 8] = arguments.bytes.get(8..16)?.try_into().ok()?;
+        let rest = u64::from_le_bytes(rest);
+        if arguments.bytes.len() != 16 || rest & 1 == 0 {
+            return None;
+        }
+        let mut text = arguments.clone();
+        text.bytes[8..16].copy_from_slice(&(rest >> 1).to_le_bytes());
+        let text = self.cx.deref_image(&text, Ty::STR).ok()?;
+        String::from_utf8(text.bytes.to_vec()).ok()
     }
 
     fn step(&mut self) -> Result<(), String> {
@@ -1350,6 +1451,15 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 reason.push_str(": ");
                 reason.push_str(message);
             }
+            let message = reason.split_once("program panics").map_or("", |(_, rest)| rest);
+            let message = match message.strip_prefix(": ") {
+                Some(message) => format!("evaluation panicked: {message}"),
+                None => match inputs.first().and_then(|input| self.panic_text(input)) {
+                    Some(message) => format!("evaluation panicked: {message}"),
+                    None => "evaluation panicked".to_owned(),
+                },
+            };
+            self.cx.const_failure.lock().unwrap().get_or_insert((span, message));
             return Err(reason);
         }
 
@@ -1810,5 +1920,31 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 .tracked_definition(Instance::item(def, args))
                 .map(|_| self.caller.unwrap_or(span)),
         )
+    }
+}
+
+/// A number as messages write it: `5_u8`, or `u8::MAX`.
+fn number(bits: u128, ty: Ty, pointer_width: u32) -> String {
+    let width: u32 = match *ty.kind() {
+        TyKind::Int(hir::IntTy::Isize) | TyKind::Uint(hir::UintTy::Usize) => pointer_width,
+        TyKind::Int(_) | TyKind::Uint(_) => {
+            let name = ty.to_string();
+            name[1..].parse().unwrap_or(128)
+        }
+        _ => return bits.to_string(),
+    };
+    let unused = 128 - width;
+    if ty.is_signed() {
+        let value = ((bits << unused) as i128) >> unused;
+        let most = i128::MAX >> unused;
+        match value {
+            _ if value == most => format!("{ty}::MAX"),
+            _ if value == -most - 1 => format!("{ty}::MIN"),
+            _ => format!("{value}_{ty}"),
+        }
+    } else if bits == u128::MAX >> unused {
+        format!("{ty}::MAX")
+    } else {
+        format!("{bits}_{ty}")
     }
 }

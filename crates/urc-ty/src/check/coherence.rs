@@ -531,6 +531,16 @@ fn arg_name(tcx: &TyCtxt<'_>, arg: GenericArg) -> String {
     }
 }
 
+/// Whether a bound can hold for some lifetimes only: it names a reference or something with
+/// lifetimes of its own.
+fn has_lifetimes(ty: Ty) -> bool {
+    let mut found = false;
+    ty.walk(&mut |ty| {
+        found |= matches!(ty.kind(), TyKind::Ref(..) | TyKind::FnPtr(_) | TyKind::Dynamic(_));
+    });
+    found
+}
+
 /// Function pointers and trait objects can differ in lifetimes only, which aren't known here.
 fn hides_lifetimes(ty: Ty) -> bool {
     let mut found = matches!(ty.kind(), TyKind::FnPtr(_) | TyKind::Dynamic(_));
@@ -588,9 +598,26 @@ fn overlap(tcx: &TyCtxt<'_>, a: (DefId, Args), b: (DefId, Args)) -> Option<Args>
     let mut goals = pending;
     goals.extend(bounds(a.0, own));
     goals.extend(bounds(b.0, other));
+    let is_special = args_hide_lifetimes(a.1) || args_hide_lifetimes(b.1);
+    let depends_on_lifetimes = goals.iter().any(|goal| match *goal {
+        Predicate::Trait(tr) if Some(tr.def) == tcx.common_lang.sized => false,
+        Predicate::Trait(tr) => {
+            is_special
+                || (tr.args.as_slice().iter())
+                    .any(|arg| matches!(arg, GenericArg::Ty(ty) if has_lifetimes(*ty)))
+        }
+        _ => is_special,
+    });
+    if depends_on_lifetimes {
+        return None;
+    }
     solver.solve_now(goals.clone());
-    if goals.into_iter().any(|goal| solver.evaluate(goal) == Eval::Fails) || solver.is_exhausted()
-    {
+    let excluded = |goal: Predicate| match goal {
+        // Its value can be known without what that depends on.
+        Predicate::Projection(..) => solver.evaluate(goal) != Eval::Holds,
+        _ => solver.evaluate(goal) == Eval::Fails,
+    };
+    if goals.into_iter().any(excluded) || solver.is_exhausted() {
         return None;
     }
     let args: Vec<GenericArg> = (first.as_slice().iter())
@@ -765,6 +792,9 @@ pub(super) fn check_inherent_overlap(tcx: &TyCtxt<'_>, impls: &[DefId]) {
                 _ => continue,
             };
             let name = tcx.hir.name(item);
+            if name.as_str() == "_" {
+                continue;
+            }
             let same = found.entry((adt, name, value)).or_default();
             for &(other_imp, other) in same.iter() {
                 // Macros can name items the same without them being so.

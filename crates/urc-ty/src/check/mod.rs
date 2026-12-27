@@ -15,7 +15,7 @@ use crate::infer::InferCtxt;
 use crate::traits::{Eval, NoClosures, ParamEnv, Solver};
 use crate::ty::*;
 use std::sync::Arc;
-use urc_hir::{BodyId, DefId, DefKind, ItemKind};
+use urc_hir::{BodyId, BodyKind, DefId, DefKind, ItemKind};
 use urc_span::Span;
 
 impl TyCtxt<'_> {
@@ -51,6 +51,30 @@ impl TyCtxt<'_> {
                 }
             });
         coherence::check_inherent_overlap(self, &self.hir.impls[self.first_impl..]);
+    }
+
+    /// The constants without parameters that have to have a value.
+    pub fn validated_constants(&self) -> impl Iterator<Item = BodyId> + '_ {
+        (self.first_body..self.hir.bodies.len()).filter_map(|index| {
+            let id = BodyId(index as u32);
+            let body = self.hir.body(id);
+            if !self.is_validated(body.owner) || !self.identity_args(body.owner).is_empty() {
+                return None;
+            }
+            match body.kind {
+                // One of an impl or trait is only computed where it's used.
+                BodyKind::Const if self.hir.def_kind(body.owner) != DefKind::Const => return None,
+                BodyKind::Const | BodyKind::Static | BodyKind::AnonConst => {}
+                BodyKind::Fn | BodyKind::FieldDefault { .. } => return None,
+            }
+            let results = self.typeck(id);
+            let ty = match body.kind {
+                BodyKind::AnonConst => results.expr_ty(body.value),
+                _ => self.type_of(body.owner),
+            };
+            let is_known = !results.tainted_by_errors && !ty.has_errors() && !ty.has_params();
+            is_known.then_some(id)
+        })
     }
 
     fn validate_item(&self, item: &urc_hir::Item) {

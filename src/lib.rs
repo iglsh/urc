@@ -569,6 +569,10 @@ pub(crate) fn compile_jobs(
             tcx.typeck_all();
         }
         timer.stage("type check");
+        if tcx.validate && !sess.dcx.has_errors() && urc_codegen::supports_target(sess.target()) {
+            urc_codegen::check_constants(&tcx, sess.target());
+            timer.stage("check constants");
+        }
         if dev.dump.iter().any(|d| d == "types") {
             dump_types(&tcx);
         }

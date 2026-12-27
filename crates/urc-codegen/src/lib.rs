@@ -57,6 +57,71 @@ pub fn const_interpreter(target: &Target) -> urc_ty::ConstInterpreter {
     })
 }
 
+/// Computes the constants of the crates being compiled, used or not, to find those that
+/// can't be.
+pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
+    use rayon::prelude::*;
+    let mcx = MonoCtxt::new(tcx, true);
+    let bodies: Vec<_> = tcx.validated_constants().collect();
+    if bodies.is_empty() {
+        return;
+    }
+    let pool = bodies.len().div_ceil(rayon::current_num_threads().max(1));
+    let found: Vec<_> = (bodies.par_chunks(pool.clamp(1, 64)))
+        .flat_map_iter(|bodies| {
+            let cx = CodegenCx::new(tcx, &mcx, target);
+            let mut found = Vec::new();
+            for &body in bodies {
+                *cx.const_failure.lock().unwrap() = None;
+                let value = tcx.hir.body(body).value;
+                // What isn't supported is for where the constant is used.
+                let (result, muted) = urc_span::muted(|| cx.compute(body, value));
+                if result.is_err()
+                    && !muted
+                    && let Some(failure) = cx.const_failure.lock().unwrap().take()
+                {
+                    found.push((body, failure));
+                }
+            }
+            found
+        })
+        .collect();
+    let mut seen = FxHashSet::default();
+    for (body, (span, message)) in found {
+        // One that another needs fails for both.
+        let span = outermost(span);
+        if !seen.insert(span) {
+            continue;
+        }
+        let owner = tcx.hir.body(body).owner;
+        let label = match tcx.hir.get_item(owner).map(|item| &item.kind) {
+            Some(hir::ItemKind::Const { .. } | hir::ItemKind::Static { .. })
+                if tcx.hir.body(body).kind != hir::BodyKind::AnonConst =>
+            {
+                format!("evaluation of `{}` failed here", tcx.hir.name(owner))
+            }
+            _ => "evaluation of this constant failed here".to_owned(),
+        };
+        tcx.emit(urc_span::Diag::error(message).code("E0080").span(span, label));
+    }
+}
+
+/// Where the macro was called that something is from, if it's another crate's.
+fn outermost(mut span: urc_span::Span) -> urc_span::Span {
+    for _ in 0..64 {
+        let outer = span.ctxt.outer_expn();
+        if outer == urc_span::hygiene::ExpnId::ROOT {
+            break;
+        }
+        let origin = outer.data().call_site;
+        if origin.is_dummy() || origin == span {
+            break;
+        }
+        span = origin;
+    }
+    span
+}
+
 pub struct CodegenCx<'a, 'h> {
     pub target: &'a Target,
     pub tcx: &'a TyCtxt<'h>,
@@ -79,6 +144,8 @@ pub struct CodegenCx<'a, 'h> {
     requested_statics: Mutex<Vec<DefId>>,
     done: Mutex<Vec<Instance>>,
     constants: Mutex<constant::Pool>,
+    /// Why the last constant can't be computed, if that's the program's fault.
+    const_failure: Mutex<Option<(urc_span::Span, String)>>,
     vtables: Mutex<Named<(Ty, urc_ty::PredList), VTable>>,
     drop_glues: Mutex<Named<(Ty, bool), ((Ty, bool), Name)>>,
     type_ids: type_id::TypeIds,
@@ -230,6 +297,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             requested_statics: Mutex::new(Vec::new()),
             done: Mutex::new(Vec::new()),
             constants: Mutex::new(cache.constants),
+            const_failure: Mutex::default(),
             vtables: named(cache.vtables),
             drop_glues: named(cache.drop_glues),
             type_ids: cache.type_ids.resume(),

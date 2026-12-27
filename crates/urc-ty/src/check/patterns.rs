@@ -541,6 +541,7 @@ impl<'a, 'h> Checker<'a, 'h> {
                 ..
             } => {
                 // An array whose length isn't known yet.
+                let ty = self.normalize(ty);
                 if matches!(*ty.kind(), TyKind::Array(_, len) if len.try_to_usize().is_none()) {
                     return self.give_up();
                 }
@@ -685,6 +686,7 @@ impl<'a, 'h> Checker<'a, 'h> {
     fn is_empty_in(&self, ty: Ty, around: &mut Vec<Ty>) -> bool {
         let ty = match *ty.kind() {
             TyKind::Never => return true,
+            TyKind::Array(..) if ty.can_normalize() => self.normalize(ty),
             TyKind::Adt(..) | TyKind::Tuple(_) | TyKind::Array(..) => ty,
             TyKind::Alias(..) => {
                 let normal = self.normalize(ty);
@@ -998,7 +1000,7 @@ impl<'a, 'h> Checker<'a, 'h> {
                 }
             }
             TyKind::Slice(element) | TyKind::Array(element, _) => {
-                let len = match *ty.kind() {
+                let len = match *self.normalize(ty).kind() {
                     TyKind::Array(_, len) => len.try_to_usize().map(|len| len as usize),
                     _ => None,
                 };

@@ -105,8 +105,34 @@ impl Checker<'_, '_> {
                 }
                 _ => {}
             }
-            open.extend(crate::typeck::closure::expr_children(&expr.kind));
+            match &expr.kind {
+                ExprKind::Block(block, _) | ExprKind::Loop { body: block, .. } => {
+                    self.reached(block, &mut open);
+                }
+                kind => open.extend(crate::typeck::closure::expr_children(kind)),
+            }
         }
+    }
+
+    /// What a block runs, up to where it can't go on.
+    fn reached(&self, block: &hir::Block, open: &mut Vec<ExprId>) {
+        let diverges = |id: ExprId| self.results.expr_tys[id.index()] == Ty::NEVER;
+        for stmt in &block.stmts {
+            let value = match &stmt.kind {
+                hir::StmtKind::Let { init, els, .. } => {
+                    if let Some(els) = els {
+                        self.reached(els, open);
+                    }
+                    *init
+                }
+                hir::StmtKind::Expr(value) => Some(*value),
+            };
+            open.extend(value);
+            if value.is_some_and(diverges) {
+                return;
+            }
+        }
+        open.extend(block.tail);
     }
 
     /// Whether a function can be called, or whether that can't be told.

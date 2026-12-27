@@ -124,6 +124,24 @@ pub struct DiagCtxt {
     buffer: Option<Mutex<Vec<Diag>>>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Muted {
+    No,
+    Yes,
+    Hit,
+}
+
+thread_local! {
+    static MUTED: std::cell::Cell<Muted> = const { std::cell::Cell::new(Muted::No) };
+}
+
+/// Does something without showing its diagnostics. Also returns whether there were any.
+pub fn muted<R>(run: impl FnOnce() -> R) -> (R, bool) {
+    let before = MUTED.replace(Muted::Yes);
+    let result = run();
+    (result, MUTED.replace(before) == Muted::Hit)
+}
+
 impl DiagCtxt {
     pub fn new(color: bool) -> DiagCtxt {
         DiagCtxt {
@@ -144,6 +162,10 @@ impl DiagCtxt {
     }
 
     pub fn emit(&self, diag: Diag) {
+        if MUTED.get() != Muted::No {
+            MUTED.set(Muted::Hit);
+            return;
+        }
         match diag.level {
             Level::Error => {
                 let error_index = self.errors.fetch_add(1, Ordering::Relaxed);

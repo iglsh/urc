@@ -16,7 +16,7 @@ mod symbol;
 pub mod sync;
 pub mod target;
 
-pub use diagnostic::{Diag, DiagCtxt, Label, Level, render_human};
+pub use diagnostic::{muted, Diag, DiagCtxt, Label, Level, render_human};
 pub use edition::Edition;
 pub use source_map::{
     FileId, Loc, SourceFile, SourceMap, Span, SyntaxContext, normalize_source, read_source,

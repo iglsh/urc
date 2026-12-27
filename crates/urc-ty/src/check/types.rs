@@ -133,6 +133,12 @@ fn usage(ty: Ty, adt: DefId, index: u32, found: &mut Use) {
                 }
             }
         }
+        // An associated type can be anything for each argument.
+        TyKind::Alias(..) => ty.walk(&mut |ty| {
+            if is_param(GenericArg::Ty(ty)) {
+                *found = Use::Used;
+            }
+        }),
         _ => ty.for_each_child(&mut |child| match child {
             GenericArg::Ty(ty) => usage(ty, adt, index, found),
             GenericArg::Const(value) => value.walk_tys(&mut |ty| {
