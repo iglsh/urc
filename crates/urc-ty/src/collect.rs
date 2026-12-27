@@ -1192,18 +1192,21 @@ impl<'h> TyCtxt<'h> {
                     f(imp);
                 }
             } else if matches!(self_ty.kind(), TyKind::Param(..)) {
-                // A generic parameter is rigid, unlike an inference variable:
-                // it cannot become Vec<_>, &_, a tuple, etc. Only blanket or
-                // not-yet-normalized impl headers can match it. Generic bodies
-                // used to instantiate every concrete impl of each bound here.
-                for &imp in &table.blanket {
-                    f(imp);
-                }
+                self.for_each_blanket_impl(trait_, f);
             } else {
                 for &imp in &table.all {
                     f(imp);
                 }
             }
+        }
+    }
+
+    /// The impls of a trait that can be for a rigid type: a parameter, or a projection that
+    /// can't be normalized. Unlike an inference variable neither becomes a `Vec<_>`, `&_` or
+    /// tuple.
+    pub fn for_each_blanket_impl(&self, trait_: DefId, f: impl FnMut(DefId)) {
+        if let Some(table) = self.trait_impl_table(trait_) {
+            table.blanket.iter().copied().for_each(f);
         }
     }
 

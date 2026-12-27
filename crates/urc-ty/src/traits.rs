@@ -1420,16 +1420,19 @@ impl<'a, 'h> Solver<'a, 'h> {
             .env
             .def
             .filter(|_| self.shared_cache.is_some() && tr.args.has_infer());
-        self.tcx.for_each_relevant_impl(tr.def, self_ty, |imp| {
+        let consider = |imp| {
             if checking_owner.is_some_and(|owner| !self.tcx.hir.impl_visible_from(imp, owner)) {
                 return;
             }
             // Nor does an implementation: `&mut I` isn't what an `impl Iterator` hides.
+            let Some(impl_tr) = self.tcx.impl_trait_ref(imp) else {
+                return;
+            };
+            if !self.infcx.may_match(impl_tr.args, tr.args) {
+                return;
+            }
             let matches = || {
                 let args = self.fresh_args(imp);
-                let Some(impl_tr) = self.tcx.impl_trait_ref(imp) else {
-                    return false;
-                };
                 let impl_tr = impl_tr.subst(args);
                 if self.infcx.unify_args(impl_tr.args, tr.args).is_ok() {
                     return true;
@@ -1464,7 +1467,12 @@ impl<'a, 'h> Solver<'a, 'h> {
                     out.push(Candidate::Impl(imp));
                 }
             }
-        });
+        };
+        if let TyKind::Alias(AliasKind::Projection, _) = self_ty.kind() {
+            self.tcx.for_each_blanket_impl(tr.def, consider);
+        } else {
+            self.tcx.for_each_relevant_impl(tr.def, self_ty, consider);
+        }
         if negative && !out.iter().any(|c| matches!(c, Candidate::Param(_))) {
             out.retain(|c| !matches!(c, Candidate::Builtin(_)));
         }

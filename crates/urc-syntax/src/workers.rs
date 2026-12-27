@@ -8,6 +8,8 @@ use std::sync::{Condvar, Mutex, OnceLock};
 
 /// Fewer pieces of work than this aren't worth starting threads.
 const WORTH_IT: usize = 128;
+/// Nor fewer than this waking those there are.
+const WORTH_WAKING: usize = 4;
 
 static JOBSERVER: OnceLock<jobserver::Client> = OnceLock::new();
 static WIDE: OnceLock<Option<Wide>> = OnceLock::new();
@@ -41,7 +43,8 @@ pub fn find_jobserver() {
 
 /// Does work that consists of `pieces` with as many threads as there are cores for.
 pub fn wide<R: Send>(pieces: usize, work: impl FnOnce() -> R + Send) -> R {
-    if pieces < WORTH_IT {
+    let started = matches!(WIDE.get(), Some(Some(_)));
+    if pieces < if started { WORTH_WAKING } else { WORTH_IT } {
         return work();
     }
     let Some(client) = JOBSERVER.get() else {

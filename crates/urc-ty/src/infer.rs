@@ -765,6 +765,52 @@ impl<'a> InferCtxt<'a> {
         Ok(())
     }
 
+    /// Whether the header of an impl, whose parameters can be anything, could be equal to
+    /// `args`. Where this says no, so would [`Self::unify_args`], after much more work.
+    pub fn may_match(&self, header: Args, args: Args) -> bool {
+        let (header, args) = (header.as_slice(), args.as_slice());
+        header.len() == args.len()
+            && (header.iter().zip(args)).all(|(x, y)| match (*x, *y) {
+                (GenericArg::Ty(x), GenericArg::Ty(y)) => self.type_may_match(x, y),
+                _ => true,
+            })
+    }
+
+    fn type_may_match(&self, header: Ty, ty: Ty) -> bool {
+        use TyKind::*;
+        // The same type is for all parameters here, and is itself otherwise.
+        if header == ty {
+            return true;
+        }
+        if matches!(header.kind(), Param(..) | Alias(..) | Infer(_) | Error) {
+            return true;
+        }
+        let ty = self.shallow_resolve(ty);
+        match (*header.kind(), *ty.kind()) {
+            (_, Alias(AliasKind::Opaque, _) | Error | Infer(InferTy::TyVar(_))) => true,
+            (Int(_) | Uint(_), Infer(InferTy::IntVar(_))) => true,
+            (Float(_), Infer(InferTy::FloatVar(_))) => true,
+            (Adt(d1, a1), Adt(d2, a2)) => d1 == d2 && self.may_match(a1, a2),
+            (Array(e1, _), Array(e2, _)) | (Slice(e1), Slice(e2)) => self.type_may_match(e1, e2),
+            (RawPtr(e1, m1), RawPtr(e2, m2)) | (Ref(e1, m1), Ref(e2, m2)) => {
+                m1 == m2 && self.type_may_match(e1, e2)
+            }
+            (Tuple(t1), Tuple(t2)) => {
+                let (t1, t2) = (t1.as_slice(), t2.as_slice());
+                t1.len() == t2.len()
+                    && (t1.iter().zip(t2)).all(|(x, y)| self.type_may_match(*x, *y))
+            }
+            (FnPtr(s1), FnPtr(s2)) => s1.inputs().len() == s2.inputs().len(),
+            (Dynamic(_), Dynamic(_))
+            | (Closure(..), Closure(..))
+            | (Coroutine(..), Coroutine(..))
+            | (FnDef(..), FnDef(..))
+            | (Foreign(_), Foreign(_))
+            | (Pat(..), Pat(..)) => true,
+            _ => false,
+        }
+    }
+
     /// Whether the variable `v` is in the expression that's either of `a` and `b`.
     fn const_occurs(&self, v: u32, a: Const, b: Const) -> bool {
         [a, b].iter().any(|c| {
