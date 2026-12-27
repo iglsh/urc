@@ -436,8 +436,7 @@ impl FnGen<'_, '_, '_> {
         let symbol = if let Operand::Constant(constant) = value
             && let ConstValue::StaticRef(def) = constant.kind
         {
-            self.cx.requested_statics.lock().unwrap().push(def);
-            self.cx.static_symbol(def)
+            self.cx.request_static(def)
         } else {
             let TyKind::FnDef(def, args) = *self.operand_ty(value).kind() else {
                 return Err("a `sym` operand must name a function or a static".into());

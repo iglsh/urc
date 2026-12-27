@@ -2,6 +2,7 @@
 //! never encode compiler-process addresses or merge allocations by bytes alone.
 use super::*;
 use hir::{BodyId, ExprId, ExprKind, LocalId, PatKind, QPath, Res};
+use std::sync::Arc;
 mod interpreter;
 
 /// IEEE arithmetic shared by promoted HIR allocations and MIR const execution.
@@ -170,13 +171,14 @@ impl Image {
 
 #[derive(Default)]
 pub(crate) struct Pool {
-    pub entries: Vec<(Name, Image)>,
+    pub entries: Vec<(Name, Arc<Image>)>,
     allocation_indices: FxHashMap<Name, usize>,
     mutable_locals: urc_span::FxHashSet<Name>,
     values: FxHashMap<(DefId, Args, Ty), Image>,
     symbols: FxHashMap<(DefId, Args, Ty), Name>,
     expressions: FxHashMap<(BodyId, ExprId, Args, Ty), Image>,
-    static_values: FxHashMap<DefId, Image>,
+    static_values: FxHashMap<DefId, Arc<Image>>,
+    prebuilt_statics: FxHashMap<Name, Arc<Image>>,
     type_names: FxHashMap<Ty, Image>,
 }
 
@@ -423,7 +425,7 @@ impl CodegenCx<'_, '_> {
         let name = Name::from(format!(".Lurc.const.{}", pool.entries.len()));
         let index = pool.entries.len();
         pool.allocation_indices.insert(name, index);
-        pool.entries.push((name, value));
+        pool.entries.push((name, Arc::new(value)));
         name
     }
 
@@ -439,13 +441,18 @@ impl CodegenCx<'_, '_> {
         let name = Name::from(format!(".Lurc.const.{}", pool.entries.len()));
         let index = pool.entries.len();
         pool.allocation_indices.insert(name, index);
-        pool.entries.push((name, value));
+        pool.entries.push((name, Arc::new(value)));
         pool.symbols.insert((def, args, ty), name);
         name
     }
 
+    /// How many functions deep constants can call.
+    fn deepest_call(&self) -> u32 {
+        self.tcx.hir.recursion_limit.max(128)
+    }
+
     fn item_image(&self, def: DefId, args: Args, ty: Ty, depth: u32) -> Result<Image, String> {
-        if depth > 64 {
+        if depth > self.deepest_call() {
             return Err("constant evaluation recursion limit".into());
         }
         if let Some(value) = self
@@ -528,7 +535,7 @@ impl CodegenCx<'_, '_> {
         args: Args,
         depth: u32,
     ) -> Result<Image, String> {
-        if depth > 64 {
+        if depth > self.deepest_call() {
             return Err("constant evaluation recursion limit".into());
         }
         let key = (body, expr, args, ty);
@@ -575,7 +582,7 @@ impl CodegenCx<'_, '_> {
         args: Args,
         depth: u32,
     ) -> Result<Image, String> {
-        if depth > 64 {
+        if depth > self.deepest_call() {
             return Err("constant evaluation recursion limit".into());
         }
         let key = (body, expr, args, ty);
@@ -608,13 +615,38 @@ impl CodegenCx<'_, '_> {
     }
 
     fn deref_image(&self, pointer: &Image, ty: Ty) -> Result<Image, String> {
-        // Nothing is read: the pointer may dangle.
-        let empty = match *ty.kind() {
-            TyKind::Slice(_) | TyKind::Str => pointer.bytes.get(8..16) == Some(&[0; 8]),
-            _ => self.empty_image(ty)?.bytes.is_empty(),
+        let mut output = self.empty_image(ty)?;
+        let Some((value, offset, size)) = self.pointee(pointer, ty)? else {
+            return Ok(output);
         };
-        if empty {
-            return self.empty_image(ty);
+        output.bytes.resize(size as usize, 0);
+        value.field(offset, output)
+    }
+
+    /// Where a pointer to `ty` leads: an allocation, and where in it and how large what it
+    /// points to is. `None` if there's nothing to read: the pointer may dangle.
+    fn pointee(&self, pointer: &Image, ty: Ty) -> Result<Option<(Arc<Image>, u64, u64)>, String> {
+        let layout =
+            |ty| (self.lcx.layout_of(ty)).map_err(|e| format!("constant dereference: {e:?}"));
+        let element = match *ty.kind() {
+            TyKind::Slice(element) => Some(layout(element)?.size),
+            TyKind::Str => Some(1),
+            _ => None,
+        };
+        let size = match element {
+            Some(element) => {
+                let count = pointer
+                    .bytes
+                    .get(8..16)
+                    .ok_or("constant slice has no metadata")?;
+                u64::from_le_bytes(count.try_into().unwrap())
+                    .checked_mul(element)
+                    .ok_or("constant slice size overflow")?
+            }
+            None => layout(ty)?.size,
+        };
+        if size == 0 {
+            return Ok(None);
         }
         let reloc = pointer
             .relocs
@@ -623,55 +655,33 @@ impl CodegenCx<'_, '_> {
             .ok_or("constant dereference without a symbolic pointer")?;
         let value = self.allocation_image(reloc.symbol)?;
         let offset = u64::try_from(reloc.addend).map_err(|_| "negative constant pointer offset")?;
-        let mut output = self.empty_image(ty)?;
-        let element_size = match *ty.kind() {
-            TyKind::Slice(element) => Some(
-                self.lcx
-                    .layout_of(element)
-                    .map_err(|e| format!("constant slice: {e:?}"))?
-                    .size,
-            ),
-            TyKind::Str => Some(1),
-            _ => None,
-        };
-        if let Some(element_size) = element_size {
-            let metadata: [u8; 8] = pointer
-                .bytes
-                .get(8..16)
-                .ok_or("constant slice has no metadata")?
-                .try_into()
-                .unwrap();
-            let size = u64::from_le_bytes(metadata)
-                .checked_mul(element_size)
-                .ok_or("constant slice size overflow")?;
-            if offset
-                .checked_add(size)
-                .is_none_or(|end| end > value.bytes.len() as u64)
-            {
-                return Err("constant slice outside allocation".into());
-            }
-            output.bytes.resize(size as usize, 0);
+        if offset
+            .checked_add(size)
+            .is_none_or(|end| end > value.bytes.len() as u64)
+        {
+            return Err("constant dereference outside allocation".into());
         }
-        value.field(offset, output)
+        Ok(Some((value, offset, size)))
     }
 
-    fn allocation_image(&self, symbol: Name) -> Result<Image, String> {
+    fn allocation_image(&self, symbol: Name) -> Result<Arc<Image>, String> {
         {
             let pool = self.constants.lock().unwrap();
             if let Some(&index) = pool.allocation_indices.get(&symbol) {
                 return Ok(pool.entries[index].1.clone());
             }
+            if let Some(image) = pool.prebuilt_statics.get(&symbol) {
+                return Ok(image.clone());
+            }
         }
         if let Some(image) = self.prebuilt.static_image(symbol) {
-            return Ok(image.clone());
+            let image = Arc::new(image.clone());
+            let mut pool = self.constants.lock().unwrap();
+            pool.prebuilt_statics.insert(symbol, image.clone());
+            return Ok(image);
         }
-        let def = self
-            .requested_statics
-            .lock()
-            .unwrap()
-            .iter()
-            .copied()
-            .find(|&def| self.static_symbol(def) == symbol)
+        let def = (self.requested_statics.lock().unwrap())
+            .named(symbol)
             .ok_or("constant dereference outside known storage")?;
         if let Some(value) = self
             .constants
@@ -712,7 +722,7 @@ impl CodegenCx<'_, '_> {
         STATIC_READS.with(|stack| {
             stack.borrow_mut().pop();
         });
-        let value = value?;
+        let value = Arc::new(value?);
         self.constants
             .lock()
             .unwrap()
@@ -854,7 +864,7 @@ impl CodegenCx<'_, '_> {
         locals: &Locals,
         depth: u32,
     ) -> Result<Image, String> {
-        if depth > 64 {
+        if depth > self.deepest_call() {
             return Err("constant evaluation recursion limit".into());
         }
         let b = self.tcx.hir.body(body);
@@ -1172,10 +1182,9 @@ impl CodegenCx<'_, '_> {
                 if let ExprKind::Path(QPath::Resolved(_, p)) = &b.expr(*inner).kind
                     && let Res::Def(hir::DefKind::Static { .. }, def) = p.res
                 {
-                    self.requested_statics.lock().unwrap().push(def);
                     out.relocs.push(Reloc {
                         offset: 0,
-                        symbol: self.static_symbol(def),
+                        symbol: self.request_static(def),
                         kind: RelocKind::Abs64,
                         addend: 0,
                     });

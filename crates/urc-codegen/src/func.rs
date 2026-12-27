@@ -1343,8 +1343,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 }
             }
             ConstValue::StaticRef(d) => {
-                self.cx.requested_statics.lock().unwrap().push(*d);
-                let sym = self.cx.static_symbol(*d);
+                let sym = self.cx.request_static(*d);
                 if self.cx.is_thread_local(*d) {
                     self.a.thread_local(sym, self.cx.target.os == "macos");
                 } else {

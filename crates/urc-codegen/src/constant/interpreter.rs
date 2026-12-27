@@ -1,12 +1,36 @@
 //! Bounded MIR execution for constant loops and local mutation. Allocations are
 //! symbolic Images; unsupported memory operations fail instead of touching host memory.
 use super::*;
-use std::borrow::Cow;
 use urc_mir::mir::*;
 
-const SCALAR_STEP_LIMIT: u64 = 100_000;
-const TABLE_STEPS_PER_BYTE: u64 = 16_384;
-const MAX_STEP_LIMIT: u64 = 128_000_000;
+/// So that a loop without an end is an error at some point.
+const STEP_LIMIT: u64 = 128_000_000;
+
+/// The memory a place is read from.
+enum Memory<'a> {
+    Borrowed(&'a Image),
+    Shared(Arc<Image>),
+}
+
+impl std::ops::Deref for Memory<'_> {
+    type Target = Image;
+
+    fn deref(&self) -> &Image {
+        match self {
+            Memory::Borrowed(image) => image,
+            Memory::Shared(image) => image,
+        }
+    }
+}
+
+impl Memory<'_> {
+    fn into_image(self) -> Image {
+        match self {
+            Memory::Borrowed(image) => image.clone(),
+            Memory::Shared(image) => Arc::unwrap_or_clone(image),
+        }
+    }
+}
 
 struct Frame<'c, 'a, 'h, 'b> {
     cx: &'c CodegenCx<'a, 'h>,
@@ -50,19 +74,7 @@ impl CodegenCx<'_, '_> {
         if self.tcx.dcx.has_errors() {
             return Err("constant MIR construction failed".into());
         }
-        // Table generators need work proportional to their result. Small
-        // scalars retain the short bound; every evaluation remains bounded.
-        let output = self
-            .lcx
-            .layout_of(urc_mir::monomorphize(
-                self.tcx,
-                args,
-                mir.local_ty(Local::RETURN),
-            ))
-            .map_err(|e| format!("constant result layout: {e:?}"))?;
-        let mut fuel = SCALAR_STEP_LIMIT
-            .max(output.size.saturating_mul(TABLE_STEPS_PER_BYTE))
-            .min(MAX_STEP_LIMIT);
+        let mut fuel = STEP_LIMIT;
         Frame::run(self, &mir, args, Vec::new(), &mut fuel, depth, None)
     }
 }
@@ -77,7 +89,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         depth: u32,
         caller: Option<urc_span::Span>,
     ) -> Result<Image, String> {
-        if depth > 64 {
+        if depth > cx.deepest_call() {
             return Err("constant evaluation recursion limit".into());
         }
         if inputs.len() != body.arg_count {
@@ -377,11 +389,10 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                         Ok(out)
                     }
                     ConstValue::StaticRef(def) => {
-                        self.cx.requested_statics.lock().unwrap().push(*def);
                         let mut out = self.cx.empty_image(ty)?;
                         out.relocs.push(Reloc {
                             offset: 0,
-                            symbol: self.cx.static_symbol(*def),
+                            symbol: self.cx.request_static(*def),
                             kind: RelocKind::Abs64,
                             addend: 0,
                         });
@@ -452,20 +463,20 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         let mut ty = self.ty(self.body.local_ty(place.local));
         let mut dynamic_len = None;
         let mut downcast = None;
-        let mut value = match (
+        // What's read is found first and copied then: a loop over a large table would copy
+        // all of it each time otherwise.
+        let mut memory = match (
             self.addresses[place.local.index()],
             &self.values[place.local.index()],
         ) {
-            (Some(symbol), _) => Cow::Owned(self.cx.allocation_image(symbol)?),
-            // Project directly from the local image. Cloning a large table
-            // just to read one lane made const loops copy the entire array.
-            (_, Some(value)) => Cow::Borrowed(value),
+            (Some(symbol), _) => Memory::Shared(self.cx.allocation_image(symbol)?),
+            (_, Some(value)) => Memory::Borrowed(value),
             (_, None)
                 if self.cx.lcx.layout_of(ty).is_ok_and(|layout| {
                     layout.size == 0 && !matches!(layout.abi, urc_mir::layout::Abi::Uninhabited)
                 }) =>
             {
-                Cow::Owned(self.cx.empty_image(ty)?)
+                Memory::Shared(Arc::new(self.cx.empty_image(ty)?))
             }
             (_, None) => {
                 return Err(format!(
@@ -474,94 +485,109 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 ));
             }
         };
+        let mut offset = 0u64;
+        let mut size = memory.bytes.len() as u64;
         for projection in &place.projection {
             if let PlaceElem::Downcast(variant) = projection {
                 downcast = Some(*variant);
-            } else if let PlaceElem::Deref = projection {
+                continue;
+            }
+            if let PlaceElem::Deref = projection {
                 let pointee = match *ty.kind() {
                     TyKind::Ref(pointee, _) | TyKind::RawPtr(pointee, _) => pointee,
                     _ => return Err("unsupported constant dereference".into()),
                 };
+                let pointer = memory.field(offset, self.cx.empty_image(ty)?)?;
                 dynamic_len = if matches!(pointee.kind(), TyKind::Slice(_) | TyKind::Str) {
-                    Some(u64::from_le_bytes(
-                        value
-                            .bytes
-                            .get(8..16)
-                            .ok_or("constant metadata missing")?
-                            .try_into()
-                            .unwrap(),
-                    ))
+                    let metadata = pointer.bytes.get(8..16);
+                    let metadata = metadata.ok_or("constant metadata missing")?;
+                    Some(u64::from_le_bytes(metadata.try_into().unwrap()))
                 } else {
                     None
                 };
-                value = Cow::Owned(self.cx.deref_image(&value, pointee)?);
-                ty = pointee;
-            } else if let PlaceElem::Subslice { from, to, .. } = projection {
-                let (element, len) = match *ty.kind() {
-                    TyKind::Array(element, len) => (element, self.cx.eval_const(len)? as u64),
-                    TyKind::Slice(element) => {
-                        (element, dynamic_len.ok_or("constant slice length missing")?)
+                (memory, offset, size) = match self.cx.pointee(&pointer, pointee)? {
+                    Some((image, offset, size)) => (Memory::Shared(image), offset, size),
+                    None => {
+                        let empty = Arc::new(self.cx.empty_image(pointee)?);
+                        (Memory::Shared(empty), 0, 0)
                     }
-                    _ => return Err("constant subslice on a non-array/slice".into()),
                 };
-                let end = len.checked_sub(*to).ok_or("constant subslice underflow")?;
-                if *from > end || end > len {
-                    return Err("constant subslice out of bounds".into());
-                }
-                let size = self
-                    .cx
-                    .lcx
-                    .layout_of(element)
-                    .map_err(|e| format!("constant subslice: {e:?}"))?
-                    .size;
-                let output_ty = Ty::array(
-                    element,
-                    Const::new(Ty::USIZE, ConstKind::Value((end - from) as u128)),
-                );
-                value = Cow::Owned(value.field(
-                    from.checked_mul(size).ok_or("constant subslice overflow")?,
-                    self.cx.empty_image(output_ty)?,
-                )?);
-                ty = self.ty(urc_mir::mono::projection_ty(self.cx.tcx, ty, projection));
-                dynamic_len = Some(end - from);
-            } else {
-                let projection_ty = if let TyKind::Slice(element) = *ty.kind() {
-                    Ty::array(
-                        element,
-                        Const::new(
-                            Ty::USIZE,
-                            ConstKind::Value(
-                                dynamic_len.ok_or("constant slice length missing")? as u128
-                            ),
-                        ),
-                    )
-                } else {
-                    ty
-                };
-                let (field, offset) = if let (Some(variant), PlaceElem::Field(index, field)) =
-                    (downcast.take(), projection)
-                {
-                    let layout = self
-                        .cx
-                        .lcx
-                        .layout_of(ty)
-                        .map_err(|e| format!("constant variant: {e:?}"))?;
-                    (
-                        self.ty(*field),
-                        self.cx
-                            .lcx
-                            .variant_layout(&layout, variant)
-                            .field_offset(*index as usize),
-                    )
-                } else {
-                    self.projection(projection_ty, projection)?
-                };
-                value = Cow::Owned(value.field(offset, self.cx.empty_image(field)?)?);
-                ty = field;
-                dynamic_len = None;
+                ty = pointee;
+                continue;
             }
+            let (part, part_ty, part_size) =
+                if let PlaceElem::Subslice { from, to, .. } = projection {
+                    let (element, len) = match *ty.kind() {
+                        TyKind::Array(element, len) => (element, self.cx.eval_const(len)? as u64),
+                        TyKind::Slice(element) => {
+                            (element, dynamic_len.ok_or("constant slice length missing")?)
+                        }
+                        _ => return Err("constant subslice on a non-array/slice".into()),
+                    };
+                    let end = len.checked_sub(*to).ok_or("constant subslice underflow")?;
+                    if *from > end || end > len {
+                        return Err("constant subslice out of bounds".into());
+                    }
+                    let element = self.size_of(element)?;
+                    dynamic_len = Some(end - from);
+                    (
+                        from.checked_mul(element)
+                            .ok_or("constant subslice overflow")?,
+                        self.ty(urc_mir::mono::projection_ty(self.cx.tcx, ty, projection)),
+                        (end - from)
+                            .checked_mul(element)
+                            .ok_or("constant subslice overflow")?,
+                    )
+                } else {
+                    let projection_ty = if let TyKind::Slice(element) = *ty.kind() {
+                        let len = dynamic_len.ok_or("constant slice length missing")?;
+                        Ty::array(
+                            element,
+                            Const::new(Ty::USIZE, ConstKind::Value(len as u128)),
+                        )
+                    } else {
+                        ty
+                    };
+                    let (field, at) = if let (Some(variant), PlaceElem::Field(index, field)) =
+                        (downcast.take(), projection)
+                    {
+                        let layout = self
+                            .cx
+                            .lcx
+                            .layout_of(ty)
+                            .map_err(|e| format!("constant variant: {e:?}"))?;
+                        (
+                            self.ty(*field),
+                            self.cx
+                                .lcx
+                                .variant_layout(&layout, variant)
+                                .field_offset(*index as usize),
+                        )
+                    } else {
+                        self.projection(projection_ty, projection)?
+                    };
+                    dynamic_len = None;
+                    (at, field, self.size_of(field)?)
+                };
+            if part.checked_add(part_size).is_none_or(|end| end > size) {
+                return Err("constant projection outside allocation".into());
+            }
+            offset += part;
+            size = part_size;
+            ty = part_ty;
         }
-        Ok(value.into_owned())
+        if offset == 0 && size == memory.bytes.len() as u64 {
+            return Ok(memory.into_image());
+        }
+        let mut output = self.cx.empty_image(ty)?;
+        output.bytes.resize(size as usize, 0);
+        memory.field(offset, output)
+    }
+    fn size_of(&self, ty: Ty) -> Result<u64, String> {
+        let layout = self.cx.lcx.layout_of(ty);
+        Ok(layout
+            .map_err(|e| format!("constant part layout: {e:?}"))?
+            .size)
     }
     fn write_place(&mut self, place: &Place, value: Image) -> Result<(), String> {
         let expected = self.cx.empty_image(self.place_ty(place))?.bytes.len();
@@ -579,7 +605,8 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             // A const intrinsic or a nested frame may have written through a
             // pointer to this local since its last direct assignment.
             if let Some(symbol) = self.addresses[place.local.index()] {
-                self.values[place.local.index()] = Some(self.cx.allocation_image(symbol)?);
+                let current = self.cx.allocation_image(symbol)?;
+                self.values[place.local.index()] = Some(Arc::unwrap_or_clone(current));
             }
             let mut ty = self.ty(self.body.local_ty(place.local));
             let mut offset = 0u64;
@@ -601,7 +628,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 .allocation_indices
                 .get(&symbol)
                 .ok_or("constant local allocation missing")?;
-            pool.entries[index].1 = self.values[place.local.index()].clone().unwrap();
+            pool.entries[index].1 = Arc::new(self.values[place.local.index()].clone().unwrap());
         }
         Ok(())
     }
@@ -626,7 +653,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             .allocation_indices
             .get(&target.symbol)
             .ok_or("constant write outside known storage")?;
-        pool.entries[index].1.write(offset, value)
+        Arc::make_mut(&mut pool.entries[index].1).write(offset, value)
     }
 
     /// `count` elements of `ty` behind a pointer.
@@ -1699,7 +1726,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                         .allocation_indices
                         .get(&pointer.symbol)
                         .ok_or("constant byte write outside known storage")?;
-                    let image = &mut pool.entries[index].1;
+                    let image = Arc::make_mut(&mut pool.entries[index].1);
                     if image.align < element.align || start as u64 % element.align != 0 {
                         return Err("misaligned constant byte write".into());
                     }

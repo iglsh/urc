@@ -67,6 +67,8 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
     if bodies.is_empty() {
         return;
     }
+    let slow = std::env::var("URC_SLOW_TYPECK").ok();
+    let slow: Option<u128> = slow.and_then(|ms| ms.parse().ok());
     let pool = bodies.len().div_ceil(rayon::current_num_threads().max(1));
     let found: Vec<_> = (bodies.par_chunks(pool.clamp(1, 64)))
         .flat_map_iter(|bodies| {
@@ -76,7 +78,13 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
                 *cx.const_failure.lock().unwrap() = None;
                 let value = tcx.hir.body(body).value;
                 // What isn't supported is for where the constant is used.
+                let start = std::time::Instant::now();
                 let (result, muted) = urc_span::muted(|| cx.compute(body, value));
+                // `URC_SLOW_TYPECK=<ms>` reports slow constants as well.
+                if slow.is_some_and(|ms| start.elapsed().as_millis() >= ms) {
+                    let owner = tcx.def_path(tcx.hir.body(body).owner);
+                    eprintln!("urc: {:?} to evaluate `{owner}`", start.elapsed());
+                }
                 if result.is_err()
                     && !muted
                     && let Some(failure) = cx.const_failure.lock().unwrap().take()
@@ -127,6 +135,25 @@ fn outermost(mut span: urc_span::Span) -> urc_span::Span {
     span
 }
 
+/// The statics that code or constants refer to.
+#[derive(Default)]
+struct RequestedStatics {
+    /// Those that weren't looked at yet.
+    queue: FxHashSet<DefId>,
+    symbols: FxHashMap<DefId, Name>,
+    named: FxHashMap<Name, DefId>,
+}
+
+impl RequestedStatics {
+    fn push(&mut self, def: DefId) {
+        self.queue.insert(def);
+    }
+
+    fn named(&self, symbol: Name) -> Option<DefId> {
+        self.named.get(&symbol).copied()
+    }
+}
+
 pub struct CodegenCx<'a, 'h> {
     pub target: &'a Target,
     pub tcx: &'a TyCtxt<'h>,
@@ -146,7 +173,7 @@ pub struct CodegenCx<'a, 'h> {
     symbols: urc_span::cache::ShardedCache<Instance, Name>,
     /// Instances code generation found it needs that collection didn't (panic functions).
     requested: Mutex<Vec<Instance>>,
-    requested_statics: Mutex<Vec<DefId>>,
+    requested_statics: Mutex<RequestedStatics>,
     done: Mutex<Vec<Instance>>,
     constants: Mutex<constant::Pool>,
     /// Why the last constant can't be computed, if that's the program's fault.
@@ -299,7 +326,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             }),
             symbols: cache.symbols,
             requested: Mutex::new(Vec::new()),
-            requested_statics: Mutex::new(Vec::new()),
+            requested_statics: Mutex::default(),
             done: Mutex::new(Vec::new()),
             constants: Mutex::new(cache.constants),
             const_failure: Mutex::default(),
@@ -434,6 +461,19 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
         rodata.names.insert(bytes.to_vec(), name);
         rodata.add(name, bytes);
         name
+    }
+
+    /// Has a static be there, and gives its symbol.
+    pub(crate) fn request_static(&self, def: DefId) -> Name {
+        let mut statics = self.requested_statics.lock().unwrap();
+        statics.push(def);
+        if let Some(&symbol) = statics.symbols.get(&def) {
+            return symbol;
+        }
+        let symbol = self.static_symbol(def);
+        statics.symbols.insert(def, symbol);
+        statics.named.insert(symbol, def);
+        symbol
     }
 
     pub fn static_symbol(&self, def: DefId) -> Name {
@@ -1480,7 +1520,8 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
     }
 
     fn requested_statics(&mut self) -> Vec<DefId> {
-        let mut statics = std::mem::take(&mut *self.cx.requested_statics.lock().unwrap());
+        let queue = std::mem::take(&mut self.cx.requested_statics.lock().unwrap().queue);
+        let mut statics: Vec<_> = queue.into_iter().collect();
         statics.retain(|&def| self.statics_done.insert(def));
         statics.sort_unstable();
         statics
@@ -1700,7 +1741,7 @@ pub fn codegen(
     if let Err(error) = inline_asm::global_asm(cx) {
         return codegen_failure(cx, vec![Some((instances[0], error))]);
     }
-    cx.requested_statics.lock().unwrap().extend(statics);
+    cx.requested_statics.lock().unwrap().queue.extend(statics);
     if let Err(errors) = emission.run() {
         return match errors {
             Failure::Functions(errors) => codegen_failure(cx, errors),
@@ -1904,7 +1945,7 @@ pub fn codegen(
     for index in live {
         let (name, value) = &mut pool.entries[index];
         let (name, value) = (*name, value.clone());
-        value.emit(name, &mut obj, &mut defined);
+        std::sync::Arc::unwrap_or_clone(value).emit(name, &mut obj, &mut defined);
     }
     drop(pool);
     let mut rodata = std::mem::take(&mut *cx.rodata.lock().unwrap());
