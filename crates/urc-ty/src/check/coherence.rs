@@ -639,7 +639,7 @@ fn check_overlap(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, tr: Trait
     let mut check = |other: DefId| {
         // Of two impls being checked, the later one is wrong.
         if other == imp
-            || tcx.hir.is_checked(other) && other > imp
+            || tcx.is_validated(other) && other > imp
             || !tcx.hir.impl_visible_from(other, imp)
         {
             return;
@@ -750,7 +750,7 @@ pub(super) fn check_inherent_overlap(tcx: &TyCtxt<'_>, impls: &[DefId]) {
         let Some(ItemKind::Impl(header)) = tcx.hir.get_item(imp).map(|item| &item.kind) else {
             continue;
         };
-        if header.of_trait.is_some() || !tcx.hir.is_checked(imp) {
+        if header.of_trait.is_some() || !tcx.is_validated(imp) {
             continue;
         }
         let self_ty = tcx.type_of(imp);

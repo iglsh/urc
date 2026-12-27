@@ -559,7 +559,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             if from.has_infer() || to.has_infer() {
                 continue;
             }
-            if !valid_cast(self, from, to) {
+            let is_valid = valid_cast(self, from, to);
+            if (!is_valid || self.tcx.validate)
+                && let Some(diag) = wrong_cast(self, from, to)
+            {
+                self.emit(diag.span(self.span(e), ""));
+            } else if !is_valid {
                 self.emit(
                     Diag::error(format!("non-primitive cast: `{from}` as `{to}`"))
                         .code("E0605")
@@ -594,5 +599,74 @@ fn valid_cast(fcx: &FnCtxt<'_, '_>, from: Ty, to: Ty) -> bool {
         }
         (Never, _) => true,
         _ => false,
+    }
+}
+
+/// What's wrong with a cast between simple types that isn't one.
+fn wrong_cast(fcx: &FnCtxt<'_, '_>, from: Ty, to: Ty) -> Option<Diag> {
+    use TyKind::*;
+    let from_name = crate::check::type_name(fcx.tcx, from);
+    let to_name = crate::check::type_name(fcx.tcx, to);
+    let invalid = || {
+        let message = format!("casting `{from_name}` as `{to_name}` is invalid");
+        Some(Diag::error(message).code("E0606"))
+    };
+    let is_int = |t: Ty| matches!(t.kind(), Int(_) | Uint(_));
+    // Whether a pointer has metadata, if that's known.
+    let is_wide = |pointee: Ty| {
+        let tail = fcx.tcx.pointee_tail(pointee)?;
+        match tail.kind() {
+            Slice(_) | Str | Dynamic(_) => Some(true),
+            Param(..) | Alias(..) | Infer(_) | Error => None,
+            _ => Some(false),
+        }
+    };
+    match (*from.kind(), *to.kind()) {
+        _ if from == to => None,
+        (_, Bool) if is_int(from) || matches!(from.kind(), Float(_)) => Some(
+            Diag::error(format!("cannot cast `{from_name}` as `bool`"))
+                .code("E0054")
+                .help("compare with zero instead"),
+        ),
+        (Bool | Char, Float(_)) => invalid().map(|diag| diag.help("cast through an integer first")),
+        (Adt(def, _), Float(_)) if fcx.tcx.adt_def(def).is_enum() => invalid().map(|diag| diag.help("cast through an integer first")),
+        (_, Char) if is_int(from) && from != Ty::U8 => Some(
+            Diag::error(format!("only `u8` can be cast as `char`, not `{from_name}`"))
+                .code("E0604"),
+        ),
+        (Float(_), RawPtr(..)) | (RawPtr(..) | FnPtr(_), Float(_)) => invalid(),
+        (Ref(..), _) if is_int(to) => invalid(),
+        (RawPtr(pointee, _), _) if is_int(to) && is_wide(pointee) == Some(true) => invalid(),
+        (_, RawPtr(pointee, _)) if is_int(from) && is_wide(pointee) == Some(true) => {
+            Some(
+                Diag::error(format!(
+                    "cannot cast `{from_name}` to a pointer that is wide"
+                ))
+                .code("E0606"),
+            )
+        }
+        (RawPtr(a, _), RawPtr(b, _)) if is_wide(a) == Some(false) && is_wide(b) == Some(true) => {
+            Some(
+                Diag::error(format!(
+                    "cannot cast thin pointer `{from_name}` to wide pointer `{to_name}`"
+                ))
+                .code("E0607"),
+            )
+        }
+        (Ref(a, from_mut), RawPtr(b, to_mut)) => {
+            if from_mut == Mutability::Not && to_mut == Mutability::Mut {
+                return invalid();
+            }
+            let element = match *a.kind() {
+                Array(element, _) => Some(element),
+                _ => None,
+            };
+            if a.has_aliases() || b.has_aliases() || a == b || element == Some(b) {
+                return None;
+            }
+            let simple = |ty: Ty| is_int(ty) || matches!(ty.kind(), Float(_) | Bool | Char);
+            (simple(a) && simple(b)).then(invalid)?
+        }
+        _ => None,
     }
 }

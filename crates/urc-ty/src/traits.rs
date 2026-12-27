@@ -760,6 +760,14 @@ impl<'a, 'h> Solver<'a, 'h> {
         Some(Nest(&self.nesting))
     }
 
+    /// Whether the bounds in scope say that a parameter is `Sized`.
+    fn is_sized_param(&self, param: Ty) -> bool {
+        self.tcx.common_lang.sized.is_some_and(|sized| {
+            let bound = TraitRef::new(sized, Args::from_tys(&[param]));
+            self.env.preds.contains(&Predicate::Trait(bound))
+        })
+    }
+
     fn has_unresolved_projection(&self, t: Ty) -> bool {
         if !t.has_aliases() {
             return false;

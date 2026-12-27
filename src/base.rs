@@ -205,6 +205,8 @@ pub(crate) fn type_context<'h>(
     tcx.native_c_layout = urc_codegen::supports_target(sess.target());
     tcx.overflow_checks = sess.opts.overflow_checks;
     tcx.validate = sess.opts.validates();
+    tcx.validate_std =
+        tcx.validate && std::env::var("URC_CHECK_ALL").is_ok_and(|what| what == "std");
     tcx.interpreter = Some(urc_codegen::const_interpreter(sess.target()));
     tcx.kept_types = Some(urc_codegen::kept_types);
     tcx

@@ -80,6 +80,8 @@ pub struct TyCtxt<'h> {
     pub overflow_checks: bool,
     /// Whether to look for mistakes that make no difference to later stages.
     pub validate: bool,
+    /// Also for the standard library when that's compiled along (`URC_CHECK_ALL=std`).
+    pub validate_std: bool,
     pub(crate) known: check::wf::Known,
     pub common_lang: CommonLangItems,
     q: collect::Queries,
@@ -269,6 +271,7 @@ impl<'h> TyCtxt<'h> {
             native_c_layout: false,
             overflow_checks: true,
             validate: false,
+            validate_std: false,
             known: Default::default(),
             common_lang,
             q,
@@ -602,6 +605,8 @@ impl<'h> TyCtxt<'h> {
                 if self.hir.is_checked(body.owner) {
                     self.check_coroutines(BodyId(i as u32));
                     self.validate_body(BodyId(i as u32));
+                } else if self.validate_std {
+                    self.validate_body(BodyId(i as u32));
                 }
             });
         self.validate_named_opaques();
@@ -753,6 +758,8 @@ impl<'h> TyCtxt<'h> {
                     if remaining[owner as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
                         checked(owner, true);
                     }
+                } else if self.validate_std {
+                    self.validate_body(BodyId(i as u32));
                 }
             });
         self.validate_named_opaques();

@@ -51,13 +51,14 @@ pub(super) fn check<'h>(tcx: &TyCtxt<'h>, item: &'h hir::Item) {
     match &item.kind {
         ItemKind::Fn(f) => {
             let sig = tcx.fn_sig(def);
+            let any_size = tcx.hir.has_feature_for(def, "unsized_fn_params");
             for (i, &ty) in sig.inputs().iter().enumerate() {
                 let Some(written) = f.sig.inputs.get(i) else {
                     break;
                 };
                 checker.reported = false;
                 checker.check_written(ty, written);
-                if f.body.is_some() {
+                if f.body.is_some() && !any_size {
                     checker.sized(ty, written.span, Place::Parameter);
                 }
             }
@@ -70,10 +71,12 @@ pub(super) fn check<'h>(tcx: &TyCtxt<'h>, item: &'h hir::Item) {
             }
             checker.bounds(&f.generics, def);
         }
-        ItemKind::Const { ty, generics, .. } => {
+        ItemKind::Const { ty, generics, body } => {
             let own = tcx.type_of(def);
             checker.check_written(own, ty);
-            checker.sized(own, ty.span, Place::Other);
+            if body.is_some() {
+                checker.sized(own, ty.span, Place::Other);
+            }
             checker.bounds(generics, def);
         }
         ItemKind::Static {

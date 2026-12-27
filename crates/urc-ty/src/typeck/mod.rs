@@ -8,7 +8,7 @@
 
 mod asm;
 mod captures;
-mod closure;
+pub(crate) mod closure;
 mod coerce;
 mod expr;
 mod method;

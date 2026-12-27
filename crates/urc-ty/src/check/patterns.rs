@@ -540,6 +540,10 @@ impl<'a, 'h> Checker<'a, 'h> {
                 has_rest,
                 ..
             } => {
+                // An array whose length isn't known yet.
+                if matches!(*ty.kind(), TyKind::Array(_, len) if len.try_to_usize().is_none()) {
+                    return self.give_up();
+                }
                 let fields = before.iter().chain(after).map(|&pat| self.lower(pat));
                 let slice = Slice {
                     before: before.len(),

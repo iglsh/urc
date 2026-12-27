@@ -4,6 +4,7 @@
 //! before (see [`TyCtxt::validate`]). In doubt a program is accepted.
 
 mod coherence;
+mod consts;
 mod impls;
 mod patterns;
 mod types;
@@ -23,7 +24,13 @@ impl TyCtxt<'_> {
         if self.validate {
             patterns::check_body(self, id, &self.typeck(id));
             wf::check_body(self, id);
+            consts::check_body(self, id, &self.typeck(id));
         }
+    }
+
+    /// Whether these checks are for something of this crate.
+    fn is_validated(&self, def: DefId) -> bool {
+        self.validate && (self.validate_std || self.hir.is_checked(def))
     }
 
     /// What can be wrong with items, apart from their bodies.
@@ -38,7 +45,7 @@ impl TyCtxt<'_> {
             .for_each(|index| {
                 let def = DefId(index as u32);
                 if let Some(item) = self.hir.get_item(def)
-                    && self.hir.is_checked(def)
+                    && self.is_validated(def)
                 {
                     self.validate_item(item);
                 }
@@ -201,7 +208,7 @@ fn def_name(tcx: &TyCtxt<'_>, def: DefId) -> String {
 }
 
 /// A type as messages write it.
-fn type_name(tcx: &TyCtxt<'_>, ty: Ty) -> String {
+pub(crate) fn type_name(tcx: &TyCtxt<'_>, ty: Ty) -> String {
     let name = trimmed(tcx, &ty.to_string());
     // The defaults that nobody writes.
     name.replace(", Global>", ">").replace(", RandomState>", ">")
