@@ -188,6 +188,108 @@ pub fn build(tcx: &TyCtxt<'_>, c: ClosureRef, overflow_checks: bool) -> Coroutin
     build_parts(tcx, c, overflow_checks, false)
 }
 
+/// The body of `c` for the move checker, and where it goes on after what suspends it.
+pub(super) fn built<'a, 'h>(
+    tcx: &'a TyCtxt<'h>,
+    c: ClosureRef,
+    overflow_checks: bool,
+    facts: Option<Facts>,
+) -> Option<(Built<'a, 'h>, Vec<(BasicBlock, BasicBlock)>)> {
+    if c.body == u32::MAX {
+        return None;
+    }
+    resume_method(tcx, c)?;
+    let mut b = lowered(tcx, c, overflow_checks, facts);
+    let pending = b.coroutine.take()?.pending;
+    Some((b.built(MirSource::Closure(c), 2, false), pending))
+}
+
+/// The body of `c` as MIR, before it's a state machine.
+fn lowered<'a, 'h>(
+    tcx: &'a TyCtxt<'h>,
+    c: ClosureRef,
+    overflow_checks: bool,
+    facts: Option<Facts>,
+) -> Builder<'a, 'h> {
+    let hb = tcx.hir.body(BodyId(c.body));
+    let tr = tcx.typeck(BodyId(c.body));
+    let ty = future_ty(tcx, c);
+    let is_gen = tcx.coroutine_kind(c) == hir::ClosureKind::Gen;
+    let poll = resume_method(tcx, c).expect("Future::poll or Iterator::next lang item");
+    let sig = tcx.fn_sig(poll).subst(Args::from_tys(&[ty]));
+    let poll_ty = crate::normalize_in(tcx, c.owner, sig.output());
+    let output = if is_gen {
+        poll_ty
+    } else if c.index == u32::MAX {
+        let TyKind::Coroutine(_, args) = *ty.kind() else {
+            unreachable!()
+        };
+        urc_ty::traits::closure_sig_from_args(args)
+            .unwrap()
+            .output()
+    } else {
+        tr.closures[c.index as usize].as_ref().unwrap().sig.output()
+    };
+    let mut b = Builder::new(tcx, hb, BodyId(c.body), tr.clone(), overflow_checks);
+    b.facts = facts;
+    b.new_local(b.norm(output), None, hb.span, true);
+    b.new_local(b.norm(sig.inputs()[0]), None, hb.span, false);
+    // The poll's Context. Generators have no argument here, only an unused local.
+    let context = sig.inputs().get(1).copied().unwrap_or(Ty::UNIT);
+    b.new_local(b.norm(context), None, hb.span, false);
+    let generator = is_gen.then(|| Generator::new(tcx, poll_ty));
+    b.coroutine = Some(Suspensions {
+        pending: Vec::new(),
+        polled: Vec::new(),
+        replaced: Vec::new(),
+        generator,
+    });
+    // bb0 is the state dispatch, bb1 the initial execution path.
+    b.new_block();
+    let mut block = b.new_block();
+    let value;
+    if c.index == u32::MAX {
+        let params = hb.params.clone();
+        let inputs = tcx.fn_sig(c.owner).inputs().to_vec();
+        // One after the other: what a pattern binds goes before earlier arguments do.
+        for (i, param) in params.iter().enumerate() {
+            let arg = b.declare_params(&[*param], &inputs[i..]);
+            b.scopes[b.variables].push(arg[0]);
+            b.assign(
+                block,
+                Place::local(arg[0]),
+                Rvalue::Use(Operand::Move(env(tcx, ty).field(i as u32, inputs[i]))),
+                hb.span,
+            );
+            block = b.bind_params(block, &[*param], &arg);
+        }
+        value = hb.value;
+    } else {
+        let data = &hb.closures[c.index as usize];
+        b.closure = Some((ClosureId(c.index), c));
+        let result = tr.closures[c.index as usize].as_ref().unwrap();
+        let env = env(tcx, ty);
+        b.bind_captures(result, &env, c.by_move);
+        if !data.params.is_empty() {
+            b.emit(
+                urc_span::Diag::error("async closure calls with parameters aren't supported yet")
+                    .span(data.span, ""),
+            );
+        }
+        value = data.body;
+    }
+    let end = match generator {
+        Some(_) => {
+            let unit = b.temp(Ty::UNIT, hb.span);
+            let end = b.terminating_into(Place::local(unit), block, value);
+            b.finish_generator(end, hb.span)
+        }
+        None => b.terminating_into(Place::ret(), block, value),
+    };
+    b.terminate(end, TerminatorKind::Return, hb.span);
+    b
+}
+
 /// With `only_kept`, the fields are only what [`kept_types`] asks for.
 fn build_parts(
     tcx: &TyCtxt<'_>,
@@ -231,79 +333,12 @@ fn build_parts(
     let poll = resume_method(tcx, c).expect("Future::poll or Iterator::next lang item");
     let sig = tcx.fn_sig(poll).subst(Args::from_tys(&[ty]));
     let poll_ty = crate::normalize_in(tcx, c.owner, sig.output());
-    let output = if is_gen {
-        poll_ty
-    } else if c.index == u32::MAX {
-        let TyKind::Coroutine(_, args) = *ty.kind() else {
-            unreachable!()
-        };
-        urc_ty::traits::closure_sig_from_args(args)
-            .unwrap()
-            .output()
-    } else {
-        tr.closures[c.index as usize].as_ref().unwrap().sig.output()
-    };
-    let mut b = Builder::new(tcx, hb, BodyId(c.body), tr.clone(), overflow_checks);
-    b.new_local(b.norm(output), None, hb.span, true);
-    b.new_local(b.norm(sig.inputs()[0]), None, hb.span, false);
-    // The poll's Context. Generators have no argument here, only an unused local.
-    let context = sig.inputs().get(1).copied().unwrap_or(Ty::UNIT);
-    b.new_local(b.norm(context), None, hb.span, false);
-    let generator = is_gen.then(|| Generator::new(tcx, poll_ty));
-    b.coroutine = Some(Suspensions {
-        pending: Vec::new(),
-        polled: Vec::new(),
-        replaced: Vec::new(),
-        generator,
-    });
-    // bb0 is the state dispatch, bb1 the initial execution path.
-    b.new_block();
-    let mut block = b.new_block();
-    let value;
-    if c.index == u32::MAX {
-        let params = hb.params.clone();
-        let inputs = tcx.fn_sig(c.owner).inputs().to_vec();
-        // One after the other: what a pattern binds goes before earlier arguments do.
-        for (i, param) in params.iter().enumerate() {
-            let arg = b.declare_params(&[*param], &inputs[i..]);
-            b.scopes[b.variables].push(arg[0]);
-            b.assign(
-                block,
-                Place::local(arg[0]),
-                Rvalue::Use(Operand::Move(env(tcx, ty).field(i as u32, inputs[i]))),
-                hb.span,
-            );
-            block = b.bind_params(block, &[*param], &arg);
-        }
-        value = hb.value;
-    } else {
-        let data = &hb.closures[c.index as usize];
-        b.closure = Some((ClosureId(c.index), c));
-        let result = tr.closures[c.index as usize].as_ref().unwrap();
-        let env = env(tcx, ty);
-        b.bind_captures(result, &env, c.by_move);
-        if !data.params.is_empty() {
-            tcx.emit(
-                urc_span::Diag::error("async closure calls with parameters aren't supported yet")
-                    .span(data.span, ""),
-            );
-        }
-        value = data.body;
-    }
-    let end = match generator {
-        Some(_) => {
-            let unit = b.temp(Ty::UNIT, hb.span);
-            let end = b.terminating_into(Place::local(unit), block, value);
-            b.finish_generator(end, hb.span)
-        }
-        None => b.terminating_into(Place::ret(), block, value),
-    };
-    b.terminate(end, TerminatorKind::Return, hb.span);
+    let mut b = lowered(tcx, c, overflow_checks, None);
     let Suspensions {
         pending,
         polled,
         replaced,
-        ..
+        generator,
     } = b.coroutine.take().unwrap();
     let mut body = b.finish(MirSource::Closure(c), if is_gen { 1 } else { 2 }, false);
     // The last two states are those of a coroutine that is done for.
@@ -998,8 +1033,7 @@ impl Builder<'_, '_> {
         span: Span,
     ) -> BasicBlock {
         if self.coroutine.is_none() || self.in_generator() {
-            self.tcx
-                .emit(urc_span::Diag::error("`.await` outside an async body").span(span, ""));
+            self.emit(urc_span::Diag::error("`.await` outside an async body").span(span, ""));
             return block;
         }
         let (block, value) = self.as_operand(block, expr);

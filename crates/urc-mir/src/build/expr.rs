@@ -68,7 +68,11 @@ impl<'a, 'h> Builder<'a, 'h> {
         let (b, v) = self.as_val(block, e, false);
         match v {
             Val::Op(o) => (b, o),
-            Val::Place(p) => (b, self.operand_from_place(p, ty)),
+            Val::Place(p) => {
+                let operand = self.operand_from_place(p, ty);
+                self.note_operand(b, &operand, e);
+                (b, operand)
+            }
         }
     }
 
@@ -260,7 +264,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         target: Ty,
         span: Span,
     ) -> (BasicBlock, Place) {
-        let (method, m) = if mutable {
+        let (method, m) = if mutable && self.has_mutable("deref_mut", args) {
             let dm = self
                 .tcx
                 .lang_item("deref_mut")
@@ -345,7 +349,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     // `*Index::index(&base, idx)` / `*IndexMut::index_mut(&mut base, idx)`.
                     let (b, p) = self.as_place(block, *base, mutable);
                     let (b, i) = self.as_operand(b, *idx);
-                    let (method, m) = if mutable {
+                    let (method, m) = if mutable && self.has_mutable("index_mut", callee.args) {
                         let im = self
                             .tcx
                             .lang_item("index_mut")
@@ -469,7 +473,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             LitKind::Integer | LitKind::Float => {
                 let bits = urc_ty::consteval::parse_float_lit(l.symbol.as_str(), ty)
                     .unwrap_or_else(|| {
-                        self.tcx.emit(
+                        self.emit(
                             urc_span::Diag::error(format!(
                                 "unsupported or invalid floating-point literal of type `{ty}`"
                             ))
@@ -624,7 +628,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 {
                     let width = urc_ty::consteval::int_bits(ty, self.tcx.pointer_width);
                     if value > 1u128 << (width - 1) {
-                        self.tcx.emit(
+                        self.emit(
                             urc_span::Diag::error(format!(
                                 "negative integer literal is out of range for `{ty}`"
                             ))
@@ -929,6 +933,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     (b, o)
                 };
                 self.assign(b, p, Rvalue::Use(o), span);
+                self.note_assign(b, *l);
                 self.assign(b, dest, Rvalue::Use(Operand::unit()), span);
                 self.leave_scope(b, outer, span);
                 b
@@ -967,6 +972,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     lt,
                     span,
                 );
+                self.note_assign(b, *l);
                 self.assign(b, dest, Rvalue::Use(Operand::unit()), span);
                 self.leave_scope(b, outer, span);
                 b
@@ -1056,6 +1062,12 @@ impl<'a, 'h> Builder<'a, 'h> {
                         urc_ty::typeck::CaptureKind::ByRef(m) => {
                             let t = self.temp(Ty::reference(self.norm(up.ty), m), span);
                             self.assign(block, Place::local(t), Rvalue::Ref(m, p), span);
+                            let last = self.blocks[block.index()].stmts.len();
+                            if let (Some(facts), Some(last)) =
+                                (&mut self.facts, last.checked_sub(1))
+                            {
+                                facts.captures.push((block, last));
+                            }
                             Operand::Move(Place::local(t))
                         }
                     });
@@ -1739,7 +1751,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             } => {
                 let Some(init) = init else {
                     // `let x;`: declared now, assigned later.
-                    self.declare_bindings(*pat);
+                    self.declare_unassigned(block, *pat);
                     return block;
                 };
                 if *super_ {

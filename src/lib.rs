@@ -575,6 +575,15 @@ pub(crate) fn compile_jobs(
         if sess.dcx.has_errors() {
             return abort(&sess);
         }
+        // Whoever published a package had it checked.
+        let trusted = sess.opts.cap_lints.as_deref() == Some("allow");
+        if !trusted || std::env::var_os("URC_CHECK_ALL").is_some() {
+            urc_mir::check::check_bodies(&tcx);
+            timer.stage("check moves and borrows");
+            if sess.dcx.has_errors() {
+                return abort(&sess);
+            }
+        }
         if sess.opts.batch_check {
             let mut shared = Kept::new((mono, code), extends);
             // The options that what's in there was compiled with. Anything goes with std.

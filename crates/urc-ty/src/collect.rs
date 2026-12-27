@@ -1121,6 +1121,14 @@ impl<'h> TyCtxt<'h> {
         self.trait_impl_table(trait_).map_or(&[], |t| &t.all)
     }
 
+    /// Whether some impl of a trait is for an ADT, whatever its arguments, or for any type.
+    pub fn may_implement(&self, trait_: DefId, adt: DefId) -> bool {
+        self.trait_impl_table(trait_).is_none_or(|table| {
+            let shape = SimplifiedType::Adt(adt);
+            table.non_blanket.contains_key(&shape) || !table.blanket.is_empty()
+        })
+    }
+
     /// Structural drop analysis only needs to know whether an ADT declares a
     /// destructor. Use the impl index rather than scanning every destructor in
     /// the dependency graph for each concrete instantiation. Unindexed headers

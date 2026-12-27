@@ -26,7 +26,7 @@ impl Builder<'_, '_> {
         match self.lower_format_args(dest, block, f, span) {
             Ok(block) => block,
             Err(error) => {
-                self.tcx.emit(urc_span::Diag::error(error).span(span, ""));
+                self.emit(urc_span::Diag::error(error).span(span, ""));
                 block
             }
         }
@@ -86,7 +86,7 @@ impl Builder<'_, '_> {
                 block,
                 Place::local(local),
                 Rvalue::Ref(Mutability::Not, place),
-                span,
+                self.hir.expr(expr).span,
             );
             values.push((ty, Operand::Copy(Place::local(local))));
         }

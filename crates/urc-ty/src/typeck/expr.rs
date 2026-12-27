@@ -657,6 +657,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         self.demand_coerce(t, ty, want);
                         return want;
                     }
+                    // `{ self.buffer }` where a reference is expected reborrows the field
+                    // rather than moving out of it.
+                    if let TyKind::Ref(_, Mutability::Mut) = self.shallow(ty).kind()
+                        && let Some(want) = expected.only_has_type()
+                        && let want = self.shallow(want)
+                        && matches!(want.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
+                        && self.is_place(t)
+                        && (self.infcx.commit_if_ok(|| self.try_coerce(t, ty, want))).is_ok()
+                    {
+                        return want;
+                    }
                     ty
                 }
                 None => {

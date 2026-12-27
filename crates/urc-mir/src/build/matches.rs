@@ -132,6 +132,19 @@ impl<'a, 'h> Builder<'a, 'h> {
     }
 
     /// `let x;`: the variables exist, unassigned.
+    pub(crate) fn declare_unassigned(&mut self, block: BasicBlock, pat: PatId) {
+        self.declare_bindings(pat);
+        if self.facts.is_some() {
+            let mut locals = Vec::new();
+            self.collect_locals(pat, &mut locals);
+            for local in locals {
+                let (place, span) = (self.var_place(local), self.hir.local(local).span);
+                self.push(block, StatementKind::StorageLive(place.local), span);
+            }
+        }
+    }
+
+    /// Makes the variables of a pattern.
     pub(crate) fn declare_bindings(&mut self, pat: PatId) {
         let mut locals = Vec::new();
         self.collect_locals(pat, &mut locals);
@@ -520,7 +533,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     .assoc_item(trait_, urc_span::Symbol::intern("eq"), true)
             });
             let Some(eq) = eq else {
-                self.tcx.emit(
+                self.emit(
                     urc_span::Diag::error("constant pattern equality requires PartialEq")
                         .span(span, ""),
                 );
@@ -630,6 +643,13 @@ impl<'a, 'h> Builder<'a, 'h> {
         let span = self.hir.pat(pat).span;
         match &self.hir.pat(pat).kind.clone() {
             PatKind::Binding { local, sub, .. } => {
+                // What `x @ S { y, .. }` copies out of the value goes before that moves.
+                let block = match sub {
+                    Some(s) => {
+                        self.bind_pattern_inner(block, *s, place.clone(), choices, guard_aliases)
+                    }
+                    None => block,
+                };
                 let mode = self
                     .tr
                     .binding_modes
@@ -660,10 +680,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                         }
                     }
                 }
-                match sub {
-                    Some(s) => self.bind_pattern_inner(block, *s, place, choices, guard_aliases),
-                    None => block,
-                }
+                block
             }
             PatKind::Or(alts) => {
                 // One without a choice binds nothing.

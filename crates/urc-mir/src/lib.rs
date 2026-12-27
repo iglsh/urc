@@ -2,6 +2,7 @@
 //! monomorphization: which instances of which functions a program needs (`mono`).
 
 pub mod build;
+pub mod check;
 pub mod drop_elab;
 pub mod layout;
 pub mod mir;

@@ -86,6 +86,98 @@ pub(crate) struct Builder<'a, 'h> {
     extended_super_lets: FxHashMap<hir::PatId, usize>,
     /// Constants borrowed in part, whose whole lives forever (`&CONST[i]`).
     promoted_bases: Vec<ExprId>,
+    /// What the move checker needs to know, when the body is for it.
+    facts: Option<Facts>,
+}
+
+/// What [`crate::check`] needs to know of a body beyond its MIR.
+#[derive(Default)]
+pub(crate) struct Facts {
+    /// The statements that are assignments the program spells out, and what it assigns to.
+    pub assigns: Vec<(BasicBlock, usize, Span)>,
+    /// The statements that borrow for a closure.
+    pub captures: Vec<(BasicBlock, usize)>,
+    /// Where the program names what an operand of a block is read from.
+    pub operands: Vec<(BasicBlock, Local, Span)>,
+}
+
+/// A body being built, complete but for what [`Builder::finish`] does.
+pub(crate) struct Built<'a, 'h> {
+    builder: Builder<'a, 'h>,
+    source: MirSource,
+    arg_count: usize,
+    c_variadic: bool,
+}
+
+/// A body for [`crate::check`]. A closure's names the variables from outside themselves.
+pub(crate) struct Checkable {
+    pub body: Body,
+    pub facts: Facts,
+    pub entry: BasicBlock,
+    /// The variable each local is.
+    pub variables: Vec<Option<LocalId>>,
+    /// The locals that stand for variables from outside.
+    pub outside: Vec<Local>,
+    /// Where a coroutine goes on after the blocks that suspend it.
+    pub resumes: Vec<(BasicBlock, BasicBlock)>,
+    pub is_coroutine: bool,
+}
+
+/// The body of a function, constant or static for the move checker, or that of a closure in
+/// it. `None` if there's nothing to check.
+pub(crate) fn checkable(
+    tcx: &TyCtxt<'_>,
+    body_id: BodyId,
+    closure: Option<ClosureId>,
+) -> Option<Checkable> {
+    let hb = tcx.hir.body(body_id);
+    let tr = tcx.typeck(body_id);
+    if tr.tainted_by_errors {
+        return None;
+    }
+    let facts = Some(Facts::default());
+    let (built, resumes, is_coroutine) = match closure {
+        None => {
+            let is_async = matches!(tcx.hir.get_item(hb.owner).map(|item| &item.kind),
+                Some(hir::ItemKind::Fn(function)) if function.sig.is_async);
+            if is_async {
+                let TyKind::Coroutine(c, _) = *tcx.own_output(hb.owner).kind() else {
+                    return None;
+                };
+                let (built, resumes) = coroutine::built(tcx, c, false, facts)?;
+                (built, resumes, true)
+            } else {
+                (built(tcx, body_id, false, facts), Vec::new(), false)
+            }
+        }
+        Some(id) => match *tr.closures[id.index()].as_ref()?.ty.kind() {
+            TyKind::Closure(c, _) => (built_closure(tcx, c, false, facts), Vec::new(), false),
+            TyKind::Coroutine(c, _) => {
+                let (built, resumes) = coroutine::built(tcx, c, false, facts)?;
+                (built, resumes, true)
+            }
+            _ => return None,
+        },
+    };
+    let mut builder = built.builder;
+    let mut variables = vec![None; builder.locals.len()];
+    for (&variable, place) in &builder.var_map {
+        if place.is_local() {
+            variables[place.local.index()] = Some(variable);
+        }
+    }
+    let outside = std::mem::take(&mut builder.outside);
+    let facts = builder.facts.take()?;
+    Some(Checkable {
+        body: builder.finish(built.source, built.arg_count, built.c_variadic),
+        facts,
+        // The first block of a coroutine is for the state it's in.
+        entry: BasicBlock(is_coroutine as u32),
+        variables,
+        outside,
+        resumes,
+        is_coroutine,
+    })
 }
 
 /// A place in a variable from outside a closure, and where the closure has it.
@@ -106,7 +198,19 @@ pub fn build(tcx: &TyCtxt<'_>, body_id: BodyId, overflow_checks: bool) -> Body {
     if tr.tainted_by_errors || tcx.dcx.has_errors() {
         return failed_body(MirSource::Item(hb.owner), hb.span);
     }
+    built(tcx, body_id, overflow_checks, None).finish()
+}
+
+fn built<'a, 'h>(
+    tcx: &'a TyCtxt<'h>,
+    body_id: BodyId,
+    overflow_checks: bool,
+    facts: Option<Facts>,
+) -> Built<'a, 'h> {
+    let hb = tcx.hir.body(body_id);
+    let tr = tcx.typeck(body_id);
     let mut b = Builder::new(tcx, hb, body_id, tr, overflow_checks);
+    b.facts = facts;
     let source = match hb.kind {
         hir::BodyKind::AnonConst | hir::BodyKind::FieldDefault { .. } => {
             MirSource::AnonConst(hb.owner, body_id.0)
@@ -153,7 +257,7 @@ pub fn build(tcx: &TyCtxt<'_>, body_id: BodyId, overflow_checks: bool) -> Body {
             hb.span,
         );
         b.terminate(end, TerminatorKind::Return, hb.span);
-        return b.finish(source, param_tys.len(), c_variadic);
+        return b.built(source, param_tys.len(), c_variadic);
     }
     let value = hb.value;
     if hb.kind != hir::BodyKind::Fn {
@@ -165,7 +269,7 @@ pub fn build(tcx: &TyCtxt<'_>, body_id: BodyId, overflow_checks: bool) -> Body {
         b.scopes[0].clear();
     }
     b.terminate(end, TerminatorKind::Return, hb.span);
-    b.finish(source, param_tys.len(), c_variadic)
+    b.built(source, param_tys.len(), c_variadic)
 }
 
 /// Builds an inline constant without lowering the surrounding runtime function: the value
@@ -207,13 +311,25 @@ pub fn build_const_expr(
 /// closure's own parameters.
 pub fn build_closure(tcx: &TyCtxt<'_>, cref: ClosureRef, overflow_checks: bool) -> Body {
     let body_id = BodyId(cref.body);
+    let hb = tcx.hir.body(body_id);
+    if tcx.typeck(body_id).tainted_by_errors || tcx.dcx.has_errors() {
+        return failed_body(MirSource::Item(hb.owner), hb.span);
+    }
+    built_closure(tcx, cref, overflow_checks, None).finish()
+}
+
+fn built_closure<'a, 'h>(
+    tcx: &'a TyCtxt<'h>,
+    cref: ClosureRef,
+    overflow_checks: bool,
+    facts: Option<Facts>,
+) -> Built<'a, 'h> {
+    let body_id = BodyId(cref.body);
     let id = ClosureId(cref.index);
     let hb = tcx.hir.body(body_id);
     let tr = tcx.typeck(body_id);
-    if tr.tainted_by_errors || tcx.dcx.has_errors() {
-        return failed_body(MirSource::Item(hb.owner), hb.span);
-    }
     let mut b = Builder::new(tcx, hb, body_id, tr.clone(), overflow_checks);
+    b.facts = facts;
     let data = &hb.closures[id.index()];
     let result = tr.closures[id.index()]
         .clone()
@@ -251,7 +367,14 @@ pub fn build_closure(tcx: &TyCtxt<'_>, cref: ClosureRef, overflow_checks: bool) 
     let block = b.bind_params(start, &pats, &args);
     let end = b.terminating_into(Place::ret(), block, data.body);
     b.terminate(end, TerminatorKind::Return, data.span);
-    b.finish(MirSource::Closure(cref), param_tys.len() + 1, false)
+    b.built(MirSource::Closure(cref), param_tys.len() + 1, false)
+}
+
+impl Built<'_, '_> {
+    fn finish(self) -> Body {
+        self.builder
+            .finish(self.source, self.arg_count, self.c_variadic)
+    }
 }
 
 impl<'a, 'h> Builder<'a, 'h> {
@@ -284,6 +407,40 @@ impl<'a, 'h> Builder<'a, 'h> {
             extended: FxHashMap::default(),
             extended_super_lets: FxHashMap::default(),
             promoted_bases: Vec::new(),
+            facts: None,
+        }
+    }
+
+    fn built(self, source: MirSource, arg_count: usize, c_variadic: bool) -> Built<'a, 'h> {
+        Built {
+            builder: self,
+            source,
+            arg_count,
+            c_variadic,
+        }
+    }
+
+    /// Reports an error, unless the body is only for the move checker: the one that is
+    /// compiled reports it.
+    fn emit(&self, diag: urc_span::Diag) {
+        if self.facts.is_none() {
+            self.tcx.emit(diag);
+        }
+    }
+
+    /// Notes that the last statement of `block` is an assignment to `target`.
+    fn note_assign(&mut self, block: BasicBlock, target: ExprId) {
+        let span = self.hir.expr(target).span;
+        let last = self.blocks[block.index()].stmts.len();
+        if let (Some(facts), Some(last)) = (&mut self.facts, last.checked_sub(1)) {
+            facts.assigns.push((block, last, span));
+        }
+    }
+
+    fn note_operand(&mut self, block: BasicBlock, operand: &Operand, e: ExprId) {
+        if let (Some(facts), Some(place)) = (&mut self.facts, operand.place()) {
+            let span = self.hir.expr(e).span;
+            facts.operands.push((block, place.local, span));
         }
     }
 
@@ -369,8 +526,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
         if let Some(place) = missing {
             let message = format!("compiler bug: a closure uses `{place:?}` without capturing it");
-            self.tcx
-                .emit(urc_span::Diag::error(message).span(self.span, ""));
+            self.emit(urc_span::Diag::error(message).span(self.span, ""));
         }
     }
 
@@ -551,6 +707,21 @@ impl<'a, 'h> Builder<'a, 'h> {
         let p = Place::local(local);
         self.var_map.insert(l, p.clone());
         p
+    }
+
+    /// Whether an overloaded operator on a place can be the mutable one, for a place that is
+    /// written to. It's the other one if there's no impl, which the checker then objects to.
+    pub(super) fn has_mutable(&self, trait_: &str, args: Args) -> bool {
+        if self.facts.is_none() {
+            return true;
+        }
+        let Some(trait_) = self.tcx.lang_item(trait_) else {
+            return true;
+        };
+        match *args.ty(0).kind() {
+            TyKind::Adt(def, _) => self.tcx.may_implement(trait_, def),
+            _ => true,
+        }
     }
 
     /// Is a type `Copy` (so reading a place copies rather than moves)?
