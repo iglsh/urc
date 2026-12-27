@@ -28,6 +28,8 @@ const PATIENCE: Duration = Duration::from_secs(120);
 const RETRY: Duration = Duration::from_secs(60 * 60);
 /// Images nobody has used for so long are removed.
 const RETENTION: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// How exactly it's known when an image was last used.
+const PRECISION: Duration = Duration::from_secs(60);
 /// They are large. This many of those used last stay.
 const LIMIT: usize = 6;
 /// The same for those with dependencies.
@@ -219,14 +221,14 @@ fn load_from(place: &Place, wait: bool) -> Option<Box<Base>> {
     // SAFETY: the name says that it's from this executable. `record` makes a `Base` with the
     // same roots.
     let base = unsafe { image::load(&image, &roots()) }?;
-    // Its age says when it was last used, to within a day.
+    // Its age says when it was last used, to within a minute: the oldest go first.
     if let Ok(file) = std::fs::File::open(&image)
         && file
             .metadata()
             .and_then(|file| file.modified())
             .is_ok_and(|modified| {
                 let age = SystemTime::now().duration_since(modified);
-                age.is_ok_and(|age| age > RETENTION / 14)
+                age.is_ok_and(|age| age > PRECISION)
             })
     {
         let _ = file.set_modified(SystemTime::now());
