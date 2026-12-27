@@ -347,6 +347,14 @@ impl<'a, 'h> Builder<'a, 'h> {
             ExprKind::Index(base, idx, brackets) => {
                 if let Some(callee) = self.tr.overloaded.get(&e).copied() {
                     // `*Index::index(&base, idx)` / `*IndexMut::index_mut(&mut base, idx)`.
+                    if !mutable && !self.tr.adjustments.contains_key(base) {
+                        // `&[1, 2][..]` borrows from a promoted constant as well.
+                        let whole = match self.promotable(*base, false) {
+                            true => Some(*base),
+                            false => self.promotable_base(*base),
+                        };
+                        self.promoted_bases.extend(whole);
+                    }
                     let (b, p) = self.as_place(block, *base, mutable);
                     let (b, i) = self.as_operand(b, *idx);
                     let (method, m) = if mutable && self.has_mutable("index_mut", callee.args) {
