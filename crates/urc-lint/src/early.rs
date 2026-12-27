@@ -3,12 +3,12 @@
 
 use crate::Inputs;
 use crate::attrs;
-use crate::diag::{Finding, Report};
+use crate::diag::{Applicability, Finding, Report};
 use crate::lint::levels::{Levels, Msrv, SetId, Source};
 use crate::lint::{self, Level, LintId};
 use crate::rules;
 use urc_resolve::{CrateNum, DefId, DefKind, ItemNode, Resolver};
-use urc_span::{Span, Symbol};
+use urc_span::{FxHashMap, Span, Symbol};
 use urc_syntax::ast::*;
 
 pub struct EarlyCx<'a> {
@@ -24,6 +24,7 @@ pub struct EarlyCx<'a> {
     pub in_body: u32,
     /// The expressions around the one being looked at, innermost last.
     pub around: Vec<*const Expr>,
+    uses: FxHashMap<DefId, Vec<&'a Item>>,
 }
 
 /// Where a function is.
@@ -37,6 +38,12 @@ pub enum FnPlace {
 
 impl<'a> EarlyCx<'a> {
     pub fn new(inputs: &'a Inputs<'a>, levels: Levels) -> Self {
+        let mut uses: FxHashMap<DefId, Vec<&Item>> = FxHashMap::default();
+        for (module, item) in &inputs.resolver.uses {
+            if inputs.resolver.def(*module).krate == inputs.krate {
+                uses.entry(*module).or_default().push(item);
+            }
+        }
         EarlyCx {
             inputs,
             r: inputs.resolver,
@@ -47,6 +54,7 @@ impl<'a> EarlyCx<'a> {
             in_test: false,
             in_body: 0,
             around: Vec::new(),
+            uses,
         }
     }
 
@@ -65,6 +73,22 @@ impl<'a> EarlyCx<'a> {
         if let Some(level) = self.levels.report(self.set, finding.lint) {
             self.reports.push(Report { finding, level });
         }
+    }
+
+    pub fn text(&self, span: Span) -> &'static str {
+        urc_span::source_map().snippet(span).unwrap_or_default()
+    }
+
+    pub fn item_of(&self, def: DefId) -> Option<&'a Item> {
+        match &self.r.nodes[def.0 as usize] {
+            ItemNode::Item(item) => Some(item),
+            _ => None,
+        }
+    }
+
+    /// Reports that something should be written another way.
+    pub fn replace(&mut self, lint: LintId, span: Span, message: &str, help: &str, text: impl Into<String>) {
+        self.emit(Finding::new(lint, span, message).suggest(help, span, text, Applicability::Exact));
     }
 
     /// Runs `f` with the levels that these attributes set.
@@ -139,6 +163,12 @@ impl<'a> EarlyCx<'a> {
     fn children(&mut self, parent: DefId) {
         for &child in self.r.children(parent) {
             self.definition(child);
+        }
+        for item in self.uses.get(&parent).cloned().unwrap_or_default() {
+            self.with(&item.attrs, item.span, |cx| {
+                rules::early_attributes(cx, &item.attrs, item.span);
+                rules::early_item(cx, item);
+            });
         }
     }
 

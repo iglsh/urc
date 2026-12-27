@@ -233,6 +233,8 @@ pub struct Resolver<'s> {
     pub root: DefId,
     pub defs: Vec<DefData>,
     pub nodes: Vec<ItemNode>,
+    /// The `use` items and the modules or blocks they're in, for lints.
+    pub uses: Vec<(DefId, P<ast::Item>)>,
     pub modules: FxHashMap<DefId, ModuleData>,
     /// Children of definitions: items of modules, associated items of traits and impls,
     /// variants of enums, foreign items of extern blocks.

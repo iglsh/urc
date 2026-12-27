@@ -2,11 +2,13 @@
 
 mod ifs;
 mod len;
+mod literals;
 mod matches;
 mod methods;
 pub mod operators;
 mod question;
 mod returns;
+mod style;
 
 use crate::cx::{BodyCx, Cx};
 use crate::early::{EarlyCx, FnPlace};
@@ -18,21 +20,35 @@ pub fn early_crate(_cx: &mut EarlyCx<'_>, _attributes: &[Attribute]) {}
 
 pub fn early_attributes(_cx: &mut EarlyCx<'_>, _attributes: &[Attribute], _span: Span) {}
 
-pub fn early_item(_cx: &mut EarlyCx<'_>, _item: &Item) {}
+pub fn early_item(cx: &mut EarlyCx<'_>, item: &Item) {
+    style::item(cx, item);
+}
 
-pub fn early_fn(_cx: &mut EarlyCx<'_>, _f: &Fn, _name: Ident, _span: Span, _place: FnPlace) {}
+pub fn early_fn(cx: &mut EarlyCx<'_>, f: &Fn, _name: Ident, _span: Span, _place: FnPlace) {
+    style::function(cx, f);
+}
 
-pub fn early_generics(_cx: &mut EarlyCx<'_>, _generics: &Generics) {}
+pub fn early_generics(cx: &mut EarlyCx<'_>, generics: &Generics) {
+    style::generics(cx, generics);
+}
 
 pub fn early_ty(_cx: &mut EarlyCx<'_>, _ty: &Ty) {}
 
-pub fn early_pat(_cx: &mut EarlyCx<'_>, _pat: &Pat) {}
+pub fn early_pat(cx: &mut EarlyCx<'_>, pat: &Pat) {
+    literals::pattern(cx, pat);
+    style::pattern(cx, pat);
+}
 
-pub fn early_block(_cx: &mut EarlyCx<'_>, _block: &Block) {}
+pub fn early_block(cx: &mut EarlyCx<'_>, block: &Block) {
+    style::block(cx, block);
+}
 
 pub fn early_local(_cx: &mut EarlyCx<'_>, _local: &Local) {}
 
-pub fn early_expr(_cx: &mut EarlyCx<'_>, _e: &Expr) {}
+pub fn early_expr(cx: &mut EarlyCx<'_>, e: &Expr) {
+    literals::check(cx, e);
+    style::expression(cx, e);
+}
 
 pub fn late_crate(_cx: &Cx<'_>, _defs: &[hir::DefId], _bodies: &[hir::BodyId]) {}
 

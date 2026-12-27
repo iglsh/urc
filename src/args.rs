@@ -457,6 +457,7 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
         o.overflow_checks = o.debug_assertions;
     }
     if lint {
+        o.lint = true;
         dev.lint = Some(crate::lint::options(&o, lint_flags));
     }
     if version {

@@ -67,7 +67,7 @@ class Crate:
         out = tempfile.mkdtemp(dir=WORK)
         env = {k: v for k, v in os.environ.items() if not k.startswith("CARGO")}
         major, minor, patch = (re.split(r"[-+]", self.version)[0].split(".") + ["0", "0"])[:3]
-        env |= {"CARGO_MANIFEST_DIR": str(self.root.parent.parent), "CARGO_PKG_VERSION": self.version,
+        env |= {"RUSTC_ICE": "0", "CARGO_MANIFEST_DIR": str(self.root.parent.parent), "CARGO_PKG_VERSION": self.version,
                 "CARGO_PKG_NAME": self.crate, "CARGO_PKG_RUST_VERSION": self.rust_version,
                 "CARGO_PKG_VERSION_MAJOR": major, "CARGO_PKG_VERSION_MINOR": minor,
                 "CARGO_PKG_VERSION_PATCH": patch}

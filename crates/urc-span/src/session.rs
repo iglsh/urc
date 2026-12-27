@@ -134,6 +134,8 @@ pub struct Options {
     /// `-Z` / `-C` options urc doesn't use, kept for reporting.
     pub ignored: Vec<String>,
     pub threads: usize,
+    /// Lints run: keep what only they need of the source.
+    pub lint: bool,
     /// `--urc-time`: print how long each stage took.
     pub time_passes: bool,
     pub batch_check: bool,
@@ -180,6 +182,7 @@ impl Default for Options {
             verbose: false,
             ignored: Vec::new(),
             threads: 0,
+            lint: false,
             time_passes: false,
             batch_check: false,
             batch_native: false,

@@ -85,7 +85,11 @@ pub(crate) fn expand(
             Some(native) => native.expand(&call, &sess.dcx, reads)?,
             None => legacy::expand(sess.opts.sysroot.as_deref(), &call)?,
         };
-        tokens(name, span, &trees)
+        let mut output = tokens(name, span, &trees)?;
+        if sess.opts.lint {
+            keep_places(&mut output, &trees);
+        }
+        Ok(output)
     };
     run().map_err(|error| Diag::error(error).span(span, "procedural macro expansion failed"))
 }
@@ -154,6 +158,26 @@ fn tokens(name: &str, span: Span, trees: &[Tree]) -> Result<Vec<Token>, String> 
         });
     }
     Ok(output)
+}
+
+/// Gives the tokens that come from the source as they are their places there, for lints.
+fn keep_places(output: &mut [Token], trees: &[Tree]) {
+    let mut given = Vec::with_capacity(output.len());
+    tree::to_tokens(trees, &mut given);
+    if given.len() != output.len() {
+        return;
+    }
+    for (token, given) in output.iter_mut().zip(given) {
+        let text = urc_syntax::token::token_text(token);
+        let mut span = given.span;
+        span.hi = span.lo + text.len() as u32;
+        if !span.from_expansion()
+            && given.kind == token.kind
+            && urc_span::source_map().snippet(span) == Some(&text)
+        {
+            token.span = span;
+        }
+    }
 }
 
 /// The main source file of a procedural macro crate, which rustc's dep-info names first.
