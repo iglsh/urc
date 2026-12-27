@@ -5,21 +5,30 @@ mod borrows;
 mod casts;
 mod closures;
 mod conversions;
+mod delimiters;
 mod docs;
 mod functions;
 mod ifs;
 mod len;
 mod literals;
+mod liveness;
 mod loops;
 mod matches;
 mod methods;
+mod must_use;
+mod mutability;
+mod naming;
 pub mod operators;
+mod plain;
 mod question;
+mod reachability;
 mod returns;
 mod style;
 mod transmutes;
 mod types;
 mod units;
+
+pub use plain::{Scope, enter, jump, leave};
 
 use crate::cx::{BodyCx, Cx};
 use crate::early::{EarlyCx, FnPlace};
@@ -44,6 +53,9 @@ pub fn early_attributes(cx: &mut EarlyCx<'_>, attributes: &[Attribute], _span: S
 
 pub fn early_item(cx: &mut EarlyCx<'_>, item: &Item) {
     style::item(cx, item);
+    delimiters::item(cx, item);
+    naming::item(cx, item);
+    plain::item(cx, item);
     let is_import = matches!(item.kind, ItemKind::Use(..) | ItemKind::ExternCrate(..));
     let (written, start) = attributes::leading(cx, item.span);
     attributes::conditional(cx, &written);
@@ -64,11 +76,28 @@ pub fn early_item(cx: &mut EarlyCx<'_>, item: &Item) {
 }
 
 pub fn early_fn(cx: &mut EarlyCx<'_>, f: &Fn, _name: Ident, span: Span, place: FnPlace) {
+    delimiters::function(cx, f);
+    plain::function(cx, f, span, !matches!(place, FnPlace::Free));
+    if place == FnPlace::Trait {
+        plain::anonymous(cx, f);
+    }
+    if place == FnPlace::Trait && f.body.is_none() {
+        naming::params(cx, &f.sig.decl);
+    }
     style::function(cx, f);
     functions::early(cx, f, span, place);
 }
 
-pub fn early_assoc_item(cx: &mut EarlyCx<'_>, item: &AssocItem) {
+pub fn early_variant(cx: &mut EarlyCx<'_>, variant: &Variant) {
+    naming::variant(cx, variant);
+}
+
+pub fn early_field(cx: &mut EarlyCx<'_>, field: &FieldDef) {
+    naming::field(cx, field);
+}
+
+pub fn early_assoc_item(cx: &mut EarlyCx<'_>, item: &AssocItem, place: FnPlace) {
+    naming::assoc_item(cx, item, place);
     let (written, start) = attributes::leading(cx, item.span);
     attributes::conditional(cx, &written);
     attributes::item(cx, &item.attrs, start, false);
@@ -90,6 +119,7 @@ pub fn early_assoc_item(cx: &mut EarlyCx<'_>, item: &AssocItem) {
 
 pub fn early_generics(cx: &mut EarlyCx<'_>, generics: &Generics) {
     style::generics(cx, generics);
+    naming::generics(cx, generics);
     generics.params.iter().for_each(|param| units::bounds(cx, &param.bounds));
     for predicate in &generics.where_clause.predicates {
         if let WherePredicateKind::Bound { bounds, .. } = &predicate.kind {
@@ -99,6 +129,11 @@ pub fn early_generics(cx: &mut EarlyCx<'_>, generics: &Generics) {
 }
 
 pub fn early_ty(cx: &mut EarlyCx<'_>, ty: &Ty) {
+    delimiters::ty(cx, ty);
+    plain::ty(cx, ty);
+    if let TyKind::BareFn(f) = &ty.kind {
+        naming::params(cx, &f.decl);
+    }
     if let TyKind::ImplTrait(_, bounds) | TyKind::TraitObject(bounds, _) = &ty.kind {
         units::bounds(cx, bounds);
     }
@@ -107,17 +142,26 @@ pub fn early_ty(cx: &mut EarlyCx<'_>, ty: &Ty) {
 pub fn early_pat(cx: &mut EarlyCx<'_>, pat: &Pat) {
     literals::pattern(cx, pat);
     style::pattern(cx, pat);
+    delimiters::pattern(cx, pat);
+    plain::pattern(cx, pat);
 }
 
 pub fn early_block(cx: &mut EarlyCx<'_>, block: &Block) {
     style::block(cx, block);
+    delimiters::block(cx, block);
+    plain::block(cx, block);
 }
 
-pub fn early_local(_cx: &mut EarlyCx<'_>, _local: &Local) {}
+pub fn early_local(cx: &mut EarlyCx<'_>, local: &Local) {
+    delimiters::local(cx, local);
+    plain::local(cx, local);
+}
 
 pub fn early_expr(cx: &mut EarlyCx<'_>, e: &Expr) {
     literals::check(cx, e);
     style::expression(cx, e);
+    delimiters::expression(cx, e);
+    plain::expression(cx, e);
 }
 
 pub fn late_crate(_cx: &Cx<'_>, _defs: &[hir::DefId], _bodies: &[hir::BodyId]) {}
@@ -135,6 +179,10 @@ pub fn late_item(cx: &Cx<'_>, item: &hir::Item) {
 
 pub fn late_body(cx: &BodyCx<'_>) {
     returns::body(cx);
+    let dead = reachability::check(cx);
+    liveness::check(cx, &dead);
+    mutability::check(cx);
+    naming::variables(cx);
     functions::body(cx);
 }
 
@@ -223,6 +271,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
 }
 
 fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt, block: hir::ExprId) {
+    must_use::statement(cx, stmt);
     units::binding(cx, stmt);
     units::statement(cx, stmt, block);
     units::unused(cx, stmt);
@@ -235,4 +284,5 @@ fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt, block: hir::ExprId) {
 pub fn late_pat(cx: &BodyCx<'_>, p: hir::PatId) {
     borrows::pattern(cx, p);
     units::pattern(cx, p);
+    naming::constant_pattern(cx, p);
 }

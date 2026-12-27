@@ -2,6 +2,9 @@
 """Compares urc's linter with clippy on clippy's UI tests, by lint and line.
 
     lint_ui.py CLIPPY_CHECKOUT REGISTRY [-v LINT] [FILTER...]
+    lint_ui.py --rustc RUST_CHECKOUT REGISTRY [-v LINT] [FILTER...]
+
+With --rustc it's the lints of rustc itself, on its own tests of them.
 
 REGISTRY holds the unpacked sources of `syn`, `quote` and what they need. clippy-driver of the
 active toolchain says what is expected; that and the auxiliary crates are kept in WORK
@@ -21,7 +24,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 URC = ROOT / "target/debug/urc"
-WORK = Path(os.environ.get("LINT_UI", Path(tempfile.gettempdir()) / "urc-lint-ui"))
+os.environ["RUSTC_ICE"] = "0"
+OF_RUSTC = "--rustc" in sys.argv
+FOLDERS = ["lint", "liveness", "reachable", "unused-crate-deps", "deprecation", "pattern/usefulness", "suggestions"]
+WORK = Path(os.environ.get("LINT_UI", Path(tempfile.gettempdir()) / ("urc-lint-ui-rustc" if OF_RUSTC else "urc-lint-ui")))
 THREADS = int(os.environ.get("LINT_UI_THREADS", "2"))
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("CARGO")} | {"RUSTC_BOOTSTRAP": "1"}
 
@@ -81,11 +87,11 @@ class Test:
         self.path, self.name = path, str(path.relative_to(root))
         text = path.read_text()
         head = re.findall(r"^\s*//@\s*([\w-]+)(?::\s*(.*))?$", text, re.M)
-        self.edition, self.flags, self.aux = "2024", [], []
+        self.edition, self.flags, self.aux = "2015" if OF_RUSTC else "2024", [], []
         self.skip = None
         for key, value in head:
             if key == "edition":
-                self.edition = value.strip()
+                self.edition = value.strip().split("..")[0]
             elif key == "compile-flags":
                 self.flags += value.split()
             elif key == "aux-build":
@@ -94,8 +100,8 @@ class Test:
                 self.skip = key
 
     def arguments(self, aux):
-        out = [str(self.path), f"--edition={self.edition}", "--error-format=json", "-Dwarnings", "-Aunused",
-               "-Ainternal_features", "--crate-type=" + ("bin" if self.is_bin() else "lib"),
+        out = [str(self.path), f"--edition={self.edition}", "--error-format=json", "-Ainternal_features",
+               *([] if OF_RUSTC else ["-Dwarnings", "-Aunused"]), "--crate-type=" + ("bin" if self.is_bin() else "lib"),
                "--emit=metadata", f"-L{aux}", *self.flags]
         for name in self.aux:
             stem = name.removeprefix("proc-macro:").removesuffix(".rs")
@@ -113,9 +119,10 @@ def auxiliary(tests, root, compiler, deps):
     """The crates that tests use, as `compiler` builds them."""
     folder = WORK / f"aux-{Path(compiler).name}"
     folder.mkdir(parents=True, exist_ok=True)
-    names = {(name.removeprefix("proc-macro:"), name.startswith("proc-macro:")) for t in tests for name in t.aux}
-    for name, _ in sorted(names):
-        source = root / "auxiliary" / name
+    sources = {(t.path.parent if OF_RUSTC else root) / "auxiliary" / name.removeprefix("proc-macro:")
+               for t in tests for name in t.aux}
+    for source in sorted(sources):
+        name = source.name
         if not source.exists():
             continue
         is_macro = "extern crate proc_macro" in source.read_text() or name.startswith("proc_macro")
@@ -153,6 +160,8 @@ def findings(done):
             continue
         # Of code that a macro made, the line of its outermost call.
         for span in spans[:1]:
+            while OF_RUSTC and span["expansion"] and not Path(span["file_name"]).is_relative_to(Path(sys.argv[2])):
+                span = span["expansion"]["span"]
             out.append((code, span["line_start"], os.path.basename(span["file_name"])))
     if "panicked at" in done.stderr:
         broken = "panic: " + re.search(r"panicked at .*\n.*", done.stderr)[0]
@@ -181,7 +190,7 @@ def expected(test, aux):
         data = json.loads(kept.read_text())
         return [tuple(f) for f in data["found"]], data["broken"]
     out = tempfile.mkdtemp(dir=WORK)
-    done = run(["clippy-driver", *test.arguments(aux), "--out-dir", out])
+    done = run(["rustc" if OF_RUSTC else "clippy-driver", *test.arguments(aux), "--out-dir", out])
     shutil.rmtree(out)
     found, broken = findings(done) if done else ([], "timeout")
     kept.parent.mkdir(exist_ok=True)
@@ -197,7 +206,7 @@ def actual(test, aux):
 
 
 def main():
-    arguments = sys.argv[1:]
+    arguments = [a for a in sys.argv[1:] if a != "--rustc"]
     verbose = None
     if "-v" in arguments:
         at = arguments.index("-v")
@@ -206,9 +215,10 @@ def main():
     checkout, registry, *filters = arguments
     root = Path(checkout) / "tests/ui"
     WORK.mkdir(parents=True, exist_ok=True)
-    tests = [Test(p, root) for p in sorted(root.rglob("*.rs")) if "auxiliary" not in p.parts]
+    roots = [root / folder for folder in FOLDERS] if OF_RUSTC else [root]
+    tests = [Test(p, root) for r in roots for p in sorted(r.rglob("*.rs")) if "auxiliary" not in p.parts]
     tests = [t for t in tests if not t.skip and ".fixed" not in t.name]
-    lints = supported()
+    lints = {k: v for k, v in supported().items() if v.startswith("Rustc") or not OF_RUSTC}
     if filters:
         tests = [t for t in tests if any(f in t.name for f in filters)]
     deps = dependencies(Path(registry))

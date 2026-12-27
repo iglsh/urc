@@ -24,6 +24,8 @@ pub struct EarlyCx<'a> {
     pub in_body: u32,
     /// The expressions around the one being looked at, innermost last.
     pub around: Vec<*const Expr>,
+    /// The labels around.
+    pub scopes: Vec<rules::Scope>,
     uses: FxHashMap<DefId, Vec<&'a Item>>,
 }
 
@@ -54,6 +56,7 @@ impl<'a> EarlyCx<'a> {
             in_test: false,
             in_body: 0,
             around: Vec::new(),
+            scopes: Vec::new(),
             uses,
         }
     }
@@ -247,6 +250,7 @@ impl<'a> EarlyCx<'a> {
                 for variant in &def.variants {
                     self.with(&variant.attrs, variant.span, |cx| {
                         rules::early_attributes(cx, &variant.attrs, variant.span);
+                        rules::early_variant(cx, variant);
                         cx.fields(&variant.data);
                         if let Some(value) = &variant.disr_expr {
                             cx.body(Some(&value.value));
@@ -288,11 +292,11 @@ impl<'a> EarlyCx<'a> {
 
     fn assoc_item(&mut self, item: &'a AssocItem) {
         rules::early_attributes(self, &item.attrs, item.span);
-        rules::early_assoc_item(self, item);
         let place = match self.r.def(self.def).parent.map(|parent| self.r.def_kind(parent)) {
             Some(DefKind::Impl { of_trait }) => FnPlace::Impl { of_trait },
             _ => FnPlace::Trait,
         };
+        rules::early_assoc_item(self, item, place);
         match &item.kind {
             AssocItemKind::Const(c) => {
                 self.ty(&c.ty);
@@ -339,6 +343,7 @@ impl<'a> EarlyCx<'a> {
         for field in data.fields() {
             self.with(&field.attrs, field.span, |cx| {
                 rules::early_attributes(cx, &field.attrs, field.span);
+                rules::early_field(cx, field);
                 cx.ty(&field.ty);
             });
         }
@@ -523,7 +528,17 @@ impl<'a> EarlyCx<'a> {
             false => rules::early_expr(self, e),
         }
         self.around.push(e);
-        self.expr_children(e);
+        rules::jump(e, &mut self.scopes);
+        match rules::enter(e) {
+            Some(scope) => {
+                self.scopes.push(scope);
+                self.expr_children(e);
+                if let Some(scope) = self.scopes.pop() {
+                    rules::leave(self, scope);
+                }
+            }
+            None => self.expr_children(e),
+        }
         self.around.pop();
     }
 

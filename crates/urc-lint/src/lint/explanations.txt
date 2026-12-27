@@ -8642,9 +8642,51 @@ Use instead:
 ```rust
 let a = std::ptr::null::<u32>();
 ```
+anonymous_parameters
+detects anonymous parameters.
+bare_trait_objects
+suggest using `dyn Trait` for trait objects.
+double_negations
+detects expressions of the form `--x`.
+ellipsis_inclusive_range_patterns
+`...` range patterns are deprecated.
+non_camel_case_types
+types, variants, traits and type parameters should have camel case names.
 non_exhaustive_omitted_patterns
 detect when patterns of types marked `non_exhaustive` are missed.
+non_snake_case
+variables, methods, functions, lifetime parameters and modules should have snake case names.
+non_upper_case_globals
+static constants should have uppercase identifiers.
+path_statements
+path statements with no effect.
+redundant_semicolons
+detects unnecessary trailing semicolons.
 unfulfilled_lint_expectations
 unfulfilled lint expectation.
 unknown_lints
 unrecognized lint attribute.
+unreachable_code
+detects unreachable code paths.
+unsafe_code
+usage of `unsafe` code and other potentially unsound constructs.
+unused_assignments
+detect assignments that will never be read.
+unused_braces
+unnecessary braces around an expression.
+unused_doc_comments
+detects doc comments that aren't used by rustdoc.
+unused_import_braces
+unnecessary braces around an imported item.
+unused_labels
+detects labels that are never used.
+unused_must_use
+unused result of a type flagged as `#[must_use]`.
+unused_mut
+detect mut variables which don't need to be mutable.
+unused_parens
+`if`, `match`, `while` and `return` do not need parentheses.
+unused_variables
+detect variables which are not used in any way.
+while_true
+suggest using `loop { }` instead of `while true { }`.
