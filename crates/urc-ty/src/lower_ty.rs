@@ -94,7 +94,7 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
     pub fn lower(&self, t: &hir::Ty) -> Ty {
         match &t.kind {
             hir::TyKind::Path(q) => self.lower_qpath(q, t.span),
-            hir::TyKind::Ref(m, inner) => Ty::reference(self.lower(inner), *m),
+            hir::TyKind::Ref(_, m, inner) => Ty::reference(self.lower(inner), *m),
             hir::TyKind::Ptr(m, inner) => Ty::ptr(self.lower(inner), *m),
             hir::TyKind::Slice(e) => Ty::slice(self.lower(e)),
             hir::TyKind::Array(e, len) => {
@@ -685,13 +685,7 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
             ));
         }
         let infer_own = (self.value_path || self.struct_literal) && args.is_none();
-        let written: Vec<&hir::GenericArg> = args.map_or(Vec::new(), |a| {
-            a.args
-                .iter()
-                .filter(|a| !matches!(a, hir::GenericArg::Lifetime))
-                .collect()
-        });
-        let mut written = written.into_iter();
+        let mut written = args.map_or(&[][..], |args| &args.args).iter();
         for p in &g.params {
             if g.has_self && p.index == g.parent_count {
                 out.push(GenericArg::Ty(self_ty.unwrap_or(Ty::ERROR)));
@@ -763,7 +757,6 @@ impl<'a, 'h> TyLowerer<'a, 'h> {
                 );
                 GenericArg::Ty(Ty::ERROR)
             }
-            (hir::GenericArg::Lifetime, _) => unreachable!(),
         }
     }
 

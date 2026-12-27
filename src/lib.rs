@@ -349,7 +349,9 @@ pub(crate) fn compile_jobs(
         on: opts.time_passes,
         last: Instant::now(),
     };
-    if opts.sysroot.is_none() && !dev.interface_only {
+    if let Some(sysroot) = &opts.sysroot {
+        sysroot::go_by(sysroot);
+    } else if !dev.interface_only {
         opts.sysroot = sysroot::active();
     }
     if let Some(toolchain) = &opts.sysroot

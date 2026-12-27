@@ -58,8 +58,8 @@ impl<'a, 'h> Names<'a, 'h> {
             .map_or(0, |item| match &item.kind {
                 ItemKind::Struct { generics, .. }
                 | ItemKind::Enum { generics, .. }
-                | ItemKind::Union { generics, .. } => generics.lifetimes,
-                ItemKind::Trait(item) => item.generics.lifetimes,
+                | ItemKind::Union { generics, .. } => generics.lifetimes.len(),
+                ItemKind::Trait(item) => item.generics.lifetimes.len(),
                 _ => 0,
             });
         // An existential trait's arguments leave `Self` out.

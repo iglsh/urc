@@ -157,7 +157,7 @@ pub fn simplify(t: Ty) -> Option<SimplifiedType> {
 /// and cannot exclude a potentially applicable impl.
 fn simplify_interface(ty: &hir::Ty) -> Option<SimplifiedType> {
     Some(match &ty.kind {
-        hir::TyKind::Ref(m, _) => SimplifiedType::Ref(*m),
+        hir::TyKind::Ref(_, m, _) => SimplifiedType::Ref(*m),
         hir::TyKind::Ptr(m, _) => SimplifiedType::Ptr(*m),
         hir::TyKind::Slice(_) => SimplifiedType::Slice,
         hir::TyKind::Array(..) => SimplifiedType::Array,
@@ -604,7 +604,7 @@ impl<'h> TyCtxt<'h> {
                     .segments
                     .iter()
                     .find_map(|s| s.args.as_deref().and_then(|a| in_args(a, index))),
-                hir::GenericBound::Outlives => None,
+                hir::GenericBound::Outlives(_) | hir::GenericBound::Captures(_) => None,
             })
         }
         fn find(t: &hir::Ty, index: u32) -> Option<&[hir::GenericBound]> {
@@ -618,7 +618,7 @@ impl<'h> TyCtxt<'h> {
                         in_bounds(bounds, index)
                     }
                 }
-                hir::TyKind::Ref(_, t)
+                hir::TyKind::Ref(_, _, t)
                 | hir::TyKind::Ptr(_, t)
                 | hir::TyKind::Slice(t)
                 | hir::TyKind::Array(t, _)

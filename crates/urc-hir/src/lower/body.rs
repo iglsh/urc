@@ -274,6 +274,7 @@ impl LowerCtx<'_, '_> {
                             res,
                             args: None,
                         }],
+                        left_out: None,
                         span: ident.span,
                     };
                     PatKind::Path(QPath::Resolved(None, path))
@@ -476,6 +477,7 @@ impl LowerCtx<'_, '_> {
                             res,
                             args: None,
                         }],
+                        left_out: None,
                         span,
                     },
                 );
@@ -505,6 +507,7 @@ impl LowerCtx<'_, '_> {
                     res,
                     args: None,
                 }],
+                left_out: None,
                 span,
             },
         );
@@ -816,9 +819,12 @@ impl LowerCtx<'_, '_> {
                 let first_param = self.b().locals.len() as u32;
                 let mut params = Vec::new();
                 // With a `for<…>`, no lifetime can be left out.
-                self.declare(&c.binder);
+                self.declare(&c.binder, None);
                 self.push_rib_of_lifetimes(match c.binder.is_empty() {
-                    true => LifetimeRib::Fresh { strict: false },
+                    true => LifetimeRib::Fresh {
+                        strict: false,
+                        bound: true,
+                    },
                     false => LifetimeRib::Refused,
                 });
                 for p in &c.fn_decl.inputs {

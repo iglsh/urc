@@ -1,49 +1,58 @@
 //! Whether the lifetimes a program names are declared, and those it leaves out are clear.
 //!
-//! Lifetimes are erased as types are lowered. What each one is only matters for errors, so
-//! this follows them just that far: by what is around a type, in ribs like those of names.
+//! This follows them by what is around a type, in ribs like those of names. The type checker
+//! does without them; what's found here is for the borrow checker.
 
 use super::LowerCtx;
-use crate::hir::{Item, ItemKind};
-use urc_resolve::{DefId, DefKind, ItemNode, Res};
+use crate::hir::{Item, ItemKind, Lifetime};
+use urc_resolve::{DefId, DefKind, ItemNode, Ns, PathResult, Res};
 use urc_span::{Diag, Ident, Span, Symbol, kw};
 use urc_syntax::ast;
 
 /// What a lifetime is found to be.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Lifetime {
+pub(crate) enum Found {
     Static,
     /// Left for the type checker.
     Inferred,
     /// A parameter of its own, for one that was left out.
     Fresh(u32),
-    /// Declared by the rib with this number.
-    Named(usize, Symbol),
+    /// The same in the type of a function, whose parameter it is.
+    Bound(u32),
+    /// Declared by the rib with this number, and the item it's a parameter of.
+    Named(usize, Symbol, Option<DefId>),
     Wrong,
 }
 
+impl Found {
+    fn lower(self) -> Lifetime {
+        match self {
+            Found::Static => Lifetime::Static,
+            Found::Inferred | Found::Wrong => Lifetime::Inferred,
+            Found::Fresh(number) => Lifetime::Fresh(number),
+            Found::Named(_, name, Some(owner)) => Lifetime::Param(owner, name),
+            Found::Named(_, _, None) | Found::Bound(_) => Lifetime::Bound,
+        }
+    }
+}
+
 pub(crate) enum Rib {
-    Names(Vec<Ident>),
+    /// And the item they are parameters of, unless it's a `for<…>`.
+    Names(Vec<Ident>, Option<DefId>),
     /// One that's left out is a new parameter. `strict`: not in a path that doesn't show it.
-    Fresh {
-        strict: bool,
-    },
+    /// `bound`: of the type of a function.
+    Fresh { strict: bool, bound: bool },
     /// One that's left out is this.
-    Elided {
-        lifetime: Lifetime,
-        strict: bool,
-    },
+    Elided { lifetime: Found, strict: bool },
     /// None can be left out here.
     Refused,
     /// The output of a function whose inputs don't tell what one that's left out is.
-    Unclear {
-        reported: bool,
-    },
+    Unclear { reported: bool },
 }
 
 /// The types in a body: the type checker finds what is left out.
 pub(super) const IN_BODY: Rib = Rib::Elided {
-    lifetime: Lifetime::Inferred,
+    lifetime: Found::Inferred,
     strict: false,
 };
 
@@ -52,9 +61,9 @@ pub(crate) struct Lifetimes {
     ribs: Vec<Rib>,
     fresh: u32,
     /// The lifetimes seen in an input of a function.
-    seen: Option<Vec<Lifetime>>,
+    seen: Option<Vec<Found>>,
     /// Those of references to `Self`, in the type of `self`.
-    of_self: Option<Vec<Lifetime>>,
+    of_self: Option<Vec<Found>>,
     /// Whether it's an associated type of an impl, without parameters.
     plain_type: bool,
 }
@@ -62,15 +71,15 @@ pub(crate) struct Lifetimes {
 /// What a function's inputs say about the lifetimes its output leaves out.
 enum Elision {
     None,
-    Receiver(Lifetime),
-    Input(Lifetime),
+    Receiver(Found),
+    Input(Found),
     Unclear,
 }
 
 pub(crate) struct Signature {
     ribs: usize,
     /// What was seen around it. Its own lifetimes don't count there.
-    seen: Option<Vec<Lifetime>>,
+    seen: Option<Vec<Found>>,
     elision: Elision,
 }
 
@@ -89,7 +98,7 @@ impl LowerCtx<'_, '_> {
         params: &[ast::GenericParam],
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        self.declare(params);
+        self.declare(params, None);
         self.check_param_bounds(params);
         let result = f(self);
         self.pop_rib_of_lifetimes();
@@ -118,7 +127,7 @@ impl LowerCtx<'_, '_> {
         let depth = self.lifetimes.ribs.len() - 1;
         self.lifetimes.ribs.pop();
         if let Some(seen) = &mut self.lifetimes.seen {
-            seen.retain(|lifetime| !matches!(lifetime, Lifetime::Named(at, _) if *at == depth));
+            seen.retain(|lifetime| !matches!(lifetime, Found::Named(at, ..) if *at == depth));
         }
     }
 
@@ -135,7 +144,7 @@ impl LowerCtx<'_, '_> {
     }
 
     /// The parameters of the item around this one: they were checked with it.
-    pub(super) fn declare_around(&mut self, item: &ast::Item) {
+    pub(super) fn declare_around(&mut self, def: DefId, item: &ast::Item) {
         let (generics, is_impl) = match &item.kind {
             ast::ItemKind::Impl(imp) => (&imp.generics, true),
             ast::ItemKind::Trait(t) => (&t.generics, false),
@@ -143,9 +152,12 @@ impl LowerCtx<'_, '_> {
         };
         let names = generics.params.iter().filter(|param| is_lifetime(param));
         let names = names.map(|param| param.ident).collect();
-        self.lifetimes.ribs.push(Rib::Names(names));
+        self.lifetimes.ribs.push(Rib::Names(names, Some(def)));
         if is_impl {
-            self.lifetimes.ribs.push(Rib::Fresh { strict: true });
+            self.lifetimes.ribs.push(Rib::Fresh {
+                strict: true,
+                bound: false,
+            });
         }
     }
 
@@ -154,10 +166,18 @@ impl LowerCtx<'_, '_> {
         self.lifetimes.plain_type = plain;
     }
 
-    /// Declares the lifetimes among some parameters.
-    pub(super) fn declare(&mut self, params: &[ast::GenericParam]) {
+    /// The item whose generic parameters are being lowered.
+    pub(super) fn owner_of_lifetimes(&self) -> DefId {
+        self.generics.last().map_or(self.owner, |scope| scope.owner)
+    }
+
+    /// Declares the lifetimes among some parameters, of an item or a `for<…>`.
+    pub(super) fn declare(&mut self, params: &[ast::GenericParam], owner: Option<DefId>) {
         let mut names: Vec<Ident> = Vec::new();
-        if self.validate {
+        if !self.validate {
+            let lifetimes = params.iter().filter(|param| is_lifetime(param));
+            names.extend(lifetimes.map(|param| param.ident));
+        } else {
             let key = |ident: Ident| (ident.name, ident.span.ctxt.normalize_to_macros_2_0());
             for (i, param) in params.iter().enumerate() {
                 let ident = param.ident;
@@ -168,7 +188,7 @@ impl LowerCtx<'_, '_> {
                     .iter()
                     .any(|other| key(other.ident) == key(ident));
                 let around = self.lifetimes.ribs.iter().any(|rib| {
-                    matches!(rib, Rib::Names(names)
+                    matches!(rib, Rib::Names(names, _)
                         if names.iter().any(|&other| key(other) == key(ident)))
                 });
                 if around {
@@ -214,7 +234,7 @@ impl LowerCtx<'_, '_> {
                 }
             }
         }
-        self.lifetimes.ribs.push(Rib::Names(names));
+        self.lifetimes.ribs.push(Rib::Names(names, owner));
     }
 
     fn wrong(
@@ -224,11 +244,13 @@ impl LowerCtx<'_, '_> {
         message: impl Into<String>,
         label: impl Into<String>,
     ) {
-        self.emit(Diag::error(message).code(code).span(span, label));
+        if self.validate {
+            self.emit(Diag::error(message).code(code).span(span, label));
+        }
     }
 
-    fn see(&mut self, lifetime: Lifetime) -> Lifetime {
-        if !matches!(lifetime, Lifetime::Inferred | Lifetime::Wrong)
+    fn see(&mut self, lifetime: Found) -> Found {
+        if !matches!(lifetime, Found::Inferred | Found::Wrong)
             && let Some(seen) = &mut self.lifetimes.seen
         {
             seen.push(lifetime);
@@ -241,21 +263,22 @@ impl LowerCtx<'_, '_> {
 
     /// Checks a lifetime the program names.
     pub(super) fn check_lifetime(&mut self, lifetime: &ast::Lifetime) -> Lifetime {
+        self.find_lifetime(lifetime).lower()
+    }
+
+    fn find_lifetime(&mut self, lifetime: &ast::Lifetime) -> Found {
         let ident = lifetime.ident;
-        if !self.validate {
-            return Lifetime::Inferred;
-        }
         if ident.name == kw::StaticLifetime {
-            return self.see(Lifetime::Static);
+            return self.see(Found::Static);
         }
         if ident.name == kw::UnderscoreLifetime {
             return self.left_out(ident.span, false);
         }
         for (depth, rib) in self.lifetimes.ribs.iter().enumerate().rev() {
-            if let Rib::Names(names) = rib
+            if let Rib::Names(names, owner) = rib
                 && names.iter().any(|name| name.name == ident.name)
             {
-                return self.see(Lifetime::Named(depth, ident.name));
+                return self.see(Found::Named(depth, ident.name, *owner));
             }
         }
         self.wrong(
@@ -264,32 +287,33 @@ impl LowerCtx<'_, '_> {
             format!("use of undeclared lifetime name `{ident}`"),
             "undeclared lifetime",
         );
-        Lifetime::Wrong
+        Found::Wrong
     }
 
     /// The lifetime of a reference, whose `&` is at the start of `span`.
-    pub(super) fn check_reference(&mut self, lifetime: Option<&ast::Lifetime>, ty: &ast::Ty) {
-        if !self.validate {
-            return;
-        }
+    pub(super) fn check_reference(
+        &mut self,
+        lifetime: Option<&ast::Lifetime>,
+        ty: &ast::Ty,
+    ) -> Lifetime {
         let found = match lifetime {
-            Some(lifetime) => self.check_lifetime(lifetime),
+            Some(lifetime) => self.find_lifetime(lifetime),
             None => self.left_out(first_byte(ty.span), true),
         };
         if self.lifetimes.of_self.is_some() && self.mentions_self(ty) {
             self.lifetimes.of_self.as_mut().unwrap().push(found);
         }
+        found.lower()
     }
 
     /// Checks a `'_`, or an `&` without a lifetime.
-    fn left_out(&mut self, span: Span, reference: bool) -> Lifetime {
+    fn left_out(&mut self, span: Span, reference: bool) -> Found {
         for rib in self.lifetimes.ribs.iter_mut().rev() {
             match rib {
-                Rib::Names(_) => {}
-                Rib::Fresh { .. } => {
-                    self.lifetimes.fresh += 1;
-                    let fresh = Lifetime::Fresh(self.lifetimes.fresh);
-                    return self.see(fresh);
+                Rib::Names(..) => {}
+                Rib::Fresh { bound, .. } => {
+                    let bound = *bound;
+                    return self.see_fresh(bound);
                 }
                 Rib::Elided { lifetime, .. } => {
                     let lifetime = *lifetime;
@@ -299,15 +323,15 @@ impl LowerCtx<'_, '_> {
                     if !std::mem::replace(reported, true) {
                         self.missing(span);
                     }
-                    return Lifetime::Wrong;
+                    return Found::Wrong;
                 }
                 Rib::Refused => {
-                    if reference && self.lifetimes.plain_type {
+                    if reference && self.lifetimes.plain_type && self.validate {
                         let diag = Diag::error("missing lifetime in associated type");
                         self.emit(
                             diag.span(span, "this lifetime must come from the implemented type"),
                         );
-                        return Lifetime::Wrong;
+                        return Found::Wrong;
                     }
                     let (message, label) = match reference {
                         true => (
@@ -320,12 +344,12 @@ impl LowerCtx<'_, '_> {
                         ),
                     };
                     self.wrong("E0637", span, message, label);
-                    return Lifetime::Wrong;
+                    return Found::Wrong;
                 }
             }
         }
         self.missing(span);
-        Lifetime::Wrong
+        Found::Wrong
     }
 
     fn missing(&self, span: Span) {
@@ -337,13 +361,24 @@ impl LowerCtx<'_, '_> {
         );
     }
 
-    /// Checks the lifetimes given to a type or trait, or not.
-    pub(super) fn check_lifetimes_of(&mut self, res: Res, path: &ast::Path, count: usize) {
-        if !self.validate {
-            return;
-        }
+    fn see_fresh(&mut self, bound: bool) -> Found {
+        self.lifetimes.fresh += 1;
+        let number = self.lifetimes.fresh;
+        self.see(match bound {
+            true => Found::Bound(number),
+            false => Found::Fresh(number),
+        })
+    }
+
+    /// Checks the lifetimes given to a type or trait. Returns those that are left out.
+    pub(super) fn check_lifetimes_of(
+        &mut self,
+        res: Res,
+        path: &ast::Path,
+        count: usize,
+    ) -> Option<Box<[Lifetime]>> {
         let Res::Def(kind, def) = res else {
-            return;
+            return None;
         };
         // The segment that's a type or trait.
         let (def, index) = match kind {
@@ -354,9 +389,9 @@ impl LowerCtx<'_, '_> {
             | DefKind::Trait => (def, count - 1),
             DefKind::AssocTy if count > 1 => match self.r.def(def).parent {
                 Some(parent) => (parent, count - 2),
-                None => return,
+                None => return None,
             },
-            _ => return,
+            _ => return None,
         };
         let expected = self.lifetimes_declared(def);
         let segment = &path.segments[index];
@@ -372,7 +407,7 @@ impl LowerCtx<'_, '_> {
             _ => 0,
         };
         if given == expected {
-            return;
+            return None;
         }
         if given > 0 {
             let what = match self.r.def_kind(def) {
@@ -395,7 +430,7 @@ impl LowerCtx<'_, '_> {
                 ),
                 format!("expected {expected} lifetime argument{}", plural(expected)),
             );
-            return;
+            return None;
         }
         let span = match segment.args.as_deref() {
             Some(ast::GenericArgs::AngleBracketed { span, .. }) => first_byte(*span),
@@ -403,39 +438,37 @@ impl LowerCtx<'_, '_> {
         };
         for rib in self.lifetimes.ribs.iter_mut().rev() {
             match rib {
-                Rib::Names(_) => {}
-                Rib::Fresh { strict: true } | Rib::Elided { strict: true, .. } => {
+                Rib::Names(..) => {}
+                Rib::Fresh { strict: true, .. } | Rib::Elided { strict: true, .. } => {
                     self.wrong(
                         "E0726",
                         path.span,
                         "implicit elided lifetime not allowed here",
                         "expected lifetime parameter",
                     );
-                    return;
+                    return None;
                 }
-                Rib::Fresh { .. } => {
-                    for _ in 0..expected {
-                        self.lifetimes.fresh += 1;
-                        let fresh = Lifetime::Fresh(self.lifetimes.fresh);
-                        self.see(fresh);
-                    }
-                    return;
+                Rib::Fresh { bound, .. } => {
+                    let bound = *bound;
+                    let fresh = (0..expected).map(|_| self.see_fresh(bound).lower());
+                    return Some(fresh.collect());
                 }
                 Rib::Elided { lifetime, .. } => {
                     let lifetime = *lifetime;
                     self.see(lifetime);
-                    return;
+                    return Some(vec![lifetime.lower(); expected].into());
                 }
                 Rib::Unclear { reported } => {
                     if !std::mem::replace(reported, true) {
                         self.missing(span);
                     }
-                    return;
+                    return None;
                 }
                 Rib::Refused => break,
             }
         }
         self.missing(span);
+        None
     }
 
     /// How many lifetimes a type or trait has as parameters.
@@ -466,15 +499,16 @@ impl LowerCtx<'_, '_> {
             })) => &t.generics,
             _ => return 0,
         };
-        generics.lifetimes as usize
+        generics.lifetimes.len()
     }
 
     // ---------------------------------------------------------------------------------------
     // Functions
 
-    /// Starts on the types of a function. `strict`: a path has to show its lifetimes.
-    pub(super) fn start_signature(&mut self, strict: bool) -> Signature {
-        self.lifetimes.ribs.push(Rib::Fresh { strict });
+    /// Starts on the types of a function. `strict`: a path has to show its lifetimes. `bound`:
+    /// it's the type of a function, not one itself.
+    pub(super) fn start_signature(&mut self, strict: bool, bound: bool) -> Signature {
+        self.lifetimes.ribs.push(Rib::Fresh { strict, bound });
         Signature {
             ribs: self.lifetimes.ribs.len(),
             seen: self.lifetimes.seen.take(),
@@ -488,7 +522,7 @@ impl LowerCtx<'_, '_> {
     }
 
     pub(super) fn end_input(&mut self, signature: &mut Signature) {
-        let single = |found: &[Lifetime]| match found {
+        let single = |found: &[Found]| match found {
             [] => None,
             [first, rest @ ..] => Some(rest.iter().all(|l| l == first).then_some(*first)),
         };
@@ -572,7 +606,17 @@ impl LowerCtx<'_, '_> {
         let ast::TyKind::Path(None, path) = &imp.self_ty.kind else {
             return None;
         };
-        Some(path.segments.last()?.ident.name)
+        // An alias isn't looked through.
+        let names: Vec<_> = path.segments.iter().map(|segment| segment.ident).collect();
+        let found = self.r.resolve_path(&names, Ns::Type, self.scope(), false);
+        let is_alias = matches!(
+            found,
+            PathResult::NonModule {
+                res: Res::Def(DefKind::TyAlias, _),
+                ..
+            }
+        );
+        (!is_alias).then_some(path.segments.last()?.ident.name)
     }
 }
 

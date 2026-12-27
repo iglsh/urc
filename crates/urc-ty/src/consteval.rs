@@ -2275,13 +2275,7 @@ impl TyCtxt<'_> {
                     Args::EMPTY
                 } else {
                     let written = path.segments.last()?.args.as_deref()?;
-                    if written
-                        .args
-                        .iter()
-                        .filter(|arg| !matches!(arg, hir::GenericArg::Lifetime))
-                        .count()
-                        != generic_count
-                    {
+                    if written.args.len() != generic_count {
                         return None;
                     }
                     let lowered = TyLowerer::in_body(self, b.owner)

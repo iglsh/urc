@@ -616,6 +616,9 @@ impl<'a, 'h> Builder<'a, 'h> {
                     .chain(args.iter().copied())
                     .collect();
                 let (b, ops) = self.operands(block, &inputs, None);
+                if let Some(facts) = &mut self.facts {
+                    facts.calls.insert(b, span);
+                }
                 let end = self.emit_call(
                     b,
                     dest,
@@ -766,6 +769,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                     _ => Rvalue::Ref(*m, p),
                 };
                 self.assign(b, dest, rv, span);
+                self.note_borrow(b);
                 b
             }
             ExprKind::Tuple(es) => {
@@ -1128,7 +1132,7 @@ impl<'a, 'h> Builder<'a, 'h> {
             }
             ExprKind::Await(value) => self.await_into(dest, block, *value, span),
             ExprKind::Yield(value) => self.yield_into(dest, block, *value, span),
-            ExprKind::FormatArgs(f) => self.format_args_into(dest, block, f, span),
+            ExprKind::FormatArgs(f) => self.format_args_into(dest, block, e, f, span),
             ExprKind::InlineAsm(asm) => self.asm_into(dest, block, asm, span),
             ExprKind::OffsetOf(..) => {
                 let Some((container, steps)) = self.tr.offset_of.get(&e).cloned() else {
@@ -1165,6 +1169,8 @@ impl<'a, 'h> Builder<'a, 'h> {
     ) -> (BasicBlock, Vec<Operand>) {
         let last = es.iter().rposition(|&e| !self.is_inert(e));
         let fixed = match rest {
+            // The checks of borrows are of when each of them is evaluated.
+            _ if self.facts.is_some() => es.len(),
             Some(rest) if !self.is_inert(rest) => es.len(),
             _ => last.unwrap_or(0),
         };
@@ -1375,7 +1381,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         }
         let (b, mut fo) = self.as_operand(block, f);
         if !matches!(callee_ty.kind(), TyKind::FnDef(..) | TyKind::Closure(..))
-            && !args.iter().all(|&a| self.is_inert(a))
+            && (self.facts.is_some() || !args.iter().all(|&a| self.is_inert(a)))
         {
             fo = self.settled_operand(b, f, fo);
         }

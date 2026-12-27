@@ -194,6 +194,10 @@ impl Crate {
         self.crate_dependencies[from][implementation]
     }
 
+    pub fn edition_of(&self, def: DefId) -> urc_span::Edition {
+        self.crate_editions[self.def_krates[def.0 as usize] as usize]
+    }
+
     pub fn has_feature(&self, name: &str) -> bool {
         self.features.contains(&Symbol::intern(name))
     }
@@ -598,13 +602,15 @@ pub struct FieldDef {
 
 #[derive(Clone, Debug, Default)]
 pub struct Generics {
-    /// The parameters this item declares (not its parent's), lifetimes excluded: urc
-    /// erases lifetimes.
+    /// The parameters this item declares (not its parent's), without its lifetimes.
     pub params: Vec<GenericParam>,
-    /// Whether a parameter is `#[may_dangle]`.
-    pub may_dangle: bool,
-    /// How many lifetimes this item declares: `type_name` writes `'_` for each.
-    pub lifetimes: u32,
+    /// The parameters that are `#[may_dangle]`.
+    pub may_dangle: Vec<Symbol>,
+    /// The lifetimes this item declares. Types are without them; they only matter to the
+    /// borrow checker, and `type_name` writes `'_` for each.
+    pub lifetimes: Vec<Symbol>,
+    /// `'a: 'b`
+    pub outlives: Vec<(Lifetime, Lifetime)>,
     pub predicates: Vec<WherePredicate>,
     /// The generic item this one is nested in (an associated item's trait or impl).
     pub parent: Option<DefId>,
@@ -654,8 +660,9 @@ pub enum GenericBound {
         negative: bool,
         is_const: bool,
     },
-    /// Lifetimes are erased; kept only as a marker.
-    Outlives,
+    Outlives(Lifetime),
+    /// `use<'a, T>`: the lifetimes an `impl Trait` captures.
+    Captures(Vec<Lifetime>),
 }
 
 #[derive(Clone, Debug)]
@@ -667,6 +674,21 @@ pub struct TraitRef {
 // -------------------------------------------------------------------------------------------
 // Types and paths
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+pub enum Lifetime {
+    Static,
+    /// Left to be found, or wrong.
+    #[default]
+    Inferred,
+    /// A parameter of an item.
+    Param(DefId, Symbol),
+    /// One that a function's inputs or an impl's header leave out: a parameter without a name,
+    /// told apart by the number.
+    Fresh(u32),
+    /// Of a `for<'a>`, or left out in the inputs of a function type.
+    Bound,
+}
+
 #[derive(Clone, Debug)]
 pub struct Ty {
     pub kind: TyKind,
@@ -676,7 +698,7 @@ pub struct Ty {
 #[derive(Clone, Debug)]
 pub enum TyKind {
     Path(QPath),
-    Ref(Mutability, Box<Ty>),
+    Ref(Lifetime, Mutability, Box<Ty>),
     Ptr(Mutability, Box<Ty>),
     Slice(Box<Ty>),
     Array(Box<Ty>, ConstArg),
@@ -755,6 +777,9 @@ pub enum QPath {
 pub struct Path {
     pub res: Res,
     pub segments: Vec<PathSegment>,
+    /// The lifetimes of the type or trait it names, if it has some and the path doesn't show
+    /// them.
+    pub left_out: Option<Box<[Lifetime]>>,
     pub span: Span,
 }
 
@@ -769,6 +794,7 @@ pub struct PathSegment {
 #[derive(Clone, Debug, Default)]
 pub struct GenericArgs {
     pub args: Vec<GenericArg>,
+    pub lifetimes: Vec<Lifetime>,
     pub constraints: Vec<AssocConstraint>,
     /// `Fn(A, B) -> C` sugar: `args` holds the tuple `(A, B)`, the constraint `Output = C`.
     pub parenthesized: bool,
@@ -779,8 +805,6 @@ pub struct GenericArgs {
 pub enum GenericArg {
     Type(Ty),
     Const(ConstArg),
-    /// Lifetimes are erased but their position matters for counting with `_` inference.
-    Lifetime,
     Infer,
 }
 

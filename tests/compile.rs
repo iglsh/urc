@@ -2012,12 +2012,39 @@ fn dangling_references_are_refused() {
     refused_where_marked("tests/compile-fail/dangling.rs");
 }
 
-/// The errors are those of the lines with `//~ CODE`, and no others.
+#[test]
+fn borrows_go_on_through_calls() {
+    refused_where_marked("tests/compile-fail/borrows_through_calls.rs");
+}
+
+#[test]
+fn borrows_go_on_through_closures() {
+    refused_where_marked("tests/compile-fail/borrows_through_closures.rs");
+}
+
+#[test]
+fn type_parameters_live_long_enough() {
+    refused_where_marked("tests/compile-fail/parameters_that_outlive.rs");
+}
+
+#[test]
+fn borrows_go_on_until_a_drop() {
+    refused_where_marked("tests/compile-fail/borrows_until_drop.rs");
+}
+
+#[test]
+fn lifetimes_are_what_signatures_say() {
+    refused_where_marked("tests/compile-fail/lifetimes_of_signatures.rs");
+}
+
+/// The errors are those of the lines with `//~ CODE`, or `//~ ERROR` for one without a code, and
+/// no others.
 fn refused_where_marked(fixture: &str) {
     let source = std::fs::read_to_string(fixture).unwrap();
     let expected: Vec<(usize, &str)> = (1..)
         .zip(source.lines())
         .filter_map(|(line, text)| Some((line, text.split_once("//~ ")?.1)))
+        .flat_map(|(line, codes)| codes.split(' ').map(move |code| (line, code)))
         .collect();
     let output = compile(fixture);
     assert_eq!(output.status.code(), Some(1));
@@ -2025,8 +2052,12 @@ fn refused_where_marked(fixture: &str) {
     let mut found = Vec::new();
     let mut lines = stderr.lines();
     while let Some(line) = lines.next() {
-        if let Some((code, _)) = line.strip_prefix("error[").and_then(|l| l.split_once(']')) {
-            let place = lines.next().unwrap();
+        let code = match line.strip_prefix("error[").and_then(|l| l.split_once(']')) {
+            Some((code, _)) => code,
+            None if line.starts_with("error: ") => "ERROR",
+            None => continue,
+        };
+        if let Some(place) = lines.next().filter(|place| place.contains("-->")) {
             let line = place.rsplit(':').nth(1).unwrap();
             found.push((line.parse().unwrap(), code));
         }

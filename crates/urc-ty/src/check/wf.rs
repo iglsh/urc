@@ -568,7 +568,7 @@ fn find(ty: &hir::Ty, matches: &dyn Fn(&hir::Ty) -> bool) -> Option<Span> {
         })
     };
     let inner = match &ty.kind {
-        hir::TyKind::Ref(_, ty)
+        hir::TyKind::Ref(_, _, ty)
         | hir::TyKind::Ptr(_, ty)
         | hir::TyKind::Slice(ty)
         | hir::TyKind::Array(ty, _) => find(ty, matches),
@@ -804,7 +804,7 @@ fn own_violation(tcx: &TyCtxt<'_>, trait_: DefId) -> Option<Violation> {
                 );
             }
             ItemKind::TyAlias { generics, .. }
-                if generics.lifetimes > 0 || !generics.params.is_empty() =>
+                if !generics.lifetimes.is_empty() || !generics.params.is_empty() =>
             {
                 return violation(
                     item.name_span,

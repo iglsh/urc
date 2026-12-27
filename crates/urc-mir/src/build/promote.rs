@@ -166,6 +166,12 @@ impl Builder<'_, '_> {
                     })
             }
             ExprKind::Repeat(inner, _) | ExprKind::Type(inner, _) => self.is_constant(*inner),
+            ExprKind::Block(block, _) => {
+                (block.stmts.iter()).all(|statement| match statement.kind {
+                    hir::StmtKind::Expr(e) => self.is_constant(e),
+                    hir::StmtKind::Let { .. } => false,
+                }) && block.tail.is_none_or(|tail| self.is_constant(tail))
+            }
             // The address of an allocation isn't known.
             ExprKind::Cast(inner, _) => {
                 let from = self.expr_ty_adjusted(*inner);
@@ -298,6 +304,12 @@ impl Builder<'_, '_> {
                 items.iter().any(|&item| self.may_overflow(item))
             }
             ExprKind::Struct { fields, .. } => fields.iter().any(|f| self.may_overflow(f.expr)),
+            ExprKind::Block(block, _) => {
+                (block.stmts.iter()).any(|statement| match statement.kind {
+                    hir::StmtKind::Expr(e) => self.may_overflow(e),
+                    hir::StmtKind::Let { .. } => false,
+                }) || block.tail.is_some_and(|tail| self.may_overflow(tail))
+            }
             ExprKind::Repeat(inner, _)
             | ExprKind::Type(inner, _)
             | ExprKind::Cast(inner, _)
@@ -357,9 +369,7 @@ impl Builder<'_, '_> {
                     if matches!(self.tcx.hir.def_kind(def), DefKind::Struct | DefKind::Variant));
                 !constructor || any(inputs)
             }
-            ExprKind::Block(block, None) if block.stmts.is_empty() => {
-                block.tail.is_none_or(|tail| any(&[tail]))
-            }
+            ExprKind::Block(block, _) => block.tail.is_none_or(|tail| any(&[tail])),
             ExprKind::Path(path) => {
                 let res = match path {
                     hir::QPath::Resolved(_, path) => path.res,

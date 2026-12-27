@@ -13,6 +13,7 @@ pub mod infer;
 pub mod intern;
 pub mod lower_ty;
 pub mod print;
+pub mod regions;
 pub mod traits;
 mod transmute;
 pub mod ty;
@@ -77,6 +78,8 @@ pub struct TyCtxt<'h> {
     pub dcx: &'h DiagCtxt,
     pub pointer_width: u32,
     pub native_c_layout: bool,
+    /// Whether the toolchain is a nightly one, which is asked only where it matters.
+    pub is_nightly: fn() -> bool,
     pub overflow_checks: bool,
     /// Whether to look for mistakes that make no difference to later stages.
     pub validate: bool,
@@ -274,6 +277,7 @@ impl<'h> TyCtxt<'h> {
             dcx,
             pointer_width,
             native_c_layout: false,
+            is_nightly: || false,
             overflow_checks: true,
             validate: false,
             validate_std: false,

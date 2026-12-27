@@ -657,13 +657,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         self.demand_coerce(t, ty, want);
                         return want;
                     }
-                    // `{ self.buffer }` where a reference is expected reborrows the field
-                    // rather than moving out of it.
-                    if let TyKind::Ref(_, Mutability::Mut) = self.shallow(ty).kind()
+                    // It's what is last in a block that is converted, before the temporaries
+                    // of that are gone. `{ self.buffer }` where a reference is expected
+                    // borrows the field again and doesn't move out of it.
+                    if let TyKind::Ref(..) = self.shallow(ty).kind()
                         && let Some(want) = expected.only_has_type()
                         && let want = self.shallow(want)
                         && matches!(want.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
-                        && self.is_place(t)
                         && (self.infcx.commit_if_ok(|| self.try_coerce(t, ty, want))).is_ok()
                     {
                         return want;

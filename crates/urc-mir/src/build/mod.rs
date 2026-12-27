@@ -105,6 +105,11 @@ pub(crate) struct Facts {
     pub orders: FxHashMap<(BasicBlock, usize), Vec<usize>>,
     /// Where the program names what an operand of a block is read from.
     pub operands: Vec<(BasicBlock, Local, Span)>,
+    /// The statements that borrow something that is in use from then on, unlike the receiver of
+    /// a method, which is from the call on.
+    pub at_once: FxHashSet<(BasicBlock, usize)>,
+    /// The whole expressions of the methods that blocks call.
+    pub calls: FxHashMap<BasicBlock, Span>,
 }
 
 /// A body being built, complete but for what [`Builder::finish`] does.
@@ -124,6 +129,8 @@ pub(crate) struct Checkable {
     pub variables: Vec<Option<LocalId>>,
     /// The locals that stand for variables from outside.
     pub outside: Vec<Local>,
+    /// The places in them that the closure captures, and whether it borrows them.
+    pub captured: Vec<(Place, bool)>,
     /// Where a coroutine goes on after the blocks that suspend it.
     pub resumes: FxHashMap<BasicBlock, BasicBlock>,
     pub is_coroutine: bool,
@@ -174,6 +181,12 @@ pub(crate) fn checkable(
     }
     let outside = std::mem::take(&mut builder.outside);
     let facts = builder.facts.take()?;
+    let captured = std::mem::take(&mut builder.captured).into_iter();
+    let captured = captured.map(|c| {
+        let borrowed = c.env.projection.last() == Some(&PlaceElem::Deref);
+        (c.place, borrowed)
+    });
+    let captured = captured.collect();
     Some(Checkable {
         body: builder.finish(built.source, built.arg_count, built.c_variadic),
         facts,
@@ -181,6 +194,7 @@ pub(crate) fn checkable(
         entry: BasicBlock(is_coroutine as u32),
         variables,
         outside,
+        captured,
         resumes: resumes.into_iter().collect(),
         is_coroutine,
     })
@@ -440,6 +454,14 @@ impl<'a, 'h> Builder<'a, 'h> {
         let last = self.blocks[block.index()].stmts.len();
         if let (Some(facts), Some(last)) = (&mut self.facts, last.checked_sub(1)) {
             facts.assigns.insert((block, last), span);
+        }
+    }
+
+    /// Notes that what the last statement of `block` borrows is in use at once.
+    fn note_borrow(&mut self, block: BasicBlock) {
+        let last = self.blocks[block.index()].stmts.len();
+        if let (Some(facts), Some(last)) = (&mut self.facts, last.checked_sub(1)) {
+            facts.at_once.insert((block, last));
         }
     }
 

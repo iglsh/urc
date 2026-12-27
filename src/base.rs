@@ -202,6 +202,7 @@ pub(crate) fn type_context<'h>(
 ) -> TyCtxt<'h> {
     let pointer_width = sess.target().pointer_width;
     let mut tcx = TyCtxt::resume(answers, krate, &sess.dcx, pointer_width);
+    tcx.is_nightly = crate::sysroot::is_nightly;
     tcx.native_c_layout = urc_codegen::supports_target(sess.target());
     tcx.overflow_checks = sess.opts.overflow_checks;
     tcx.validate = sess.opts.validates();

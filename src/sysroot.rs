@@ -4,6 +4,7 @@
 //! first time a toolchain is used, into a cache directory.
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use urc_span::session::{ExternEntry, Options, Session};
 
 /// Bump when the recipe below changes.
@@ -158,7 +159,19 @@ pub(crate) fn active() -> Option<PathBuf> {
     ask("active", &["--print", "sysroot"], is_there).map(PathBuf::from)
 }
 
-/// What the `rustc` in the path says about its version, whose standard library it is.
+/// The `rustc` of the toolchain that `--sysroot` names, if it's one.
+static GIVEN: OnceLock<PathBuf> = OnceLock::new();
+
+/// Goes by the toolchain `sysroot` is of, not the one in the path.
+pub(crate) fn go_by(sysroot: &Path) {
+    let rustc = sysroot.join(format!("bin/rustc{}", std::env::consts::EXE_SUFFIX));
+    if rustc.is_file() {
+        let _ = GIVEN.set(rustc);
+    }
+}
+
+/// What the `rustc` in the path, or the one that's given, says about its version, whose
+/// standard library it is.
 pub(crate) fn version() -> Option<String> {
     ask("version", &["-vV"], |text| text.starts_with("rustc "))
 }
@@ -196,6 +209,11 @@ pub(crate) fn check_features(resolver: &urc_resolve::Resolver<'_>) {
     }
 }
 
+pub fn is_nightly() -> bool {
+    static NIGHTLY: OnceLock<bool> = OnceLock::new();
+    *NIGHTLY.get_or_init(|| channel_of_version() == "nightly")
+}
+
 /// The release channel of the toolchain. All goes with the bundled standard library.
 fn channel_of_version() -> &'static str {
     let version = version().unwrap_or_default();
@@ -209,7 +227,7 @@ fn channel_of_version() -> &'static str {
     }
 }
 
-/// The answer of the `rustc` in the path, if it's `usable`.
+/// The answer of the `rustc` in the path or the one that's given, if it's `usable`.
 fn ask(what: &str, arguments: &[&str], usable: impl Fn(&str) -> bool) -> Option<String> {
     // Asking takes longer than most compilations.
     let known =
@@ -220,10 +238,11 @@ fn ask(what: &str, arguments: &[&str], usable: impl Fn(&str) -> bool) -> Option<
     {
         return Some(answer);
     }
-    let output = std::process::Command::new("rustc")
-        .args(arguments)
-        .output()
-        .ok()?;
+    let output =
+        std::process::Command::new(GIVEN.get().map_or(Path::new("rustc"), PathBuf::as_path))
+            .args(arguments)
+            .output()
+            .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -249,6 +268,10 @@ fn choice() -> Option<u64> {
             .ok()
     };
     let mut hasher = std::hash::DefaultHasher::new();
+    if let Some(rustc) = GIVEN.get() {
+        (rustc, modified(rustc)).hash(&mut hasher);
+        return Some(hasher.finish());
+    }
     let path = std::env::var_os("PATH")?;
     let rustc = std::env::split_paths(&path)
         .map(|directory| directory.join(format!("rustc{}", std::env::consts::EXE_SUFFIX)))

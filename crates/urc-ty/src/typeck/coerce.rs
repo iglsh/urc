@@ -5,7 +5,7 @@ use super::{Adjust, Adjustment, Expectation, FnCtxt};
 use crate::infer::TypeError;
 use crate::traits::Eval;
 use crate::ty::*;
-use urc_hir::{ExprId, Mutability};
+use urc_hir::{ExprId, ExprKind, Mutability};
 use urc_span::{Diag, Span};
 
 impl<'a, 'h> FnCtxt<'a, 'h> {
@@ -30,8 +30,14 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let to = self.shallow(self.normalize(self.shallow(to)));
         if from == to {
             // Shared references are reborrowed too: a closure then captures what they point
-            // to, not the variable holding them, and can outlive it.
-            if let TyKind::Ref(inner, m) = *from.kind() {
+            // to, not the variable holding them, and can outlive it. What a block or the branches of an `if` or
+            // a `match` end with is already.
+            if let TyKind::Ref(inner, m) = *from.kind()
+                && !matches!(
+                    self.body.exprs[e.0 as usize].kind,
+                    ExprKind::If { .. } | ExprKind::Match { .. } | ExprKind::Block { .. }
+                )
+            {
                 self.add_adjustments(
                     e,
                     vec![

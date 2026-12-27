@@ -32,12 +32,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     )
             })
             .count();
-        let written = args.map_or(0, |args| {
-            args.args
-                .iter()
-                .filter(|argument| !matches!(argument, hir::GenericArg::Lifetime))
-                .count()
-        });
+        let written = args.map_or(0, |args| args.args.len());
         if written < required {
             self.emit(
                 Diag::error(format!(

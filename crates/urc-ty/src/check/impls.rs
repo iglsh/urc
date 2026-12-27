@@ -55,7 +55,7 @@ pub(super) fn check(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem) {
                 ))
                 .code("E0200"),
             ),
-            (false, true) if header.generics.may_dangle => None,
+            (false, true) if !header.generics.may_dangle.is_empty() => None,
             (false, true) => Some(
                 Diag::error(format!(
                     "implementing the trait `{}` is not unsafe",
@@ -250,7 +250,7 @@ fn compare(tcx: &TyCtxt<'_>, imp: DefId, tr: TraitRef, def: DefId, declaration: 
             },
         ) => {
             if same_generics(tcx, def, declaration, generics, expected)
-                && generics.lifetimes != expected.lifetimes
+                && generics.lifetimes.len() != expected.lifetimes.len()
             {
                 lifetimes_differ(tcx, item, generics);
             }

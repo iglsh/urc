@@ -6,20 +6,25 @@
 
 mod access;
 mod describe;
+mod lifetimes;
 mod loans;
 mod moves;
+mod regions;
 
 use crate::build::{Checkable, checkable};
 use crate::mir::*;
 use rayon::prelude::*;
 use std::cell::RefCell;
+use std::sync::Arc;
 use urc_hir::{self as hir, BodyId, BodyKind, ClosureId};
 use urc_span::{Diag, FxHashMap, Span};
+use urc_ty::regions::{Flows, Known};
 use urc_ty::traits::Eval;
-use urc_ty::{Args, Ty, TyCtxt, TyKind};
+use urc_ty::{Args, ClosureRef, Ty, TyCtxt, TyKind};
 
 /// Checks every body of the crates being compiled and reports what is wrong with them.
 pub fn check_bodies(tcx: &TyCtxt<'_>) {
+    let known = Known::default();
     let found: Vec<Vec<Diag>> = (0..tcx.hir.bodies.len())
         .into_par_iter()
         .map(|i| {
@@ -29,10 +34,12 @@ pub fn check_bodies(tcx: &TyCtxt<'_>) {
             if !code || !tcx.hir.is_checked(body.owner) || is_special(tcx, body.owner) {
                 return Vec::new();
             }
-            let mut diags = check(tcx, id, None);
+            // Those in a closure come before it: where they put things is known then.
+            let mut diags = Vec::new();
             for closure in 0..body.closures.len() {
-                diags.extend(check(tcx, id, Some(ClosureId(closure as u32))));
+                diags.extend(check(tcx, &known, id, Some(ClosureId(closure as u32))));
             }
+            diags.extend(check(tcx, &known, id, None));
             diags.sort_by_key(|diag| diag.primary_span().map(|span| span.lo));
             diags
         })
@@ -58,7 +65,7 @@ fn is_special(tcx: &TyCtxt<'_>, owner: hir::DefId) -> bool {
         })
 }
 
-fn check(tcx: &TyCtxt<'_>, id: BodyId, closure: Option<ClosureId>) -> Vec<Diag> {
+fn check(tcx: &TyCtxt<'_>, known: &Known, id: BodyId, closure: Option<ClosureId>) -> Vec<Diag> {
     let Some(checkable) = checkable(tcx, id, closure) else {
         return Vec::new();
     };
@@ -67,9 +74,44 @@ fn check(tcx: &TyCtxt<'_>, id: BodyId, closure: Option<ClosureId>) -> Vec<Diag> 
     checker.check_moves();
     checker.check_accesses();
     if checker.diags.is_empty() {
-        checker.check_loans();
+        checker.check_loans(known);
     }
     checker.diags
+}
+
+/// Where a closure puts what it gets.
+fn flows(tcx: &TyCtxt<'_>, known: &Known, closure: ClosureRef) -> Option<Arc<Flows>> {
+    if let Some(flows) = known.flows(closure) {
+        return Some(flows);
+    }
+    thread_local! {
+        /// A closure can call itself through the function that returns it.
+        static FINDING: RefCell<Vec<ClosureRef>> = const { RefCell::new(Vec::new()) };
+    }
+    if FINDING.with_borrow(|finding| finding.contains(&closure)) {
+        return None;
+    }
+    let id = BodyId(closure.body);
+    let checkable = checkable(tcx, id, Some(ClosureId(closure.index)))?;
+    let mut checker = Checker::new(tcx, tcx.hir.body(id), checkable);
+    FINDING.with_borrow_mut(|finding| finding.push(closure));
+    checker.find_flow();
+    checker.relate_regions(known);
+    FINDING.with_borrow_mut(|finding| finding.pop());
+    known.flows(closure)
+}
+
+/// Whether `inner` is `outer` or something in it.
+fn is_within(inner: &Place, outer: &Place) -> bool {
+    inner.local == outer.local
+        && inner.projection.len() >= outer.projection.len()
+        && (inner.projection.iter())
+            .zip(&outer.projection)
+            .all(|(a, b)| match (a, b) {
+                (PlaceElem::Field(a, _), PlaceElem::Field(b, _)) => a == b,
+                (PlaceElem::Index(_), _) | (_, PlaceElem::Index(_)) => false,
+                (a, b) => a == b,
+            })
 }
 
 /// Where in a body: a block, and one of its statements or, after them, its terminator.
@@ -262,6 +304,48 @@ impl<'a, 'h> Checker<'a, 'h> {
             (_, Some(terminator)) => terminator.span,
             _ => self.c.body.span,
         }
+    }
+
+    /// Where a local that `at` is about goes away: scopes end with a brace.
+    fn end_span(&self, at: At) -> Span {
+        let span = self.span_at(at);
+        let is_block = |e: &hir::Expr| matches!(e.kind, hir::ExprKind::Block(..)) && e.span == span;
+        match self.hir.exprs.iter().any(is_block) {
+            true => Span {
+                lo: span.hi - 1,
+                ..span
+            },
+            false => span,
+        }
+    }
+
+    /// Where a closure uses what it borrows at `at`: the first place in it that names it.
+    fn capture_span(&self, at: At, place: &Place) -> Span {
+        let closure = self.span_at(at);
+        let within = |span: Span| closure.lo <= span.lo && span.hi <= closure.hi;
+        let variable = self.c.variables.get(place.local.index()).copied().flatten();
+        let is_it = |e: &hir::Expr| match &e.kind {
+            hir::ExprKind::Path(hir::QPath::Resolved(None, path)) => {
+                matches!(path.res, hir::Res::Local(local) if variable.is_some_and(|v| v.0 == local))
+            }
+            _ => false,
+        };
+        let all = self.hir.exprs.iter().enumerate();
+        let named = all.filter(|(_, e)| within(e.span) && is_it(e));
+        let Some((mut index, first)) = named.min_by_key(|(_, e)| e.span.lo) else {
+            return closure;
+        };
+        let mut span = first.span;
+        let fields = place.projection.iter();
+        for _ in fields.filter(|element| matches!(element, PlaceElem::Field(..))) {
+            let of = |e: &hir::Expr| matches!(e.kind, hir::ExprKind::Field(of, _) if of.0 as usize == index);
+            let Some(outer) = self.hir.exprs.iter().position(of) else {
+                break;
+            };
+            index = outer;
+            span = self.hir.exprs[outer].span;
+        }
+        span
     }
 
     /// Where the program names `local` for what happens at `at`.

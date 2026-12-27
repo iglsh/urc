@@ -3,7 +3,7 @@
 use super::Builder;
 use crate::mir::*;
 use std::sync::Arc;
-use urc_hir::{DefId, FormatArgs, FormatCount, FormatPiece, FormatTrait, Mutability};
+use urc_hir::{DefId, ExprId, FormatArgs, FormatCount, FormatPiece, FormatTrait, Mutability};
 use urc_span::{Span, Symbol};
 use urc_ty::{Args, Const, GenericArg, Ty, TyKind};
 
@@ -20,10 +20,11 @@ impl Builder<'_, '_> {
         &mut self,
         dest: Place,
         block: BasicBlock,
+        e: ExprId,
         f: &FormatArgs,
         span: Span,
     ) -> BasicBlock {
-        match self.lower_format_args(dest, block, f, span) {
+        match self.lower_format_args(dest, block, e, f, span) {
             Ok(block) => block,
             Err(error) => {
                 self.emit(urc_span::Diag::error(error).span(span, ""));
@@ -36,6 +37,7 @@ impl Builder<'_, '_> {
         &mut self,
         dest: Place,
         mut block: BasicBlock,
+        e: ExprId,
         f: &FormatArgs,
         span: Span,
     ) -> Result<BasicBlock, String> {
@@ -181,7 +183,10 @@ impl Builder<'_, '_> {
         }
         let len = operands.len();
         let array_ty = Ty::array(argument_ty, Const::from_usize(len as u64));
-        let array = self.temp(array_ty, span);
+        // It's there for as long as what is borrowed for the arguments.
+        let array = self.new_local(array_ty, None, span, true);
+        let scope = self.scope_of(e);
+        self.scopes[scope].push(array);
         self.assign(
             block,
             Place::local(array),

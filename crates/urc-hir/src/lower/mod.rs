@@ -7,7 +7,7 @@ mod format;
 mod lifetimes;
 
 use crate::hir::*;
-use lifetimes::{Lifetime, Rib};
+use lifetimes::{Found, Rib};
 use std::sync::atomic::{AtomicU32, Ordering};
 use urc_resolve::cfg::{attr_item, attr_str_value};
 use urc_resolve::{ItemNode, Ns, PathResult, Resolver};
@@ -351,7 +351,7 @@ pub(crate) struct LowerCtx<'a, 's> {
 
 /// The types of constants and statics.
 const IN_STATIC: Rib = Rib::Elided {
-    lifetime: Lifetime::Static,
+    lifetime: Found::Static,
     strict: false,
 };
 
@@ -471,7 +471,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 if let ItemNode::Item(item) = &self.r.nodes[parent.0 as usize] {
                     let scope = self.generic_scope_of(parent, item);
                     self.generics.push(scope);
-                    self.declare_around(item);
+                    self.declare_around(parent, item);
                 }
             }
             _ => {}
@@ -563,18 +563,20 @@ impl<'a, 's> LowerCtx<'a, 's> {
             span: g.span,
             ..Generics::default()
         };
-        self.declare(&g.params);
+        self.declare(&g.params, Some(self.owner_of_lifetimes()));
         self.push_rib_of_lifetimes(Rib::Refused);
         let mut index = parent_count + has_self as u32;
         for p in &g.params {
-            out.may_dangle |= p
-                .attrs
-                .iter()
-                .any(|attr| attr.has_name(Symbol::intern("may_dangle")));
+            let may_dangle = Symbol::intern("may_dangle");
+            if p.attrs.iter().any(|attr| attr.has_name(may_dangle)) {
+                out.may_dangle.push(p.ident.name);
+            }
             let kind = match &p.kind {
                 ast::GenericParamKind::Lifetime => {
-                    out.lifetimes += 1;
-                    self.lower_bounds(&p.bounds);
+                    out.lifetimes.push(p.ident.name);
+                    let owner = self.owner_of_lifetimes();
+                    let longer = Lifetime::Param(owner, p.ident.name);
+                    self.lower_outlives(longer, &p.bounds, &mut out.outlives);
                     continue;
                 }
                 ast::GenericParamKind::Type { default } => GenericParamKind::Type {
@@ -617,8 +619,8 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     out.predicates.push(predicate);
                 }
                 ast::WherePredicateKind::Region { lifetime, bounds } => {
-                    self.check_lifetime(lifetime);
-                    self.lower_bounds(bounds);
+                    let longer = self.check_lifetime(lifetime);
+                    self.lower_outlives(longer, bounds, &mut out.outlives);
                 }
                 ast::WherePredicateKind::Eq { lhs_ty, rhs_ty } => {
                     let lhs = self.lower_ty(lhs_ty);
@@ -629,6 +631,19 @@ impl<'a, 's> LowerCtx<'a, 's> {
         }
         self.pop_rib_of_lifetimes();
         out
+    }
+
+    fn lower_outlives(
+        &mut self,
+        longer: Lifetime,
+        bounds: &[ast::GenericBound],
+        out: &mut Vec<(Lifetime, Lifetime)>,
+    ) {
+        for bound in self.lower_bounds(bounds) {
+            if let GenericBound::Outlives(shorter) = bound {
+                out.push((longer, shorter));
+            }
+        }
     }
 
     fn param_path(&self, ident: Ident, index: u32) -> QPath {
@@ -645,6 +660,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     res,
                     args: None,
                 }],
+                left_out: None,
                 span: ident.span,
             },
         )
@@ -761,7 +777,10 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 let scope = self.generic_scope_of(def, item);
                 self.generics.push(scope);
                 let generics = self.lower_generics(&imp.generics, false, None, 0);
-                self.push_rib_of_lifetimes(Rib::Fresh { strict: true });
+                self.push_rib_of_lifetimes(Rib::Fresh {
+                    strict: true,
+                    bound: false,
+                });
                 let of_trait = imp.of_trait.as_ref().map(|t| TraitRef {
                     path: self.lower_trait_path(&t.path),
                     span: t.path.span,
@@ -811,7 +830,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 self.generics.push(scope);
                 let generics = self.lower_generics(&c.generics, false, parent, parent_count);
                 let around = Rib::Elided {
-                    lifetime: Lifetime::Static,
+                    lifetime: Found::Static,
                     strict: true,
                 };
                 let ty = self.in_rib(around, |cx| cx.lower_ty(&c.ty));
@@ -940,7 +959,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
         let mut inputs = Vec::with_capacity(f.sig.decl.inputs.len());
         let mut names = Vec::new();
         let is_async = f.sig.header.coroutine_kind.is_some() && f.body.is_some();
-        let mut signature = self.start_signature(is_async);
+        let mut signature = self.start_signature(is_async, false);
         for p in &f.sig.decl.inputs {
             if matches!(p.ty.kind, ast::TyKind::CVarArgs) {
                 continue;
@@ -1237,16 +1256,15 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     is_const: !matches!(p.modifiers.constness, ast::BoundConstness::Never),
                 }),
                 ast::GenericBound::Outlives(lifetime) => {
-                    self.check_lifetime(lifetime);
-                    Some(GenericBound::Outlives)
+                    Some(GenericBound::Outlives(self.check_lifetime(lifetime)))
                 }
                 ast::GenericBound::Use(args, _) => {
-                    for arg in args {
-                        if let ast::PreciseCapturingArg::Lifetime(lifetime) = arg {
-                            self.check_lifetime(lifetime);
-                        }
-                    }
-                    None
+                    let lifetimes = args.iter().filter_map(|arg| match arg {
+                        ast::PreciseCapturingArg::Lifetime(lifetime) => Some(lifetime),
+                        _ => None,
+                    });
+                    let lifetimes = lifetimes.map(|lifetime| self.check_lifetime(lifetime));
+                    Some(GenericBound::Captures(lifetimes.collect()))
                 }
             })
             .collect()
@@ -1261,6 +1279,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 Path {
                     res: Res::Err,
                     segments: vec![seg],
+                    left_out: None,
                     span: path.span,
                 }
             }
@@ -1295,8 +1314,8 @@ impl<'a, 's> LowerCtx<'a, 's> {
             }
             K::Ptr(m) => TyKind::Ptr(m.mutbl, Box::new(self.lower_ty(&m.ty))),
             K::Ref(lifetime, m) | K::PinnedRef(lifetime, m) => {
-                self.check_reference(lifetime.as_ref(), t);
-                TyKind::Ref(m.mutbl, Box::new(self.lower_ty(&m.ty)))
+                let lifetime = self.check_reference(lifetime.as_ref(), t);
+                TyKind::Ref(lifetime, m.mutbl, Box::new(self.lower_ty(&m.ty)))
             }
             K::BareFn(f) => {
                 if let Some(param) = f.decl.inputs.iter().find(|p| p.is_self()) {
@@ -1384,6 +1403,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                                     res,
                                     args: None,
                                 }],
+                                left_out: None,
                                 span: t.span,
                             },
                         )),
@@ -1410,6 +1430,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                             res,
                             args: None,
                         }],
+                        left_out: None,
                         span: t.span,
                     },
                 )),
@@ -1489,7 +1510,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 for a in args {
                     match a {
                         ast::AngleBracketedArg::Arg(ast::GenericArg::Lifetime(lifetime)) => {
-                            self.check_lifetime(lifetime);
+                            out.lifetimes.push(self.check_lifetime(lifetime));
                         }
                         ast::AngleBracketedArg::Arg(ast::GenericArg::Type(t)) => {
                             // `Foo<N>` where `N` is a const parameter: a const argument.
@@ -1580,6 +1601,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                         kind: AssocConstraintKind::Equality(output),
                     }],
                     parenthesized: true,
+                    lifetimes: Vec::new(),
                     span: *span,
                 }
             }
@@ -1596,7 +1618,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
         inputs: impl Iterator<Item = &'t ast::P<ast::Ty>>,
         output: &ast::FnRetTy,
     ) -> (Vec<Ty>, Option<Ty>) {
-        let mut signature = self.start_signature(false);
+        let mut signature = self.start_signature(false, true);
         let inputs = inputs
             .map(|ty| {
                 self.start_input(false);
@@ -1749,15 +1771,17 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 }
                 _ => Res::Err,
             };
-            if ns == Ns::Type {
-                self.check_lifetimes_of(item_res, path, q.position + 1);
-            }
+            let left_out = match ns {
+                Ns::Type => self.check_lifetimes_of(item_res, path, q.position + 1),
+                _ => None,
+            };
             lowered.push(self.lower_segment(item_seg, item_res));
             let resolved = QPath::Resolved(
                 Some(Box::new(qty)),
                 Path {
                     res: item_res,
                     segments: lowered,
+                    left_out,
                     span: path.span,
                 },
             );
@@ -1892,9 +1916,10 @@ impl<'a, 's> LowerCtx<'a, 's> {
             self.library_uses
                 .push((def, segs[resolved_len - 1].ident.span));
         }
-        if ns == Ns::Type {
-            self.check_lifetimes_of(res, path, resolved_len);
-        }
+        let left_out = match ns {
+            Ns::Type => self.check_lifetimes_of(res, path, resolved_len),
+            _ => None,
+        };
         let mut lowered: Vec<PathSegment> = Vec::with_capacity(resolved_len);
         for (i, s) in segs[..resolved_len].iter().enumerate() {
             let r = if i + 1 == resolved_len { res } else { Res::Err };
@@ -1905,6 +1930,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
             Path {
                 res,
                 segments: lowered,
+                left_out,
                 span: path.span,
             },
         );

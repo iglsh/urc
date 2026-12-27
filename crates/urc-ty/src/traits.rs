@@ -2212,7 +2212,15 @@ impl<'a, 'h> Solver<'a, 'h> {
         });
         let sel = r.ok()?;
         match sel.kind {
-            SelectionKind::Impl { def, args } => Some((def, self.infcx.resolve_args(args))),
+            SelectionKind::Impl { def, args } => {
+                let mut args = self.infcx.resolve_args(args);
+                // What only its bounds say: `B` of `F: FnMut(I::Item) -> B`.
+                if args.has_infer() {
+                    self.solve_now(sel.nested);
+                    args = self.infcx.resolve_args(args);
+                }
+                Some((def, args))
+            }
             _ => None,
         }
     }
