@@ -30,6 +30,7 @@ urc-mir = { path = "crates/urc-mir", version = "=0.1.1" }
 urc-codegen = { path = "crates/urc-codegen", version = "=0.1.1" }
 rayon.workspace = true
 mimalloc.workspace = true
+libc.workspace = true
 serde_json = "1"
 
 [workspace]

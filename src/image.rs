@@ -148,7 +148,7 @@ impl Place {
         self.directory.join(format!("{}.failed", self.name))
     }
 
-    /// Exists while a process makes the image, or after it failed to.
+    /// Exists while a process makes the image, whose number is in it, or after it failed to.
     fn claim(&self) -> PathBuf {
         self.directory.join(format!("{}.claim", self.name))
     }
@@ -283,10 +283,28 @@ fn claim(place: &Place) -> std::io::Result<()> {
     std::fs::create_dir_all(&place.directory)?;
     let claim = place.claim();
     let age = std::fs::metadata(&claim).and_then(|file| file.modified());
-    if age.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > PATIENCE)) {
+    let old = age.is_ok_and(|time| time.elapsed().is_ok_and(|age| age > PATIENCE));
+    let maker = std::fs::read_to_string(&claim).ok();
+    let gone = (maker.and_then(|maker| maker.parse().ok())).is_some_and(|maker| !is_running(maker));
+    if old || gone {
         std::fs::remove_file(&claim)?;
     }
     std::fs::File::create_new(claim).map(drop)
+}
+
+/// Whether there is a process of this number. It may be another one by now.
+fn is_running(process: i32) -> bool {
+    #[cfg(unix)]
+    {
+        // SAFETY: no signal is sent.
+        let found = unsafe { libc::kill(process, 0) } == 0;
+        found || std::io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = process;
+        true
+    }
 }
 
 /// This executable, as a compiler with other arguments.
@@ -322,6 +340,7 @@ pub(crate) fn run(args: &[String]) -> Option<i32> {
         return Some(1);
     };
     let place = Place::of(&opts, kind == "dependencies")?;
+    let _ = std::fs::write(place.claim(), std::process::id().to_string());
     if let Err(error) = record(&opts, &place) {
         eprintln!("error: no compiler image: {error}");
         return Some(1);
@@ -360,6 +379,7 @@ fn record(opts: &Options, place: &Place) -> std::io::Result<()> {
     if result.is_ok() {
         let _ = std::fs::remove_file(place.claim());
     } else {
+        let _ = std::fs::write(place.claim(), "failed");
         let _ = std::fs::remove_file(&unfinished);
         if place.dependencies {
             let _ = std::fs::write(place.failure(), "");
