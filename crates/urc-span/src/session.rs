@@ -191,6 +191,12 @@ impl Default for Options {
 }
 
 impl Options {
+    /// Whether to look for mistakes that later stages don't need to know about. Published
+    /// packages, which Cargo caps the lints of, have none; `URC_CHECK_ALL=1` checks them too.
+    pub fn validates(&self) -> bool {
+        self.cap_lints.as_deref() != Some("allow") || std::env::var_os("URC_CHECK_ALL").is_some()
+    }
+
     /// Native binaries and explicit object emission need dependency bodies for
     /// monomorphization. Source-backed libraries and metadata checks do not.
     pub fn needs_dependency_bodies(&self) -> bool {

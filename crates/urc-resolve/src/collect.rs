@@ -50,6 +50,7 @@ fn empty_resolver(sess: &Session, crate_name: Symbol) -> Resolver<'_> {
         extern_artifacts: Default::default(),
         metadata_dependencies_seen: Default::default(),
         interface_crates: Default::default(),
+        validate: sess.opts.validates(),
         checked_crates: [crate::CrateNum::LOCAL].into_iter().collect(),
         source_contexts: Default::default(),
         unavailable_crates: Default::default(),

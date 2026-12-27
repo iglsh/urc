@@ -45,8 +45,8 @@ pub(crate) struct LabelScope {
 #[derive(Default)]
 pub(crate) struct BodyBuilder {
     exprs: Vec<Expr>,
-    pats: Vec<Pat>,
-    locals: Vec<Local>,
+    pub(crate) pats: Vec<Pat>,
+    pub(crate) locals: Vec<Local>,
     loops: Vec<LoopData>,
     closures: Vec<ClosureData>,
     /// Local scopes, innermost last: (name, hygiene context, local).
@@ -177,6 +177,7 @@ impl LowerCtx<'_, '_> {
             self.commit_bindings();
             params.push(pat);
         }
+        self.check_bindings(&params);
         let value = self.lower_block_expr(block, None);
         self.finish_body(BodyKind::Fn, params, value, block.span)
     }
@@ -543,6 +544,7 @@ impl LowerCtx<'_, '_> {
                     };
                     // The binding is visible after its initializer: a new rib.
                     let pat = self.lower_pat_top(&l.pat);
+                    self.check_bindings(&[pat]);
                     self.push_rib();
                     self.commit_bindings();
                     stmts.push(Stmt {
@@ -669,6 +671,7 @@ impl LowerCtx<'_, '_> {
             K::Let(p, init, _) => {
                 let init = self.lower_expr(init);
                 let pat = self.lower_pat_top(p);
+                self.check_bindings(&[pat]);
                 self.commit_bindings();
                 ExprKind::Let { pat, init }
             }
@@ -819,6 +822,8 @@ impl LowerCtx<'_, '_> {
                     };
                     params.push((pat, ty));
                 }
+                let pats: Vec<PatId> = params.iter().map(|&(pat, _)| pat).collect();
+                self.check_bindings(&pats);
                 let ret = match &c.fn_decl.output {
                     ast::FnRetTy::Default(_) => None,
                     ast::FnRetTy::Ty(t) => Some(self.lower_ty(t)),
@@ -965,6 +970,7 @@ impl LowerCtx<'_, '_> {
         self.push_rib();
         let first = self.b().pats.len();
         let pat = self.lower_pat_top(&a.pat);
+        self.check_bindings(&[pat]);
         let never = |pat: &Pat| matches!(pat.kind, PatKind::Never | PatKind::Err);
         if a.body.is_none() && !self.b().pats[first..].iter().any(never) {
             self.emit(err(a.span, "`match` arm with no body"));
@@ -1078,6 +1084,7 @@ impl LowerCtx<'_, '_> {
 
         self.push_rib();
         let user_pat = self.lower_pat_top(pat);
+        self.check_bindings(&[user_pat]);
         self.commit_bindings();
         let some_pat = self.alloc_pat(
             PatKind::TupleStruct {

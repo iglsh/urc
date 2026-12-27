@@ -73,6 +73,8 @@ pub(crate) fn options(opts: &Options) -> Options {
         overflow_checks: opts.overflow_checks,
         panic: opts.panic,
         time_passes: opts.time_passes,
+        // It was checked when it was made.
+        cap_lints: Some("allow".to_owned()),
         // Functions are there with their bodies if they are for code.
         emit: vec![(EmitKind::Obj, None)],
         ..Options::default()
@@ -202,6 +204,7 @@ pub(crate) fn type_context<'h>(
     let mut tcx = TyCtxt::resume(answers, krate, &sess.dcx, pointer_width);
     tcx.native_c_layout = urc_codegen::supports_target(sess.target());
     tcx.overflow_checks = sess.opts.overflow_checks;
+    tcx.validate = sess.opts.validates();
     tcx.interpreter = Some(urc_codegen::const_interpreter(sess.target()));
     tcx.kept_types = Some(urc_codegen::kept_types);
     tcx

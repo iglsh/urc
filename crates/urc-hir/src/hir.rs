@@ -832,26 +832,7 @@ impl Body {
 
     /// The patterns directly inside a pattern, in source order.
     pub fn pat_children(&self, p: PatId) -> Vec<PatId> {
-        match &self.pat(p).kind {
-            PatKind::Binding { sub, .. } => sub.iter().copied().collect(),
-            PatKind::Struct { fields, .. } => fields.iter().map(|f| f.pat).collect(),
-            PatKind::TupleStruct { pats, .. } | PatKind::Tuple { pats, .. } | PatKind::Or(pats) => {
-                pats.clone()
-            }
-            PatKind::Box(s) | PatKind::Deref(s) | PatKind::Ref(s, _) => vec![*s],
-            PatKind::Slice {
-                before,
-                rest,
-                after,
-                ..
-            } => before.iter().chain(rest).chain(after).copied().collect(),
-            PatKind::Wild
-            | PatKind::Never
-            | PatKind::Err
-            | PatKind::Path(_)
-            | PatKind::Lit(_)
-            | PatKind::Range { .. } => Vec::new(),
-        }
+        self.pat(p).children()
     }
 
     pub fn pat(&self, id: PatId) -> &Pat {
@@ -1217,6 +1198,32 @@ pub enum FormatCount {
 pub struct Pat {
     pub kind: PatKind,
     pub span: Span,
+}
+
+impl Pat {
+    /// The patterns directly inside a pattern, in source order.
+    pub fn children(&self) -> Vec<PatId> {
+        match &self.kind {
+            PatKind::Binding { sub, .. } => sub.iter().copied().collect(),
+            PatKind::Struct { fields, .. } => fields.iter().map(|f| f.pat).collect(),
+            PatKind::TupleStruct { pats, .. } | PatKind::Tuple { pats, .. } | PatKind::Or(pats) => {
+                pats.clone()
+            }
+            PatKind::Box(s) | PatKind::Deref(s) | PatKind::Ref(s, _) => vec![*s],
+            PatKind::Slice {
+                before,
+                rest,
+                after,
+                ..
+            } => before.iter().chain(rest).chain(after).copied().collect(),
+            PatKind::Wild
+            | PatKind::Never
+            | PatKind::Err
+            | PatKind::Path(_)
+            | PatKind::Lit(_)
+            | PatKind::Range { .. } => Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

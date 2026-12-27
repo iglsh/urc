@@ -1,6 +1,7 @@
 //! AST → HIR: items and their signatures, generics, types and paths.
 
 mod asm;
+mod bindings;
 mod body;
 mod format;
 
@@ -339,6 +340,8 @@ pub(crate) struct LowerCtx<'a, 's> {
     /// Bodies being lowered (an array length inside a function body nests).
     pub(crate) body_stack: Vec<body::BodyBuilder>,
     library_uses: Vec<(DefId, Span)>,
+    /// Whether to look for mistakes that make no difference to later stages.
+    pub(crate) validate: bool,
 }
 
 pub(crate) fn err(span: Span, msg: impl Into<String>) -> Diag {
@@ -358,6 +361,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
             synthetic_base: 0,
             body_stack: Vec::new(),
             library_uses: Vec::new(),
+            validate: r.validate && r.checked_crates.contains(&r.def(owner).krate),
         }
     }
 

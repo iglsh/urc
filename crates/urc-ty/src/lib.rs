@@ -5,6 +5,7 @@
 //! computed on first use and cached per definition, from any thread: type checking runs
 //! on all cores, each body independently.
 
+mod check;
 pub mod collect;
 pub mod consteval;
 pub mod fold;
@@ -77,6 +78,8 @@ pub struct TyCtxt<'h> {
     pub pointer_width: u32,
     pub native_c_layout: bool,
     pub overflow_checks: bool,
+    /// Whether to look for mistakes that make no difference to later stages.
+    pub validate: bool,
     pub common_lang: CommonLangItems,
     q: collect::Queries,
     typeck: Vec<OnceLock<Arc<typeck::TypeckResults>>>,
@@ -262,6 +265,7 @@ impl<'h> TyCtxt<'h> {
             pointer_width,
             native_c_layout: false,
             overflow_checks: true,
+            validate: false,
             common_lang,
             q,
             typeck,
@@ -591,6 +595,7 @@ impl<'h> TyCtxt<'h> {
                 let body = self.hir.body(BodyId(i as u32));
                 if self.hir.is_checked(body.owner) {
                     self.check_coroutines(BodyId(i as u32));
+                    self.validate_body(BodyId(i as u32));
                 }
             });
         self.validate_named_opaques();
@@ -737,6 +742,7 @@ impl<'h> TyCtxt<'h> {
                         checked(owner, false);
                     }
                     self.check_coroutines(BodyId(i as u32));
+                    self.validate_body(BodyId(i as u32));
                     if remaining[owner as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
                         checked(owner, true);
                     }

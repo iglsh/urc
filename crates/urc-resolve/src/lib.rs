@@ -224,6 +224,8 @@ pub struct Resolver<'s> {
     pub(crate) expanded_bodies: FxHashSet<CrateNum>,
     pub interface_crates: FxHashSet<CrateNum>,
     pub checked_crates: FxHashSet<CrateNum>,
+    /// Whether to look for mistakes that make no difference to later stages.
+    pub validate: bool,
     source_contexts: FxHashMap<CrateNum, urc_span::session::SourceContext>,
     pub sess: &'s Session,
     pub edition: Edition,

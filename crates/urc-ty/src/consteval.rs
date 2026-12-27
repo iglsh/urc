@@ -545,6 +545,10 @@ impl TyCtxt<'_> {
         }
     }
 
+    pub(crate) fn byte_literal(&self, body: &hir::Body, expr: hir::ExprId) -> Option<Vec<u8>> {
+        self.byte_data(body, expr, 0)
+    }
+
     fn byte_data(&self, b: &hir::Body, e: hir::ExprId, depth: u32) -> Option<Vec<u8>> {
         if depth > 64 {
             return None;
