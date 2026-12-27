@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use urc_span::session::{ExternEntry, Options, Session};
 
 /// Bump when the recipe below changes.
-const VERSION: u32 = 5;
+const VERSION: u32 = 7;
 
 struct Crate {
     name: &'static str,
@@ -93,7 +93,7 @@ const CRATES: &[Crate] = &[
     Crate {
         name: "std",
         vendored: false,
-        features: &[],
+        features: &["backtrace"],
         dependencies: &[
             ("core", "core"),
             ("alloc", "alloc"),

@@ -284,7 +284,7 @@ impl Finished {
             let named = matches!(inst.kind, InstanceKind::Item(def) if named(def));
             if shim || named {
                 let symbol = cx.symbol_for(inst);
-                for symbol in [symbol, crate::func::tracked_symbol(symbol)] {
+                for symbol in [symbol, crate::mangle::tracked_symbol(symbol)] {
                     missing.push((symbol, NodeKind::Missing(inst)));
                     if named {
                         private.insert(symbol);
@@ -407,7 +407,7 @@ impl CodegenCx<'_, '_> {
                         }
                         let symbol = self.symbol_for(inst);
                         prebuilt.add(
-                            crate::func::tracked_symbol(symbol),
+                            crate::mangle::tracked_symbol(symbol),
                             Made::Other(NodeKind::Missing(inst)),
                         );
                         prebuilt.add(symbol, Made::Other(NodeKind::Missing(inst)));

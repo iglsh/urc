@@ -434,7 +434,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             let symbol = self.symbol_for(inst);
             methods.push(
                 if self.tracked_definition(Instance::item(def, args)).is_some() {
-                    func::tracked_symbol(symbol)
+                    mangle::tracked_symbol(symbol)
                 } else {
                     symbol
                 },

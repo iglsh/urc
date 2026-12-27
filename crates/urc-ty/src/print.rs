@@ -331,6 +331,16 @@ fn format_type(t: Ty, names: Option<Names<'_, '_>>) -> String {
     }
 }
 
+/// How symbols name an implementation: `path::Type<T>`, or `<path::Type<T> as path::Trait>`.
+pub fn impl_name(tcx: &TyCtxt<'_>, def: DefId) -> String {
+    let Some(tr) = tcx.impl_trait_ref(def) else {
+        return type_name(tcx, tcx.type_of(def));
+    };
+    let trait_args = args_to_string(&tr.args.as_slice()[1..], Some(Names::new(tcx)));
+    let trait_ = tcx.def_path(tr.def);
+    format!("<{} as {trait_}{trait_args}>", type_name(tcx, tr.self_ty()))
+}
+
 fn function_item_name(tcx: &TyCtxt<'_>, def: DefId, args: Args) -> String {
     let Some(container) = tcx.assoc_container(def) else {
         return format!(

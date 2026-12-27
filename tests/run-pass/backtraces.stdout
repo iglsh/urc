@@ -1,0 +1,6 @@
+true
+backtraces::Cat<T>::purr
+<backtraces::Cat<T> as backtraces::Speak>::speak
+<[u8; 2] as backtraces::Speak>::speak
+backtraces::free
+backtraces::main

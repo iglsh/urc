@@ -19,11 +19,11 @@ fn escape(s: &str) -> String {
             '*' => out.push_str("$BP$"),
             '@' => out.push_str("$SP$"),
             ',' => out.push_str("$C$"),
-            ':' => out.push_str(".."),
+            ':' | '-' => out.push('.'),
             c => out.push_str(&format!("$u{:x}$", c as u32)),
         }
     }
-    if out.starts_with(|c: char| c.is_ascii_digit()) {
+    if out.starts_with(|c: char| c.is_ascii_digit() || c == '$') {
         out.insert(0, '_');
     }
     out
@@ -43,11 +43,42 @@ fn mangle_path(parts: &[String], hash: u64) -> Name {
     s.into()
 }
 
+/// The path of a definition. What's in an implementation has its type for a path.
 fn path_parts(tcx: &TyCtxt<'_>, def: DefId) -> Vec<String> {
-    tcx.def_path(def)
-        .split("::")
-        .map(|s| s.to_string())
-        .collect()
+    let mut inside = Vec::new();
+    let mut container = Some(def);
+    while let Some(outer) = container {
+        if let urc_hir::DefKind::Impl { .. } = tcx.hir.def_kind(outer) {
+            let name = urc_ty::print::impl_name(tcx, outer);
+            let plain = !name.contains(['<', '[', '(', '&', '*', ' ']);
+            let mut parts: Vec<String> = match name.find('<') {
+                _ if plain => name.split("::").map(str::to_owned).collect(),
+                // `path::Type<path::Argument>`
+                Some(start) if start > 0 && !name[..start].contains(['[', '(', '&', '*', ' ']) => {
+                    let split = name[..start].rfind("::").map_or(0, |at| at + 2);
+                    let path = name[..split].split("::").filter(|part| !part.is_empty());
+                    path.chain([&name[split..]]).map(str::to_owned).collect()
+                }
+                _ => vec![name],
+            };
+            parts.extend(inside.into_iter().rev());
+            return parts;
+        }
+        inside.push(tcx.hir.name(outer).to_string());
+        container = tcx.hir.parent(outer);
+    }
+    tcx.def_path(def).split("::").map(str::to_owned).collect()
+}
+
+/// The symbol of a function that is told where it's called from.
+pub(crate) fn tracked_symbol(symbol: Name) -> Name {
+    let name = symbol.as_str();
+    match name.len().checked_sub("h0123456789abcdefE".len()) {
+        Some(at) if name.starts_with("_ZN") && name[at..].starts_with('h') => {
+            format!("{}h{:016x}E", &name[..at], hash_of(("tracked", name))).into()
+        }
+        _ => format!(".Lurc.caller.{name}").into(),
+    }
 }
 
 fn hash_of(x: impl Hash) -> u64 {
@@ -93,9 +124,21 @@ pub fn symbol_name(tcx: &TyCtxt<'_>, inst: Instance) -> Name {
         }
         InstanceKind::Closure(c) => {
             let mut parts = path_parts(tcx, c.owner);
-            parts.push(format!("{{closure#{}}}", c.index));
+            parts.push("{{closure}}".to_owned());
             let key = (c, inst.args);
             mangle_path(&parts, hash_of(key))
+        }
+        InstanceKind::CoroutinePoll(c) => {
+            let mut parts = path_parts(tcx, c.owner);
+            parts.push("{{closure}}".to_owned());
+            mangle_path(&parts, hash_of((inst.kind, inst.args)))
+        }
+        InstanceKind::VtableShim(d)
+        | InstanceKind::ClosureCallShim(d)
+        | InstanceKind::FnPtrCallShim(d)
+        | InstanceKind::FnPtrConversionShim(d)
+        | InstanceKind::ReifyShim(d) => {
+            mangle_path(&path_parts(tcx, d), hash_of((inst.kind, inst.args)))
         }
         // The same for every allocator: the callers can be compiled before it's known.
         InstanceKind::AllocatorShim { function, .. } => {

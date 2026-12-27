@@ -12,6 +12,7 @@
 use crate::CodegenCx;
 use crate::homes::{self, Home};
 use crate::machine::*;
+use crate::mangle::tracked_symbol;
 use crate::scalar::{ArgReg, Held};
 use crate::x86_64::abi::{PassMode, RegClass, classify_c, classify_rust};
 use std::cell::RefCell;
@@ -185,10 +186,6 @@ pub(crate) struct FnGen<'c, 'a, 'h> {
     pub(crate) cold: Vec<(Label, Terminator, Scope)>,
     saved: (u8, u8),
     mono_types: RefCell<urc_span::FxHashMap<Ty, Ty>>,
-}
-
-pub(crate) fn tracked_symbol(symbol: Name) -> Name {
-    format!(".Lurc.caller.{symbol}").into()
 }
 
 fn align_up(x: i32, a: i32) -> i32 {
