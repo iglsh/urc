@@ -877,6 +877,11 @@ impl BodyExpander<'_, '_> {
                         m.style = MacStmtStyle::Semicolon;
                     }
                 }
+                // `x empty!();` isn't `x`, but `x empty! {}` is.
+                if stmts.is_empty() && style == MacStmtStyle::Semicolon {
+                    block.stmts[i].kind = StmtKind::Empty;
+                    continue;
+                }
                 block.stmts.splice(i..=i, stmts);
                 continue;
             }

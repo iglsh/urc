@@ -147,7 +147,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             }
             return if op.is_comparison() { Ty::BOOL } else { lt_s };
         }
-        let result = self.check_overloaded_binop(e, op, l, r, lt, rt, span);
+        let result = self.check_overloaded_binop(e, op, r, lt, rt, span);
         // A crate that brings its own operators gives them a meaning of their own.
         let from_core = (self.tcx.lang_item(op_lang(op).0))
             .is_some_and(|trait_| !self.tcx.hir.is_local(trait_));
@@ -182,9 +182,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         &self,
         e: ExprId,
         op: BinOpKind,
-        l: ExprId,
         r: ExprId,
-        mut lt: Ty,
+        lt: Ty,
         mut rt: Ty,
         span: Span,
     ) -> Ty {
@@ -196,45 +195,20 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let mut args = Args::from_tys(&[lt, rt]);
         let mut tr = TraitRef::new(trait_, args);
         if self.evaluate(Predicate::Trait(tr)) == Eval::Fails {
-            let coerced = if self.attempt(|| self.try_coerce(r, rt, lt)).is_ok() {
-                rt = lt;
-                true
-            } else if self.attempt(|| self.try_coerce(l, lt, rt)).is_ok() {
-                lt = rt;
-                true
-            } else {
-                let mut matched = None;
-                for imp in self.operator_impls(trait_) {
-                    let res = self.attempt(|| {
-                        let imp_args = self.solver().fresh_args(imp);
-                        let imp_tr = self.tcx.impl_trait_ref(imp).ok_or(())?.subst(imp_args);
-                        if imp_tr.args.len() < 2 {
-                            return Err(());
-                        }
-                        self.infcx.unify(imp_tr.args.ty(0), lt).map_err(|_| ())?;
-                        let rhs_ty = self.resolve(imp_tr.args.ty(1));
-                        self.try_coerce(r, rt, rhs_ty).map_err(|_| ())?;
-                        Ok(rhs_ty)
-                    });
-                    if let Ok(rhs_ty) = res {
-                        matched = Some(rhs_ty);
-                        break;
-                    }
-                }
-                if let Some(rhs_ty) = matched {
-                    rt = rhs_ty;
-                    true
-                } else {
-                    false
-                }
-            };
-            if coerced {
+            let coerced = self.coerce_operand(trait_, lt, r, rt);
+            if let Some(coerced) = coerced {
+                rt = coerced;
                 args = Args::from_tys(&[lt, rt]);
                 tr = TraitRef::new(trait_, args);
             }
         }
         if self.evaluate(Predicate::Trait(tr)) == Eval::Fails {
-            self.report_binop(op, lt, rt, span);
+            let any = TraitRef::new(trait_, Args::from_tys(&[lt, self.next_ty_var(span)]));
+            if self.evaluate(Predicate::Trait(any)) == Eval::Fails {
+                self.report_binop(op, lt, rt, span);
+            } else {
+                self.report_operands(op, lt, rt, span);
+            }
             return Ty::ERROR;
         }
         self.register(Predicate::Trait(tr), span);
@@ -260,11 +234,51 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         )))
     }
 
-    /// The implementations of an operator that the code being checked can see.
-    fn operator_impls(&self, trait_: DefId) -> impl Iterator<Item = DefId> + use<'a, 'h> {
-        let (tcx, owner) = (self.tcx, self.solver().env.def);
-        let impls = tcx.trait_impls(trait_).iter().copied();
-        impls.filter(move |&imp| owner.is_none_or(|owner| tcx.hir.impl_visible_from(imp, owner)))
+    /// Coerces the right operand to what the operator takes for the left one, if that's only one
+    /// type.
+    fn coerce_operand(&self, trait_: DefId, lt: Ty, r: ExprId, rt: Ty) -> Option<Ty> {
+        let coerced = self.attempt(|| {
+            let taken = if rt == Ty::NEVER {
+                lt
+            } else {
+                let taken = self.next_ty_var(self.span(r));
+                let tr = TraitRef::new(trait_, Args::from_tys(&[lt, taken]));
+                let crate::traits::SelectResult::Ok(selection) = self.solver().select(tr) else {
+                    return Err(());
+                };
+                // `&A: PartialOrd<&B>` leaves it to `A: PartialOrd<B>` what `B` is.
+                self.solver().solve_now(selection.nested);
+                self.resolve(taken)
+            };
+            if taken.is_ty_var() {
+                return Err(());
+            }
+            self.try_coerce(r, rt, taken).map_err(|_| ())?;
+            Ok(taken)
+        });
+        coerced.ok()
+    }
+
+    /// The operator takes something else on the right.
+    fn report_operands(&self, op: BinOpKind, lt: Ty, rt: Ty, span: Span) {
+        let (l, r) = (self.resolve(lt), self.resolve(rt));
+        if l.has_errors() || r.has_errors() {
+            return;
+        }
+        let name = |ty| crate::check::type_name(self.tcx, ty);
+        let (l, r) = (name(l), name(r));
+        use BinOpKind::*;
+        let message = match op {
+            Eq | Ne | Lt | Le | Gt | Ge => format!("can't compare `{l}` with `{r}`"),
+            Add => format!("cannot add `{r}` to `{l}`"),
+            Sub => format!("cannot subtract `{r}` from `{l}`"),
+            Mul => format!("cannot multiply `{l}` by `{r}`"),
+            Div => format!("cannot divide `{l}` by `{r}`"),
+            Rem => format!("cannot calculate the remainder of `{l}` divided by `{r}`"),
+            _ => format!("no implementation for `{l} {} {r}`", op.as_str()),
+        };
+        let label = format!("no implementation for `{l} {} {r}`", op.as_str());
+        self.emit(Diag::error(message).code("E0277").span(span, label));
     }
 
     fn report_binop(&self, op: BinOpKind, lt: Ty, rt: Ty, span: Span) {
@@ -314,25 +328,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let mut args = Args::from_tys(&[lt, rt]);
         let mut tr = TraitRef::new(trait_, args);
         if self.evaluate(Predicate::Trait(tr)) == Eval::Fails {
-            let mut matched = None;
-            for imp in self.operator_impls(trait_) {
-                let res = self.attempt(|| {
-                    let imp_args = self.solver().fresh_args(imp);
-                    let imp_tr = self.tcx.impl_trait_ref(imp).ok_or(())?.subst(imp_args);
-                    if imp_tr.args.len() < 2 {
-                        return Err(());
-                    }
-                    self.infcx.unify(imp_tr.args.ty(0), lt).map_err(|_| ())?;
-                    let rhs_ty = self.resolve(imp_tr.args.ty(1));
-                    self.try_coerce(r, rt, rhs_ty).map_err(|_| ())?;
-                    Ok(rhs_ty)
-                });
-                if let Ok(rhs_ty) = res {
-                    matched = Some(rhs_ty);
-                    break;
-                }
-            }
-            if let Some(rhs_ty) = matched {
+            if let Some(rhs_ty) = self.coerce_operand(trait_, lt, r, rt) {
                 rt = rhs_ty;
                 args = Args::from_tys(&[lt, rt]);
                 tr = TraitRef::new(trait_, args);
@@ -421,6 +417,13 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     _ => t.is_integral() || t == Ty::BOOL,
                 };
                 if builtin || t.is_error() {
+                    // `-5` may turn out to be of a type without negative numbers.
+                    if op == UnOp::Neg
+                        && t.is_infer()
+                        && let Some(neg) = self.tcx.lang_item("neg")
+                    {
+                        self.register_trait(neg, Args::from_tys(&[t]), span);
+                    }
                     return t;
                 }
                 let (lang, method) = if op == UnOp::Neg {

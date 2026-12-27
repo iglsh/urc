@@ -413,6 +413,8 @@ pub struct ItemAttrs {
     pub naked: bool,
     pub thread_local: bool,
     pub rustc_intrinsic: bool,
+    /// Whether an impl is one that a `derive` wrote.
+    pub automatically_derived: bool,
     pub must_use: bool,
     pub non_exhaustive: bool,
     /// `#[rustc_*]` attributes that change semantics (`rustc_box`, `rustc_nounwind`, …).
@@ -947,6 +949,8 @@ pub struct Block {
 #[derive(Clone, Debug)]
 pub struct Stmt {
     pub kind: StmtKind,
+    /// Whether a semicolon says that the value of an expression isn't used.
+    pub semi: bool,
     pub span: Span,
 }
 

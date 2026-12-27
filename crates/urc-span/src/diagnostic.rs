@@ -120,6 +120,8 @@ pub struct DiagCtxt {
     color: bool,
     /// Held while printing, so diagnostics from different threads don't interleave.
     out: Mutex<()>,
+    /// The errors that were printed: the same thing can be found on more than one way.
+    printed: Mutex<std::collections::HashSet<String>>,
     /// When set, diagnostics are kept instead of printed (tests, speculative parsing).
     buffer: Option<Mutex<Vec<Diag>>>,
 }
@@ -142,6 +144,28 @@ pub fn muted<R>(run: impl FnOnce() -> R) -> (R, bool) {
     (result, MUTED.replace(before) == Muted::Hit)
 }
 
+/// Where a macro of the standard library was called if that's where `span` is in: its text says
+/// nothing to who called it.
+fn outside_of_std(mut span: Span) -> Span {
+    let in_std = |span: Span| {
+        let file = crate::source_map().file_of(span.lo)?;
+        let path = file.path.as_ref()?.to_str()?;
+        path.contains("/rustlib/src/rust/library/").then_some(())
+    };
+    while in_std(span).is_some() {
+        let outer = span.ctxt.outer_expn();
+        if outer == crate::hygiene::ExpnId::ROOT {
+            break;
+        }
+        let origin = outer.data().call_site;
+        if origin.is_dummy() || origin == span {
+            break;
+        }
+        span = origin;
+    }
+    span
+}
+
 impl DiagCtxt {
     pub fn new(color: bool) -> DiagCtxt {
         DiagCtxt {
@@ -149,6 +173,7 @@ impl DiagCtxt {
             warnings: AtomicUsize::new(0),
             color,
             out: Mutex::new(()),
+            printed: Mutex::default(),
             buffer: None,
         }
     }
@@ -161,10 +186,20 @@ impl DiagCtxt {
         }
     }
 
-    pub fn emit(&self, diag: Diag) {
+    pub fn emit(&self, mut diag: Diag) {
         if MUTED.get() != Muted::No {
             MUTED.set(Muted::Hit);
             return;
+        }
+        for label in &mut diag.labels {
+            label.span = outside_of_std(label.span);
+        }
+        let is_shown = self.buffer.is_none() && self.error_count() <= MAX_PRINTED_ERRORS;
+        if diag.level == Level::Error && is_shown && !diag.labels.is_empty() {
+            let mut printed = self.printed.lock().unwrap_or_else(|e| e.into_inner());
+            if !printed.insert(render_human(&diag, false)) {
+                return;
+            }
         }
         match diag.level {
             Level::Error => {

@@ -561,6 +561,7 @@ impl LowerCtx<'_, '_> {
                             init,
                             els,
                         },
+                        semi: true,
                         span: s.span,
                     });
                 }
@@ -569,6 +570,7 @@ impl LowerCtx<'_, '_> {
                     let id = self.lower_expr(e);
                     stmts.push(Stmt {
                         kind: StmtKind::Expr(id),
+                        semi: matches!(s.kind, ast::StmtKind::Semi(_)),
                         span: s.span,
                     });
                 }
@@ -1135,6 +1137,7 @@ impl LowerCtx<'_, '_> {
         let loop_body = Block {
             stmts: vec![Stmt {
                 kind: StmtKind::Expr(inner),
+                semi: false,
                 span,
             }],
             tail: None,
@@ -1313,6 +1316,7 @@ impl LowerCtx<'_, '_> {
                 init: Some(r),
                 els: None,
             },
+            semi: true,
             span,
         }];
         for (target, local, sp) in assigns {
@@ -1320,6 +1324,7 @@ impl LowerCtx<'_, '_> {
             let a = self.alloc_expr(ExprKind::Assign(target, value), sp);
             stmts.push(Stmt {
                 kind: StmtKind::Expr(a),
+                semi: true,
                 span: sp,
             });
         }

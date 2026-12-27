@@ -1180,6 +1180,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 "naked" => out.naked = true,
                 "thread_local" => out.thread_local = true,
                 "rustc_intrinsic" => out.rustc_intrinsic = true,
+                "automatically_derived" => out.automatically_derived = true,
                 "rustc_legacy_const_generics" => {
                     let indices: Vec<usize> =
                         list.iter().filter_map(|s| s.trim().parse().ok()).collect();

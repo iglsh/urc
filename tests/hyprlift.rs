@@ -113,7 +113,7 @@ fn dead_branches_do_not_hide_invalid_inline_constants() {
             !output.status.success(),
             "invalid inline const was optimized away"
         );
-        assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked"));
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("panicked at"));
         assert!(!f.0.join("invalid.o").exists());
     }
 }

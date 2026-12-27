@@ -69,6 +69,13 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
     }
     let slow = std::env::var("URC_SLOW_TYPECK").ok();
     let slow: Option<u128> = slow.and_then(|ms| ms.parse().ok());
+    let span_of = |body| {
+        let of = tcx.hir.body(body);
+        match of.kind {
+            hir::BodyKind::AnonConst => of.expr(of.value).span,
+            _ => tcx.hir.span(of.owner),
+        }
+    };
     let known = std::sync::Arc::new(constant::KnownConstants::default());
     let _ = tcx.known_constants.set(known);
     let pool = bodies.len().div_ceil(rayon::current_num_threads().max(1));
@@ -88,15 +95,17 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
                     let owner = tcx.def_path(tcx.hir.body(body).owner);
                     eprintln!("urc: {:?} to evaluate `{owner}`", start.elapsed());
                 }
+                // `URC_DEBUG_CHECK=1` says what isn't supported.
+                if let Err(error) = &result
+                    && std::env::var_os("URC_DEBUG_CHECK").is_some()
+                {
+                    let owner = tcx.def_path(tcx.hir.body(body).owner);
+                    eprintln!("CONST {owner}: {error}");
+                }
                 if let Ok(value) = &result
                     && let Some(message) = cx.invalid_value(value, ty)
                 {
-                    let of = tcx.hir.body(body);
-                    let span = match of.kind {
-                        hir::BodyKind::AnonConst => of.expr(of.value).span,
-                        _ => tcx.hir.span(of.owner),
-                    };
-                    found.push((body, (span, message)));
+                    found.push((body, (span_of(body), message)));
                     continue;
                 }
                 if let Ok(value) = &result
@@ -104,11 +113,14 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
                 {
                     tcx.know_constant(body, ty, bits);
                 }
-                if result.is_err()
+                if let Err(error) = &result
                     && !muted
-                    && let Some(failure) = constant::failure::take()
                 {
-                    found.push((body, failure));
+                    let failure = constant::failure::take().or_else(|| {
+                        let message = constant::failure::meaning(error)?;
+                        Some((span_of(body), message.to_owned()))
+                    });
+                    found.extend(failure.map(|failure| (body, failure)));
                 }
             }
             found

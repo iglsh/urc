@@ -366,7 +366,16 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     break_ty,
                     may_break: false,
                 });
-                self.check_block(body, Expectation::HasType(Ty::UNIT));
+                let value = self.check_block(body, Expectation::HasType(Ty::UNIT));
+                match body.tail {
+                    Some(tail) => {
+                        self.demand_coerce(tail, value, Ty::UNIT);
+                    }
+                    None if self.shallow(value).is_never() => {}
+                    None => {
+                        self.demand_eq(body.span, Ty::UNIT, value);
+                    }
+                }
                 let ctx = self.loops.borrow_mut()[id.index()].take().unwrap();
                 if !ctx.may_break {
                     self.diverges.set(true);
@@ -641,9 +650,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             match b.tail {
                 Some(t) => {
                     let ty = self.check_expr_with(t, expected);
-                    // `&{ panic!() }` where a `&u8` is expected: the block is a `u8`.
-                    if self.shallow(ty).is_never()
-                        && let Some(want) = expected.only_has_type()
+                    // It's what is last in a block that is converted, before the temporaries
+                    // of that are gone. `{ self.buffer }` where a reference is expected
+                    // borrows the field again and doesn't move out of it.
+                    if let Some(want) = expected.only_has_type()
                         && let want = self.shallow(want)
                         && !matches!(
                             want.kind(),
@@ -655,17 +665,6 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         )
                     {
                         self.demand_coerce(t, ty, want);
-                        return want;
-                    }
-                    // It's what is last in a block that is converted, before the temporaries
-                    // of that are gone. `{ self.buffer }` where a reference is expected
-                    // borrows the field again and doesn't move out of it.
-                    if let TyKind::Ref(..) = self.shallow(ty).kind()
-                        && let Some(want) = expected.only_has_type()
-                        && let want = self.shallow(want)
-                        && matches!(want.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
-                        && (self.infcx.commit_if_ok(|| self.try_coerce(t, ty, want))).is_ok()
-                    {
                         return want;
                     }
                     ty
@@ -732,6 +731,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     }
                     self.diverges.set(saved);
                 }
+            }
+            // `if a { b() }` has no value that would be lost.
+            hir::StmtKind::Expr(e) if !s.semi => {
+                self.check_expr_has_type(*e, Ty::UNIT);
             }
             hir::StmtKind::Expr(e) => {
                 self.check_expr_with(*e, Expectation::None);

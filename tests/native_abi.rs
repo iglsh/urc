@@ -189,7 +189,7 @@ fn inline_constants_and_shuffle_indices_fail_before_object_emission() {
         (
             "unit",
             "fn main() { const { assert!(false, \"invalid unit constant\"); }; }",
-            "constant evaluation failed",
+            "evaluation panicked: invalid unit constant",
         ),
         (
             "loop",

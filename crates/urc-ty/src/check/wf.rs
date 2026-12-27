@@ -118,7 +118,10 @@ pub(super) fn check<'h>(tcx: &TyCtxt<'h>, item: &'h hir::Item) {
             }
             checker.bounds(generics, def);
         }
-        ItemKind::Trait(item) => checker.bounds(&item.generics, def),
+        ItemKind::Trait(item) => {
+            checker.bounds(&item.generics, def);
+            checker.supertraits(&item.supertraits, def);
+        }
         ItemKind::Impl(header) => checker.header(def, header),
         ItemKind::TyAlias { ty: Some(ty), .. } if tcx.hir.def_kind(def) == DefKind::AssocTy => {
             checker.assoc_type(def, ty);
@@ -339,8 +342,20 @@ impl<'a, 'h> Checker<'a, 'h> {
                     };
                     self.object(trait_, self.place(span, &is_object));
                 }
+                for predicate in object.as_slice() {
+                    match *predicate {
+                        // Nothing says that these have the bounds of the trait's parameters.
+                        ExistentialPredicate::Trait { args, .. } => self.check_args(args, span),
+                        ExistentialPredicate::Projection { term, .. } => self.check(term, span),
+                        _ => {}
+                    }
+                }
             }
-            // What's in a function pointer can depend on lifetimes of its own.
+            TyKind::FnPtr(sig) => {
+                for &ty in sig.inputs_and_output.as_slice() {
+                    self.check(ty, span);
+                }
+            }
             _ => {}
         }
     }
@@ -438,6 +453,28 @@ impl<'a, 'h> Checker<'a, 'h> {
         }
     }
 
+    /// What supertraits ask of their parameters.
+    fn supertraits(&mut self, written: &[hir::GenericBound], def: DefId) {
+        for predicate in self.env.tcx.predicates_of(def).iter() {
+            let Predicate::Trait(tr) = predicate else {
+                continue;
+            };
+            let bound = written.iter().find_map(|bound| match bound {
+                hir::GenericBound::Trait { trait_ref, .. } => (trait_ref.path.res
+                    == hir::Res::Def(DefKind::Trait, tr.def))
+                .then_some(trait_ref.span),
+                _ => None,
+            });
+            if let Some(span) = bound
+                && tr.args.len() > 1
+                && matches!(tr.self_ty().kind(), TyKind::Param(0, _))
+            {
+                self.reported = false;
+                self.trait_args(*tr, span);
+            }
+        }
+    }
+
     /// What a trait asks of its own parameters.
     fn trait_args(&mut self, tr: TraitRef, span: Span) {
         let tcx = self.env.tcx;
@@ -475,27 +512,60 @@ impl<'a, 'h> Checker<'a, 'h> {
         let (Some(of_trait), Some(tr)) = (&header.of_trait, tcx.impl_trait_ref(def)) else {
             return;
         };
-        for predicate in tcx.predicates_of(tr.def).iter() {
-            let Predicate::Trait(asked) = predicate else {
-                continue;
-            };
-            if asked.def == tr.def {
-                continue;
+        // What supertraits ask for has to hold by itself: their implementation may rely on this
+        // one.
+        let mut all = vec![tr];
+        let mut next = 0;
+        while let Some(&tr) = all.get(next) {
+            for predicate in tcx.predicates_of(tr.def).iter() {
+                let Predicate::Trait(asked) = predicate else {
+                    continue;
+                };
+                if asked.def == tr.def {
+                    continue;
+                }
+                let note = || format!("required by a bound in `{}`", def_name(tcx, tr.def));
+                // An impl's self type is where a missing supertrait shows.
+                let about_self = matches!(asked.self_ty().kind(), TyKind::Param(0, _));
+                let span = if about_self {
+                    header.self_ty.span
+                } else {
+                    of_trait.span
+                };
+                let goal = predicate.subst(tr.args);
+                self.require(goal, span, note);
+                if let Predicate::Trait(asked) = goal
+                    && about_self
+                    && !all.iter().any(|known| known.def == asked.def)
+                {
+                    all.push(asked);
+                }
             }
-            let note = || format!("required by a bound in `{}`", def_name(tcx, tr.def));
-            // An impl's self type is where a missing supertrait shows.
-            let about_self = matches!(asked.self_ty().kind(), TyKind::Param(0, _));
-            let span = if about_self {
-                header.self_ty.span
-            } else {
-                of_trait.span
-            };
-            self.require(predicate.subst(tr.args), span, note);
+            next += 1;
         }
         for arg in &tr.args.as_slice()[1..] {
             if let GenericArg::Ty(ty) = *arg {
                 self.check(ty, of_trait.span);
             }
+        }
+        self.derived_eq(def, tr);
+    }
+
+    /// `derive(Eq)` has no code that would need the fields to be `Eq` as well.
+    fn derived_eq(&mut self, def: DefId, tr: TraitRef) {
+        let tcx = self.env.tcx;
+        let is_derived =
+            (tcx.hir.get_item(def)).is_some_and(|item| item.attrs.automatically_derived);
+        if !is_derived || tcx.hir.name(tr.def).as_str() != "Eq" || tcx.hir.is_local(tr.def) {
+            return;
+        }
+        let TyKind::Adt(adt, args) = *tr.self_ty().kind() else {
+            return;
+        };
+        for field in tcx.adt_def(adt).variants.iter().flat_map(|v| &v.fields) {
+            self.reported = false;
+            let goal = TraitRef::new(tr.def, Args::from_tys(&[field.ty.subst(args)]));
+            self.require(Predicate::Trait(goal), field.span, String::new);
         }
     }
 
@@ -874,12 +944,18 @@ pub(super) fn check_body(tcx: &TyCtxt<'_>, id: BodyId) {
     let is_param = |pat: &hir::PatId| body.params.contains(pat);
     for (index, pat) in body.pats.iter().enumerate() {
         let id = hir::PatId(index as u32);
-        if !matches!(pat.kind, hir::PatKind::Binding { .. }) || is_param(&id) {
+        if !matches!(pat.kind, hir::PatKind::Binding { .. } | hir::PatKind::Wild) || is_param(&id) {
             continue;
         }
         let Some(&local) = results.pat_tys.get(index) else {
             continue;
         };
+        // `let _` keeps nothing, but its type may be written.
+        if matches!(pat.kind, hir::PatKind::Wild) {
+            checker.reported = false;
+            checker.check(local, pat.span);
+            continue;
+        }
         // A `ref` binding is a reference to what it matches.
         if matches!(
             results.binding_modes.get(&id),
@@ -895,5 +971,20 @@ pub(super) fn check_body(tcx: &TyCtxt<'_>, id: BodyId) {
                 "all local variables must have a statically known size".to_owned()
             });
         }
+    }
+    let mut named: Vec<_> = (results.node_args.iter())
+        .map(|(&expr, &args)| (expr, args))
+        // What a method call finds isn't written.
+        .chain(
+            (results.type_dependent.iter()).filter_map(|(&expr, callee)| {
+                let is_path = matches!(body.expr(expr).kind, hir::ExprKind::Path(_));
+                is_path.then_some((expr, callee.args))
+            }),
+        )
+        .collect();
+    named.sort_unstable_by_key(|(expr, _)| expr.index());
+    for (expr, args) in named {
+        checker.reported = false;
+        checker.check_args(args, body.expr(expr).span);
     }
 }
