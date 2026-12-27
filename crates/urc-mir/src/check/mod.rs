@@ -44,7 +44,13 @@ pub fn check_bodies(tcx: &TyCtxt<'_>) {
 
 /// Whether a body isn't what it looks like, or is for features whose rules aren't known here.
 fn is_special(tcx: &TyCtxt<'_>, owner: hir::DefId) -> bool {
-    let unknown = ["custom_mir", "ergonomic_clones", "reborrow"];
+    let unknown = [
+        "custom_mir",
+        "deref_patterns",
+        "ergonomic_clones",
+        "loop_match",
+        "reborrow",
+    ];
     let mut unknown = unknown.iter();
     unknown.any(|feature| tcx.hir.has_feature_for(owner, feature))
         || tcx.hir.get_item(owner).is_some_and(|item| {

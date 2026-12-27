@@ -41,6 +41,23 @@ fn whole_after_part(pair: Pair) {
     drop(pair); //~ E0382
 }
 
+struct Sized {
+    size: usize,
+    pair: Vec<u8>,
+}
+
+struct Whole {
+    size: usize,
+    inner: Sized,
+}
+
+fn moved_before_reading(s: Sized) -> Whole {
+    Whole {
+        inner: s,
+        size: s.size, //~ E0382
+    }
+}
+
 fn moved_into_a_closure() {
     let s = String::new();
     let length = move || s.len();

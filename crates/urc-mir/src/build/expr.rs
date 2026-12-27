@@ -1721,6 +1721,14 @@ impl<'a, 'h> Builder<'a, 'h> {
             Rvalue::Aggregate(AggregateKind::Adt(adt, vidx as u32, args, None), ops),
             span,
         );
+        let last = self.blocks[b.index()].stmts.len();
+        if let (Some(facts), Some(last), false) =
+            (&mut self.facts, last.checked_sub(1), indices.is_sorted())
+        {
+            let rest = (0..variant.fields.len()).filter(|i| !indices.contains(i));
+            let order = indices.iter().copied().chain(rest).collect();
+            facts.orders.insert((b, last), order);
+        }
         self.leave_scope(b, outer, span);
         b
     }

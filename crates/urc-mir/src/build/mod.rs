@@ -100,6 +100,9 @@ pub(crate) struct Facts {
     /// The variables a closure may capture more of than it should: all of an enum with one
     /// variant instead of the fields it uses.
     pub captured_enums: FxHashSet<Local>,
+    /// The order in which the fields of a struct get their values, where it's another than
+    /// that of their declarations.
+    pub orders: FxHashMap<(BasicBlock, usize), Vec<usize>>,
     /// Where the program names what an operand of a block is read from.
     pub operands: Vec<(BasicBlock, Local, Span)>,
 }

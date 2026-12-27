@@ -307,7 +307,7 @@ impl Checker<'_, '_> {
             let mut add = |event| out.push((index, event));
             match &statement.kind {
                 StatementKind::Assign(place, value) => {
-                    self.value_events(parts, value, &mut add);
+                    self.value_events(parts, At { block, index }, value, &mut add);
                     let again = parts.assigned[place.local.index()].is_some()
                         && self.is_assignment(At { block, index });
                     self.write_events(parts, place, again, &mut add);
@@ -367,7 +367,14 @@ impl Checker<'_, '_> {
         out
     }
 
-    fn value_events(&self, parts: &Parts, value: &Rvalue, add: &mut dyn FnMut(Event)) {
+    fn value_events(&self, parts: &Parts, at: At, value: &Rvalue, add: &mut dyn FnMut(Event)) {
+        let order = (self.c.facts.orders).get(&(BasicBlock(at.block as u32), at.index));
+        if let (Some(order), Rvalue::Aggregate(_, operands)) = (order, value) {
+            for operand in order.iter().filter_map(|&i| operands.get(i)) {
+                operand_events(parts, operand, add);
+            }
+            return;
+        }
         crate::mono::for_each_operand(value, &mut |operand| operand_events(parts, operand, add));
         match value {
             Rvalue::Ref(_, place) | Rvalue::RawPtr(_, place) => {

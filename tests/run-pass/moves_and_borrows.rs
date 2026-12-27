@@ -212,6 +212,22 @@ fn guarded(mut o: Option<Option<String>>) -> String {
     }
 }
 
+fn read_before_moving(pair: Pair) -> (usize, String) {
+    struct Sized {
+        pair: Pair,
+        name: String,
+        size: usize,
+    }
+    let whole = Sized { size: pair.a.len(), name: "n".into(), pair };
+    struct Outer {
+        inner: Sized,
+        size: usize,
+    }
+    let outer = Outer { size: whole.size, inner: whole };
+    let Outer { inner: Sized { pair, name, .. }, size } = outer;
+    (size, pair.b + &name)
+}
+
 fn shared() -> usize {
     let cell = Rc::new(RefCell::new(vec![1]));
     let other = Rc::clone(&cell);
@@ -239,6 +255,7 @@ fn main() {
     println!("{value} {}", sum(&next));
     println!("{:?} {:?} {}", two_phases(), parts(), borrowed_anew());
     println!("{}", guarded(Some(Some("guarded".into()))));
+    println!("{:?}", read_before_moving(Pair { a: "abc".into(), b: "b".into() }));
     let mut text = String::from("t");
     View { text: &mut text }.text().push('u');
     println!("{text} {} {} {}", closures(), counted(&["a", "b", "a"]), shared());
