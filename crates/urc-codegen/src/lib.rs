@@ -77,7 +77,7 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
             let cx = CodegenCx::new(tcx, &mcx, target);
             let mut found = Vec::new();
             for &body in bodies {
-                *cx.const_failure.lock().unwrap() = None;
+                constant::failure::forget();
                 let value = tcx.hir.body(body).value;
                 let ty = tcx.constant_type(body);
                 // What isn't supported is for where the constant is used.
@@ -89,13 +89,24 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
                     eprintln!("urc: {:?} to evaluate `{owner}`", start.elapsed());
                 }
                 if let Ok(value) = &result
+                    && let Some(message) = cx.invalid_value(value, ty)
+                {
+                    let of = tcx.hir.body(body);
+                    let span = match of.kind {
+                        hir::BodyKind::AnonConst => of.expr(of.value).span,
+                        _ => tcx.hir.span(of.owner),
+                    };
+                    found.push((body, (span, message)));
+                    continue;
+                }
+                if let Ok(value) = &result
                     && let Some(bits) = value.bits()
                 {
                     tcx.know_constant(body, ty, bits);
                 }
                 if result.is_err()
                     && !muted
-                    && let Some(failure) = cx.const_failure.lock().unwrap().take()
+                    && let Some(failure) = constant::failure::take()
                 {
                     found.push((body, failure));
                 }
@@ -186,8 +197,8 @@ pub struct CodegenCx<'a, 'h> {
     constants: Mutex<constant::Pool>,
     known: Option<std::sync::Arc<constant::KnownConstants>>,
     exchange: Mutex<constant::Exchange>,
-    /// Why the last constant can't be computed, if that's the program's fault.
-    const_failure: Mutex<Option<(urc_span::Span, String)>>,
+    /// The constants that functions need and that can't be computed.
+    failures: Mutex<Vec<constant::failure::Failed>>,
     vtables: Mutex<Named<(Ty, urc_ty::PredList), VTable>>,
     drop_glues: Mutex<Named<(Ty, bool), ((Ty, bool), Name)>>,
     type_ids: type_id::TypeIds,
@@ -349,7 +360,7 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
             constants: Mutex::new(cache.constants),
             known: (tcx.known_constants.get()).and_then(|known| known.clone().downcast().ok()),
             exchange: Mutex::default(),
-            const_failure: Mutex::default(),
+            failures: Mutex::default(),
             vtables: named(cache.vtables),
             drop_glues: named(cache.drop_glues),
             type_ids: cache.type_ids.resume(),
@@ -1421,8 +1432,19 @@ fn codegen_failure(
     cx: &CodegenCx<'_, '_>,
     errors: Vec<Option<(Instance, String)>>,
 ) -> CodegenOutput {
+    // Those are why, and say more.
+    let mut failed = std::mem::take(&mut *cx.failures.lock().unwrap());
+    failed.sort_by_key(|failed| (failed.span.lo, failed.of.clone()));
+    let mut seen = FxHashSet::default();
+    for failed in &failed {
+        if seen.insert((failed.span, failed.of.clone())) {
+            let label = format!("evaluation of `{}` failed here", failed.of);
+            let error = urc_span::Diag::error(failed.message.clone()).code("E0080");
+            cx.tcx.emit(error.span(failed.span, label));
+        }
+    }
+    let errors = errors.into_iter().filter(|_| failed.is_empty());
     let mut errors: Vec<_> = errors
-        .into_iter()
         .flatten()
         .map(|(inst, message)| {
             let name = instance_path(cx.tcx, inst);
@@ -1465,6 +1487,8 @@ struct Emission<'c, 'a, 'h> {
     constants: FxHashSet<usize>,
     /// How many of `compiled` and of the new vtables have been searched for references.
     searched: (usize, usize),
+    /// The functions that couldn't be compiled, and why.
+    failed: Vec<Option<(Instance, String)>>,
 }
 
 impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
@@ -1479,6 +1503,7 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
             reached_set: FxHashSet::default(),
             constants: FxHashSet::default(),
             searched: (0, 0),
+            failed: Vec::new(),
         }
     }
 
@@ -1525,8 +1550,14 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
             })
             .collect();
         if results.iter().any(Result::is_err) {
-            let errors = results.into_iter().filter_map(Result::err).collect();
-            return Err(Failure::Functions(errors));
+            let errors = results.iter().filter_map(|result| result.as_ref().err());
+            self.failed.extend(errors.cloned());
+            // Constants that can't be computed don't keep others from being found.
+            let is_bad = |failed: &Option<_>| failed.is_none();
+            let known = self.cx.failures.lock().unwrap().len();
+            if known == 0 || known >= 20 || self.failed.iter().any(is_bad) {
+                return Err(Failure::Functions(std::mem::take(&mut self.failed)));
+            }
         }
         self.compiled
             .extend(results.into_iter().flatten().flatten());
@@ -1617,6 +1648,9 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
                 self.compiled.push(glue.map_err(Failure::Other)?);
             }
             self.search();
+        }
+        if !self.failed.is_empty() {
+            return Err(Failure::Functions(std::mem::take(&mut self.failed)));
         }
         if cx.catches.load(std::sync::atomic::Ordering::Relaxed)
             && cx.prebuilt.find(unwind::CATCH.into()).is_none()

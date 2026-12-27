@@ -291,8 +291,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
             // Others are about what the program does with memory.
             _ => return,
         };
-        let mut failure = self.cx.const_failure.lock().unwrap();
-        failure.get_or_insert((span, message));
+        super::failure::is(span, message);
     }
 
     /// The message of `panic!` if it has no arguments: a string's address, and twice its length
@@ -780,13 +779,15 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     return Err("constant distance between addresses".into());
                 };
                 let size = layout(args.ty(0))?.size as i64;
-                if left != right || size == 0 || (a - b) % size != 0 {
+                let distance = a.checked_sub(b);
+                let distance = distance.filter(|by| left == right && size > 0 && by % size == 0);
+                let Some(distance) = distance else {
                     return Err("constant distance between unrelated pointers".into());
-                }
+                };
                 if name.ends_with("unsigned") && a < b {
                     return Err("negative constant pointer distance".into());
                 }
-                self.scalar(ty, ((a - b) / size) as i128 as u128)?
+                self.scalar(ty, (distance / size) as i128 as u128)?
             }
             // 1: equal, 0: different, 2: unknown until run time.
             ("ptr_guaranteed_cmp", [left, right]) => {
@@ -1475,6 +1476,17 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
         };
         let tcx = self.cx.tcx;
         let literal_panic = tcx.lang_item("panic") == Some(def);
+        // What `panic!` calls before edition 2021. It takes anything, but not in constants.
+        let old_panic = tcx.lang_item("begin_panic") == Some(def);
+        if old_panic
+            && let argument = self.ty(args.ty(0))
+            && !matches!(*argument.kind(), TyKind::Ref(text, _) if text == Ty::STR)
+        {
+            let message = "argument to `panic!()` in a const context must have type `&str`";
+            super::failure::is(self.caller.unwrap_or(span), message.into());
+            return Err(message.into());
+        }
+        let literal_panic = literal_panic || old_panic;
         if literal_panic
             || tcx.lang_item("panic_fmt") == Some(def)
             || tcx.lang_item("panic_display") == Some(def)
@@ -1501,11 +1513,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     None => "evaluation panicked".to_owned(),
                 },
             };
-            self.cx
-                .const_failure
-                .lock()
-                .unwrap()
-                .get_or_insert((span, message));
+            super::failure::is(span, message);
             return Err(reason);
         }
 

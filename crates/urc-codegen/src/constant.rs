@@ -3,8 +3,10 @@
 use super::*;
 use hir::{BodyId, ExprId, ExprKind, LocalId, PatKind, QPath, Res};
 use std::sync::Arc;
+pub(crate) mod failure;
 mod interpreter;
 mod known;
+mod validity;
 
 pub(crate) use known::{Exchange, KnownConstants};
 
@@ -178,6 +180,8 @@ pub(crate) struct Pool {
     allocation_indices: FxHashMap<Name, usize>,
     mutable_locals: urc_span::FxHashSet<Name>,
     values: FxHashMap<(DefId, Args, Ty), Image>,
+    /// Those without a value, and why.
+    failed: FxHashMap<(DefId, Args, Ty), (String, Option<(urc_span::Span, String)>)>,
     symbols: FxHashMap<(DefId, Args, Ty), Name>,
     expressions: FxHashMap<(BodyId, ExprId, Args, Ty), Image>,
     static_values: FxHashMap<DefId, Arc<Image>>,
@@ -192,6 +196,38 @@ impl Pool {
 }
 
 type Locals = FxHashMap<LocalId, (Ty, Image)>;
+
+/// How many constants can need one another.
+const MOST_CONSTANTS: usize = 256;
+/// More than there is on any machine.
+const MOST_BYTES: u64 = 1 << 40;
+const TOO_LARGE: &str = "tried to allocate more memory than available to compiler";
+
+thread_local! {
+    static ACTIVE_CONSTS: std::cell::RefCell<Vec<(DefId, Args, Ty)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A constant that's being evaluated on this thread.
+struct ActiveConst;
+
+impl ActiveConst {
+    fn enter(of: (DefId, Args, Ty)) -> Option<ActiveConst> {
+        ACTIVE_CONSTS.with_borrow_mut(|active| {
+            if active.contains(&of) || active.len() > MOST_CONSTANTS {
+                return None;
+            }
+            active.push(of);
+            Some(ActiveConst)
+        })
+    }
+}
+
+impl Drop for ActiveConst {
+    fn drop(&mut self) {
+        ACTIVE_CONSTS.with_borrow_mut(|active| active.pop());
+    }
+}
 
 impl CodegenCx<'_, '_> {
     fn float_cast_image(&self, value: Image, source: Ty, target: Ty) -> Result<Image, String> {
@@ -305,6 +341,9 @@ impl CodegenCx<'_, '_> {
             .lcx
             .layout_of(ty)
             .map_err(|e| format!("constant layout: {e:?}"))?;
+        if layout.size > MOST_BYTES {
+            return Err(TOO_LARGE.into());
+        }
         Ok(Image {
             bytes: vec![0; layout.size as usize],
             align: layout.align,
@@ -433,7 +472,35 @@ impl CodegenCx<'_, '_> {
     }
 
     pub(crate) fn const_item_image(&self, def: DefId, args: Args, ty: Ty) -> Result<Image, String> {
-        self.item_image(def, args, ty, 0)
+        failure::forget();
+        let result = self.item_image(def, args, ty, 0);
+        if result.is_err() {
+            self.note_failure(|| self.name_of_constant(def, args));
+        }
+        result
+    }
+
+    /// `S<2>::MAX`
+    fn name_of_constant(&self, def: DefId, args: Args) -> String {
+        let container = self.tcx.assoc_container(def);
+        let name = self.tcx.hir.name(def);
+        match container.filter(|&def| !self.tcx.is_trait(def)) {
+            Some(imp) => format!("{}::{name}", self.tcx.type_of(imp).subst(args)),
+            None if container.is_some() => format!("{}::{name}", args.ty(0)),
+            None => name.to_string(),
+        }
+    }
+
+    /// Keeps why the constant called `name()` can't be computed, if that's known.
+    fn note_failure(&self, name: impl FnOnce() -> String) {
+        if let Some((span, message)) = failure::take() {
+            let failed = failure::Failed {
+                span: crate::outermost(span),
+                message,
+                of: name(),
+            };
+            self.failures.lock().unwrap().push(failed);
+        }
     }
 
     pub(crate) fn const_item_symbol(&self, def: DefId, args: Args, ty: Ty, value: Image) -> Name {
@@ -456,6 +523,10 @@ impl CodegenCx<'_, '_> {
 
     fn item_image(&self, def: DefId, args: Args, ty: Ty, depth: u32) -> Result<Image, String> {
         if depth > self.deepest_call() {
+            failure::is(
+                self.tcx.hir.span(def),
+                "queries overflow the depth limit!".into(),
+            );
             return Err("constant evaluation recursion limit".into());
         }
         if let Some(value) = self
@@ -468,6 +539,38 @@ impl CodegenCx<'_, '_> {
         {
             return Ok(value);
         }
+        if let Some((error, why)) = (self.constants.lock().unwrap().failed).get(&(def, args, ty)) {
+            if let Some((span, message)) = why {
+                failure::is(*span, message.clone());
+            }
+            return Err(error.clone());
+        }
+        let result = self.compute_item_image(def, args, ty, depth);
+        let mut constants = self.constants.lock().unwrap();
+        match &result {
+            Ok(value) => {
+                (constants.values).insert((def, args, ty), value.clone());
+            }
+            Err(error) => {
+                if error == TOO_LARGE {
+                    failure::is(self.tcx.hir.span(def), error.clone());
+                }
+                let why = (error.clone(), failure::get());
+                (constants.failed).insert((def, args, ty), why);
+            }
+        }
+        result
+    }
+
+    fn compute_item_image(
+        &self,
+        def: DefId,
+        args: Args,
+        ty: Ty,
+        depth: u32,
+    ) -> Result<Image, String> {
+        let _active = ActiveConst::enter((def, args, ty))
+            .ok_or_else(|| format!("constant `{}` is defined by itself", self.tcx.def_path(def)))?;
         let mut value = self.empty_image(ty)?;
         // Preserve native scalar/intrinsic fast paths. Aggregates larger than
         // 128 bits must never be truncated to a scalar.
@@ -493,13 +596,11 @@ impl CodegenCx<'_, '_> {
             let b = self.tcx.hir.body(*body);
             value = self
                 .const_expr_image_at(*body, b.value, ty, args, depth + 1)
-                .map_err(|e| format!("constant `{}`: {e}", self.tcx.def_path(def)))?;
+                .map_err(|e| match e.starts_with("constant `") {
+                    true => e,
+                    false => format!("constant `{}`: {e}", self.tcx.def_path(def)),
+                })?;
         }
-        self.constants
-            .lock()
-            .unwrap()
-            .values
-            .insert((def, args, ty), value.clone());
         Ok(value)
     }
 
@@ -527,7 +628,22 @@ impl CodegenCx<'_, '_> {
         ty: Ty,
         args: Args,
     ) -> Result<Image, String> {
-        self.inline_expr_image_at(body, expr, ty, args, 0)
+        failure::forget();
+        let result = self.inline_expr_image_at(body, expr, ty, args, 0);
+        if result.is_err() {
+            self.note_failure(|| {
+                let owner = self.tcx.def_path(self.tcx.hir.body(body).owner);
+                let args = args.as_slice().iter().map(|arg| match arg {
+                    urc_ty::GenericArg::Ty(ty) => ty.to_string(),
+                    urc_ty::GenericArg::Const(c) => format!("{c:?}"),
+                });
+                match args.collect::<Vec<_>>() {
+                    args if args.is_empty() => format!("{owner}::{{constant}}"),
+                    args => format!("{owner}::<{}>::{{constant}}", args.join(", ")),
+                }
+            });
+        }
+        result
     }
 
     fn inline_expr_image_at(

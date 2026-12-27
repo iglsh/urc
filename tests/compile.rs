@@ -2039,6 +2039,12 @@ fn what_never_ends_is_refused() {
 }
 
 #[test]
+fn constants_that_fail_for_a_type_are_refused() {
+    refused_where_marked_as("tests/compile-fail/constants_of_instances.rs", "obj");
+    refused_where_marked("tests/compile-fail/invalid_constants.rs");
+}
+
+#[test]
 fn borrows_go_on_until_a_drop() {
     refused_where_marked("tests/compile-fail/borrows_until_drop.rs");
 }
