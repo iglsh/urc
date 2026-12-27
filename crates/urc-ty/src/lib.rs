@@ -80,6 +80,7 @@ pub struct TyCtxt<'h> {
     pub overflow_checks: bool,
     /// Whether to look for mistakes that make no difference to later stages.
     pub validate: bool,
+    pub(crate) known: check::wf::Known,
     pub common_lang: CommonLangItems,
     q: collect::Queries,
     typeck: Vec<OnceLock<Arc<typeck::TypeckResults>>>,
@@ -268,6 +269,7 @@ impl<'h> TyCtxt<'h> {
             native_c_layout: false,
             overflow_checks: true,
             validate: false,
+            known: Default::default(),
             common_lang,
             q,
             typeck,

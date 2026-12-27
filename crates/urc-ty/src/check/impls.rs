@@ -419,7 +419,7 @@ fn same_generics(
 }
 
 /// The arguments for a trait's item that make it the one of an impl.
-fn declaration_args(tcx: &TyCtxt<'_>, tr: TraitRef, def: DefId, declaration: DefId) -> Args {
+pub(super) fn declaration_args(tcx: &TyCtxt<'_>, tr: TraitRef, def: DefId, declaration: DefId) -> Args {
     let own = tcx.identity_args(def);
     let own = &own.as_slice()[tcx.generics_of(def).parent_count as usize..];
     let parent = tcx.generics_of(declaration).parent_count as usize;

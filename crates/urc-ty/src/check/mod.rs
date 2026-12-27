@@ -7,6 +7,7 @@ mod coherence;
 mod impls;
 mod patterns;
 mod types;
+pub(crate) mod wf;
 
 use crate::TyCtxt;
 use crate::infer::InferCtxt;
@@ -21,6 +22,7 @@ impl TyCtxt<'_> {
     pub(crate) fn validate_body(&self, id: BodyId) {
         if self.validate {
             patterns::check_body(self, id, &self.typeck(id));
+            wf::check_body(self, id);
         }
     }
 
@@ -51,6 +53,7 @@ impl TyCtxt<'_> {
             }
         }
         types::check(self, item);
+        wf::check(self, item);
     }
 }
 
@@ -199,7 +202,9 @@ fn def_name(tcx: &TyCtxt<'_>, def: DefId) -> String {
 
 /// A type as messages write it.
 fn type_name(tcx: &TyCtxt<'_>, ty: Ty) -> String {
-    trimmed(tcx, &ty.to_string())
+    let name = trimmed(tcx, &ty.to_string());
+    // The defaults that nobody writes.
+    name.replace(", Global>", ">").replace(", RandomState>", ">")
 }
 
 /// `T: Trait<U>`.
