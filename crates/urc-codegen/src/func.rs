@@ -188,6 +188,9 @@ pub(crate) struct FnGen<'c, 'a, 'h> {
     mono_types: RefCell<urc_span::FxHashMap<Ty, Ty>>,
 }
 
+/// Bytes of locals. Twice as many still fit in an offset.
+const MAX_FRAME: i32 = 0x3fff_0000;
+
 fn align_up(x: i32, a: i32) -> i32 {
     (x + a - 1) / a * a
 }
@@ -249,7 +252,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
 
     pub(crate) fn alloc(&mut self, size: u64, align: u64) -> i32 {
         let align = align.clamp(1, STACK_ALIGN) as i32;
-        self.frame = align_up(self.frame + size.max(1) as i32, align);
+        // Functions with more are refused in the end.
+        let size = size.clamp(1, MAX_FRAME as u64) as i32;
+        self.frame = align_up((self.frame + size).min(MAX_FRAME), align);
         self.max_frame = self.max_frame.max(self.frame);
         -self.frame
     }
@@ -453,8 +458,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         self.shadows = vec![None; self.tys.len()];
         self.saved = (homes.saved as u8, homes.saved_floats as u8);
         // Prologue; the frame size is patched in at the end.
-        let size = layouts.iter().map(|layout| layout.size).sum();
-        self.frame_patch = self.a.prologue_for(size);
+        self.frame_patch = self.a.prologue();
         self.frame = 16 * (homes.saved + homes.saved_floats) as i32;
         self.max_frame = self.frame;
         self.a.save_registers(self.saved);
@@ -534,8 +538,19 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         let sites = self.landing_pads(nounwind);
         self.a.finish();
         let unwind = unwinding.then(|| crate::unwind::call_sites(&self.a, &sites, self.a.len()));
+        if self.max_frame > MAX_FRAME - self.max_outgoing as i32 {
+            return Err("its local variables are too big for the stack".into());
+        }
         let frame = align_up(self.max_frame + self.max_outgoing as i32, 16);
-        self.a.patch_frame(self.frame_patch, frame);
+        let guard = match &*self.cx.target.os {
+            "macos" if self.arm() => 16384,
+            _ => 4096,
+        };
+        if frame > guard {
+            self.a.probe_frame(self.frame_patch, frame);
+        } else {
+            self.a.patch_frame(self.frame_patch, frame);
+        }
         let (entry, wrapper) = if let Some(span) = tracked {
             let entry = tracked_symbol(symbol);
             let caller = self.cx.caller_location_image(span)?;

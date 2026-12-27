@@ -37,12 +37,8 @@ impl Asm {
         }
     }
     pub fn prologue(&mut self) -> usize {
-        self.prologue_for(0)
-    }
-    /// The prologue of a function that needs a frame of about `size`.
-    pub fn prologue_for(&mut self, size: u64) -> usize {
         match self {
-            Self::Arm(a) => a.prologue(size > aarch64::NARROW_FRAME as u64 / 4),
+            Self::Arm(a) => a.prologue(),
             Self::X86(a) => {
                 a.push(Reg::Rbp);
                 a.mov_rr(Size::B64, Reg::Rbp, Reg::Rsp);
@@ -60,6 +56,29 @@ impl Asm {
     pub fn restore_registers(&mut self, saved: (u8, u8)) {
         if let Self::Arm(a) = self {
             a.restore_registers(saved.0 as usize, saved.1 as usize);
+        }
+    }
+    /// For frames that could reach past the stack's guard page. Adds code at the end.
+    pub fn probe_frame(&mut self, offset: usize, frame: i32) {
+        match self {
+            Self::Arm(a) => a.probe_frame(offset, frame),
+            Self::X86(a) => {
+                let start = offset - 3;
+                let jump = |from: usize, to: usize| (to as i64 - from as i64) as i32;
+                let probe = a.code.len();
+                a.code[start] = 0xe9;
+                a.code[start + 1..start + 5].copy_from_slice(&jump(start + 5, probe).to_le_bytes());
+                a.code.extend([0x4c, 0x8d, 0x9c, 0x24]); // lea r11, [rsp - frame]
+                a.code.extend((-frame).to_le_bytes());
+                a.code.extend([0x48, 0x81, 0xec, 0, 0x10, 0, 0]); // sub rsp, 4096
+                a.code.extend([0x48, 0xc7, 0x04, 0x24, 0, 0, 0, 0]); // mov qword [rsp], 0
+                a.code.extend([0x4c, 0x39, 0xdc]); // cmp rsp, r11
+                a.code.extend([0x77, 0xec]); // ja
+                a.code.extend([0x4c, 0x89, 0xdc]); // mov rsp, r11
+                let end = a.code.len() + 5;
+                a.code.push(0xe9);
+                a.code.extend(jump(end, offset + 4).to_le_bytes());
+            }
         }
     }
     pub fn patch_frame(&mut self, offset: usize, frame: i32) {

@@ -269,9 +269,6 @@ pub enum BinaryFloat {
     Div,
 }
 
-/// The largest frame that a prologue without wide immediates can make.
-pub const NARROW_FRAME: i32 = 0x00ff_ffff;
-
 #[derive(Clone, Copy, Default)]
 enum Flags {
     #[default]
@@ -482,29 +479,16 @@ impl Asm {
         // ADD extended-register accepts SP as the base.
         self.emit(0x8b206000 | (17 << 16) | (reg(m.base) << 5) | dst);
     }
-    /// Room for the frame's size comes last. It takes more of it for frames past `NARROW`.
-    pub fn prologue(&mut self, wide: bool) -> usize {
+    /// Room for the frame's size comes last.
+    pub fn prologue(&mut self) -> usize {
         self.emit(0xa9bf7bfd); // stp fp, lr, [sp, #-16]!
         self.emit(0x910003fd); // mov fp, sp
         let at = self.code.len();
-        if wide {
-            self.imm_fixed(16, 0);
-            self.emit(0xcb2063ff | (16 << 16)); // sub sp, sp, x16
-        } else {
-            self.emit(0x5100_0000);
-            self.emit(0x5100_0000);
-        }
+        self.emit(0x5100_0000);
+        self.emit(0x5100_0000);
         at
     }
     pub fn patch_frame(&mut self, at: usize, frame: i32) {
-        const PLACEHOLDER: [u8; 4] = 0x5100_0000u32.to_le_bytes();
-        if self.code[at..at + 4] != PLACEHOLDER {
-            let mut value = Asm::default();
-            value.imm_fixed(16, frame as u64);
-            self.code[at..at + 16].copy_from_slice(&value.code);
-            return;
-        }
-        assert!(frame <= NARROW_FRAME, "the frame outgrew its prologue");
         let (high, low) = (frame as u32 >> 12, frame as u32 & 0xfff);
         const NOP: u32 = 0xd503_201f;
         let sub = |imm: u32, shifted: u32| match imm {
@@ -513,6 +497,25 @@ impl Asm {
         };
         self.patch(at, sub(low, 0));
         self.patch(at + 4, sub(high, 1));
+    }
+    /// Makes the frame at the end of the function instead: a page at a time, so that a stack
+    /// overflow hits the guard page.
+    pub fn probe_frame(&mut self, at: usize, frame: i32) {
+        let branch = |from: usize, to: usize| {
+            let words = (to as i64 - from as i64) / 4;
+            0x1400_0000 | (words as u32 & 0x03ff_ffff)
+        };
+        let start = self.code.len();
+        self.patch(at, branch(at, start));
+        self.imm_fixed(16, frame as u64);
+        self.emit(0xcb3063f0); // sub x16, sp, x16
+        self.emit(0xd14007ff); // sub sp, sp, #4096
+        self.emit(0xf90003ff); // str xzr, [sp]
+        self.emit(0xeb3063ff); // cmp sp, x16
+        self.emit(0x54000008 | ((-3i32 as u32 & 0x7ffff) << 5)); // b.hi
+        self.emit(0x9100021f); // mov sp, x16
+        let end = self.code.len();
+        self.emit(branch(end, at + 8));
     }
     /// Saves pairs of the registers that calls preserve: from `[fp]` down, as compact unwind
     /// info has them.
