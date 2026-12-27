@@ -272,7 +272,7 @@ the published packages; that of `roaring` takes too long with both compilers.
 | Priority | Work | Completion gate |
 | --- | --- | --- |
 | P0 | Wrong code, memory safety and runtime stubs | Differential executable tests cover the fix at O0/O2; no invented success values for unsupported operations. Audit bundled std modules and classify each API as implemented, explicitly unsupported or unimplemented. |
-| P0 | Borrow checking, lifetimes and aliasing | Accept valid programs and reject invalid programs across an explicitly versioned rustc comparison corpus, including NLL, reborrows, variance, move paths and drop checking. Bodies are checked for moves, initialization, `mut` and conflicting borrows of local variables, as far as a reference is followed through the body. Open: lifetimes, which are erased. A reference that outlives what it points to (`E0597`, `E0515`, `E0716`), missing or wrong lifetimes in signatures (`E0106`, `E0261`, `E0621`) and borrows that go through a call are accepted. |
+| P0 | Borrow checking, lifetimes and aliasing | Accept valid programs and reject invalid programs across an explicitly versioned rustc comparison corpus, including NLL, reborrows, variance, move paths and drop checking. Bodies are checked for moves, initialization, `mut` and conflicting borrows of local variables, as far as a reference is followed through the body. A reference that outlives a local variable or temporary is refused where it's followed (`E0597`, `E0515`, `E0716`), and the lifetimes in signatures have to be declared or clear (`E0106`, `E0261`, `E0637`, `E0726`). Open: how lifetimes relate, because types are without them. Programs with lifetime mismatches (`lifetime may not live long enough`, `E0621`, `E0521`) and borrows that go through a call are accepted. |
 | P0 | Panic and cleanup semantics | Unwinding works on macOS arm64. Open: x86-64 and ELF unwinding at runtime, the return value when a local's destructor panics (leaked). |
 | P0 | Standard library compatibility | Extend the native workloads to the complete std test suite and each claimed target; close remaining intrinsic/const gaps. |
 | P1 | Language completeness | Expand coverage for trait solving, higher-ranked bounds, generic associated types, generic opaque aliases, coercions, const generics/evaluation and all supported editions. Known gaps: `gen fn`, `async Fn()` bounds, `f16`/`f128`, 16-byte atomics, `const` arguments that are structs or strings, function pointers in constant evaluation, gating of unstable syntax, lints that deny by default. |
@@ -289,8 +289,9 @@ the published packages; that of `roaring` takes too long with both compilers.
    publish an accurate support matrix with real command tests. In progress.
 2. **Language and safety conformance** — grow a versioned differential corpus,
    implement borrow/drop checking and close silent wrong-code classes. In progress:
-   moves, borrows within a body, matches, impls, bounds of types and constants
-   are checked; lifetimes aren't.
+   moves, borrows within a body, dangling references there, the names of lifetimes,
+   matches, impls, bounds of types and constants are checked; how lifetimes relate
+   isn't.
 3. **Native standard library and ecosystem** — execute standard-library and
    representative external-project suites on each target. Open.
 4. **Release candidate** — repeatable CI on supported hosts, no known P0

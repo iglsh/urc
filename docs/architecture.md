@@ -55,16 +55,19 @@ succeed. Producer flags, environments and dependency closures stay separate; see
 
 The frontend erases lifetimes. What doesn't need them is checked:
 
-- `urc-mir/src/check`: moves, initialization, `mut`, and conflicting borrows of the
-  variables of a body, on MIR built for it. A reference is followed through copies,
-  reborrows and the values made of it, but not into calls.
+- `urc-mir/src/check`: moves, initialization, `mut`, conflicting borrows of the
+  variables of a body, and references to those that are gone, on MIR built for it. A
+  reference is followed through copies, reborrows and the values made of it, but not into
+  calls.
+- `urc-hir/src/lower/lifetimes.rs`: that lifetimes are declared, and those that are left
+  out are clear, by the rules of rustc's resolver.
 - `urc-ty/src/check`: that matches are exhaustive, impls fit their traits and may exist,
   the types that items and bodies name can be, and what constants call.
 - `check_constants` in `urc-codegen`: that the constants of the crate have a value.
 
 These accept what they can't judge, and don't run for published packages, which passed
-them before (`URC_CHECK_ALL=1` checks those too). A reference that outlives what it points
-to isn't noticed. Neither debug nor optimized output currently offers
+them before (`URC_CHECK_ALL=1` checks those too). Lifetimes that don't fit each other
+aren't noticed. Neither debug nor optimized output currently offers
 Rust's complete safety guarantee for a program rustc would refuse. The optimizer does not repair those omissions.
 The new architecture requires those checks before a body can receive a reusable
 safety certificate; implementing that checker is outstanding. See Rust's
