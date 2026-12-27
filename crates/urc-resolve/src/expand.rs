@@ -310,7 +310,14 @@ impl Resolver<'_> {
             return (m.kind.clone(), m.macro_2_0, m.edition, m.krate);
         }
         let krate = self.def(def).krate;
-        let macro_edition = self.edition_of(def);
+        // A macro that another macro defines follows the edition of that one.
+        let written = match &self.nodes[def.0 as usize] {
+            ItemNode::Item(item) if item.span.ctxt != Default::default() => {
+                item.span.expn_edition()
+            }
+            _ => None,
+        };
+        let macro_edition = written.unwrap_or_else(|| self.edition_of(def));
         let (kind, macro_2_0) = match &self.nodes[def.0 as usize] {
             ItemNode::Item(item) => match &item.kind {
                 ItemKind::MacroDef(md) => {

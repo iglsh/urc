@@ -588,11 +588,12 @@ impl Server<'_> {
         Some(Ok(Rc::unwrap_or_clone(stream)))
     }
 
-    /// The tokens of some text, all at the call.
+    /// The tokens of some text in the edition of the macro, all at the call.
     fn lex(&self, text: &str) -> Result<Vec<Token>, String> {
         let dcx = DiagCtxt::buffered();
         let text = urc_span::normalize_source(text.to_owned());
-        let mut tokens = urc_syntax::tokenize(&text, 0, &dcx);
+        let edition = self.call_site.expn_edition().unwrap_or(Edition::E2021);
+        let mut tokens = urc_syntax::tokenize_in(&text, 0, edition, &dcx);
         if let Some(diag) = dcx.take().first() {
             return Err(diag.message.clone());
         }
