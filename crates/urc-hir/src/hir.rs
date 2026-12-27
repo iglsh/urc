@@ -445,7 +445,9 @@ pub struct Repr {
 pub struct Item {
     pub def: DefId,
     pub name: Symbol,
+    /// All of it but its attributes.
     pub span: Span,
+    pub name_span: Span,
     pub vis: Vis,
     pub attrs: ItemAttrs,
     pub kind: ItemKind,

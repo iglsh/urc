@@ -154,7 +154,7 @@ pub(super) fn check(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem) {
 }
 
 /// Where an associated item is declared, without its body.
-fn item_span(tcx: &TyCtxt<'_>, def: DefId) -> Span {
+pub(super) fn item_span(tcx: &TyCtxt<'_>, def: DefId) -> Span {
     match tcx.hir.get_item(def) {
         Some(item) => match &item.kind {
             ItemKind::Fn(f) => f.sig_span,
@@ -519,7 +519,10 @@ fn check_requirements(
     let own = tcx.predicates_of(def);
     let own = &own[inherited.len().min(own.len())..];
     let args = declaration_args(tcx, tr, def, declaration);
+    // Not those of the trait: `Self: Trait` would hide what the impl's types are.
+    let of_trait = tcx.predicates_of(tr.def).len();
     let expected: Vec<Predicate> = (tcx.predicates_of(declaration).iter())
+        .skip(of_trait)
         .map(|predicate| predicate.subst(args))
         .collect();
     let is_new = |predicate: &&Predicate| {

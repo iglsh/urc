@@ -3,8 +3,10 @@
 //! They run for the crates being compiled, and not for published packages, which passed them
 //! before (see [`TyCtxt::validate`]). In doubt a program is accepted.
 
+mod coherence;
 mod impls;
 mod patterns;
+mod types;
 
 use crate::TyCtxt;
 use crate::infer::InferCtxt;
@@ -39,12 +41,16 @@ impl TyCtxt<'_> {
                     self.validate_item(item);
                 }
             });
+        coherence::check_inherent_overlap(self, &self.hir.impls[self.first_impl..]);
     }
 
     fn validate_item(&self, item: &urc_hir::Item) {
         if let ItemKind::Impl(header) = &item.kind {
-            impls::check(self, item.def, header);
+            if coherence::check(self, item.def, header) {
+                impls::check(self, item.def, header);
+            }
         }
+        types::check(self, item);
     }
 }
 
@@ -86,65 +92,96 @@ fn eval(tcx: &TyCtxt<'_>, env: &ParamEnv, goal: Predicate) -> Eval {
 
 /// Whether two normalized types are different for sure, whatever their parameters are.
 fn unequal(a: Ty, b: Ty) -> bool {
-    if a == b {
-        return false;
-    }
-    let args = |a: Args, b: Args| {
+    Differ { rigid: true }.types(a, b)
+}
+
+/// Whether arguments are different for sure, whatever each side's parameters stand for.
+fn may_differ(a: Args, b: Args) -> bool {
+    Differ { rigid: false }.args(a, b)
+}
+
+struct Differ {
+    /// Whether a parameter is only equal to itself, instead of to anything.
+    rigid: bool,
+}
+
+impl Differ {
+    fn args(&self, a: Args, b: Args) -> bool {
         (a.as_slice().iter().zip(b.as_slice())).any(|(a, b)| match (*a, *b) {
-            (GenericArg::Ty(a), GenericArg::Ty(b)) => unequal(a, b),
-            (GenericArg::Const(a), GenericArg::Const(b)) => unequal_consts(a, b),
+            (GenericArg::Ty(a), GenericArg::Ty(b)) => self.types(a, b),
+            (GenericArg::Const(a), GenericArg::Const(b)) => self.consts(a, b),
             _ => false,
         })
-    };
-    let lists = |a: TyList, b: TyList| {
+    }
+
+    fn lists(&self, a: TyList, b: TyList) -> bool {
         let (a, b) = (a.as_slice(), b.as_slice());
-        a.len() != b.len() || a.iter().zip(b).any(|(&a, &b)| unequal(a, b))
-    };
-    match (*a.kind(), *b.kind()) {
-        (TyKind::Alias(..) | TyKind::Error | TyKind::Infer(_) | TyKind::Pat(..), _)
-        | (_, TyKind::Alias(..) | TyKind::Error | TyKind::Infer(_) | TyKind::Pat(..)) => false,
-        (TyKind::Adt(a, x), TyKind::Adt(b, y)) => a != b || args(x, y),
-        (TyKind::Param(a, _), TyKind::Param(b, _)) => a != b,
-        (TyKind::Array(a, n), TyKind::Array(b, m)) => unequal(a, b) || unequal_consts(n, m),
-        (TyKind::Slice(a), TyKind::Slice(b)) => unequal(a, b),
-        (TyKind::RawPtr(a, m), TyKind::RawPtr(b, n)) | (TyKind::Ref(a, m), TyKind::Ref(b, n)) => {
-            m != n || unequal(a, b)
+        a.len() != b.len() || a.iter().zip(b).any(|(&a, &b)| self.types(a, b))
+    }
+
+    fn types(&self, a: Ty, b: Ty) -> bool {
+        if a == b {
+            return false;
         }
-        (TyKind::Tuple(a), TyKind::Tuple(b)) => lists(a, b),
-        (TyKind::FnPtr(a), TyKind::FnPtr(b)) => {
-            a.abi != b.abi
-                || a.unsafe_ != b.unsafe_
-                || a.c_variadic != b.c_variadic
-                || lists(a.inputs_and_output, b.inputs_and_output)
+        match (*a.kind(), *b.kind()) {
+            (TyKind::Alias(..) | TyKind::Error | TyKind::Infer(_) | TyKind::Pat(..), _)
+            | (_, TyKind::Alias(..) | TyKind::Error | TyKind::Infer(_) | TyKind::Pat(..)) => false,
+            (TyKind::Param(..), _) | (_, TyKind::Param(..)) if !self.rigid => false,
+            (TyKind::Adt(a, x), TyKind::Adt(b, y)) => a != b || self.args(x, y),
+            (TyKind::Param(a, _), TyKind::Param(b, _)) => a != b,
+            (TyKind::Array(a, n), TyKind::Array(b, m)) => self.types(a, b) || self.consts(n, m),
+            (TyKind::Slice(a), TyKind::Slice(b)) => self.types(a, b),
+            (TyKind::RawPtr(a, m), TyKind::RawPtr(b, n))
+            | (TyKind::Ref(a, m), TyKind::Ref(b, n)) => m != n || self.types(a, b),
+            (TyKind::Tuple(a), TyKind::Tuple(b)) => self.lists(a, b),
+            (TyKind::FnPtr(a), TyKind::FnPtr(b)) => {
+                a.abi != b.abi
+                    || a.unsafe_ != b.unsafe_
+                    || a.c_variadic != b.c_variadic
+                    || self.lists(a.inputs_and_output, b.inputs_and_output)
+            }
+            (TyKind::Dynamic(a), TyKind::Dynamic(b)) => match (a.principal(), b.principal()) {
+                (Some((a, x)), Some((b, y))) => a != b || self.args(x, y),
+                (a, b) => a.is_some() != b.is_some(),
+            },
+            (TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::FnDef(..), _)
+            | (_, TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::FnDef(..)) => false,
+            // Equal simple types have the same number.
+            _ => true,
         }
-        (TyKind::Dynamic(a), TyKind::Dynamic(b)) => match (a.principal(), b.principal()) {
-            (Some((a, x)), Some((b, y))) => a != b || args(x, y),
-            (a, b) => a.is_some() != b.is_some(),
-        },
-        (TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::FnDef(..), _)
-        | (_, TyKind::Closure(..) | TyKind::Coroutine(..) | TyKind::FnDef(..)) => false,
-        // Equal simple types have the same number.
-        _ => true,
+    }
+
+    fn consts(&self, a: Const, b: Const) -> bool {
+        match (a.kind(), b.kind()) {
+            (ConstKind::Value(a), ConstKind::Value(b)) => a != b,
+            (ConstKind::Param(a, _), ConstKind::Param(b, _)) => self.rigid && a != b,
+            (ConstKind::Param(..), ConstKind::Value(_))
+            | (ConstKind::Value(_), ConstKind::Param(..)) => self.rigid,
+            _ => false,
+        }
     }
 }
 
-fn unequal_consts(a: Const, b: Const) -> bool {
-    match (a.kind(), b.kind()) {
-        (ConstKind::Value(a), ConstKind::Value(b)) => a != b,
-        (ConstKind::Param(a, _), ConstKind::Param(b, _)) => a != b,
-        (ConstKind::Param(..), ConstKind::Value(_))
-        | (ConstKind::Value(_), ConstKind::Param(..)) => true,
-        _ => false,
-    }
-}
-
-/// `impl Trait for Type`, without what's in it.
-fn header_span(tcx: &TyCtxt<'_>, imp: DefId) -> Span {
-    let item = tcx.hir.item(imp);
-    let ItemKind::Impl(header) = &item.kind else {
-        return item.span;
+/// `impl Trait for Type` or `struct Name<T>`, without what's in it.
+fn header_span(tcx: &TyCtxt<'_>, def: DefId) -> Span {
+    let Some(item) = tcx.hir.get_item(def) else {
+        return tcx.hir.span(def);
     };
-    let end = header.self_ty.span;
+    let end = match &item.kind {
+        ItemKind::Fn(f) => return f.sig_span,
+        ItemKind::Impl(header) => header.self_ty.span,
+        ItemKind::Struct { generics, .. }
+        | ItemKind::Union { generics, .. }
+        | ItemKind::Enum { generics, .. }
+        | ItemKind::Trait(urc_hir::TraitItem { generics, .. }) => {
+            if generics.span.is_dummy() || generics.span.hi < item.name_span.hi {
+                item.name_span
+            } else {
+                generics.span
+            }
+        }
+        _ => return item.span,
+    };
     if end.is_dummy() || end.ctxt != item.span.ctxt || end.hi < item.span.lo {
         return item.span;
     }

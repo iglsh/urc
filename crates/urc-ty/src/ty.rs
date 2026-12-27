@@ -718,6 +718,44 @@ impl Ty {
         }
     }
 
+    /// Visits the types and constants a type is made of, not what's in those.
+    pub fn for_each_child(self, f: &mut dyn FnMut(GenericArg)) {
+        match *self.kind() {
+            TyKind::Adt(_, a)
+            | TyKind::FnDef(_, a)
+            | TyKind::Closure(_, a)
+            | TyKind::Coroutine(_, a) => a.as_slice().iter().for_each(|&arg| f(arg)),
+            TyKind::Alias(_, alias) => alias.args.as_slice().iter().for_each(|&arg| f(arg)),
+            TyKind::Array(ty, len) => {
+                f(GenericArg::Ty(ty));
+                f(GenericArg::Const(len));
+            }
+            TyKind::Slice(ty)
+            | TyKind::RawPtr(ty, _)
+            | TyKind::Ref(ty, _)
+            | TyKind::Pat(ty, _) => f(GenericArg::Ty(ty)),
+            TyKind::FnPtr(sig) => {
+                (sig.inputs_and_output.as_slice().iter()).for_each(|&ty| f(GenericArg::Ty(ty)));
+            }
+            TyKind::Tuple(items) => {
+                items.as_slice().iter().for_each(|&ty| f(GenericArg::Ty(ty)));
+            }
+            TyKind::Dynamic(bounds) => {
+                for bound in bounds.as_slice() {
+                    match *bound {
+                        ExistentialPredicate::Trait { args: a, .. } => a.as_slice().iter().for_each(|&arg| f(arg)),
+                        ExistentialPredicate::Projection { args: a, term, .. } => {
+                            a.as_slice().iter().for_each(|&arg| f(arg));
+                            f(GenericArg::Ty(term));
+                        }
+                        ExistentialPredicate::AutoTrait(_) => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn tuple_fields(self) -> &'static [Ty] {
         match self.kind() {
             TyKind::Tuple(ts) => ts.as_slice(),

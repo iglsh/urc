@@ -643,6 +643,59 @@ impl TyCtxt<'_> {
             _ => None,
         }
     }
+    /// The discriminants of an enum's variants as numbers, if all can be computed. After the
+    /// first that has no value left, `None`.
+    pub(crate) fn discriminants(
+        &self,
+        def: DefId,
+        variants: &[hir::Variant],
+        repr: Ty,
+    ) -> Option<Vec<Option<i128>>> {
+        debug_assert_eq!(self.hir.parent(variants.first()?.def), Some(def));
+        let number = |bits: u128| {
+            if repr.is_signed() {
+                sext(bits, repr, self.pointer_width)
+            } else {
+                mask(bits, repr, self.pointer_width) as i128
+            }
+        };
+        let mut out = Vec::with_capacity(variants.len());
+        let mut previous: Option<i128> = None;
+        for variant in variants {
+            let value = match (variant.discr, previous) {
+                (Some(discriminant), _) => {
+                    let body = self.hir.body(discriminant);
+                    let Val::Bits(value, _) = self.eval(body, body.value, repr, Args::EMPTY, 0)?
+                    else {
+                        return None;
+                    };
+                    number(value)
+                }
+                (None, None) => 0,
+                (None, Some(previous)) => {
+                    let next = previous.wrapping_add(1);
+                    if number(next as u128) != next {
+                        out.push(None);
+                        return Some(out);
+                    }
+                    next
+                }
+            };
+            previous = Some(value);
+            out.push(Some(value));
+        }
+        Some(out)
+    }
+
+    /// The least number of an integer type.
+    pub(crate) fn least_value(&self, ty: Ty) -> i128 {
+        if !ty.is_signed() {
+            return 0;
+        }
+        let ones = mask(u128::MAX, ty, self.pointer_width);
+        sext(ones ^ (ones >> 1), ty, self.pointer_width)
+    }
+
     pub(crate) fn eval_unit_variant_discriminant(
         &self,
         variant: DefId,

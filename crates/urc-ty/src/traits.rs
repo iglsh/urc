@@ -541,6 +541,8 @@ pub struct Solver<'a, 'h> {
     /// overflow.
     nesting: std::cell::Cell<u32>,
     search_steps: std::cell::Cell<u32>,
+    /// How many steps all proofs together can still take.
+    budget: std::cell::Cell<u32>,
     /// The goals being selected for, as they were when that began.
     goals: std::cell::RefCell<Vec<TraitRef>>,
     auto_stack: std::cell::RefCell<Vec<AutoProof>>,
@@ -587,6 +589,7 @@ impl<'a, 'h> Solver<'a, 'h> {
             env,
             closures,
             nesting: std::cell::Cell::new(0),
+            budget: std::cell::Cell::new(u32::MAX),
             goals: Default::default(),
             search_steps: std::cell::Cell::new(0),
             auto_stack: std::cell::RefCell::new(Vec::new()),
@@ -728,15 +731,29 @@ impl<'a, 'h> Solver<'a, 'h> {
         }
     }
 
+    /// After `steps` more steps every answer is "ambiguous".
+    pub(crate) fn limit(&self, steps: u32) {
+        self.budget.set(steps);
+    }
+
+    /// Whether answers were given up because of [`Self::limit`].
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.budget.get() == 0
+    }
+
     /// Bounds both recursive depth and total work in a single proof. A wide
     /// impl search can repeatedly instantiate and normalize new types without
     /// reaching the depth limit. Defer that proof as ambiguous as well.
     fn nest(&self) -> Option<Nest<'_>> {
         let n = self.nesting.get();
         let steps = if n == 0 { 0 } else { self.search_steps.get() };
-        if n >= MAX_NESTING || steps >= MAX_SEARCH_STEPS {
+        let budget = self.budget.get();
+        if n >= MAX_NESTING || steps >= MAX_SEARCH_STEPS || budget == 0 {
             self.gave_up.set(self.gave_up.get() + 1);
             return None;
+        }
+        if budget != u32::MAX {
+            self.budget.set(budget - 1);
         }
         self.search_steps.set(steps + 1);
         self.nesting.set(n + 1);

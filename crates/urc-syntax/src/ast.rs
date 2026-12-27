@@ -1154,6 +1154,8 @@ pub struct Item<K = ItemKind> {
     pub expanded_tokens: Option<TokenStream>,
     pub id: NodeId,
     pub span: Span,
+    /// Its first token after the attributes.
+    pub start: Span,
     pub vis: Visibility,
     /// `kw::Empty` for items without a name (impls, `use`, foreign modules, macro calls).
     pub ident: Ident,

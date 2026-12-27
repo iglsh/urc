@@ -37,6 +37,7 @@ impl Parser<'_> {
         }
         let lo = attrs.first().map_or(self.token.span, |a| a.span);
         let start = self.snapshot();
+        let first = self.token.span;
         let vis = self.parse_visibility()?;
         match self.parse_item_kind(&mut attrs, &vis, ctx)? {
             Some((ident, kind)) => {
@@ -53,6 +54,7 @@ impl Parser<'_> {
                     expanded_tokens,
                     id: NodeId::DUMMY,
                     span,
+                    start: first,
                     vis,
                     ident,
                     kind,
@@ -1481,6 +1483,7 @@ impl Parser<'_> {
             expanded_tokens,
             id,
             span,
+            start,
             vis,
             ident,
             kind,
@@ -1497,6 +1500,7 @@ impl Parser<'_> {
             expanded_tokens,
             id,
             span,
+            start,
             vis,
             ident,
             kind,
@@ -1513,6 +1517,7 @@ impl Parser<'_> {
             expanded_tokens,
             id,
             span,
+            start,
             vis,
             ident,
             kind,
@@ -1529,6 +1534,7 @@ impl Parser<'_> {
             expanded_tokens,
             id,
             span,
+            start,
             vis,
             ident,
             kind,

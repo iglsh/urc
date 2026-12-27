@@ -383,20 +383,20 @@ impl<'a, 's> LowerCtx<'a, 's> {
 
     fn lower_def(&mut self, def: DefId) -> Option<Item> {
         let data = self.r.def(def);
-        let (attrs_src, kind) = match &self.r.nodes[def.0 as usize] {
+        let (attrs_src, kind, start, name_span) = match &self.r.nodes[def.0 as usize] {
             ItemNode::Item(item) => {
                 self.push_parent_generics(def);
                 let kind = self.lower_item_kind(def, item);
-                (&item.attrs, kind)
+                (&item.attrs, kind, item.start, item.ident.span)
             }
             ItemNode::Assoc(item) => {
                 self.push_parent_generics(def);
                 let kind = self.lower_assoc_item(def, item);
-                (&item.attrs, kind)
+                (&item.attrs, kind, item.start, item.ident.span)
             }
             ItemNode::Foreign(item) => {
                 let kind = self.lower_foreign_item(def, item);
-                (&item.attrs, kind)
+                (&item.attrs, kind, item.start, item.ident.span)
             }
             ItemNode::None | ItemNode::DeriveInput(_) => return None,
         };
@@ -407,7 +407,15 @@ impl<'a, 's> LowerCtx<'a, 's> {
         Some(Item {
             def,
             name: data.name,
-            span: data.span,
+            span: if start.ctxt == data.span.ctxt && data.span.lo <= start.lo {
+                Span {
+                    lo: start.lo,
+                    ..data.span
+                }
+            } else {
+                data.span
+            },
+            name_span,
             vis: data.vis,
             attrs,
             kind,
@@ -1149,7 +1157,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                         out.doc_hidden = true;
                     }
                 }
-                n if n.starts_with("rustc_") => out.rustc.push(Symbol::intern(n)),
+                n if n.starts_with("rustc_") || n == "marker" || n == "fundamental" => out.rustc.push(Symbol::intern(n)),
                 _ => {}
             }
         }

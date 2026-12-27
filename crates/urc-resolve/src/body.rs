@@ -973,6 +973,7 @@ impl BodyExpander<'_, '_> {
                         expanded_tokens: None,
                         id: NodeId(mac.0),
                         span: item_span,
+                        start: item_span,
                         vis: Visibility::inherited(item_span),
                         ident: item_ident,
                         kind: ItemKind::MacroDef(MacroDef {
