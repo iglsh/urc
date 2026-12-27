@@ -4,7 +4,9 @@
 use super::Builder;
 use crate::mir::{BinOp, ConstValue, Operand};
 use std::sync::Arc;
-use urc_hir::{self as hir, BinOpKind, BorrowKind, DefKind, ExprId, ExprKind, Mutability, Res};
+use urc_hir::{
+    self as hir, BinOpKind, BorrowKind, DefKind, ExprId, ExprKind, Mutability, PatId, Res,
+};
 use urc_ty::typeck::{Adjust, TypeckResults};
 use urc_ty::{Args, Ty, TyKind};
 
@@ -16,7 +18,73 @@ enum Obstacle {
     InteriorMutability,
 }
 
+/// The value of an operand on which it depends whether an operation can fail.
+#[derive(Clone, Copy)]
+enum Known {
+    /// Its bits.
+    Value(u128),
+    /// A constant without parameters that is too complex to evaluate here. If it makes the
+    /// operation fail, that's an error.
+    Constant,
+    No,
+}
+
 impl Builder<'_, '_> {
+    /// Whether a constant matched against `pats` is promoted, as they borrow parts of it.
+    pub(super) fn promotable_matched(&mut self, scrutinee: ExprId, pats: &[PatId]) -> bool {
+        !self.tr.adjustments.contains_key(&scrutinee)
+            && pats.iter().any(|&pat| self.tr.pat_has_ref(self.hir, pat))
+            && self.promotable(scrutinee, false)
+    }
+
+    /// The value of `e` if it's a literal or the name of a constant.
+    fn known(&mut self, e: ExprId) -> Known {
+        if self.tr.adjustments.contains_key(&e) {
+            return Known::No;
+        }
+        match &self.hir.expr(e).kind {
+            ExprKind::Lit(_) => {}
+            ExprKind::Path(path) if self.names_constant(e, path) => {}
+            ExprKind::Unary(hir::UnOp::Neg, inner)
+                if matches!(self.hir.expr(*inner).kind, ExprKind::Lit(_)) => {}
+            _ => return Known::No,
+        }
+        let ty = self.expr_ty(e);
+        match self.tcx.eval_const_argument(self.hir, e, ty) {
+            Some(value) => value.try_to_bits().map_or(Known::No, Known::Value),
+            None => {
+                let args = self.tr.node_args.get(&e).copied();
+                let args = args.or_else(|| self.tr.type_dependent.get(&e).map(|c| c.args));
+                let generic = args.is_some_and(|args| args.has_params());
+                if generic { Known::No } else { Known::Constant }
+            }
+        }
+    }
+
+    fn names_constant(&mut self, e: ExprId, path: &hir::QPath) -> bool {
+        let ty = self.expr_ty(e);
+        matches!(self.path_operand(e, path, ty), Some(Operand::Constant(c))
+            if matches!(c.kind, ConstValue::Item(..) | ConstValue::Unevaluated(_)))
+    }
+
+    /// Whether `left / right` can't fail: only then it may be evaluated early.
+    fn divides(&mut self, left: ExprId, right: ExprId) -> bool {
+        let ty = self.norm(self.expr_ty(left));
+        let all = super::expr::mask_of(ty, self.tcx.pointer_width);
+        match self.known(right) {
+            Known::Value(0) | Known::No => false,
+            Known::Value(value) if ty.is_signed() && value & all == all => {
+                let least = super::expr::int_min(ty, self.tcx.pointer_width);
+                match self.known(left) {
+                    Known::Value(value) => value & all != least,
+                    Known::Constant => true,
+                    Known::No => false,
+                }
+            }
+            Known::Value(_) | Known::Constant => true,
+        }
+    }
+
     /// Whether a shared borrow of `e` borrows a promoted constant. `e` counts with its
     /// adjustments if `adjusted`.
     pub(super) fn promotable(&mut self, e: ExprId, adjusted: bool) -> bool {
@@ -48,12 +116,20 @@ impl Builder<'_, '_> {
         let adjustments = self.adjustments(e);
         let builtin = adjustments.iter().enumerate().all(|(i, a)| match a.kind {
             // Only to borrow again: reading through a reference isn't promoted.
-            Adjust::Deref(None) => adjustments
-                .get(i + 1)
-                .is_some_and(|next| matches!(next.kind, Adjust::Borrow(Mutability::Not))),
+            Adjust::Deref(None) => adjustments.get(i + 1).is_some_and(|next| {
+                matches!(
+                    next.kind,
+                    Adjust::Borrow(Mutability::Not) | Adjust::RawBorrow(Mutability::Not)
+                )
+            }),
+            Adjust::RawBorrow(Mutability::Not) => {
+                i > 0 && matches!(adjustments[i - 1].kind, Adjust::Deref(None))
+            }
             Adjust::Borrow(Mutability::Not)
             | Adjust::Unsize
             | Adjust::ReifyFnPointer
+            | Adjust::ClosureFnPointer
+            | Adjust::MutToConstPointer
             | Adjust::SafeToUnsafeFnPointer => true,
             _ => false,
         });
@@ -64,11 +140,13 @@ impl Builder<'_, '_> {
         let hir = self.hir;
         let overloaded = self.tr.overloaded.contains_key(&e);
         match &hir.expr(e).kind {
-            ExprKind::Lit(_) => true,
+            ExprKind::Lit(_) | ExprKind::ConstBlock(_) | ExprKind::OffsetOf(..) => true,
+            ExprKind::Closure(id) => self.captures_nothing(&self.tr, *id),
             ExprKind::Path(path) => {
                 let ty = self.expr_ty(e);
                 matches!(self.path_operand(e, path, ty), Some(Operand::Constant(c))
-                    if matches!(c.kind, ConstValue::Item(..) | ConstValue::ZeroSized))
+                    if matches!(c.kind,
+                        ConstValue::Item(..) | ConstValue::Unevaluated(_) | ConstValue::ZeroSized))
                     || self.is_unit_constructor(e, path, ty)
             }
             ExprKind::Tuple(items) | ExprKind::Array(items) => {
@@ -108,31 +186,29 @@ impl Builder<'_, '_> {
                     TyKind::Array(_, length) => length.try_to_usize(),
                     _ => None,
                 };
-                let index = match &hir.expr(*index).kind {
-                    ExprKind::Lit(literal) => {
-                        urc_ty::consteval::parse_int_lit(literal.symbol.as_str())
-                    }
-                    _ => None,
+                let inside = match (self.known(*index), length) {
+                    (Known::Value(index), Some(length)) => index < length as u128,
+                    (Known::Constant, Some(length)) => length > 0,
+                    _ => false,
                 };
-                matches!((index, length), (Some(index), Some(length)) if index < length as u128)
-                    && self.is_constant(*base)
-                    && !self.must_drop(*base)
+                inside && self.is_constant(*base) && !self.must_drop(*base)
             }
             ExprKind::Unary(hir::UnOp::Neg | hir::UnOp::Not, inner) if !overloaded => {
                 self.is_constant(*inner)
             }
-            // A division may fail, and then only if it's evaluated.
             ExprKind::Binary(op, left, right) if !overloaded => {
                 // Whether two addresses are equal isn't known before linking.
                 let left_ty = self.expr_ty(*left);
                 if matches!(left_ty.kind(), TyKind::FnPtr(_) | TyKind::RawPtr(..)) {
                     return false;
                 }
-                let supported = left_ty.is_float()
-                    || !matches!(
-                        op,
-                        BinOpKind::Div | BinOpKind::Rem | BinOpKind::And | BinOpKind::Or
-                    ) && !matches!(BinOp::from_hir(*op), BinOp::Shl | BinOp::Shr);
+                let supported = match op {
+                    BinOpKind::And | BinOpKind::Or => false,
+                    BinOpKind::Div | BinOpKind::Rem => {
+                        left_ty.is_float() || self.divides(*left, *right)
+                    }
+                    _ => true,
+                };
                 supported && self.is_constant(*left) && self.is_constant(*right)
             }
             ExprKind::Struct { fields, tail, .. } => {
@@ -205,8 +281,11 @@ impl Builder<'_, '_> {
     pub(super) fn may_overflow(&self, e: ExprId) -> bool {
         match &self.hir.expr(e).kind {
             ExprKind::Binary(op, left, right) => {
-                matches!(op, BinOpKind::Add | BinOpKind::Sub | BinOpKind::Mul)
-                    && self.expr_ty(*left).is_integral()
+                let checked = matches!(
+                    BinOp::from_hir(*op),
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Shl | BinOp::Shr
+                );
+                checked && self.expr_ty(*left).is_integral()
                     || self.may_overflow(*left)
                     || self.may_overflow(*right)
             }
@@ -230,6 +309,12 @@ impl Builder<'_, '_> {
         }
     }
 
+    fn captures_nothing(&self, tr: &TypeckResults, closure: hir::ClosureId) -> bool {
+        (tr.closures[closure.index()].as_ref()).is_some_and(|closure| {
+            closure.upvars.is_empty() && matches!(closure.ty.kind(), TyKind::Closure(..))
+        })
+    }
+
     fn must_drop(&self, e: ExprId) -> bool {
         self.value_has(self.hir, &self.tr, e, Obstacle::NeedsDrop, 0)
     }
@@ -244,7 +329,7 @@ impl Builder<'_, '_> {
         depth: u32,
     ) -> bool {
         let ty = crate::normalize_in(self.tcx, body.owner, tr.expr_ty(e));
-        if !self.type_may_have(ty, obstacle) {
+        if !self.type_may_have(body.owner, ty, obstacle) {
             return false;
         }
         if depth > 32 || self.type_itself_has(ty, obstacle) {
@@ -256,6 +341,7 @@ impl Builder<'_, '_> {
                 .any(|&item| self.value_has(body, tr, item, obstacle, depth + 1))
         };
         match &body.expr(e).kind {
+            ExprKind::Closure(id) => !self.captures_nothing(tr, *id),
             ExprKind::Tuple(items) | ExprKind::Array(items) => any(items),
             ExprKind::Repeat(item, _) | ExprKind::Type(item, _) | ExprKind::Cast(item, _) => {
                 any(&[*item])
@@ -292,11 +378,10 @@ impl Builder<'_, '_> {
                         else {
                             return true;
                         };
-                        let args = tr.node_args.get(&e).copied().unwrap_or(Args::EMPTY);
                         let in_trait = hir
                             .parent(def)
                             .is_some_and(|parent| hir.def_kind(parent) == DefKind::Trait);
-                        if !args.is_empty() || in_trait {
+                        if in_trait {
                             return true;
                         }
                         let tr = self.tcx.typeck(*value);
@@ -314,7 +399,7 @@ impl Builder<'_, '_> {
         }
     }
 
-    fn type_may_have(&self, ty: Ty, obstacle: Obstacle) -> bool {
+    fn type_may_have(&self, owner: hir::DefId, ty: Ty, obstacle: Obstacle) -> bool {
         if obstacle == Obstacle::NeedsDrop {
             return crate::layout::LayoutCx::new(self.tcx).needs_drop(ty);
         }
@@ -322,7 +407,7 @@ impl Builder<'_, '_> {
             return true;
         };
         let infcx = urc_ty::infer::InferCtxt::new(self.tcx);
-        let env = urc_ty::traits::ParamEnv::for_item(self.tcx, self.hir.owner);
+        let env = urc_ty::traits::ParamEnv::for_item(self.tcx, owner);
         let solver =
             urc_ty::traits::Solver::new(self.tcx, &infcx, &env, &urc_ty::traits::NoClosures);
         solver.evaluate(urc_ty::Predicate::Trait(urc_ty::TraitRef::new(

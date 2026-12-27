@@ -184,6 +184,13 @@ impl TypeckResults {
         }
     }
 
+    /// Does a binding in `pat` borrow what it matches?
+    pub fn pat_has_ref(&self, body: &hir::Body, pat: PatId) -> bool {
+        let mode = self.binding_modes.get(&pat);
+        matches!(mode, Some(hir::BindingMode::Ref { .. }))
+            || (body.pat_children(pat).into_iter()).any(|pat| self.pat_has_ref(body, pat))
+    }
+
     /// Does a binding in `pat` borrow what it matches mutably?
     pub fn pat_has_ref_mut(&self, body: &hir::Body, pat: PatId) -> bool {
         matches!(

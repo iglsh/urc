@@ -41,7 +41,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         false
     }
 
-    fn span_of(&self, e: ExprId) -> Span {
+    pub(super) fn span_of(&self, e: ExprId) -> Span {
         self.hir.expr(e).span
     }
 

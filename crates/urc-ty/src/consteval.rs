@@ -1372,7 +1372,8 @@ impl TyCtxt<'_> {
         self.eval_const_body_in(&EvalContext::new(&fuel), body, ty, args)
     }
 
-    pub(crate) fn eval_const_argument(
+    /// The value or parameter that `expr` is, in terms of the parameters of the body's owner.
+    pub fn eval_const_argument(
         &self,
         body: &hir::Body,
         expr: hir::ExprId,

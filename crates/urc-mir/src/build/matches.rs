@@ -85,13 +85,21 @@ impl<'a, 'h> Builder<'a, 'h> {
     /// mutably, which overloaded dereferences on the way need to know.
     pub(super) fn matched_place(
         &mut self,
-        block: BasicBlock,
+        mut block: BasicBlock,
         scrutinee: hir::ExprId,
         pats: &[PatId],
     ) -> (BasicBlock, Place) {
         let mutable = pats
             .iter()
             .any(|&pat| self.tr.pat_has_ref_mut(self.hir, pat));
+        // `let ref x = 1;` borrows from a promoted constant.
+        if !mutable && self.promotable_matched(scrutinee, pats) {
+            if self.overflow_checks && self.may_overflow(scrutinee) {
+                let value = self.temp(self.expr_ty(scrutinee), self.span_of(scrutinee));
+                block = self.expr_into(Place::local(value), block, scrutinee);
+            }
+            self.promoted_bases.push(scrutinee);
+        }
         self.as_place(block, scrutinee, mutable)
     }
 
