@@ -319,6 +319,10 @@ fn command(place: &Place) -> std::io::Result<Command> {
         false => "library",
     });
     command.args(&place.arguments);
+    if !place.dependencies {
+        // The compiler's may be gone before the image is made.
+        command.current_dir(&place.directory);
+    }
     command.stdin(Stdio::null()).stdout(Stdio::null());
     if std::env::var_os("URC_DEBUG_IMAGE").is_none() {
         command.stderr(Stdio::null());
