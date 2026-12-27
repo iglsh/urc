@@ -14,7 +14,7 @@ use crate::mir::*;
 use std::sync::Arc;
 use urc_hir as hir;
 use urc_hir::{BodyId, ClosureId, ExprId, LocalId, LoopId, Mutability};
-use urc_span::{FxHashMap, Span};
+use urc_span::{FxHashMap, FxHashSet, Span};
 use urc_ty::typeck::{CaptureKind, CaptureProj, TypeckResults};
 use urc_ty::{Args, ClosureRef, Ty, TyCtxt, TyKind};
 
@@ -94,9 +94,12 @@ pub(crate) struct Builder<'a, 'h> {
 #[derive(Default)]
 pub(crate) struct Facts {
     /// The statements that are assignments the program spells out, and what it assigns to.
-    pub assigns: Vec<(BasicBlock, usize, Span)>,
+    pub assigns: FxHashMap<(BasicBlock, usize), Span>,
     /// The statements that borrow for a closure.
-    pub captures: Vec<(BasicBlock, usize)>,
+    pub captures: FxHashSet<(BasicBlock, usize)>,
+    /// The variables a closure may capture more of than it should: all of an enum with one
+    /// variant instead of the fields it uses.
+    pub captured_enums: FxHashSet<Local>,
     /// Where the program names what an operand of a block is read from.
     pub operands: Vec<(BasicBlock, Local, Span)>,
 }
@@ -119,7 +122,7 @@ pub(crate) struct Checkable {
     /// The locals that stand for variables from outside.
     pub outside: Vec<Local>,
     /// Where a coroutine goes on after the blocks that suspend it.
-    pub resumes: Vec<(BasicBlock, BasicBlock)>,
+    pub resumes: FxHashMap<BasicBlock, BasicBlock>,
     pub is_coroutine: bool,
 }
 
@@ -175,7 +178,7 @@ pub(crate) fn checkable(
         entry: BasicBlock(is_coroutine as u32),
         variables,
         outside,
-        resumes,
+        resumes: resumes.into_iter().collect(),
         is_coroutine,
     })
 }
@@ -433,7 +436,7 @@ impl<'a, 'h> Builder<'a, 'h> {
         let span = self.hir.expr(target).span;
         let last = self.blocks[block.index()].stmts.len();
         if let (Some(facts), Some(last)) = (&mut self.facts, last.checked_sub(1)) {
-            facts.assigns.push((block, last, span));
+            facts.assigns.insert((block, last), span);
         }
     }
 

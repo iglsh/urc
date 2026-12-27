@@ -6,7 +6,7 @@
 
 use super::{At, Checker};
 use crate::mir::*;
-use urc_span::{Diag, FxHashSet};
+use urc_span::{Diag, FxHashSet, Span};
 use urc_ty::{Ty, TyKind};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -227,6 +227,7 @@ impl Checker<'_, '_> {
         let mut moved = |operand: &Operand| {
             if let Operand::Move(place) = operand
                 && self.variable(place.local).is_some()
+                && !self.c.facts.captured_enums.contains(&place.local)
                 && self.is_own(place)
             {
                 parts.add(place);
@@ -259,7 +260,7 @@ impl Checker<'_, '_> {
             parts.add(&Place::local(local));
         }
         parts.bits = parts.parts.len();
-        for &(block, index, _) in &self.c.facts.assigns {
+        for &(block, index) in self.c.facts.assigns.keys() {
             let StatementKind::Assign(place, _) =
                 &self.c.body.blocks[block.index()].stmts[index].kind
             else {
@@ -308,7 +309,7 @@ impl Checker<'_, '_> {
                 StatementKind::Assign(place, value) => {
                     self.value_events(parts, value, &mut add);
                     let again = parts.assigned[place.local.index()].is_some()
-                        && self.assignment(At { block, index }).is_some();
+                        && self.is_assignment(At { block, index });
                     self.write_events(parts, place, again, &mut add);
                 }
                 StatementKind::StorageLive(local) => {
@@ -635,12 +636,17 @@ impl Checker<'_, '_> {
             Event::Read {
                 how: Read::Borrow, ..
             } => self.span_at(at),
-            Event::WriteInside { .. } => self.assignment(at).unwrap_or(self.span_at(at)),
+            Event::WriteInside { .. } => self.assignment_span(at),
             _ => self.operand_span(at, used.local),
         };
         let partial = if missing != part { "partial " } else { "" };
         let again = sites.moves.contains(&at);
-        if again {
+        let twice = again.then(|| self.named_twice(at, used.local)).flatten();
+        if let Some((first, second)) = twice {
+            diag = diag
+                .span(second, format!("value {noun} here after {partial}move"))
+                .label(first, format!("value {partially}moved here"));
+        } else if again {
             diag = diag.span(
                 span,
                 format!("value {partially}moved here, in previous iteration of loop"),
@@ -670,6 +676,24 @@ impl Checker<'_, '_> {
         Some(diag.note(reason))
     }
 
+    /// Where the first two of the places are that name `local` for what happens at `at`.
+    fn named_twice(&self, at: At, local: Local) -> Option<(Span, Span)> {
+        let whole = self.span_at(at);
+        let mut named: Vec<Span> = (self.c.facts.operands.iter())
+            .filter(|(block, of, span)| {
+                let inside = whole.lo <= span.lo && span.hi <= whole.hi;
+                block.index() == at.block && *of == local && inside
+            })
+            .map(|&(_, _, span)| span)
+            .collect();
+        named.sort_by_key(|span| span.lo);
+        named.dedup();
+        match named[..] {
+            [first, second, ..] => Some((first, second)),
+            _ => None,
+        }
+    }
+
     fn used_without_value(
         &self,
         parts: &Parts,
@@ -694,7 +718,7 @@ impl Checker<'_, '_> {
             Event::Read {
                 how: Read::Borrow, ..
             } => self.span_at(at),
-            Event::WriteInside { .. } => self.assignment(at).unwrap_or(self.span_at(at)),
+            Event::WriteInside { .. } => self.assignment_span(at),
             _ => self.operand_span(at, local),
         };
         let message = format!("{verb} binding `{name}` {state}");
@@ -710,7 +734,7 @@ impl Checker<'_, '_> {
     }
 
     fn assigned_twice(&self, at: At, local: Local) -> Diag {
-        let span = self.assignment(at).unwrap_or(self.span_at(at));
+        let span = self.assignment_span(at);
         let variable = self.variable(local);
         let name = variable.map_or("", |variable| variable.name.name.as_str());
         if self.is_argument(local) {

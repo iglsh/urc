@@ -1053,6 +1053,12 @@ impl<'a, 'h> Builder<'a, 'h> {
                 for up in &result.upvars {
                     let root = self.var_place(up.local);
                     let p = self.capture_place(root, up);
+                    if let (Some(facts), TyKind::Adt(def, _)) = (&mut self.facts, up.ty.kind()) {
+                        let adt = self.tcx.adt_def(*def);
+                        if adt.is_enum() && adt.variants.len() == 1 {
+                            facts.captured_enums.insert(p.local);
+                        }
+                    }
                     let kind = match by_move {
                         Some(_) => up.by_move_kind(),
                         None => up.kind,
@@ -1068,7 +1074,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                             if let (Some(facts), Some(last)) =
                                 (&mut self.facts, last.checked_sub(1))
                             {
-                                facts.captures.push((block, last));
+                                facts.captures.insert((block, last));
                             }
                             Operand::Move(Place::local(t))
                         }

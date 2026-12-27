@@ -6,6 +6,7 @@
 
 mod access;
 mod describe;
+mod loans;
 mod moves;
 
 use crate::build::{Checkable, checkable};
@@ -59,6 +60,9 @@ fn check(tcx: &TyCtxt<'_>, id: BodyId, closure: Option<ClosureId>) -> Vec<Diag> 
     checker.find_flow();
     checker.check_moves();
     checker.check_accesses();
+    if checker.diags.is_empty() {
+        checker.check_loans();
+    }
     checker.diags
 }
 
@@ -139,8 +143,7 @@ impl<'a, 'h> Checker<'a, 'h> {
             };
         }
         let statements = data.stmts.len();
-        let resume = self.c.resumes.iter().find(|(from, _)| *from == block);
-        if let Some(&(_, to)) = resume {
+        if let Some(&to) = self.c.resumes.get(&block) {
             let next = vec![to];
             return Flow { statements, next };
         }
@@ -274,24 +277,31 @@ impl<'a, 'h> Checker<'a, 'h> {
         named.min_by_key(|&span| distance(span)).unwrap_or(whole)
     }
 
-    /// The assignment the program spells out at `at`: where to point for it.
-    fn assignment(&self, at: At) -> Option<Span> {
-        let (.., target) = (self.c.facts.assigns.iter())
-            .find(|(block, index, _)| block.index() == at.block && *index == at.index)?;
-        let StatementKind::Assign(place, _) = &self.statement(at)?.kind else {
-            return None;
-        };
-        // It begins with dropping the old value.
-        let layout = crate::layout::LayoutCx::for_frame_drop_analysis(self.tcx);
-        Some(match layout.needs_drop(self.place_ty(place)) {
-            true => *target,
-            false => self.span_at(at),
-        })
+    /// Whether what happens at `at` is an assignment the program spells out.
+    fn is_assignment(&self, at: At) -> bool {
+        (self.c.facts.assigns).contains_key(&(BasicBlock(at.block as u32), at.index))
+    }
+
+    /// Where to point for the assignment at `at`.
+    fn assignment_span(&self, at: At) -> Span {
+        let target = (self.c.facts.assigns).get(&(BasicBlock(at.block as u32), at.index));
+        if let Some(&target) = target
+            && let Some(Statement {
+                kind: StatementKind::Assign(place, _),
+                ..
+            }) = self.statement(at)
+        {
+            // It begins with dropping the old value.
+            let layout = crate::layout::LayoutCx::for_frame_drop_analysis(self.tcx);
+            if layout.needs_drop(self.place_ty(place)) {
+                return target;
+            }
+        }
+        self.span_at(at)
     }
 
     fn is_capture(&self, at: At) -> bool {
-        (self.c.facts.captures.iter())
-            .any(|(block, index)| block.index() == at.block && *index == at.index)
+        (self.c.facts.captures).contains(&(BasicBlock(at.block as u32), at.index))
     }
 }
 

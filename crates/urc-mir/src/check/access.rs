@@ -43,7 +43,8 @@ impl Checker<'_, '_> {
                     let capture = self.is_capture(at);
                     diags.extend(self.check_borrowed(place, statement.span, capture));
                 }
-                if let Some(span) = self.assignment(at).filter(|_| !self.wrong.contains(&at)) {
+                if self.is_assignment(at) && !self.wrong.contains(&at) {
+                    let span = self.assignment_span(at);
                     diags.extend(self.check_assigned(target, span));
                 }
                 crate::mono::for_each_operand(value, &mut |operand| {

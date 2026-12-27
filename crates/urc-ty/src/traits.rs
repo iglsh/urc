@@ -1680,6 +1680,14 @@ impl<'a, 'h> Solver<'a, 'h> {
         self.lang("sized")
     }
 
+    /// Whether a type parameter is declared to be `Sized`.
+    fn is_sized_param(&self, ty: Ty) -> bool {
+        self.sized_trait().is_some_and(|sized| {
+            let sized = TraitRef::new(sized, Args::from_tys(&[ty]));
+            self.evaluate(Predicate::Trait(sized)) == Eval::Holds
+        })
+    }
+
     /// `T: Sized` built-in: `None` if not sized (or unknown).
     fn sized_components(&self, ty: Ty) -> Option<Vec<Predicate>> {
         match *ty.kind() {
@@ -2942,6 +2950,7 @@ impl<'a, 'h> Solver<'a, 'h> {
                         .lang_item("dyn_metadata")
                         .map(|d| Ty::adt(d, Args::from_tys(&[tail]))),
                     TyKind::Alias(..) if self.sized_components(tail).is_some() => Some(Ty::UNIT),
+                    TyKind::Param(..) if self.is_sized_param(tail) => Some(Ty::UNIT),
                     TyKind::Param(..) | TyKind::Alias(..) | TyKind::Infer(_) | TyKind::Error => {
                         None
                     }

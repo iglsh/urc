@@ -1986,3 +1986,27 @@ fn endless_types_are_errors() {
     }
     std::fs::remove_dir_all(&directory).unwrap();
 }
+
+#[test]
+fn moves_and_borrows_are_checked() {
+    let fixture = "tests/compile-fail/moves_and_borrows.rs";
+    let source = std::fs::read_to_string(fixture).unwrap();
+    let expected: Vec<(usize, &str)> = (1..)
+        .zip(source.lines())
+        .filter_map(|(line, text)| Some((line, text.split_once("//~ ")?.1)))
+        .collect();
+    let output = compile(fixture);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut found = Vec::new();
+    let mut lines = stderr.lines();
+    while let Some(line) = lines.next() {
+        if let Some((code, _)) = line.strip_prefix("error[").and_then(|l| l.split_once(']')) {
+            let place = lines.next().unwrap();
+            let line = place.rsplit(':').nth(1).unwrap();
+            found.push((line.parse().unwrap(), code));
+        }
+    }
+    found.sort_unstable();
+    assert_eq!(found, expected, "{stderr}");
+}
