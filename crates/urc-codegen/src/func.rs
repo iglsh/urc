@@ -2587,7 +2587,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 };
                 let inst = self
                     .cx
-                    .resolve(def, args)
+                    .resolve_pointer(def, args)
                     .ok_or_else(|| format!("can't resolve `{}`", self.cx.tcx.def_path(def)))?;
                 let sym = self.cx.symbol_for(inst);
                 self.cx.request(inst);
@@ -3126,7 +3126,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             } => {
                 let ty = self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, place));
                 if self.cx.needs_drop(ty) {
-                    let pr = self.place(place, DEST)?;
+                    let mut pr = self.place(place, DEST)?;
+                    if pr.meta.is_none() && self.packing(place) < pr.layout.align {
+                        // `drop` gets a reference: an aligned one, to a copy.
+                        let slot = self.alloc(pr.layout.size, pr.layout.align);
+                        self.copy_mem(mem(Reg::Rbp, slot), pr.mem(0), pr.layout.size);
+                        (pr.base, pr.disp) = (Base::Rbp, slot);
+                    }
                     let arg = self.arg_regs()[0];
                     if matches!(ty.kind(), TyKind::Dynamic(_)) {
                         let meta = pr.meta.ok_or("dynamic drop without a vtable")?;
@@ -3343,6 +3349,23 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             Loc::Home(Home::Float(_, double)) => (offset, size) == (0, if double { 8 } else { 4 }),
             _ => false,
         }
+    }
+
+    /// The alignment that is left of a place in packed structs.
+    fn packing(&self, place: &Place) -> u64 {
+        let mut ty = self.tys[place.local.index()];
+        let mut align = u64::MAX;
+        for projection in &place.projection {
+            if *projection == PlaceElem::Deref {
+                align = u64::MAX;
+            } else if let TyKind::Adt(def, _) = *ty.kind()
+                && let Some(packed) = self.cx.tcx.adt_def(def).repr.packed
+            {
+                align = align.min(packed);
+            }
+            ty = self.mono(urc_mir::mono::projection_ty(self.cx.tcx, ty, projection));
+        }
+        align
     }
 
     fn leave(&mut self) {
@@ -5235,6 +5258,13 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
             "assert_zero_valid" => {
                 if !self.cx.zero_valid(iargs.ty(0))? {
+                    self.a.call_sym(Name::intern("abort"));
+                    self.a.ud2();
+                }
+                Ok(())
+            }
+            "assert_mem_uninitialized_valid" => {
+                if !self.cx.uninit_valid(iargs.ty(0))? {
                     self.a.call_sym(Name::intern("abort"));
                     self.a.ud2();
                 }

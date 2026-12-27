@@ -221,7 +221,7 @@ impl Builder<'_, '_> {
             ExprKind::AddrOf(_, _, x)
             | ExprKind::Unary(hir::UnOp::Deref, x)
             | ExprKind::Field(x, _)
-            | ExprKind::Index(x, _) => self.extend_operand(x, scope),
+            | ExprKind::Index(x, ..) => self.extend_operand(x, scope),
             _ => {}
         }
     }

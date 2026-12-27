@@ -1169,7 +1169,7 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 };
                 let instance = self
                     .cx
-                    .resolve(def, args)
+                    .resolve_pointer(def, args)
                     .ok_or("unresolved constant function pointer")?;
                 self.cx.request(instance);
                 let mut output = self.cx.empty_image(ty)?;

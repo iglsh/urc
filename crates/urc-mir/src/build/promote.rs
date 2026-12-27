@@ -34,7 +34,7 @@ impl Builder<'_, '_> {
         loop {
             base = match self.hir.expr(base).kind {
                 ExprKind::Field(base, _) => base,
-                ExprKind::Index(of, _) if !self.tr.overloaded.contains_key(&base) => of,
+                ExprKind::Index(of, ..) if !self.tr.overloaded.contains_key(&base) => of,
                 _ => break,
             };
             if self.tr.adjustments.contains_key(&base) {
@@ -103,7 +103,7 @@ impl Builder<'_, '_> {
             // The rest of a temporary that has to be dropped can't live on either.
             ExprKind::Field(base, _) => self.is_constant(*base) && !self.must_drop(*base),
             // In bounds, or else it must fail when it's evaluated.
-            ExprKind::Index(base, index) if !overloaded => {
+            ExprKind::Index(base, index, _) if !overloaded => {
                 let length = match *self.expr_ty_adjusted(*base).kind() {
                     TyKind::Array(_, length) => length.try_to_usize(),
                     _ => None,
@@ -223,7 +223,7 @@ impl Builder<'_, '_> {
             | ExprKind::Type(inner, _)
             | ExprKind::Cast(inner, _)
             | ExprKind::Field(inner, _)
-            | ExprKind::Index(inner, _)
+            | ExprKind::Index(inner, ..)
             | ExprKind::Unary(_, inner)
             | ExprKind::AddrOf(_, _, inner) => self.may_overflow(*inner),
             _ => false,

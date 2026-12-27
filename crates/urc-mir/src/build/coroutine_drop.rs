@@ -216,11 +216,28 @@ impl<'a, 'h> MovePaths<'a, 'h> {
             self.clear(*child, out, span);
         }
     }
-    pub fn initialize(&self, node: usize, out: &mut Vec<Statement>, span: Span) {
+    /// The value at the end of `route` is there now. It has no flag of its own as long as that
+    /// of what it's a part of is set: at most one is on the way to a value.
+    pub fn initialize(&self, route: &[usize], out: &mut Vec<Statement>, span: Span) {
+        let (&node, around) = route.split_last().unwrap();
         for child in &self.nodes[node].children {
             self.clear(*child, out, span);
         }
         self.set(node, true, out, span);
+        if !self.nodes[node].tracked {
+            return;
+        }
+        for &outer in around {
+            let without = Rvalue::BinaryOp(
+                BinOp::BitXor,
+                Operand::Copy(self.flag(node)),
+                Operand::Copy(self.flag(outer)),
+            );
+            out.push(Statement {
+                kind: StatementKind::Assign(self.flag(node), without),
+                span,
+            });
+        }
     }
     pub fn consume(
         &mut self,
@@ -288,6 +305,57 @@ pub(super) struct Cleanup<'a> {
 }
 
 impl Cleanup<'_> {
+    /// Drops what an assignment to `place` replaces, if it's there. `route` leads to it, or
+    /// when it isn't the `whole` way, to the array it's an element of.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replaced(
+        &self,
+        body: &mut Body,
+        place: Place,
+        route: &[usize],
+        whole: bool,
+        next: BasicBlock,
+        span: Span,
+        needs_drop: &impl Fn(Ty) -> bool,
+    ) -> BasicBlock {
+        let last = &self.nodes[*route.last().unwrap()];
+        if !last.tracked || !needs_drop(last.ty) {
+            return next;
+        }
+        let mut block = |body: &mut Body, kind| {
+            let id = BasicBlock(body.blocks.len() as u32);
+            body.blocks.push(BasicBlockData {
+                scope: Scope::default(),
+                stmts: Vec::new(),
+                terminator: Some(Terminator { kind, span }),
+            });
+            id
+        };
+        // The flags stay: if this panics, the new value is stored all the same.
+        let drop = TerminatorKind::Drop {
+            place,
+            target: next,
+            shallow: false,
+        };
+        let drop = block(body, drop);
+        let mut rest = next;
+        if whole {
+            for &child in last.children.iter().rev() {
+                rest = self.node(body, child, rest, span, needs_drop);
+            }
+        }
+        for &id in route {
+            let flag = self.frame.field((self.flag_base + id) as u32, Ty::BOOL);
+            let test = TerminatorKind::SwitchInt {
+                discr: Operand::Copy(flag),
+                targets: vec![(1, drop)],
+                otherwise: rest,
+            };
+            rest = block(body, test);
+        }
+        rest
+    }
+
     pub fn node(
         &self,
         body: &mut Body,
@@ -416,19 +484,37 @@ pub fn body(
         flag_base,
         env_len: super::coroutine::env(tcx, ty).projection.len(),
     };
-    let mut next = BasicBlock(1);
+    let needs_drop = |ty| layout.needs_drop(crate::monomorphize(tcx, args, ty));
     // Values of the body go in reverse, then captured ones in order.
-    for root in (0..data.captures)
+    let roots = (0..data.captures)
         .rev()
-        .chain(data.captures..data.captures + data.saved)
-    {
-        next = cleanup.node(&mut body, root, next, span, &|ty| {
-            layout.needs_drop(crate::monomorphize(tcx, args, ty))
-        });
-    }
+        .chain(data.captures..data.captures + data.saved);
+    let owned: Vec<usize> = roots
+        .filter(|&root| needs_drop(data.drops[root].ty))
+        .collect();
+    let all = |body: &mut Body, end| {
+        owned.iter().fold(end, |next, &root| {
+            cleanup.node(body, root, next, span, &needs_drop)
+        })
+    };
+    let first = all(&mut body, BasicBlock(1));
     body.blocks[0].terminator = Some(Terminator {
-        kind: TerminatorKind::Goto(next),
+        kind: TerminatorKind::Goto(first),
         span,
     });
+    let parts = |&root: &usize| !data.drops[root].children.is_empty();
+    if owned.len() > 1 || owned.iter().any(parts) {
+        // One that panics leaves the others, whose flags are still set.
+        let end = BasicBlock(body.blocks.len() as u32);
+        body.blocks.push(BasicBlockData {
+            scope: Scope::default(),
+            stmts: Vec::new(),
+            terminator: Some(Terminator {
+                kind: TerminatorKind::Resume,
+                span,
+            }),
+        });
+        body.unwind = Some(all(&mut body, end));
+    }
     body
 }

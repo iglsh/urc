@@ -1010,7 +1010,8 @@ pub enum ExprKind {
     Type(ExprId, Ty),
     AddrOf(BorrowKind, Mutability, ExprId),
     Field(ExprId, Ident),
-    Index(ExprId, ExprId),
+    /// With the span of `[index]`.
+    Index(ExprId, ExprId, Span),
     Tuple(Vec<ExprId>),
     Array(Vec<ExprId>),
     Repeat(ExprId, ConstArg),

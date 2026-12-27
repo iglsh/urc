@@ -340,7 +340,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 let (b, p) = self.as_place(block, *base, mutable);
                 (b, Val::Place(p.field(idx, ty)))
             }
-            ExprKind::Index(base, idx) => {
+            ExprKind::Index(base, idx, brackets) => {
                 if let Some(callee) = self.tr.overloaded.get(&e).copied() {
                     // `*Index::index(&base, idx)` / `*IndexMut::index_mut(&mut base, idx)`.
                     let (b, p) = self.as_place(block, *base, mutable);
@@ -369,7 +369,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                             destination: Place::local(out),
                             target: Some(next),
                         },
-                        span,
+                        *brackets,
                     );
                     return (next, Val::Place(Place::local(out).deref()));
                 }
@@ -902,22 +902,28 @@ impl<'a, 'h> Builder<'a, 'h> {
                 let (b, mut ops) = self.operands(block, &[*r], Some(*l));
                 let o = ops.remove(0);
                 let (b, p) = self.as_place(b, *l, true);
-                let (b, o) = if self.async_borrowed_assignment(&p) {
+                let borrowed = self.async_borrowed_assignment(&p);
+                let replaced = self.coroutine.is_some() && !self.is_copy(self.expr_ty(*l));
+                let (b, o) = if borrowed || replaced {
                     // Preserve the replacement before destroying the old value.
                     // Emitting this Drop at the source assignment keeps it out
                     // of generated frame-slot initialization and flag writes.
                     let replacement = self.temp(self.expr_ty_adjusted(*r), span);
                     self.assign(b, Place::local(replacement), Rvalue::Use(o), span);
                     let next = self.new_block();
-                    self.terminate(
-                        b,
-                        TerminatorKind::Drop {
+                    let kind = match &mut self.coroutine {
+                        // What the coroutine has itself may have moved away.
+                        Some(coroutine) if !borrowed => {
+                            coroutine.replaced.push(b);
+                            TerminatorKind::Goto(next)
+                        }
+                        _ => TerminatorKind::Drop {
                             place: p.clone(),
                             target: next,
                             shallow: false,
                         },
-                        span,
-                    );
+                    };
+                    self.terminate(b, kind, span);
                     (next, Operand::Move(Place::local(replacement)))
                 } else {
                     (b, o)

@@ -1122,11 +1122,11 @@ impl<'a, 's> LowerCtx<'a, 's> {
                             "packed" => out.repr.packed = Some(1),
                             // The largest of several counts, and the tightest packing.
                             _ if l.starts_with("align(") => {
-                                let align = l[6..l.len() - 1].parse().ok();
+                                let align = repr_count(&l[6..l.len() - 1]);
                                 out.repr.align = out.repr.align.max(align);
                             }
                             _ if l.starts_with("packed(") => {
-                                let packed = l[7..l.len() - 1].parse().ok();
+                                let packed = repr_count(&l[7..l.len() - 1]);
                                 out.repr.packed =
                                     [out.repr.packed, packed].into_iter().flatten().min();
                             }
@@ -1856,4 +1856,16 @@ fn lower_abi(abi: Option<Symbol>) -> Abi {
         Some("Rust") => Abi::Rust,
         Some(other) => Abi::Other(Symbol::intern(other)),
     }
+}
+
+/// The count in `align(0x1_0000)`.
+fn repr_count(text: &str) -> Option<u64> {
+    let text = text.trim().replace('_', "");
+    let radix = match text.get(..2) {
+        Some("0x") => 16,
+        Some("0o") => 8,
+        Some("0b") => 2,
+        _ => return text.parse().ok(),
+    };
+    u64::from_str_radix(&text[2..], radix).ok()
 }

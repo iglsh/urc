@@ -255,7 +255,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 }
             }
             ExprKind::Field(base, name) => self.check_field(e, *base, *name),
-            ExprKind::Index(base, idx) => self.check_index(e, *base, *idx),
+            ExprKind::Index(base, idx, _) => self.check_index(e, *base, *idx),
             ExprKind::Tuple(es) => {
                 let hints: Vec<Option<Ty>> = match expected.only_has_type().map(|t| self.shallow(t))
                 {

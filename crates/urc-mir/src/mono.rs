@@ -41,6 +41,8 @@ pub enum InstanceKind {
     /// The methods the compiler implements that turn function pointers into other pointers with
     /// the same bits, or back.
     FnPtrConversionShim(DefId),
+    /// What a pointer to a trait method of a `dyn` type points to: calls it through the vtable.
+    ReifyShim(DefId),
     /// A call from alloc to the configured GlobalAlloc implementation.
     AllocatorShim {
         function: DefId,
@@ -297,6 +299,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
             | InstanceKind::CloneShim
             | InstanceKind::ClosureFnPointerShim
             | InstanceKind::FnPtrConversionShim(_)
+            | InstanceKind::ReifyShim(_)
             | InstanceKind::AllocatorShim { .. } => {
                 if let Some(b) = self.shims.lock().unwrap().get(&inst) {
                     return Some(b.clone());
@@ -329,6 +332,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
                 | InstanceKind::CloneShim
                 | InstanceKind::ClosureFnPointerShim
                 | InstanceKind::FnPtrConversionShim(_)
+                | InstanceKind::ReifyShim(_)
                 | InstanceKind::AllocatorShim { .. }
         )
     }
@@ -347,6 +351,18 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
             self.resolved.insert((def, args), inst);
         }
         Some(inst)
+    }
+
+    /// What a pointer to `def` points to.
+    pub fn resolve_pointer(&self, def: DefId, args: Args) -> Option<Instance> {
+        let instance = self.resolve(def, args)?;
+        Some(match instance.kind {
+            InstanceKind::Virtual(method) => Instance {
+                kind: InstanceKind::ReifyShim(method),
+                args: instance.args,
+            },
+            _ => instance,
+        })
     }
 
     fn resolve_uncached(&self, def: DefId, args: Args) -> Option<Instance> {
@@ -457,7 +473,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
         let self_ty = trait_args.ty(0);
         let infcx = InferCtxt::new(tcx);
         let env = ParamEnv::empty();
-        let solver = Solver::new(tcx, &infcx, &env, &NoClosures);
+        let solver = Solver::new(tcx, &infcx, &env, &NoClosures).revealing();
         // A dyn type can also have ordinary impls for unrelated traits, e.g.
         // Display for dyn serde::de::Expected. Only the object's own traits
         // and supertraits dispatch through its vtable.
@@ -619,7 +635,7 @@ impl<'a, 'h> MonoCtxt<'a, 'h> {
                                     args: a,
                                 }),
                                 TyKind::FnDef(d, a) => {
-                                    if let Some(inst) = self.resolve(d, a) {
+                                    if let Some(inst) = self.resolve_pointer(d, a) {
                                         work.push(inst);
                                     }
                                 }

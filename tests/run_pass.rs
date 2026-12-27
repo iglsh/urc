@@ -91,7 +91,8 @@ fn check(urc: &str, src: &Path, out_dir: &Path, opt_level: &str) -> Result<(), S
     .map_err(|error| format!("{name}: {error}"))?;
     if !c.status.success() {
         return Err(format!(
-            "{name}: compile failed:\n{}",
+            "{name}: compile failed, {}:\n{}",
+            c.status,
             String::from_utf8_lossy(&c.stderr)
         ));
     }

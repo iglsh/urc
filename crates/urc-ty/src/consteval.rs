@@ -1855,7 +1855,7 @@ impl TyCtxt<'_> {
                 }
                 Some(Val::Tuple(values))
             }
-            hir::ExprKind::Index(base, index) => {
+            hir::ExprKind::Index(base, index, _) => {
                 let Val::Bytes(bytes, LitKind::ByteStr | LitKind::ByteStrRaw(_)) =
                     self.eval_in(context, b, *base, Ty::ERROR, args, depth + 1)?
                 else {

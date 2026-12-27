@@ -408,7 +408,7 @@ impl<'f, 'a, 'h> Visitor<'f, 'a, 'h> {
                 let index = *fcx.r.borrow().field_indices.get(&e)?;
                 Some(base.step(Step::Field(index as u32), ty()))
             }
-            ExprKind::Index(x, _) if !fcx.r.borrow().overloaded.contains_key(&e) => {
+            ExprKind::Index(x, ..) if !fcx.r.borrow().overloaded.contains_key(&e) => {
                 Some(self.place(*x)?.step(Step::Element, ty()))
             }
             ExprKind::Unary(hir::UnOp::Deref, x) if !fcx.r.borrow().overloaded.contains_key(&e) => {
@@ -492,7 +492,7 @@ impl<'f, 'a, 'h> Visitor<'f, 'a, 'h> {
                     self.walk(*x, mutable);
                 }
             }
-            ExprKind::Index(x, i) => {
+            ExprKind::Index(x, i, _) => {
                 if overloaded {
                     self.borrow_expr(*x, m);
                 } else {

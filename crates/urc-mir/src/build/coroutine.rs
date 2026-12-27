@@ -19,6 +19,8 @@ pub struct Suspensions {
     /// What polling gave: nothing of it is left once it's looked at.
     pub polled: Vec<Local>,
     pub pending: Vec<(BasicBlock, BasicBlock)>,
+    /// The blocks in front of those that begin with an assignment, where the old value goes.
+    pub replaced: Vec<BasicBlock>,
     /// A generator's `Option` of what it yields: its result slot always holds the next
     /// item, `None` once it's done. `None` here for a future.
     pub generator: Option<Generator>,
@@ -251,6 +253,7 @@ fn build_parts(
     b.coroutine = Some(Suspensions {
         pending: Vec::new(),
         polled: Vec::new(),
+        replaced: Vec::new(),
         generator,
     });
     // bb0 is the state dispatch, bb1 the initial execution path.
@@ -297,7 +300,10 @@ fn build_parts(
     };
     b.terminate(end, TerminatorKind::Return, hb.span);
     let Suspensions {
-        pending, polled, ..
+        pending,
+        polled,
+        replaced,
+        ..
     } = b.coroutine.take().unwrap();
     let mut body = b.finish(MirSource::Closure(c), if is_gen { 1 } else { 2 }, false);
     // The last two states are those of a coroutine that is done for.
@@ -311,9 +317,21 @@ fn build_parts(
     let (saved_locals, conflicts) =
         super::coroutine_liveness::saved_locals(tcx, &body, &pending, &polled, is_gen, only_kept);
     if only_kept {
-        let types = saved_locals.iter().map(|local| raw_tys[local.index()]);
+        // The address of a static isn't something the coroutine has.
+        let statics: Vec<Local> = (body.blocks.iter())
+            .flat_map(|block| &block.stmts)
+            .filter_map(|statement| match &statement.kind {
+                StatementKind::Assign(place, Rvalue::Use(Operand::Constant(value)))
+                    if matches!(value.kind, ConstValue::StaticRef(_)) =>
+                {
+                    Some(place.local)
+                }
+                _ => None,
+            })
+            .collect();
+        let kept = saved_locals.iter().filter(|local| !statics.contains(local));
         return CoroutineBody {
-            fields: types.collect(),
+            fields: kept.map(|local| raw_tys[local.index()]).collect(),
             body: Arc::new(body),
             conflicts,
             captures: 0,
@@ -411,16 +429,62 @@ fn build_parts(
             });
         }
     }
-    let mut initializations: Vec<(BasicBlock, usize, Span)> = Vec::new();
+    let mut initializations: Vec<(BasicBlock, Vec<usize>, Span)> = Vec::new();
     let mut indices = urc_span::FxHashSet::default();
+    let mut replacements = Vec::new();
+    for block in replaced {
+        let terminator = body.blocks[block.index()].terminator.as_ref().unwrap();
+        let (TerminatorKind::Goto(next), span) = (&terminator.kind, terminator.span) else {
+            unreachable!("an assignment follows")
+        };
+        let next = *next;
+        let StatementKind::Assign(place, _) = &body.blocks[next.index()].stmts[0].kind else {
+            unreachable!("an assignment follows")
+        };
+        let place = place.clone();
+        // The rest are locals of one `poll`, which drop elaboration takes care of.
+        let Some((root, path)) = root_path(&place) else {
+            continue;
+        };
+        let known = (0..=path.len())
+            .rev()
+            .find_map(|length| Some((length, paths.route(root, &path[..length])?)));
+        let Some((length, route)) = known else {
+            continue;
+        };
+        let around = paths.nodes[*route.last().unwrap()].ty;
+        if path.get(length) == Some(&PlaceElem::Deref)
+            && matches!(around.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
+        {
+            // Not the coroutine's own: there's a value for sure.
+            let kind = TerminatorKind::Drop {
+                place,
+                target: next,
+                shallow: false,
+            };
+            body.blocks[block.index()].terminator = Some(Terminator { kind, span });
+            continue;
+        }
+        let (mut old, mut before) = (place, Vec::new());
+        promote(
+            &mut old,
+            &base,
+            &raw_tys,
+            &saved_field,
+            &mut before,
+            &mut indices,
+            span,
+        );
+        replacements.push((block, next, old, before, route, length == path.len()));
+    }
     for bb in &mut body.blocks {
         let mut rewritten = Vec::new();
         for mut stmt in std::mem::take(&mut bb.stmts) {
             let mut before = Vec::new();
             let write = match &stmt.kind {
-                StatementKind::Assign(p, _) => root_path(p)
-                    .and_then(|(root, path)| paths.route(root, &path))
-                    .and_then(|route| route.last().copied()),
+                StatementKind::Assign(p, _) => {
+                    root_path(p).and_then(|(root, path)| paths.route(root, &path))
+                }
                 _ => None,
             };
             let span = stmt.span;
@@ -440,8 +504,8 @@ fn build_parts(
             });
             rewritten.extend(before);
             rewritten.push(stmt.clone());
-            if let Some(index) = write {
-                paths.initialize(index, &mut rewritten, stmt.span);
+            if let Some(route) = write {
+                paths.initialize(&route, &mut rewritten, stmt.span);
             }
         }
         if let Some(term) = &mut bb.terminator {
@@ -455,7 +519,7 @@ fn build_parts(
                     if let Some(route) =
                         root_path(destination).and_then(|(root, path)| paths.route(root, &path))
                     {
-                        initializations.push((*target, *route.last().unwrap(), term.span));
+                        initializations.push((*target, route, term.span));
                     }
                 }
                 TerminatorKind::Drop { place, .. } => {
@@ -484,9 +548,26 @@ fn build_parts(
         }
         bb.stmts = rewritten;
     }
-    for (bb, index, span) in initializations {
+    let layout = crate::layout::LayoutCx::for_frame_drop_analysis(tcx);
+    let cleanup = super::coroutine_drop::Cleanup {
+        nodes: &paths.nodes,
+        frame: base.clone(),
+        flag_base: cap.len() + 1 + saved,
+        env_len,
+    };
+    for (block, next, old, before, route, whole) in replacements {
+        let span = body.blocks[block.index()].terminator.as_ref().unwrap().span;
+        let needs_drop = |ty| layout.needs_drop(ty);
+        let first = cleanup.replaced(&mut body, old, &route, whole, next, span, &needs_drop);
+        // The assignment comes right after dropping, with the same indices.
+        body.blocks[next.index()].stmts.drain(..before.len());
+        let block = &mut body.blocks[block.index()];
+        block.stmts.extend(before);
+        block.terminator.as_mut().unwrap().kind = TerminatorKind::Goto(first);
+    }
+    for (bb, route, span) in initializations {
         let mut initialized = Vec::new();
-        paths.initialize(index, &mut initialized, span);
+        paths.initialize(&route, &mut initialized, span);
         body.blocks[bb.index()].stmts.splice(0..0, initialized);
     }
     let TyKind::Adt(poll_def, poll_args) = *poll_ty.kind() else {

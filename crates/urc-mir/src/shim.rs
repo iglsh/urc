@@ -160,6 +160,22 @@ pub fn build_shim(tcx: &TyCtxt<'_>, inst: Instance) -> Option<Body> {
             b.terminate(BasicBlock::START, TerminatorKind::Return);
             Some(b.finish(method, 1))
         }
+        InstanceKind::ReifyShim(method) => {
+            let sig = tcx.fn_sig(method).subst(inst.args);
+            let known = |ty: &Ty| crate::normalize_erasing(tcx, *ty);
+            let inputs: Vec<Ty> = sig.inputs().iter().map(known).collect();
+            let mut b = ShimBuilder::new(known(&sig.output()), &inputs);
+            let item = Ty::new(TyKind::FnDef(method, inst.args));
+            let args = (1..=inputs.len()).map(|i| Operand::Move(Place::local(Local(i as u32))));
+            let next = b.call(
+                BasicBlock::START,
+                Operand::constant(item, ConstValue::ZeroSized),
+                args.collect(),
+                Place::ret(),
+            );
+            b.terminate(next, TerminatorKind::Return);
+            Some(b.finish(method, inputs.len()))
+        }
         InstanceKind::AllocatorShim {
             function,
             allocator,
@@ -487,7 +503,7 @@ fn is_copy(tcx: &TyCtxt<'_>, t: Ty) -> bool {
     };
     let infcx = InferCtxt::new(tcx);
     let env = ParamEnv::empty();
-    let solver = Solver::new(tcx, &infcx, &env, &NoClosures);
+    let solver = Solver::new(tcx, &infcx, &env, &NoClosures).revealing();
     solver.evaluate(Predicate::Trait(TraitRef::new(copy, Args::from_tys(&[t])))) == Eval::Holds
 }
 

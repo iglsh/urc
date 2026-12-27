@@ -886,9 +886,9 @@ impl LowerCtx<'_, '_> {
                 ExprKind::AssignOp(op.kind, a, b)
             }
             K::Field(e, name) => ExprKind::Field(self.lower_expr(e), *name),
-            K::Index(a, b, _) => {
+            K::Index(a, b, brackets) => {
                 let a = self.lower_expr(a);
-                ExprKind::Index(a, self.lower_expr(b))
+                ExprKind::Index(a, self.lower_expr(b), *brackets)
             }
             K::Range(lo, hi, limits) => {
                 return self.lower_range(lo.as_deref(), hi.as_deref(), *limits, span);
@@ -963,7 +963,12 @@ impl LowerCtx<'_, '_> {
 
     fn lower_arm(&mut self, a: &ast::Arm) -> Arm {
         self.push_rib();
+        let first = self.b().pats.len();
         let pat = self.lower_pat_top(&a.pat);
+        let never = |pat: &Pat| matches!(pat.kind, PatKind::Never | PatKind::Err);
+        if a.body.is_none() && !self.b().pats[first..].iter().any(never) {
+            self.emit(err(a.span, "`match` arm with no body"));
+        }
         self.commit_bindings();
         let guard = a.guard.as_ref().map(|g| self.lower_expr(g));
         let body = match &a.body {

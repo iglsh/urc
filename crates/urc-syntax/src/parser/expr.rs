@@ -76,7 +76,7 @@ pub fn expr_is_block_like(e: &Expr) -> bool {
             | ExprKind::TryBlock(..)
             | ExprKind::ConstBlock(..)
             | ExprKind::Gen(..)
-    ) || matches!(&e.kind, ExprKind::MacCall(m) if m.args.delim == Delim::Brace)
+    )
 }
 
 impl Parser<'_> {
@@ -420,11 +420,13 @@ impl Parser<'_> {
                     e = mk(ExprKind::Call(e, args), lo.to(self.prev_token.span));
                 }
                 TokenKind::Open(Delim::Bracket) => {
+                    let open = self.token.span;
                     self.bump();
                     let idx = self.parse_expr()?;
                     self.expect(TokenKind::Close(Delim::Bracket))?;
+                    let brackets = open.to(self.prev_token.span);
                     let span = lo.to(self.prev_token.span);
-                    e = mk(ExprKind::Index(e, idx, span), span);
+                    e = mk(ExprKind::Index(e, idx, brackets), span);
                 }
                 _ => return Ok(e),
             }

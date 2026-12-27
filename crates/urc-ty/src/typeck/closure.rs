@@ -552,7 +552,7 @@ pub(crate) fn expr_children(kind: &ExprKind) -> Vec<ExprId> {
         ExprKind::Binary(_, a, b)
         | ExprKind::Assign(a, b)
         | ExprKind::AssignOp(_, a, b)
-        | ExprKind::Index(a, b) => vec![*a, *b],
+        | ExprKind::Index(a, b, _) => vec![*a, *b],
         ExprKind::Unary(_, a)
         | ExprKind::Cast(a, _)
         | ExprKind::Type(a, _)

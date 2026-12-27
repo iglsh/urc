@@ -807,7 +807,7 @@ impl CodegenCx<'_, '_> {
         let mut offset = 0;
         loop {
             let base = match &source.expr(expr).kind {
-                ExprKind::Field(base, _) | ExprKind::Index(base, _) => *base,
+                ExprKind::Field(base, _) | ExprKind::Index(base, ..) => *base,
                 _ => return Ok((expr, offset)),
             };
             if (results.adjustments.get(&base)).is_some_and(|adjustments| !adjustments.is_empty())
@@ -822,7 +822,7 @@ impl CodegenCx<'_, '_> {
                         .map_err(|e| format!("constant field: {e:?}"))?;
                     (results.field_indices.get(&expr)).map(|&field| layout.field_offset(field))
                 }
-                (ExprKind::Index(_, index), TyKind::Array(element, len)) => {
+                (ExprKind::Index(_, index, _), TyKind::Array(element, len)) => {
                     let index = match &source.expr(*index).kind {
                         ExprKind::Lit(literal) => {
                             urc_ty::consteval::parse_int_lit(literal.symbol.as_str())
@@ -1123,7 +1123,7 @@ impl CodegenCx<'_, '_> {
                     }
                     if matches!(ty.kind(), TyKind::FnPtr(_)) {
                         let inst = self
-                            .resolve(def, fn_args)
+                            .resolve_pointer(def, fn_args)
                             .ok_or("unresolved constant function pointer")?;
                         self.request(inst);
                         out.relocs.push(Reloc {

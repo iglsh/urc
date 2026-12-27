@@ -278,6 +278,10 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
         self.mcx.resolve(def, args)
     }
 
+    pub fn resolve_pointer(&self, def: DefId, args: Args) -> Option<Instance> {
+        self.mcx.resolve_pointer(def, args)
+    }
+
     /// The linker-visible name of an instance.
     pub fn symbol_for(&self, inst: Instance) -> Name {
         if let Some(s) = self.symbols.get(&inst) {
@@ -1096,6 +1100,57 @@ impl<'a, 'h> CodegenCx<'a, 'h> {
     /// Does dropping a value of this type run code?
     pub fn needs_drop(&self, t: Ty) -> bool {
         self.lcx.needs_drop(t)
+    }
+
+    /// Whether memory that `mem::uninitialized` filled with ones is accepted as a value: as in
+    /// rustc, not everything that is invalid is found.
+    pub fn uninit_valid(&self, ty: Ty) -> Result<bool, String> {
+        use urc_mir::layout::Abi as LayoutAbi;
+        let layout = |ty| (self.lcx.layout_of(ty)).map_err(|e| format!("validity: {e:?}"));
+        let pointer = self.tcx.pointer_width as u64 / 8;
+        let holds_ones = |s: urc_mir::layout::Scalar| {
+            let ones = u128::from_ne_bytes([1; 16]) >> (128 - 8 * s.prim.size(pointer));
+            if s.start <= s.end {
+                (s.start..=s.end).contains(&ones)
+            } else {
+                ones >= s.start || ones <= s.end
+            }
+        };
+        let own = layout(ty)?;
+        let fits = match own.abi {
+            LayoutAbi::Uninhabited => false,
+            LayoutAbi::Scalar(s) => holds_ones(s),
+            LayoutAbi::ScalarPair(a, b) => holds_ones(a) && holds_ones(b),
+            _ => true,
+        };
+        let fields: Vec<Ty> = match *ty.kind() {
+            _ if !fits => return Ok(false),
+            // Such an address is that of nothing larger than a byte.
+            TyKind::Ref(to, _) => {
+                return Ok(match *to.kind() {
+                    TyKind::Str => true,
+                    TyKind::Slice(element) => layout(element)?.align == 1,
+                    TyKind::Dynamic(_) => false,
+                    _ => layout(to)?.size == 0 && layout(to)?.align == 1,
+                });
+            }
+            TyKind::Adt(def, args) if self.tcx.adt_def(def).is_struct() => {
+                let adt = self.tcx.adt_def(def);
+                let fields = adt.non_enum_variant().fields.iter();
+                fields
+                    .map(|field| urc_mir::normalize_erasing(self.tcx, field.ty.subst(args)))
+                    .collect()
+            }
+            TyKind::Tuple(fields) => fields.as_slice().to_vec(),
+            TyKind::Array(element, len) if self.eval_const(len)? != 0 => vec![element],
+            _ => Vec::new(),
+        };
+        for field in fields {
+            if !self.uninit_valid(field)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether the all-zero representation is valid, including fields that
