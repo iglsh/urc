@@ -1989,7 +1989,21 @@ fn endless_types_are_errors() {
 
 #[test]
 fn moves_and_borrows_are_checked() {
-    let fixture = "tests/compile-fail/moves_and_borrows.rs";
+    refused_where_marked("tests/compile-fail/moves_and_borrows.rs");
+}
+
+#[test]
+fn matches_are_checked() {
+    refused_where_marked("tests/compile-fail/matches.rs");
+}
+
+#[test]
+fn items_are_checked() {
+    refused_where_marked("tests/compile-fail/items.rs");
+}
+
+/// The errors are those of the lines with `//~ CODE`, and no others.
+fn refused_where_marked(fixture: &str) {
     let source = std::fs::read_to_string(fixture).unwrap();
     let expected: Vec<(usize, &str)> = (1..)
         .zip(source.lines())

@@ -43,6 +43,8 @@ fn check_source(name: &str, source: &Path, sysroot: &Path, threads: usize) {
             "--edition=2024",
             "--crate-type=lib",
             "--emit=metadata",
+            // The bundled library has implementations only a standard library may have.
+            "--cap-lints=allow",
             "--crate-name",
             name,
         ])
