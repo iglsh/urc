@@ -24,6 +24,55 @@ let vec: Vec<isize> = Vec::new();
 if vec.len() <= 0 {}
 if 100 > i32::MAX {}
 ```
+clippy::allow_attributes
+### What it does
+Checks for usage of the `#[allow]` attribute and suggests replacing it with
+the `#[expect]` attribute (See [RFC 2383](https://rust-lang.github.io/rfcs/2383-lint-reasons.html))
+
+This lint only warns outer attributes (`#[allow]`), as inner attributes
+(`#![allow]`) are usually used to enable or disable lints on a global scale.
+
+`#[allow]` written inside a macro is ignored because `#[expect]` has to be
+completed in every expansion
+
+### Why is this bad?
+`#[expect]` attributes suppress the lint emission, but emit a warning, if
+the expectation is unfulfilled. This can be useful to be notified when the
+lint is no longer triggered.
+
+### Example
+```rust
+#[allow(unused_mut)]
+fn foo() -> usize {
+    let mut a = Vec::new();
+    a.len()
+}
+```
+Use instead:
+```rust
+#[expect(unused_mut)]
+fn foo() -> usize {
+    let mut a = Vec::new();
+    a.len()
+}
+```
+clippy::allow_attributes_without_reason
+### What it does
+Checks for attributes that allow lints without a reason.
+
+### Why restrict this?
+Justifying each `allow` helps readers understand the reasoning,
+and may allow removing `allow` attributes if their purpose is obsolete.
+
+### Example
+```rust
+#![allow(clippy::some_lint)]
+```
+
+Use instead:
+```rust
+#![allow(clippy::some_lint, reason = "False positive rust-lang/rust-clippy#1002020")]
+```
 clippy::almost_complete_range
 ### What it does
 Checks for ranges which almost include the entire range of letters from 'a' to 'z'
@@ -230,6 +279,23 @@ let _ = opt().map(|s| s.len());
 let _ = res().map(|s| if s.len() == 42 { 10 } else { 20 });
 let _ = res().map_err(|s| if s.len() == 42 { 10 } else { 20 });
 ```
+clippy::blanket_clippy_restriction_lints
+### What it does
+Checks for `warn`/`deny`/`forbid` attributes targeting the whole `clippy::restriction` category.
+
+### Why is this bad?
+Restriction lints sometimes are in contrast with other lints or even go against idiomatic rust.
+These lints should only be enabled on a lint-by-lint basis and with careful consideration.
+
+### Example
+```rust
+#![deny(clippy::restriction)]
+```
+
+Use instead:
+```rust
+#![deny(clippy::as_conversions)]
+```
 clippy::bool_comparison
 ### What it does
 Checks for expressions of the form `x == true`,
@@ -322,6 +388,34 @@ let p = &raw const val;
 
 let mut val_mut = 1;
 let p_mut = &raw mut val_mut;
+```
+clippy::borrow_deref_ref
+### What it does
+Checks for `&*(&T)`.
+
+### Why is this bad?
+Dereferencing and then borrowing a reference value has no effect in most cases.
+
+### Known problems
+False negative on such code:
+```rust
+let x = &12;
+let addr_x = &x as *const _ as usize;
+let addr_y = &&*x as *const _ as usize; // assert ok now, and lint triggered.
+                                        // But if we fix it, assert will fail.
+assert_ne!(addr_x, addr_y);
+```
+
+### Example
+```rust
+let s = &String::new();
+
+let a: &String = &* s;
+```
+
+Use instead:
+```rust
+let a: &String = s;
 ```
 clippy::box_collection
 ### What it does
@@ -1024,6 +1118,288 @@ readable than a decimal representation.
 `65_535` => `0xFFFF`
 `4_042_322_160` => `0xF0F0_F0F0`
 ```
+clippy::deprecated_cfg_attr
+### What it does
+Checks for `#[cfg_attr(rustfmt, rustfmt_skip)]` and suggests to replace it
+with `#[rustfmt::skip]`.
+
+### Why is this bad?
+Since `tool_attributes` ([rust-lang/rust#44690](https://github.com/rust-lang/rust/issues/44690))
+are stable now, they should be used instead of the old `cfg_attr(rustfmt)` attributes.
+
+### Known problems
+This lint doesn't detect crate level inner attributes, because they get
+processed before the pre-expansion pass lints get executed. See
+[#3123](https://github.com/rust-lang/rust-clippy/pull/3123#issuecomment-422321765)
+
+### Example
+```rust
+#[cfg_attr(rustfmt, rustfmt_skip)]
+fn main() { }
+```
+
+Use instead:
+```rust
+#[rustfmt::skip]
+fn main() { }
+```
+clippy::deprecated_clippy_cfg_attr
+### What it does
+Checks for `#[cfg_attr(feature = "cargo-clippy", ...)]` and for
+`#[cfg(feature = "cargo-clippy")]` and suggests to replace it with
+`#[cfg_attr(clippy, ...)]` or `#[cfg(clippy)]`.
+
+### Why is this bad?
+This feature has been deprecated for years and shouldn't be used anymore.
+
+### Example
+```rust
+#[cfg(feature = "cargo-clippy")]
+struct Bar;
+```
+
+Use instead:
+```rust
+#[cfg(clippy)]
+struct Bar;
+```
+clippy::deprecated_semver
+### What it does
+Checks for `#[deprecated]` annotations with a `since`
+field that is not a valid semantic version. Also allows "TBD" to signal
+future deprecation.
+
+### Why is this bad?
+For checking the version of the deprecation, it must be
+a valid semver. Failing that, the contained information is useless.
+
+### Example
+```rust
+#[deprecated(since = "forever")]
+fn something_else() { /* ... */ }
+```
+clippy::deref_addrof
+### What it does
+Checks for usage of `*&` and `*&mut` in expressions.
+
+### Why is this bad?
+Immediately dereferencing a reference is no-op and
+makes the code less clear.
+
+### Known problems
+Multiple dereference/addrof pairs are not handled so
+the suggested fix for `x = **&&y` is `x = *&y`, which is still incorrect.
+
+### Example
+```rust
+let a = f(*&mut b);
+let c = *&d;
+```
+
+Use instead:
+```rust
+let a = f(b);
+let c = d;
+```
+clippy::doc_comment_double_space_linebreaks
+### What it does
+Detects doc comments that use double spaces as hard line break, instead of backslash (`\`).
+
+### Why is this bad?
+Double spaces, when used as hard line break in doc comments, can be difficult to see, and may
+accidentally be removed during automatic formatting or manual refactoring. The use of a backslash (`\`)
+is clearer in this regard.
+
+### Example
+The two replacement dots (`··`) in this example represent a double space.
+```rust
+/// This function adds two numbers and returns the result··
+/// Overflow can occur when the max value is exceeded.
+fn add(l: i32, r: i32) -> i32 {
+    l + r
+}
+```
+
+Use instead:
+```rust
+/// This function adds two numbers and returns the result\
+/// Overflow can occur when the max value is exceeded.
+fn add(l: i32, r: i32) -> i32 {
+    l + r
+}
+```
+clippy::doc_lazy_continuation
+### What it does
+
+In CommonMark Markdown, the language used to write doc comments, a
+paragraph nested within a list or block quote does not need any line
+after the first one to be indented or marked. The specification calls
+this a "lazy paragraph continuation."
+
+### Why is this bad?
+
+This is easy to write but hard to read. Lazy continuations makes
+unintended markers hard to see, and make it harder to deduce the
+document's intended structure.
+
+### Example
+
+This table is probably intended to have two rows,
+but it does not. It has zero rows, and is followed by
+a block quote.
+```rust
+/// Range | Description
+/// ----- | -----------
+/// >= 1  | fully opaque
+/// < 1   | partially see-through
+fn set_opacity(opacity: f32) {}
+```
+
+Fix it by escaping the marker:
+```rust
+/// Range | Description
+/// ----- | -----------
+/// \>= 1 | fully opaque
+/// < 1   | partially see-through
+fn set_opacity(opacity: f32) {}
+```
+
+This example is actually intended to be a list:
+```rust
+/// * Do nothing.
+/// * Then do something. Whatever it is needs done,
+/// it should be done right now.
+```
+
+Fix it by indenting the list contents:
+```rust
+/// * Do nothing.
+/// * Then do something. Whatever it is needs done,
+///   it should be done right now.
+```
+clippy::doc_link_with_quotes
+### What it does
+Detects the syntax `['foo']` in documentation comments (notice quotes instead of backticks)
+outside of code blocks
+### Why is this bad?
+It is likely a typo when defining an intra-doc link
+
+### Example
+```rust
+/// See also: ['foo']
+fn bar() {}
+```
+Use instead:
+```rust
+/// See also: [`foo`]
+fn bar() {}
+```
+clippy::doc_markdown
+### What it does
+Checks for the presence of `_`, `::` or camel-case words
+outside ticks in documentation.
+
+### Why is this bad?
+*Rustdoc* supports markdown formatting, `_`, `::` and
+camel-case probably indicates some code which should be included between
+ticks. `_` can also be used for emphasis in markdown, this lint tries to
+consider that.
+
+### Known problems
+Lots of bad docs won’t be fixed, what the lint checks
+for is limited, and there are still false positives. HTML elements and their
+content are not linted.
+
+In addition, when writing documentation comments, including `[]` brackets
+inside a link text would trip the parser. Therefore, documenting link with
+``[`SmallVec<[T; INLINE_CAPACITY]>`]`` and then ``[`SmallVec<[T; INLINE_CAPACITY]>`]: SmallVec``
+would fail.
+
+### Examples
+```rust
+/// Do something with the foo_bar parameter. See also
+/// that::other::module::foo.
+// ^ `foo_bar` and `that::other::module::foo` should be ticked.
+fn doit(foo_bar: usize) {}
+```
+
+```rust
+// Link text with `[]` brackets should be written as following:
+/// Consume the array and return the inner
+/// [`SmallVec<[T; INLINE_CAPACITY]>`][SmallVec].
+/// [SmallVec]: SmallVec
+fn foo() {}
+```
+clippy::doc_nested_refdefs
+### What it does
+Warns if a link reference definition appears at the start of a
+list item or quote.
+
+### Why is this bad?
+This is probably intended as an intra-doc link. If it is really
+supposed to be a reference definition, it can be written outside
+of the list item or quote.
+
+### Example
+```rust
+//! - [link]: description
+```
+Use instead:
+```rust
+//! - [link][]: description (for intra-doc link)
+//!
+//! [link]: destination (for link reference definition)
+```
+clippy::doc_overindented_list_items
+### What it does
+
+Detects overindented list items in doc comments where the continuation
+lines are indented more than necessary.
+
+### Why is this bad?
+
+Overindented list items in doc comments can lead to inconsistent and
+poorly formatted documentation when rendered. Excessive indentation may
+cause the text to be misinterpreted as a nested list item or code block,
+affecting readability and the overall structure of the documentation.
+
+### Example
+
+```rust
+/// - This is the first item in a list
+///      and this line is overindented.
+```
+
+Fixes this into:
+```rust
+/// - This is the first item in a list
+///   and this line is overindented.
+```
+clippy::doc_suspicious_footnotes
+### What it does
+Detects syntax that looks like a footnote reference.
+
+Rustdoc footnotes are compatible with GitHub-Flavored Markdown (GFM).
+GFM does not parse a footnote reference unless its definition also
+exists. This lint checks for footnote references with missing
+definitions, unless it thinks you're writing a regex.
+
+### Why is this bad?
+This probably means that a footnote was meant to exist,
+but was not written.
+
+### Example
+```rust
+/// This is not a footnote[^1], because no definition exists.
+fn my_fn() {}
+```
+Use instead:
+```rust
+/// This is a footnote[^1].
+///
+/// [^1]: defined here
+fn my_fn() {}
+```
 clippy::double_comparisons
 ### What it does
 Checks for double comparisons that could be simplified to a single expression.
@@ -1147,6 +1523,29 @@ fn remove_all(v: &mut Vec<i32>) -> Vec<i32> {
     mem::take(v)
 }
 ```
+clippy::duplicated_attributes
+### What it does
+Checks for attributes that appear two or more times.
+
+Only lint-level attributes are checked, as other attributes'
+(e.g. proc-macro attributes) repetition can have a meaning.
+
+### Why is this bad?
+Naming a lint repeatedly on the same item (or globally on the same
+crate) is unnecessary and doesn't have an effect.
+
+### Example
+```rust
+#[allow(dead_code)]
+#[allow(dead_code)]
+fn foo() {}
+```
+
+Use instead:
+```rust
+#[allow(dead_code)]
+fn foo() {}
+```
 clippy::duplicate_underscore_argument
 ### What it does
 Checks for function arguments having the similar names
@@ -1241,6 +1640,88 @@ if x.is_positive() {
 } else {
     // We don't care about zero.
 }
+```
+clippy::empty_docs
+### What it does
+Detects documentation that is empty.
+### Why is this bad?
+Empty docs clutter code without adding value, reducing readability and maintainability.
+### Example
+```rust
+///
+fn returns_true() -> bool {
+    true
+}
+```
+Use instead:
+```rust
+fn returns_true() -> bool {
+    true
+}
+```
+clippy::empty_line_after_doc_comments
+### What it does
+Checks for empty lines after doc comments.
+
+### Why is this bad?
+The doc comment may have meant to be an inner doc comment, regular
+comment or applied to some old code that is now commented out. If it was
+intended to be a doc comment, then the empty line should be removed.
+
+### Example
+```rust
+/// Some doc comment with a blank line after it.
+
+fn f() {}
+
+/// Docs for `old_code`
+// fn old_code() {}
+
+fn new_code() {}
+```
+
+Use instead:
+```rust
+//! Convert it to an inner doc comment
+
+// Or a regular comment
+
+/// Or remove the empty line
+fn f() {}
+
+// /// Docs for `old_code`
+// fn old_code() {}
+
+fn new_code() {}
+```
+clippy::empty_line_after_outer_attr
+### What it does
+Checks for empty lines after outer attributes
+
+### Why is this bad?
+The attribute may have meant to be an inner attribute (`#![attr]`). If
+it was meant to be an outer attribute (`#[attr]`) then the empty line
+should be removed
+
+### Example
+```rust
+#[allow(dead_code)]
+
+fn not_quite_good_code() {}
+```
+
+Use instead:
+```rust
+// Good (as inner attribute)
+#![allow(dead_code)]
+
+fn this_is_fine() {}
+
+// or
+
+// Good (as outer attribute)
+#[allow(dead_code)]
+fn this_is_fine_too() {}
 ```
 clippy::equatable_if_let
 ### What it does
@@ -1348,6 +1829,52 @@ option?;
 // or
 
 result?;
+```
+clippy::explicit_auto_deref
+### What it does
+Checks for dereferencing expressions which would be covered by auto-deref.
+
+### Why is this bad?
+This unnecessarily complicates the code.
+
+### Example
+```rust
+let x = String::new();
+let y: &str = &*x;
+```
+Use instead:
+```rust
+let x = String::new();
+let y: &str = &x;
+```
+clippy::explicit_deref_methods
+### What it does
+Checks for explicit `deref()` or `deref_mut()` method calls.
+
+Doesn't lint inside the implementation of the `Deref` or `DerefMut` traits.
+
+### Why is this bad?
+Dereferencing by `&*x` or `&mut *x` is clearer and more concise,
+when not part of a method chain.
+
+### Example
+```rust
+use std::ops::Deref;
+let a: &mut String = &mut String::from("foo");
+let b: &str = a.deref();
+```
+
+Use instead:
+```rust
+let a: &mut String = &mut String::from("foo");
+let b = &*a;
+```
+
+This lint excludes all of:
+```rust
+let _ = d.unwrap().deref();
+let _ = Foo::deref(&foo);
+let _ = <Foo as Deref>::deref(&foo);
 ```
 clippy::extend_with_drain
 ### What it does
@@ -1718,6 +2245,29 @@ use std::fmt::Write as _; // import without risk of name clashing
 let mut s = String::new();
 let _ = write!(s, "0x{:X}", 1024);
 ```
+clippy::four_forward_slashes
+### What it does
+Checks for outer doc comments written with 4 forward slashes (`////`).
+
+### Why is this bad?
+This is (probably) a typo, and results in it not being a doc comment; just a regular
+comment.
+
+### Example
+```rust
+//// My amazing data structure
+pub struct Foo {
+    // ...
+}
+```
+
+Use instead:
+```rust
+/// My amazing data structure
+pub struct Foo {
+    // ...
+}
+```
 clippy::from_over_into
 ### What it does
 Searches for implementations of the `Into<..>` trait and suggests to implement `From<..>` instead.
@@ -1930,6 +2480,29 @@ let a = v.is_empty().then(|| {
     42
 });
 ```
+clippy::ignore_without_reason
+### What it does
+Checks for ignored tests without messages.
+
+### Why is this bad?
+The reason for ignoring the test may not be obvious.
+
+### Example
+```rust
+#[test]
+#[ignore]
+fn test() {}
+```
+Use instead:
+```rust
+#[test]
+#[ignore = "Some good reason"]
+fn test() {}
+```
+
+### Note
+Clippy can only lint compiled code. For this lint to trigger, you must configure `cargo clippy`
+to include test compilation, for instance, by using flags such as `--tests` or `--all-targets`.
 clippy::implicit_clone
 ### What it does
 Checks for the usage of `_.to_owned()`, `vec.to_vec()`, or similar when calling `_.clone()` would be clearer.
@@ -2136,6 +2709,45 @@ impl fmt::Display for A {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "I am A")
     }
+}
+```
+clippy::inline_always
+### What it does
+Checks for items annotated with `#[inline(always)]`,
+unless the annotated function is empty or simply panics.
+
+### Why is this bad?
+While there are valid uses of this annotation (and once
+you know when to use it, by all means `allow` this lint), it's a common
+newbie-mistake to pepper one's code with it.
+
+As a rule of thumb, before slapping `#[inline(always)]` on a function,
+measure if that additional function call really affects your runtime profile
+sufficiently to make up for the increase in compile time.
+
+### Known problems
+False positives, big time. This lint is meant to be
+deactivated by everyone doing serious performance work. This means having
+done the measurement.
+
+### Example
+```rust
+#[inline(always)]
+fn not_quite_hot_code(..) { ... }
+```
+clippy::inline_fn_without_body
+### What it does
+Checks for `#[inline]` on trait methods without bodies
+
+### Why is this bad?
+Only implementations of trait methods may be inlined.
+The inline attribute is ignored for trait methods without bodies.
+
+### Example
+```rust
+trait Animal {
+    #[inline]
+    fn name(&self) -> &'static str;
 }
 ```
 clippy::inspect_for_each
@@ -3487,6 +4099,101 @@ let b = 2;
 // ...
 a += a + b;
 ```
+clippy::missing_errors_doc
+### What it does
+Checks the doc comments of publicly visible functions that
+return a `Result` type and warns if there is no `# Errors` section.
+
+### Why is this bad?
+Documenting the type of errors that can be returned from a
+function can help callers write code to handle the errors appropriately.
+
+### Examples
+Since the following function returns a `Result` it has an `# Errors` section in
+its doc comment:
+
+```rust
+/// # Errors
+///
+/// Will return `Err` if `filename` does not exist or the user does not have
+/// permission to read it.
+pub fn read(filename: String) -> io::Result<String> {
+    unimplemented!();
+}
+```
+
+### Notes
+
+- Results whose error type is never or an enum with no variants are ignored.
+clippy::missing_panics_doc
+### What it does
+Checks the doc comments of publicly visible functions that
+may panic and warns if there is no `# Panics` section.
+
+### Why is this bad?
+Documenting the scenarios in which panicking occurs
+can help callers who do not want to panic to avoid those situations.
+
+### Examples
+Since the following function may panic it has a `# Panics` section in
+its doc comment:
+
+```rust
+/// # Panics
+///
+/// Will panic if y is 0
+pub fn divide_by(x: i32, y: i32) -> i32 {
+    if y == 0 {
+        panic!("Cannot divide by 0")
+    } else {
+        x / y
+    }
+}
+```
+
+Individual panics within a function can be ignored with `#[expect]` or
+`#[allow]`:
+
+```rust
+pub fn will_not_panic(x: usize) {
+    #[expect(clippy::missing_panics_doc, reason = "infallible")]
+    let y = NonZeroUsize::new(1).unwrap();
+
+    // If any panics are added in the future the lint will still catch them
+}
+```
+clippy::missing_safety_doc
+### What it does
+Checks for the doc comments of publicly visible
+unsafe functions and warns if there is no `# Safety` section.
+
+### Why is this bad?
+Unsafe functions should document their safety
+preconditions, so that users can be sure they are using them safely.
+
+### Examples
+```rust
+/// This function should really be documented
+pub unsafe fn start_apocalypse(u: &mut Universe) {
+    unimplemented!();
+}
+```
+
+At least write a line about safety:
+
+```rust
+/// # Safety
+///
+/// This function should not be called before the horsemen are ready.
+pub unsafe fn start_apocalypse(u: &mut Universe) {
+    unimplemented!();
+}
+```
+
+### Notes
+
+- This lint doesn't trigger for functions attributed with `#[target_feature(enable = "...")]`,
+  even if your MSRV is lower than 1.86, where these functions would be unconditionally unsafe.
 clippy::missing_transmute_annotations
 ### What it does
 Checks if transmute calls have all generics specified.
@@ -3544,6 +4251,37 @@ This is most probably a typo
 ```rust
 `2_32` => `2_i32`
 `250_8 => `250_u8`
+```
+clippy::mixed_attributes_style
+### What it does
+Checks for items that have the same kind of attributes with mixed styles (inner/outer).
+
+### Why is this bad?
+Having both style of said attributes makes it more complicated to read code.
+
+### Known problems
+This lint currently has false-negatives when mixing same attributes
+but they have different path symbols, for example:
+```rust
+#[custom_attribute]
+pub fn foo() {
+    #![my_crate::custom_attribute]
+}
+```
+
+### Example
+```rust
+#[cfg(linux)]
+pub fn foo() {
+    #![cfg(windows)]
+}
+```
+Use instead:
+```rust
+#[cfg(linux)]
+#[cfg(windows)]
+pub fn foo() {
+}
 ```
 clippy::mixed_case_hex_literals
 ### What it does
@@ -3816,6 +4554,108 @@ if must_keep(x, y) {
 Use instead:
 ```rust
 skip = !must_keep(x, y);
+```
+clippy::needless_borrow
+### What it does
+Checks for address of operations (`&`) that are going to
+be dereferenced immediately by the compiler.
+
+### Why is this bad?
+Suggests that the receiver of the expression borrows
+the expression.
+
+### Known problems
+The lint cannot tell when the implementation of a trait
+for `&T` and `T` do different things. Removing a borrow
+in such a case can change the semantics of the code.
+
+### Example
+```rust
+fn fun(_a: &i32) {}
+
+let x: &i32 = &&&&&&5;
+fun(&x);
+```
+
+Use instead:
+```rust
+let x: &i32 = &5;
+fun(x);
+```
+clippy::needless_borrowed_reference
+### What it does
+Checks for bindings that needlessly destructure a reference and borrow the inner
+value with `&ref`.
+
+### Why is this bad?
+This pattern has no effect in almost all cases.
+
+### Example
+```rust
+let mut v = Vec::<String>::new();
+v.iter_mut().filter(|&ref a| a.is_empty());
+
+if let &[ref first, ref second] = v.as_slice() {}
+```
+
+Use instead:
+```rust
+let mut v = Vec::<String>::new();
+v.iter_mut().filter(|a| a.is_empty());
+
+if let [first, second] = v.as_slice() {}
+```
+clippy::needless_borrows_for_generic_args
+### What it does
+Checks for borrow operations (`&`) that are used as a generic argument to a
+function when the borrowed value could be used.
+
+### Why is this bad?
+Suggests that the receiver of the expression borrows
+the expression.
+
+### Known problems
+The lint cannot tell when the implementation of a trait
+for `&T` and `T` do different things. Removing a borrow
+in such a case can change the semantics of the code.
+
+### Example
+```rust
+fn f(_: impl AsRef<str>) {}
+
+let x = "foo";
+f(&x);
+```
+
+Use instead:
+```rust
+fn f(_: impl AsRef<str>) {}
+
+let x = "foo";
+f(x);
+```
+clippy::needless_doctest_main
+### What it does
+Checks for `fn main() { .. }` in doctests
+
+### Why is this bad?
+The test can be shorter (and likely more readable)
+if the `fn main()` is left implicit.
+
+### Examples
+```rust
+/// An example of a doctest with a `main()` function
+///
+/// # Examples
+///
+/// ```
+/// fn main() {
+///     // this needs not be in an `fn`
+/// }
+/// ```
+fn needless_main() {
+    unimplemented!();
+}
 ```
 clippy::needless_else
 ### What it does
@@ -4107,6 +4947,24 @@ impl Default for Foo {
         Foo::new()
     }
 }
+```
+clippy::non_minimal_cfg
+### What it does
+Checks for `any` and `all` combinators in `cfg` with only one condition.
+
+### Why is this bad?
+If there is only one condition, no need to wrap it into `any` or `all` combinators.
+
+### Example
+```rust
+#[cfg(any(unix))]
+pub struct Bar;
+```
+
+Use instead:
+```rust
+#[cfg(unix)]
+pub struct Bar;
 ```
 clippy::not_unsafe_ptr_arg_deref
 ### What it does
@@ -4969,6 +5827,38 @@ Use instead:
 ```rust
 let x = String::from("hello world").clone();
 ```
+clippy::repr_packed_without_abi
+### What it does
+Checks for items with `#[repr(packed)]`-attribute without ABI qualification
+
+### Why is this bad?
+Without qualification, `repr(packed)` implies `repr(Rust)`. The Rust-ABI is inherently unstable.
+While this is fine as long as the type is accessed correctly within Rust-code, most uses
+of `#[repr(packed)]` involve FFI and/or data structures specified by network-protocols or
+other external specifications. In such situations, the unstable Rust-ABI implied in
+`#[repr(packed)]` may lead to future bugs should the Rust-ABI change.
+
+In case you are relying on a well defined and stable memory layout, qualify the type's
+representation using the `C`-ABI. Otherwise, if the type in question is only ever
+accessed from Rust-code according to Rust's rules, use the `Rust`-ABI explicitly.
+
+### Example
+```rust
+#[repr(packed)]
+struct NetworkPacketHeader {
+    header_length: u8,
+    header_version: u16
+}
+```
+
+Use instead:
+```rust
+#[repr(C, packed)]
+struct NetworkPacketHeader {
+    header_length: u8,
+    header_version: u16
+}
+```
 clippy::rest_pattern_accessible_field
 ### What it does
 Disallow the use of rest patterns for accessible fields
@@ -5295,6 +6185,35 @@ impl X {
     }
 }
 ```
+clippy::should_panic_without_expect
+### What it does
+Checks for `#[should_panic]` attributes without specifying the expected panic message.
+
+### Why is this bad?
+The expected panic message should be specified to ensure that the test is actually
+panicking with the expected message, and not another unrelated panic.
+
+### Example
+```rust
+fn random() -> i32 { 0 }
+
+#[should_panic]
+#[test]
+fn my_test() {
+    let _ = 1 / random();
+}
+```
+
+Use instead:
+```rust
+fn random() -> i32 { 0 }
+
+#[should_panic = "attempt to divide by zero"]
+#[test]
+fn my_test() {
+    let _ = 1 / random();
+}
+```
 clippy::single_char_add_str
 ### What it does
 Warns when using `push_str`/`insert_str` with a single-character string literal
@@ -5565,6 +6484,47 @@ confusing.
 ```rust
 a =- 42; // confusing, should it be `a -= 42` or `a = -42`?
 ```
+clippy::suspicious_doc_comments
+### What it does
+Detects the use of outer doc comments (`///`, `/**`) followed by a bang (`!`): `///!`
+
+### Why is this bad?
+Triple-slash comments (known as "outer doc comments") apply to items that follow it.
+An outer doc comment followed by a bang (i.e. `///!`) has no specific meaning.
+
+The user most likely meant to write an inner doc comment (`//!`, `/*!`), which
+applies to the parent item (i.e. the item that the comment is contained in,
+usually a module or crate).
+
+### Known problems
+Inner doc comments can only appear before items, so there are certain cases where the suggestion
+made by this lint is not valid code. For example:
+```rust
+fn foo() {}
+///!
+fn bar() {}
+```
+This lint detects the doc comment and suggests changing it to `//!`, but an inner doc comment
+is not valid at that position.
+
+### Example
+In this example, the doc comment is attached to the *function*, rather than the *module*.
+```rust
+pub mod util {
+    ///! This module contains utility functions.
+
+    pub fn dummy() {}
+}
+```
+
+Use instead:
+```rust
+pub mod util {
+    //! This module contains utility functions.
+
+    pub fn dummy() {}
+}
+```
 clippy::suspicious_else_formatting
 ### What it does
 Checks for formatting of `else`. It lints if the `else`
@@ -5689,6 +6649,78 @@ if foo &&! bar {}
 Use instead:
 ```rust
 if foo && !bar {}
+```
+clippy::tabs_in_doc_comments
+### What it does
+Checks doc comments for usage of tab characters.
+
+### Why is this bad?
+The rust style-guide promotes spaces instead of tabs for indentation.
+To keep a consistent view on the source, also doc comments should not have tabs.
+Also, explaining ascii-diagrams containing tabs can get displayed incorrectly when the
+display settings of the author and reader differ.
+
+### Example
+```rust
+///
+/// Struct to hold two strings:
+/// 	- first		one
+/// 	- second	one
+pub struct DoubleString {
+   ///
+   /// 	- First String:
+   /// 		- needs to be inside here
+   first_string: String,
+   ///
+   /// 	- Second String:
+   /// 		- needs to be inside here
+   second_string: String,
+}
+```
+
+Will be converted to:
+```rust
+///
+/// Struct to hold two strings:
+///     - first        one
+///     - second    one
+pub struct DoubleString {
+   ///
+   ///     - First String:
+   ///         - needs to be inside here
+   first_string: String,
+   ///
+   ///     - Second String:
+   ///         - needs to be inside here
+   second_string: String,
+}
+```
+clippy::test_attr_in_doctest
+### What it does
+Checks for `#[test]` in doctests unless they are marked with
+either `ignore`, `no_run` or `compile_fail`.
+
+### Why is this bad?
+Code in examples marked as `#[test]` will somewhat
+surprisingly not be run by `cargo test`. If you really want
+to show how to test stuff in an example, mark it `no_run` to
+make the intent clear.
+
+### Examples
+```rust
+/// An example of a doctest with a `main()` function
+///
+/// # Examples
+///
+/// ```
+/// #[test]
+/// fn equality_works() {
+///     assert_eq!(1_u8, 1);
+/// }
+/// ```
+fn test_attr_in_doctest() {
+    unimplemented!();
+}
 ```
 clippy::too_many_arguments
 ### What it does
@@ -5994,6 +7026,24 @@ Better:
 let _ = 2_i32;
 let _ = 0.5_f32;
 ```
+clippy::unnecessary_clippy_cfg
+### What it does
+Checks for `#[cfg_attr(clippy, allow(clippy::lint))]`
+and suggests to replace it with `#[allow(clippy::lint)]`.
+
+### Why is this bad?
+There is no reason to put clippy attributes behind a clippy `cfg` as they are not
+run by anything else than clippy.
+
+### Example
+```rust
+#![cfg_attr(clippy, allow(clippy::deprecated_cfg_attr))]
+```
+
+Use instead:
+```rust
+#![allow(clippy::deprecated_cfg_attr)]
+```
 clippy::unnecessary_filter_map
 ### What it does
 Checks for `filter_map` calls that could be replaced by `filter` or `map`.
@@ -6142,6 +7192,34 @@ Use instead:
 ```rust
 let x: Result<u32, ()> = Ok(0);
 let y = x.unwrap_or_else(|err| handle_error(err));
+```
+clippy::unnecessary_safety_doc
+### What it does
+Checks for the doc comments of publicly visible
+safe functions and traits and warns if there is a `# Safety` section.
+
+### Why restrict this?
+Safe functions and traits are safe to implement and therefore do not
+need to describe safety preconditions that users are required to uphold.
+
+### Examples
+```rust
+/// # Safety
+///
+/// This function should not be called before the horsemen are ready.
+pub fn start_apocalypse_but_safely(u: &mut Universe) {
+    unimplemented!();
+}
+```
+
+The function is safe, so there shouldn't be any preconditions
+that have to be explained for safety reasons.
+
+```rust
+/// This function should really be documented
+pub fn start_apocalypse(u: &mut Universe) {
+    unimplemented!();
+}
 ```
 clippy::unnecessary_sort_by
 ### What it does
@@ -6395,6 +7473,53 @@ The correct use would be:
 ```rust
 let x: &[i32] = &[1, 2, 3, 4, 5];
 do_stuff(x);
+```
+clippy::useless_attribute
+### What it does
+Checks for `extern crate` and `use` items annotated with
+lint attributes.
+
+This lint permits lint attributes for lints emitted on the items themself.
+For `use` items these lints are:
+* `ambiguous_glob_reexports`
+* `dead_code`
+* `deprecated`
+* `hidden_glob_reexports`
+* `unreachable_pub`
+* `unused`
+* `unused_braces`
+* `unused_import_braces`
+* `clippy::disallowed_types`
+* `clippy::enum_glob_use`
+* `clippy::macro_use_imports`
+* `clippy::module_name_repetitions`
+* `clippy::redundant_pub_crate`
+* `clippy::single_component_path_imports`
+* `clippy::unsafe_removed_from_name`
+* `clippy::wildcard_imports`
+
+For `extern crate` items these lints are:
+* `unused_imports` on items with `#[macro_use]`
+
+### Why is this bad?
+Lint attributes have no effect on crate imports. Most
+likely a `!` was forgotten.
+
+### Example
+```rust
+#[deny(dead_code)]
+extern crate foo;
+#[forbid(dead_code)]
+use foo::bar;
+```
+
+Use instead:
+```rust
+#[allow(unused_imports)]
+use foo::baz;
+#[allow(unused_imports)]
+#[macro_use]
+extern crate baz;
 ```
 clippy::useless_transmute
 ### What it does

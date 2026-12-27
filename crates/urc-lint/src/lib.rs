@@ -12,6 +12,7 @@ pub mod diag;
 mod early;
 mod late;
 pub mod lint;
+mod markdown;
 mod names;
 mod rules;
 mod same;

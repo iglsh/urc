@@ -133,6 +133,13 @@ impl<'a> Cx<'a> {
         solver.evaluate(Predicate::Trait(goal)) == Eval::Holds
     }
 
+    /// Whether something without parameters to find holds here, for certain.
+    pub fn satisfies(&self, predicate: Predicate) -> bool {
+        let env = ParamEnv::for_item(self.tcx, self.def);
+        let infcx = InferCtxt::new(self.tcx);
+        Solver::new(self.tcx, &infcx, &env, &NoClosures).evaluate(predicate) == Eval::Holds
+    }
+
     /// Whether a type has a trait of the standard library, for certain.
     pub fn implements(&self, ty: Type, trait_: &str) -> bool {
         let lang = match trait_ {

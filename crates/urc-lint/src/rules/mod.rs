@@ -1,6 +1,9 @@
 //! The rules, a module per family. These functions say what is looked at by which.
 
+mod attributes;
+mod borrows;
 mod casts;
+mod docs;
 mod functions;
 mod ifs;
 mod len;
@@ -20,12 +23,37 @@ use urc_hir as hir;
 use urc_span::{Ident, Span};
 use urc_syntax::ast::*;
 
-pub fn early_crate(_cx: &mut EarlyCx<'_>, _attributes: &[Attribute]) {}
+pub fn early_crate(cx: &mut EarlyCx<'_>, attributes: &[Attribute]) {
+    docs::check(cx, attributes);
+    attributes::check(cx, attributes);
+    if let Some(file) = cx.root_file() {
+        let (written, _) = attributes::leading(cx, file);
+        let inner: Vec<Span> = (written.into_iter()).filter(|&span| cx.text(span).starts_with("#!")).collect();
+        attributes::conditional(cx, &inner);
+    }
+}
 
-pub fn early_attributes(_cx: &mut EarlyCx<'_>, _attributes: &[Attribute], _span: Span) {}
+pub fn early_attributes(cx: &mut EarlyCx<'_>, attributes: &[Attribute], _span: Span) {
+    docs::check(cx, attributes);
+    attributes::check(cx, attributes);
+}
 
 pub fn early_item(cx: &mut EarlyCx<'_>, item: &Item) {
     style::item(cx, item);
+    let is_import = matches!(item.kind, ItemKind::Use(..) | ItemKind::ExternCrate(..));
+    let (written, start) = attributes::leading(cx, item.span);
+    attributes::conditional(cx, &written);
+    attributes::item(cx, &item.attrs, start, is_import);
+    let placed = docs::Placed {
+        kind: attributes::kind(item),
+        name: Some(item.ident.as_str()),
+        start,
+        is_free: true,
+    };
+    docs::around(cx, &item.attrs, &placed);
+    if let ItemKind::Fn(f) = &item.kind {
+        attributes::inline_always(cx, &item.attrs, item.ident.as_str(), f.body.as_ref().map(|body| body.span));
+    }
     if let ItemKind::Use(tree) = &item.kind {
         casts::legacy_import(cx, tree, &[]);
     }
@@ -34,6 +62,26 @@ pub fn early_item(cx: &mut EarlyCx<'_>, item: &Item) {
 pub fn early_fn(cx: &mut EarlyCx<'_>, f: &Fn, _name: Ident, span: Span, place: FnPlace) {
     style::function(cx, f);
     functions::early(cx, f, span, place);
+}
+
+pub fn early_assoc_item(cx: &mut EarlyCx<'_>, item: &AssocItem) {
+    let (written, start) = attributes::leading(cx, item.span);
+    attributes::conditional(cx, &written);
+    attributes::item(cx, &item.attrs, start, false);
+    let kind = match &item.kind {
+        AssocItemKind::Const(_) => "constant item",
+        AssocItemKind::Fn(f) => {
+            if f.body.is_none() {
+                attributes::inline_without_body(cx, &item.attrs, item.ident.as_str());
+            }
+            attributes::inline_always(cx, &item.attrs, item.ident.as_str(), f.body.as_ref().map(|body| body.span));
+            "function"
+        }
+        AssocItemKind::Type(_) => "type alias",
+        AssocItemKind::MacCall(_) => "item macro invocation",
+    };
+    let placed = docs::Placed { kind, name: Some(item.ident.as_str()), start, is_free: false };
+    docs::around(cx, &item.attrs, &placed);
 }
 
 pub fn early_generics(cx: &mut EarlyCx<'_>, generics: &Generics) {
@@ -62,6 +110,7 @@ pub fn late_crate(_cx: &Cx<'_>, _defs: &[hir::DefId], _bodies: &[hir::BodyId]) {
 
 pub fn late_item(cx: &Cx<'_>, item: &hir::Item) {
     len::item(cx, item);
+    docs::sections(cx, item);
     types::item(cx, item);
     match &item.kind {
         hir::ItemKind::Fn(f) => functions::item(cx, item, f),
@@ -77,6 +126,7 @@ pub fn late_body(cx: &BodyCx<'_>) {
 
 pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
     use hir::{BorrowKind, ExprKind};
+    borrows::check(cx, e);
     match cx.kind(e) {
         ExprKind::Block(block, _) => {
             returns::block(cx, e, block);
@@ -102,7 +152,12 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
                 question::if_let_else(cx, e, *cond, *then, *els);
             }
         }
-        ExprKind::Unary(op, inner) => operators::unary(cx, e, *op, *inner),
+        ExprKind::Unary(op, inner) => {
+            operators::unary(cx, e, *op, *inner);
+            if *op == hir::UnOp::Deref {
+                borrows::deref_of_borrow(cx, e, *inner);
+            }
+        }
         ExprKind::Assign(a, b) => operators::assign(cx, e, *a, *b),
         ExprKind::AssignOp(op, a, b) => operators::assign_op(cx, e, *op, *a, *b),
         ExprKind::MethodCall { .. } => {
@@ -114,7 +169,11 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             casts::legacy_method(cx, e, *f);
             transmutes::call(cx, e, *f, args);
         }
-        ExprKind::AddrOf(BorrowKind::Ref, _, place) => casts::borrow(cx, e, *place),
+        ExprKind::AddrOf(BorrowKind::Ref, _, place) => {
+            casts::borrow(cx, e, *place);
+            borrows::generic_arg(cx, e, *place);
+            borrows::borrow_of_deref(cx, e, *place);
+        }
         ExprKind::Path(_) => casts::legacy_constant(cx, e),
         ExprKind::Cast(inner, ty) => {
             casts::check(cx, e, *inner, ty);
@@ -139,4 +198,6 @@ fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt) {
     }
 }
 
-pub fn late_pat(_cx: &BodyCx<'_>, _p: hir::PatId) {}
+pub fn late_pat(cx: &BodyCx<'_>, p: hir::PatId) {
+    borrows::pattern(cx, p);
+}

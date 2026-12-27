@@ -8,7 +8,7 @@ use crate::lint::levels::{Levels, Msrv, SetId, Source};
 use crate::lint::{self, Level, LintId};
 use crate::rules;
 use urc_resolve::{CrateNum, DefId, DefKind, ItemNode, Resolver};
-use urc_span::{FxHashMap, Span, Symbol};
+use urc_span::{FxHashMap, Span, Symbol, source_map};
 use urc_syntax::ast::*;
 
 pub struct EarlyCx<'a> {
@@ -160,6 +160,18 @@ impl<'a> EarlyCx<'a> {
         self.children(self.inputs.root);
     }
 
+    /// The whole of the crate's first file.
+    pub fn root_file(&self) -> Option<Span> {
+        let items = (self.r.children(self.inputs.root).iter()).filter_map(|child| match &self.r.nodes[child.0 as usize] {
+            ItemNode::Item(item) => Some(item.span),
+            _ => None,
+        });
+        let mut spans = self.inputs.attributes.iter().map(|attribute| attribute.span).chain(items);
+        let span = spans.find(|span| !span.from_expansion())?;
+        let file = source_map().file_of(span.lo)?;
+        Some(Span { lo: file.start, hi: file.start + file.src.len() as u32, ..span })
+    }
+
     fn children(&mut self, parent: DefId) {
         for &child in self.r.children(parent) {
             self.definition(child);
@@ -272,6 +284,7 @@ impl<'a> EarlyCx<'a> {
 
     fn assoc_item(&mut self, item: &'a AssocItem) {
         rules::early_attributes(self, &item.attrs, item.span);
+        rules::early_assoc_item(self, item);
         let place = match self.r.def(self.def).parent.map(|parent| self.r.def_kind(parent)) {
             Some(DefKind::Impl { of_trait }) => FnPlace::Impl { of_trait },
             _ => FnPlace::Trait,
