@@ -442,6 +442,7 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
     }
     if let Some(threads) = jobs.check(unstable)? {
         o.threads = threads;
+        o.threads_given = true;
     }
     // rustc's defaults: debug builds keep debug assertions and overflow checks.
     if o.opt_level != "0" && !given.iter().any(|k| k == "debug-assertions") {

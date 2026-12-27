@@ -25,25 +25,33 @@ use urc_ty::{Args, ClosureRef, Ty, TyCtxt, TyKind};
 /// Checks every body of the crates being compiled and reports what is wrong with them.
 pub fn check_bodies(tcx: &TyCtxt<'_>) {
     let known = Known::default();
-    let found: Vec<Vec<Diag>> = (0..tcx.hir.bodies.len())
-        .into_par_iter()
-        .map(|i| {
-            let id = BodyId(i as u32);
-            let body = tcx.hir.body(id);
-            let code = matches!(body.kind, BodyKind::Fn | BodyKind::Const | BodyKind::Static);
-            if !code || !tcx.hir.is_checked(body.owner) || is_special(tcx, body.owner) {
-                return Vec::new();
-            }
-            // Those in a closure come before it: where they put things is known then.
-            let mut diags = Vec::new();
-            for closure in 0..body.closures.len() {
-                diags.extend(check(tcx, &known, id, Some(ClosureId(closure as u32))));
-            }
-            diags.extend(check(tcx, &known, id, None));
-            diags.sort_by_key(|diag| diag.primary_span().map(|span| span.lo));
-            diags
-        })
-        .collect();
+    let bodies = 0..tcx.hir.bodies.len();
+    let checked = (bodies.clone())
+        .filter(|&i| tcx.hir.is_checked(tcx.hir.body(BodyId(i as u32)).owner))
+        .count();
+    let check = |i| {
+        let id = BodyId(i as u32);
+        let body = tcx.hir.body(id);
+        let code = matches!(body.kind, BodyKind::Fn | BodyKind::Const | BodyKind::Static);
+        if !code || !tcx.hir.is_checked(body.owner) || is_special(tcx, body.owner) {
+            return Vec::new();
+        }
+        // Those in a closure come before it: where they put things is known then.
+        let mut diags = Vec::new();
+        for closure in 0..body.closures.len() {
+            diags.extend(self::check(
+                tcx,
+                &known,
+                id,
+                Some(ClosureId(closure as u32)),
+            ));
+        }
+        diags.extend(self::check(tcx, &known, id, None));
+        diags.sort_by_key(|diag| diag.primary_span().map(|span| span.lo));
+        diags
+    };
+    let found: Vec<Vec<Diag>> =
+        urc_syntax::workers::wide(checked, || bodies.into_par_iter().map(check).collect());
     for diag in found.into_iter().flatten() {
         tcx.emit(diag);
     }

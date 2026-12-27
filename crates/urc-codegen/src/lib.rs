@@ -33,6 +33,7 @@ pub(crate) use urc_span::Symbol as Name;
 use urc_span::sync::Mutex;
 use urc_span::target::{Arch, Target};
 use urc_span::{FxHashMap, FxHashSet};
+use urc_syntax::workers;
 use urc_ty::{Abi, Args, Const, ConstKind, Ty, TyCtxt, TyKind};
 use x86_64::asm::{Reloc, RelocKind};
 
@@ -78,54 +79,56 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
     };
     let known = std::sync::Arc::new(constant::KnownConstants::default());
     let _ = tcx.known_constants.set(known);
-    let pool = bodies.len().div_ceil(rayon::current_num_threads().max(1));
-    let found: Vec<_> = (bodies.par_chunks(pool.clamp(1, 64)))
-        .flat_map_iter(|bodies| {
-            let cx = CodegenCx::new(tcx, &mcx, target);
-            let mut found = Vec::new();
-            for &body in bodies {
-                constant::failure::forget();
-                let value = tcx.hir.body(body).value;
-                let ty = tcx.constant_type(body);
-                // What isn't supported is for where the constant is used.
-                let start = std::time::Instant::now();
-                let (result, muted) = urc_span::muted(|| cx.compute(body, value, ty));
-                // `URC_SLOW_TYPECK=<ms>` reports slow constants as well.
-                if slow.is_some_and(|ms| start.elapsed().as_millis() >= ms) {
-                    let owner = tcx.def_path(tcx.hir.body(body).owner);
-                    eprintln!("urc: {:?} to evaluate `{owner}`", start.elapsed());
-                }
-                // `URC_DEBUG_CHECK=1` says what isn't supported.
-                if let Err(error) = &result
-                    && std::env::var_os("URC_DEBUG_CHECK").is_some()
-                {
-                    let owner = tcx.def_path(tcx.hir.body(body).owner);
-                    eprintln!("CONST {owner}: {error}");
-                }
-                if let Ok(value) = &result
-                    && let Some(message) = cx.invalid_value(value, ty)
-                {
-                    found.push((body, (span_of(body), message)));
-                    continue;
-                }
-                if let Ok(value) = &result
-                    && let Some(bits) = value.bits()
-                {
-                    tcx.know_constant(body, ty, bits);
-                }
-                if let Err(error) = &result
-                    && !muted
-                {
-                    let failure = constant::failure::take().or_else(|| {
-                        let message = constant::failure::meaning(error)?;
-                        Some((span_of(body), message.to_owned()))
-                    });
-                    found.extend(failure.map(|failure| (body, failure)));
-                }
+    let compute = |bodies: &[_]| {
+        let cx = CodegenCx::new(tcx, &mcx, target);
+        let mut found = Vec::new();
+        for &body in bodies {
+            constant::failure::forget();
+            let value = tcx.hir.body(body).value;
+            let ty = tcx.constant_type(body);
+            // What isn't supported is for where the constant is used.
+            let start = std::time::Instant::now();
+            let (result, muted) = urc_span::muted(|| cx.compute(body, value, ty));
+            // `URC_SLOW_TYPECK=<ms>` reports slow constants as well.
+            if slow.is_some_and(|ms| start.elapsed().as_millis() >= ms) {
+                let owner = tcx.def_path(tcx.hir.body(body).owner);
+                eprintln!("urc: {:?} to evaluate `{owner}`", start.elapsed());
             }
-            found
-        })
-        .collect();
+            // `URC_DEBUG_CHECK=1` says what isn't supported.
+            if let Err(error) = &result
+                && std::env::var_os("URC_DEBUG_CHECK").is_some()
+            {
+                let owner = tcx.def_path(tcx.hir.body(body).owner);
+                eprintln!("CONST {owner}: {error}");
+            }
+            if let Ok(value) = &result
+                && let Some(message) = cx.invalid_value(value, ty)
+            {
+                found.push((body, (span_of(body), message)));
+                continue;
+            }
+            if let Ok(value) = &result
+                && let Some(bits) = value.bits()
+            {
+                tcx.know_constant(body, ty, bits);
+            }
+            if let Err(error) = &result
+                && !muted
+            {
+                let failure = constant::failure::take().or_else(|| {
+                    let message = constant::failure::meaning(error)?;
+                    Some((span_of(body), message.to_owned()))
+                });
+                found.extend(failure.map(|failure| (body, failure)));
+            }
+        }
+        found
+    };
+    let found: Vec<_> = workers::wide(bodies.len(), || {
+        let share = bodies.len().div_ceil(rayon::current_num_threads().max(1));
+        let shares = bodies.par_chunks(share.clamp(1, 64));
+        shares.flat_map_iter(compute).collect()
+    });
     let mut seen = FxHashSet::default();
     for (body, (span, message)) in found {
         // One that another needs fails for both.
@@ -1549,18 +1552,16 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         // Enough errors to see what is wrong; compiling on is of no use then.
         let failed = AtomicUsize::new(0);
-        let results: Vec<_> = list
-            .par_iter()
-            .map(|&inst| {
-                if self.cx.tcx.dcx.has_errors() || failed.load(Ordering::Relaxed) >= 20 {
-                    return Err(None);
-                }
-                self.compile(inst).map_err(|error| {
-                    failed.fetch_add(1, Ordering::Relaxed);
-                    error.map(|error| (inst, error))
-                })
+        let compile = |&inst: &Instance| {
+            if self.cx.tcx.dcx.has_errors() || failed.load(Ordering::Relaxed) >= 20 {
+                return Err(None);
+            }
+            self.compile(inst).map_err(|error| {
+                failed.fetch_add(1, Ordering::Relaxed);
+                error.map(|error| (inst, error))
             })
-            .collect();
+        };
+        let results: Vec<_> = workers::wide(list.len(), || list.par_iter().map(compile).collect());
         if results.iter().any(Result::is_err) {
             let errors = results.iter().filter_map(|result| result.as_ref().err());
             self.failed.extend(errors.cloned());
@@ -1636,9 +1637,8 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
                     new.push(def);
                 }
             }
-            let images: Vec<_> = (new.par_iter())
-                .map(|&def| self.static_image(def))
-                .collect();
+            let image = |&def: &DefId| self.static_image(def);
+            let images: Vec<_> = workers::wide(new.len(), || new.par_iter().map(image).collect());
             for (def, image) in new.into_iter().zip(images) {
                 match image {
                     Ok(Some(image)) => {
@@ -1666,9 +1666,8 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
                     None => new.push((glue, name)),
                 }
             }
-            let glues: Vec<_> = (new.par_iter())
-                .map(|&((ty, shallow), name)| cx.compile_drop_glue(ty, shallow, name))
-                .collect();
+            let compile = |&((ty, shallow), name): &_| cx.compile_drop_glue(ty, shallow, name);
+            let glues: Vec<_> = workers::wide(new.len(), || new.par_iter().map(compile).collect());
             for glue in glues {
                 self.compiled.push(glue.map_err(Failure::Other)?);
             }
@@ -1863,10 +1862,12 @@ pub fn codegen(
         // so their C callers do not branch across the entire Rust image.
         compiled.sort_by_key(|function| function.global);
         use rayon::prelude::*;
-        let failed = compiled.par_iter_mut().find_map_first(|function| {
-            aarch64::extend_call_range(&mut function.code, &mut function.relocs)
-                .err()
-                .map(|error| format!("{}: {error}", function.symbol))
+        let failed = workers::wide(compiled.len(), || {
+            compiled.par_iter_mut().find_map_first(|function| {
+                aarch64::extend_call_range(&mut function.code, &mut function.relocs)
+                    .err()
+                    .map(|error| format!("{}: {error}", function.symbol))
+            })
         });
         if let Some(error) = failed {
             return CodegenOutput {

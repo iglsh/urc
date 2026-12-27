@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 urc-span = { path = "../urc-span", version = "=0.1.1" }
+urc-syntax = { path = "../urc-syntax", version = "=0.1.1" }
 urc-hir = { path = "../urc-hir", version = "=0.1.1" }
 urc-ty = { path = "../urc-ty", version = "=0.1.1" }
 urc-mir = { path = "../urc-mir", version = "=0.1.1" }

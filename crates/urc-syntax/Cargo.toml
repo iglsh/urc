@@ -12,3 +12,5 @@ urc-span = { path = "../urc-span", version = "=0.1.1" }
 unicode-ident.workspace = true
 unicode-normalization.workspace = true
 memchr.workspace = true
+rayon.workspace = true
+jobserver.workspace = true

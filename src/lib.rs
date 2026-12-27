@@ -115,7 +115,12 @@ where
                 .num_threads(opts.threads)
                 .build()
                 .expect("thread pool");
-            pool.install(|| compile(*opts, dev))
+            if !opts.threads_given {
+                urc_syntax::workers::find_jobserver();
+            }
+            let code = pool.install(|| compile(*opts, dev));
+            urc_syntax::workers::finish();
+            code
         }
         Err(msg) => {
             eprintln!("error: {msg}");

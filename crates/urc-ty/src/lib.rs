@@ -616,15 +616,15 @@ impl<'h> TyCtxt<'h> {
     fn for_each_body(&self, f: impl Fn(BodyId, &urc_hir::Body) + Sync) {
         use rayon::prelude::*;
         for arguments in [false, true] {
-            (self.first_body..self.hir.bodies.len())
-                .into_par_iter()
-                .for_each(|index| {
-                    let id = BodyId(index as u32);
-                    let body = self.hir.body(id);
-                    if (body.kind == urc_hir::BodyKind::AnonConst) == arguments {
-                        f(id, body);
-                    }
-                });
+            let bodies = self.first_body..self.hir.bodies.len();
+            let check = |index| {
+                let id = BodyId(index as u32);
+                let body = self.hir.body(id);
+                if (body.kind == urc_hir::BodyKind::AnonConst) == arguments {
+                    f(id, body);
+                }
+            };
+            urc_syntax::workers::wide(bodies.len(), || bodies.into_par_iter().for_each(check));
         }
     }
 

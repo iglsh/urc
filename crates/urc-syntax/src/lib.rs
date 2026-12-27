@@ -4,6 +4,7 @@ pub mod ast;
 pub mod lexer;
 pub mod parser;
 pub mod token;
+pub mod workers;
 
 pub use lexer::{tokenize, tokenize_in};
 pub use parser::{
