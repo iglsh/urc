@@ -29,7 +29,7 @@ impl TyCtxt<'_> {
     }
 
     /// Whether these checks are for something of this crate.
-    fn is_validated(&self, def: DefId) -> bool {
+    pub(crate) fn is_validated(&self, def: DefId) -> bool {
         self.validate && (self.validate_std || self.hir.is_checked(def))
     }
 

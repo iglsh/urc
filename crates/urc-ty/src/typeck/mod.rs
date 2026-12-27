@@ -930,7 +930,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                         || self.tcx.hir.has_feature_for(self.owner, "unsized_locals")
                         || self.tcx.hir.def_names.get(self.owner.0 as usize)
                             == Some(&urc_span::Symbol::intern("forget_unsized"));
-                    if !allow_unsized {
+                    // The check of the function's signature says so, where it's made.
+                    if !allow_unsized && !self.tcx.is_validated(self.owner) {
                         self.require_sized(ty, body.pat(p).span);
                     }
                 }
@@ -944,6 +945,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             hir::BodyKind::FieldDefault { variant, field } => {
                 let adt = self.tcx.adt_def(self.owner);
                 let ty = self.normalize(adt.variants[variant as usize].fields[field as usize].ty);
+                self.ret_tys.borrow_mut().push(ty);
+                self.check_expr_coercible_to(body.value, ty);
+            }
+            hir::BodyKind::AnonConst if let Some(ty) = self.discriminant_ty() => {
                 self.ret_tys.borrow_mut().push(ty);
                 self.check_expr_coercible_to(body.value, ty);
             }
@@ -971,6 +976,17 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         self.check_casts();
         self.select_where_possible();
         self.report_ambiguities();
+    }
+
+    /// The type of the enum's discriminants, if the body is for one.
+    fn discriminant_ty(&self) -> Option<Ty> {
+        let item = self.tcx.hir.get_item(self.owner)?;
+        let hir::ItemKind::Enum { variants, .. } = &item.kind else {
+            return None;
+        };
+        let own = |variant: &hir::Variant| variant.discr == Some(self.body_id);
+        let repr = item.attrs.repr.int;
+        (variants.iter().any(own)).then(|| repr.map_or(Ty::ISIZE, crate::lower_ty::prim_ty))
     }
 
     /// `[x; N]` copies `x` unless `x` is a constant or needed once at most.
