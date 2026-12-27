@@ -202,6 +202,16 @@ fn counted(words: &[&str]) -> usize {
     counts["size"]
 }
 
+fn guarded(mut o: Option<Option<String>>) -> String {
+    match o {
+        Some(ref mut inner) if let Some(ref text) = *inner => {
+            let text: &String = text;
+            text.clone()
+        }
+        _ => String::new(),
+    }
+}
+
 fn shared() -> usize {
     let cell = Rc::new(RefCell::new(vec![1]));
     let other = Rc::clone(&cell);
@@ -228,6 +238,7 @@ fn main() {
     let (value, next) = unboxed(node);
     println!("{value} {}", sum(&next));
     println!("{:?} {:?} {}", two_phases(), parts(), borrowed_anew());
+    println!("{}", guarded(Some(Some("guarded".into()))));
     let mut text = String::from("t");
     View { text: &mut text }.text().push('u');
     println!("{text} {} {} {}", closures(), counted(&["a", "b", "a"]), shared());

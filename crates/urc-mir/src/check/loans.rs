@@ -510,6 +510,10 @@ impl Checker<'_, '_> {
             if reads && !loan.mutable || !self.conflicts(loan, access, place) {
                 continue;
             }
+            // A pattern's variables are bound once for the guard and again for the arm.
+            if loan.at != at && self.span_at(loan.at) == self.span_at(at) {
+                continue;
+            }
             for (holder, &local) in loans.holders.iter().enumerate() {
                 let bit = loans.bit(i, holder);
                 if state[bit / 64] & (1 << (bit % 64)) == 0 || self.variable(local).is_none() {
