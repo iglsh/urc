@@ -126,6 +126,10 @@ impl<'a> InferCtxt<'a> {
         r
     }
 
+    pub(crate) fn defines_opaques(&self) -> bool {
+        !self.t.borrow().opaques.is_empty()
+    }
+
     pub(crate) fn defined_opaques(&self) -> Vec<DefinedOpaque> {
         self.t.borrow().opaques.clone()
     }

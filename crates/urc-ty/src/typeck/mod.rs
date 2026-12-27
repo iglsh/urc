@@ -251,13 +251,15 @@ struct LoopCtxt {
 }
 
 /// A predicate that must hold, with where it comes from.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Obligation {
     pub predicate: Predicate,
     pub span: Span,
     /// The predicate as it was when it couldn't be decided: while it is the same, it
     /// still can't.
     stalled: Option<Predicate>,
+    /// What it's needed for.
+    origin: Option<std::rc::Rc<Origin>>,
 }
 
 impl Obligation {
@@ -266,8 +268,22 @@ impl Obligation {
             predicate,
             span,
             stalled: None,
+            origin: None,
         }
     }
+
+    /// Whether this is needed for `goal` itself.
+    fn comes_from(&self, goal: (DefId, Args)) -> bool {
+        let origins = std::iter::successors(self.origin.as_deref(), |o| o.origin.as_deref());
+        origins.into_iter().any(|origin| origin.goal == goal)
+    }
+}
+
+/// A trait with its arguments, or an associated type with those, that was replaced by what it
+/// needs.
+struct Origin {
+    goal: (DefId, Args),
+    origin: Option<std::rc::Rc<Origin>>,
 }
 
 pub(crate) struct FnCtxt<'a, 'h> {
@@ -588,6 +604,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         // Auto traits already replaced by what they need. `Node<{integer}>: Send` can need itself
         // by way of an `Arc<Node<{integer}>>`, which then holds if everything else does.
         let mut expanded = urc_span::FxHashSet::default();
+        // The same for other goals, but these can't need themselves. A parser made of parsers
+        // needs that each is one, that its output is this and that its error is that, which
+        // all need the same of its parts.
+        let mut known = urc_span::FxHashMap::default();
         loop {
             rounds += 1;
             let pending = std::mem::take(&mut *self.obligations.borrow_mut());
@@ -615,11 +635,41 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     progress = true;
                     continue;
                 }
+                let goal = match now {
+                    Some(Predicate::Trait(tr)) if auto_goal.is_none() => Some((tr.def, tr.args)),
+                    Some(Predicate::Projection(alias, _)) => Some((alias.def, alias.args)),
+                    _ => None,
+                };
+                if let Some(goal) = goal
+                    && let Some(&answer) = known.get(&goal)
+                    && !obligation.comes_from(goal)
+                {
+                    let same = match (p, answer) {
+                        (Predicate::Projection(_, ty), Some(answer)) => {
+                            let agree = || self.infcx.unify(ty, answer);
+                            self.infcx.commit_if_ok(agree).is_ok()
+                        }
+                        _ => true,
+                    };
+                    if same {
+                        progress = true;
+                        continue;
+                    }
+                }
                 let unfinished = crate::UNFINISHED.get();
                 match self.process_obligation(p, span) {
                     ObligationResult::Done(nested) => {
                         progress = true;
                         expanded.extend(auto_goal);
+                        let mut origin = obligation.origin.clone();
+                        if let Some(goal) = goal {
+                            let answer = match p {
+                                Predicate::Projection(_, ty) => Some(self.resolve(ty)),
+                                _ => None,
+                            };
+                            known.insert(goal, answer);
+                            origin = Some(std::rc::Rc::new(Origin { goal, origin }));
+                        }
                         if unfinished != crate::UNFINISHED.get()
                             && let Predicate::Trait(goal) = p
                         {
@@ -627,7 +677,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                             results.coroutine_obligations.push((goal, span));
                         }
                         for n in nested {
-                            self.obligations.borrow_mut().push(Obligation::new(n, span));
+                            self.obligations.borrow_mut().push(Obligation {
+                                origin: origin.clone(),
+                                ..Obligation::new(n, span)
+                            });
                         }
                     }
                     ObligationResult::Stuck => {

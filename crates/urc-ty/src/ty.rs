@@ -250,6 +250,8 @@ pub mod flags {
     pub const NEEDS_CLOSURE_INFO: u8 = 32;
     /// Constants not evaluated when the type was written.
     pub const HAS_UNEVALUATED: u8 = 64;
+    /// A closure or coroutine that isn't known in full yet.
+    pub const HAS_OPEN_CLOSURE: u8 = 128;
 }
 
 /// An interned type: its kind and flags (equality and hashing look at the kind only).
@@ -343,7 +345,7 @@ fn compute_flags(kind: &TyKind) -> u8 {
         // known, the type says everything about it.
         TyKind::Closure(_, args) if args_flags(args) & HAS_INFER == 0 => f |= args_flags(args),
         TyKind::Closure(_, args) | TyKind::Coroutine(_, args) => {
-            f |= NEEDS_CLOSURE_INFO | args_flags(args)
+            f |= NEEDS_CLOSURE_INFO | HAS_OPEN_CLOSURE | args_flags(args)
         }
         TyKind::Array(t, c) => f |= t.flags() | c.flags(),
         TyKind::Slice(t) | TyKind::RawPtr(t, _) | TyKind::Ref(t, _) | TyKind::Pat(t, _) => {

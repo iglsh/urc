@@ -307,6 +307,85 @@ pub enum Eval {
     Fails,
 }
 
+fn goal_flags(goal: Predicate) -> u8 {
+    match goal {
+        Predicate::Trait(tr) => tr.args.flags(),
+        Predicate::Projection(alias, ty) => alias.args.flags() | ty.flags(),
+        _ => 0,
+    }
+}
+
+/// Numbers inference variables in the order they're met.
+#[derive(Default)]
+struct Renumber {
+    types: Vec<InferTy>,
+    consts: Vec<u32>,
+}
+
+impl Renumber {
+    fn count(&self) -> usize {
+        self.types.len() + self.consts.len()
+    }
+}
+
+/// Puts the variables back in the place of their numbers.
+struct Renamed<'a>(&'a Renumber);
+
+impl TypeFolder for Renamed<'_> {
+    fn fold_ty(&mut self, t: Ty) -> Ty {
+        match *t.kind() {
+            TyKind::Infer(InferTy::TyVar(n) | InferTy::IntVar(n) | InferTy::FloatVar(n)) => {
+                Ty::new(TyKind::Infer(self.0.types[n as usize]))
+            }
+            _ if t.has_infer() => crate::fold::super_fold_ty(t, self),
+            _ => t,
+        }
+    }
+
+    fn fold_const(&mut self, c: Const) -> Const {
+        match c.kind() {
+            ConstKind::Infer(n) => {
+                let var = self.0.consts[n as usize];
+                Const::new(self.fold_ty(c.ty()), ConstKind::Infer(var))
+            }
+            _ => crate::fold::super_fold_const(c, self),
+        }
+    }
+}
+
+impl TypeFolder for Renumber {
+    fn fold_ty(&mut self, t: Ty) -> Ty {
+        let TyKind::Infer(var) = *t.kind() else {
+            return match t.has_infer() {
+                true => crate::fold::super_fold_ty(t, self),
+                false => t,
+            };
+        };
+        let known = self.types.iter().position(|&other| other == var);
+        let n = known.unwrap_or_else(|| {
+            self.types.push(var);
+            self.types.len() - 1
+        }) as u32;
+        Ty::new(TyKind::Infer(match var {
+            InferTy::TyVar(_) => InferTy::TyVar(n),
+            InferTy::IntVar(_) => InferTy::IntVar(n),
+            InferTy::FloatVar(_) => InferTy::FloatVar(n),
+        }))
+    }
+
+    fn fold_const(&mut self, c: Const) -> Const {
+        let ConstKind::Infer(var) = c.kind() else {
+            return crate::fold::super_fold_const(c, self);
+        };
+        let known = self.consts.iter().position(|&other| other == var);
+        let n = known.unwrap_or_else(|| {
+            self.consts.push(var);
+            self.consts.len() - 1
+        }) as u32;
+        Const::new(self.fold_ty(c.ty()), ConstKind::Infer(n))
+    }
+}
+
 #[derive(Clone, Debug)]
 enum Candidate {
     Param(TraitRef),
@@ -430,6 +509,19 @@ pub(crate) struct SolverCache {
     auto_proven: std::cell::RefCell<FxHashSet<TraitRef>>,
     projections: std::cell::RefCell<FxHashMap<AliasTy, Ty>>,
     evaluations: std::cell::RefCell<FxHashMap<TraitRef, Eval>>,
+    answers: Answers,
+}
+
+/// Answers to goals that depend on nothing but the goal, in one parameter environment.
+#[derive(Default)]
+struct Answers {
+    /// Definite answers, but about auto traits, for goals without inference variables.
+    closed: std::cell::RefCell<FxHashMap<Predicate, Eval>>,
+    /// The answers for goals with inference variables, and the goals as they are after that.
+    /// The variables are numbered from 0. With the level, up to the third: these try less.
+    open: std::cell::RefCell<FxHashMap<(Predicate, u32), (Eval, Predicate)>>,
+    /// The implementation chosen of several candidates, `None` if it's ambiguous.
+    chosen: std::cell::RefCell<FxHashMap<(Predicate, u32), Option<DefId>>>,
 }
 
 pub struct Solver<'a, 'h> {
@@ -449,10 +541,11 @@ pub struct Solver<'a, 'h> {
     auto_proven_stable: std::cell::RefCell<FxHashSet<TraitRef>>,
     auto_ambiguous: std::cell::RefCell<FxHashSet<AmbiguousAutoGoal>>,
     projection_cache: std::cell::RefCell<FxHashMap<AliasTy, Projected>>,
-    /// Definite answers, but about auto traits, for goals without inference variables. A
-    /// candidate is evaluated when it's picked and again when it's confirmed:
-    /// without this, a type made of `n` adapters takes 2^n steps.
-    closed_answers: std::cell::RefCell<FxHashMap<Predicate, Eval>>,
+    /// What was found out about goals. A candidate is evaluated when it's picked and again
+    /// when it's confirmed: without this, a type made of `n` adapters takes 2^n steps.
+    answers: Answers,
+    /// How often a goal wasn't looked into: a limit was reached, or it's being decided.
+    gave_up: std::cell::Cell<u32>,
     shared_cache: Option<&'a SolverCache>,
     /// After type checking, `impl Trait` types are what they hide, also in what others need.
     reveal: bool,
@@ -494,7 +587,8 @@ impl<'a, 'h> Solver<'a, 'h> {
             auto_proven_stable: std::cell::RefCell::new(FxHashSet::default()),
             auto_ambiguous: std::cell::RefCell::new(FxHashSet::default()),
             projection_cache: std::cell::RefCell::new(FxHashMap::default()),
-            closed_answers: std::cell::RefCell::new(FxHashMap::default()),
+            answers: Default::default(),
+            gave_up: Default::default(),
             shared_cache: None,
             reveal: false,
         }
@@ -584,6 +678,11 @@ impl<'a, 'h> Solver<'a, 'h> {
                         }
                     }
                     Predicate::Projection(a, t) => {
+                        // What it takes to know this is only found out once.
+                        if self.evaluate_depth(p, 1) == Eval::Holds {
+                            progress = true;
+                            continue;
+                        }
                         let t = self.infcx.shallow_resolve(t);
                         match self.project(a) {
                             Projected::Normalized(n, nested) => {
@@ -629,6 +728,7 @@ impl<'a, 'h> Solver<'a, 'h> {
         let n = self.nesting.get();
         let steps = if n == 0 { 0 } else { self.search_steps.get() };
         if n >= MAX_NESTING || steps >= MAX_SEARCH_STEPS {
+            self.gave_up.set(self.gave_up.get() + 1);
             return None;
         }
         self.search_steps.set(steps + 1);
@@ -790,6 +890,7 @@ impl TypeFolder for WaitingProjections<'_, '_, '_> {
 impl<'a, 'h> Solver<'a, 'h> {
     fn select_depth(&self, tr: TraitRef, depth: u32) -> SelectResult {
         if depth > MAX_DEPTH {
+            self.gave_up.set(self.gave_up.get() + 1);
             return SelectResult::Ambiguous;
         }
         let Some(_nest) = self.nest() else {
@@ -915,7 +1016,45 @@ impl<'a, 'h> Solver<'a, 'h> {
     }
 
     fn select_among(&self, tr: TraitRef, self_ty: Ty, depth: u32) -> SelectResult {
+        // Which of several candidates it is takes trying them, with all that they need.
+        let Some((resolved, goal, _)) = self.open_goal(Predicate::Trait(tr)) else {
+            return self.select_anew(tr, self_ty, depth, |_| {});
+        };
+        let key = (goal, depth.min(2));
+        let answers = self.answers_about(goal);
+        let known = answers.chosen.borrow().get(&key).copied();
+        match known {
+            Some(Some(def)) => return self.confirm_only(tr, &Candidate::Impl(def)),
+            Some(None) => return SelectResult::Ambiguous,
+            None => {}
+        }
+        let gave_up = self.gave_up.get();
+        let result = self.select_anew(tr, self_ty, depth, |chosen| {
+            if let Candidate::Impl(def) = chosen
+                && self.gave_up.get() == gave_up
+            {
+                answers.chosen.borrow_mut().insert(key, Some(*def));
+            }
+        });
+        if matches!(result, SelectResult::Ambiguous)
+            && self.gave_up.get() == gave_up
+            && self.resolved(resolved) == Some(resolved)
+        {
+            answers.chosen.borrow_mut().insert(key, None);
+        }
+        result
+    }
+
+    /// `choose` is told what was chosen if there was more than one candidate.
+    fn select_anew(
+        &self,
+        tr: TraitRef,
+        self_ty: Ty,
+        depth: u32,
+        choose: impl FnOnce(&Candidate),
+    ) -> SelectResult {
         let mut candidates = self.assemble(tr, self_ty);
+        let several = candidates.len() > 1;
         if tr
             .args
             .as_slice()
@@ -1095,22 +1234,25 @@ impl<'a, 'h> Solver<'a, 'h> {
         match candidates.len() {
             0 => SelectResult::Err,
             1 => {
-                let c = candidates.pop().unwrap();
-                match self.confirm(tr, &c) {
-                    Some((nested, impl_args)) => {
-                        let kind = match (&c, impl_args) {
-                            (Candidate::Impl(d), Some(args)) => {
-                                SelectionKind::Impl { def: *d, args }
-                            }
-                            _ => self.kind_of(&c),
-                        };
-                        SelectResult::Ok(Selection { kind, nested })
-                    }
-                    None => SelectResult::Err,
+                let chosen = candidates.pop().unwrap();
+                if several {
+                    choose(&chosen);
                 }
+                self.confirm_only(tr, &chosen)
             }
             _ => SelectResult::Ambiguous,
         }
+    }
+
+    fn confirm_only(&self, tr: TraitRef, candidate: &Candidate) -> SelectResult {
+        let Some((nested, args)) = self.confirm(tr, candidate) else {
+            return SelectResult::Err;
+        };
+        let kind = match (candidate, args) {
+            (Candidate::Impl(def), Some(args)) => SelectionKind::Impl { def: *def, args },
+            _ => self.kind_of(candidate),
+        };
+        SelectResult::Ok(Selection { kind, nested })
     }
 
     fn kind_of(&self, c: &Candidate) -> SelectionKind {
@@ -2138,15 +2280,104 @@ impl<'a, 'h> Solver<'a, 'h> {
             return self.evaluate_uncached(p, depth);
         }
         let Some(p) = self.closed(p) else {
-            return self.evaluate_uncached(p, depth);
+            return self.evaluate_open(p, depth);
         };
-        if let Some(&answer) = self.closed_answers.borrow().get(&p) {
+        if let Some(&answer) = self.answers_about(p).closed.borrow().get(&p) {
             return answer;
         }
         let answer = self.evaluate_uncached(p, depth);
         // Inside the proof of an auto trait, an answer can assume what is being proven.
         if answer != Eval::Ambiguous && self.auto_stack.borrow().is_empty() {
-            self.closed_answers.borrow_mut().insert(p, answer);
+            self.answers_about(p).closed.borrow_mut().insert(p, answer);
+        }
+        answer
+    }
+
+    fn resolved(&self, p: Predicate) -> Option<Predicate> {
+        match p {
+            Predicate::Trait(tr) => Some(Predicate::Trait(self.infcx.resolve_trait_ref(tr))),
+            Predicate::Projection(alias, ty) => {
+                let args = self.infcx.resolve_args(alias.args);
+                let ty = self.infcx.resolve_vars(ty);
+                Some(Predicate::Projection(AliasTy { args, ..alias }, ty))
+            }
+            _ => None,
+        }
+    }
+
+    /// The answers for the whole body, if nothing more can be found out about the types.
+    fn answers_about(&self, goal: Predicate) -> &Answers {
+        let settled = goal_flags(goal) & flags::HAS_OPEN_CLOSURE == 0
+            && (goal_flags(goal) & flags::NEEDS_CLOSURE_INFO == 0 || !self.infcx.defines_opaques());
+        match self.shared_cache {
+            Some(cache) if settled => &cache.answers,
+            _ => &self.answers,
+        }
+    }
+
+    /// The goal with what's known of its variables, and with these numbered from 0, if the
+    /// answer only depends on that.
+    fn open_goal(&self, p: Predicate) -> Option<(Predicate, Predicate, Renumber)> {
+        if !self.auto_stack.borrow().is_empty() {
+            return None;
+        }
+        let resolved = self.resolved(p)?;
+        // What a type hides in this function is learned too. It isn't part of the goal.
+        if goal_flags(resolved) & flags::NEEDS_CLOSURE_INFO != 0 && self.infcx.defines_opaques() {
+            return None;
+        }
+        let mut variables = Renumber::default();
+        let goal = crate::fold::fold_predicate(resolved, &mut variables);
+        Some((resolved, goal, variables))
+    }
+
+    /// Goals with inference variables. The answer only depends on the goal, whichever variables
+    /// they are, and so does what they turn out to be if it holds.
+    fn evaluate_open(&self, p: Predicate, depth: u32) -> Eval {
+        let Some((resolved, goal, mut variables)) = self.open_goal(p) else {
+            return self.evaluate_uncached(p, depth);
+        };
+        // Selection tries less from the third level on.
+        let key = (goal, depth.min(2));
+        let answers = self.answers_about(goal);
+        let known = answers.open.borrow().get(&key).copied();
+        if let Some((answer, learned)) = known {
+            if learned == goal {
+                return answer;
+            }
+            let learned = crate::fold::fold_predicate(learned, &mut Renamed(&variables));
+            let unified = self.infcx.commit_if_ok(|| match (resolved, learned) {
+                (Predicate::Trait(a), Predicate::Trait(b)) => self.infcx.unify_args(a.args, b.args),
+                (Predicate::Projection(a, x), Predicate::Projection(b, y)) => {
+                    self.infcx.unify_args(a.args, b.args)?;
+                    self.infcx.unify(x, y)
+                }
+                _ => unreachable!("a goal and what is learned of it are alike"),
+            });
+            if unified.is_ok() {
+                return answer;
+            }
+        }
+        let gave_up = self.gave_up.get();
+        let answer = self.evaluate_uncached(p, depth);
+        if self.gave_up.get() == gave_up {
+            let learned = match answer {
+                Eval::Holds => self.resolved(p).unwrap_or(resolved),
+                _ => resolved,
+            };
+            // Variables that became equal go by the name of one of them.
+            for var in &mut variables.types {
+                let now = self.infcx.shallow_resolve(Ty::new(TyKind::Infer(*var)));
+                if let TyKind::Infer(now) = *now.kind() {
+                    *var = now;
+                }
+            }
+            let count = variables.count();
+            let learned = crate::fold::fold_predicate(learned, &mut variables);
+            // Not if there's something new that isn't known.
+            if variables.count() == count {
+                (answers.open.borrow_mut()).insert(key, (answer, learned));
+            }
         }
         answer
     }
@@ -2304,6 +2535,7 @@ impl<'a, 'h> Solver<'a, 'h> {
         // itself only. One with inference variables may still normalize to anything.
         let waits = |t: Ty| t.has_aliases() && t.has_infer();
         if depth > MAX_DEPTH {
+            self.gave_up.set(self.gave_up.get() + 1);
             return Eval::Ambiguous;
         }
         let Some(_nest) = self.nest() else {
@@ -2313,6 +2545,7 @@ impl<'a, 'h> Solver<'a, 'h> {
             Predicate::Trait(tr)
                 if !self.tcx.is_auto_trait(tr.def) && self.repeats_open_goal(tr) =>
             {
+                self.gave_up.set(self.gave_up.get() + 1);
                 Eval::Ambiguous
             }
             Predicate::Trait(tr) => match self.select_depth(tr, depth) {
@@ -2405,7 +2638,16 @@ impl<'a, 'h> Solver<'a, 'h> {
         if closed && let Some(answer) = self.projection_cache.borrow().get(&alias) {
             return answer.clone();
         }
-        let answer = self.project_uncached(alias);
+        let mut answer = self.project_uncached(alias);
+        // `impl<A: P<Out = X>, B: P<Out = Y>, X, Y> P for (A, B) { type Out = (X, Y); }`: what the
+        // parts have to be follows from `A` and `B` alone. Found once, it needn't be again at
+        // every level that asks, which would take exponentially long.
+        if closed && let Projected::Normalized(ty, nested) = &mut answer {
+            if self.infcx.resolve_vars(*ty).has_infer() {
+                self.solve_now(nested.clone());
+            }
+            *ty = self.infcx.resolve_vars(*ty);
+        }
         if shareable
             && let Some(cache) = self.shared_cache
             && let Projected::Normalized(ty, nested) = &answer
