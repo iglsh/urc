@@ -53,6 +53,21 @@ impl TyCtxt<'_> {
         coherence::check_inherent_overlap(self, &self.hir.impls[self.first_impl..]);
     }
 
+    /// The type a constant without a name has where it is: that of the enum's discriminants,
+    /// of a const parameter or `usize`.
+    pub(crate) fn anon_const_type(&self, id: BodyId) -> Option<Ty> {
+        if let Some(&ty) = self.const_types.lock().unwrap().get(&id) {
+            return Some(ty);
+        }
+        let item = self.hir.get_item(self.hir.body(id).owner)?;
+        let ItemKind::Enum { variants, .. } = &item.kind else {
+            return None;
+        };
+        let repr = item.attrs.repr.int;
+        (variants.iter().any(|variant| variant.discr == Some(id)))
+            .then(|| repr.map_or(Ty::ISIZE, crate::lower_ty::prim_ty))
+    }
+
     /// The constants without parameters that have to have a value.
     pub fn validated_constants(&self) -> impl Iterator<Item = BodyId> + '_ {
         (self.first_body..self.hir.bodies.len()).filter_map(|index| {
@@ -67,11 +82,11 @@ impl TyCtxt<'_> {
                 BodyKind::Const | BodyKind::Static | BodyKind::AnonConst => {}
                 BodyKind::Fn | BodyKind::FieldDefault { .. } => return None,
             }
-            let results = self.typeck(id);
             let ty = match body.kind {
-                BodyKind::AnonConst => results.expr_ty(body.value),
+                BodyKind::AnonConst => self.anon_const_type(id)?,
                 _ => self.type_of(body.owner),
             };
+            let results = self.typeck(id);
             let is_known = !results.tainted_by_errors && !ty.has_errors() && !ty.has_params();
             is_known.then_some(id)
         })

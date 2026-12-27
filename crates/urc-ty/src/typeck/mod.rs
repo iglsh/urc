@@ -948,13 +948,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 self.ret_tys.borrow_mut().push(ty);
                 self.check_expr_coercible_to(body.value, ty);
             }
-            hir::BodyKind::AnonConst if let Some(ty) = self.discriminant_ty() => {
+            hir::BodyKind::AnonConst if let Some(ty) = self.tcx.anon_const_type(self.body_id) => {
                 self.ret_tys.borrow_mut().push(ty);
                 self.check_expr_coercible_to(body.value, ty);
             }
             hir::BodyKind::AnonConst => {
-                // The expected type isn't known here (an array length is `usize`, a const
-                // argument has its parameter's type): `usize` when nothing says otherwise.
+                // Its type wasn't come across: `usize` when nothing says otherwise.
                 self.ret_tys.borrow_mut().push(Ty::USIZE);
                 let ty = self.check_expr_with(body.value, Expectation::None);
                 let ty = self.shallow(ty);
@@ -976,17 +975,6 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         self.check_casts();
         self.select_where_possible();
         self.report_ambiguities();
-    }
-
-    /// The type of the enum's discriminants, if the body is for one.
-    fn discriminant_ty(&self) -> Option<Ty> {
-        let item = self.tcx.hir.get_item(self.owner)?;
-        let hir::ItemKind::Enum { variants, .. } = &item.kind else {
-            return None;
-        };
-        let own = |variant: &hir::Variant| variant.discr == Some(self.body_id);
-        let repr = item.attrs.repr.int;
-        (variants.iter().any(own)).then(|| repr.map_or(Ty::ISIZE, crate::lower_ty::prim_ty))
     }
 
     /// `[x; N]` copies `x` unless `x` is a constant or needed once at most.

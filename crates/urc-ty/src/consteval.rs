@@ -1362,6 +1362,12 @@ impl TyCtxt<'_> {
 
     /// Evaluates a body as a constant of type `ty`. Generic or too complex: unevaluated.
     pub fn eval_const_body(&self, body: BodyId, ty: Ty, args: Args) -> Const {
+        if body.index() >= self.first_body
+            && self.hir.body(body).kind == hir::BodyKind::AnonConst
+            && !(ty.has_errors() || ty.has_infer() || ty.has_params())
+        {
+            self.const_types.lock().unwrap().insert(body, ty);
+        }
         let fuel = std::cell::Cell::new(EARLY_CONST_FUEL);
         self.eval_const_body_in(&EvalContext::new(&fuel), body, ty, args)
     }

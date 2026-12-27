@@ -82,6 +82,9 @@ pub struct TyCtxt<'h> {
     pub validate: bool,
     /// Also for the standard library when that's compiled along (`URC_CHECK_ALL=std`).
     pub validate_std: bool,
+    /// The types that const arguments and array lengths have where they are used, for those
+    /// that were come across.
+    const_types: urc_span::sync::Mutex<FxHashMap<BodyId, Ty>>,
     pub(crate) known: check::wf::Known,
     pub common_lang: CommonLangItems,
     q: collect::Queries,
@@ -272,6 +275,7 @@ impl<'h> TyCtxt<'h> {
             overflow_checks: true,
             validate: false,
             validate_std: false,
+            const_types: Default::default(),
             known: Default::default(),
             common_lang,
             q,
@@ -590,25 +594,38 @@ impl<'h> TyCtxt<'h> {
         }
     }
 
+    /// Goes over the bodies of the crates that aren't in the base, on all cores. Const
+    /// arguments come last: what's around them tells their types.
+    fn for_each_body(&self, f: impl Fn(BodyId, &urc_hir::Body) + Sync) {
+        use rayon::prelude::*;
+        for arguments in [false, true] {
+            (self.first_body..self.hir.bodies.len())
+                .into_par_iter()
+                .for_each(|index| {
+                    let id = BodyId(index as u32);
+                    let body = self.hir.body(id);
+                    if (body.kind == urc_hir::BodyKind::AnonConst) == arguments {
+                        f(id, body);
+                    }
+                });
+        }
+    }
+
     /// Type-checks every local crate body, on all cores.
     pub fn typeck_all(&self) {
-        use rayon::prelude::*;
         self.validate_coerce_pointee();
         self.validate_items();
         for &(owner, def, span) in &self.hir.library_uses {
             self.check_stability(owner, def, span);
         }
-        (self.first_body..self.hir.bodies.len())
-            .into_par_iter()
-            .for_each(|i| {
-                let body = self.hir.body(BodyId(i as u32));
-                if self.hir.is_checked(body.owner) {
-                    self.check_coroutines(BodyId(i as u32));
-                    self.validate_body(BodyId(i as u32));
-                } else if self.validate_std {
-                    self.validate_body(BodyId(i as u32));
-                }
-            });
+        self.for_each_body(|id, body| {
+            if self.hir.is_checked(body.owner) {
+                self.check_coroutines(id);
+                self.validate_body(id);
+            } else if self.validate_std {
+                self.validate_body(id);
+            }
+        });
         self.validate_named_opaques();
     }
 
@@ -724,7 +741,6 @@ impl<'h> TyCtxt<'h> {
     /// Observe a producer after every one of its bodies has been checked, while
     /// retaining body-level parallelism for large producers.
     pub fn typeck_all_with_progress(&self, checked: impl Fn(u32, bool) + Sync) {
-        use rayon::prelude::*;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         self.validate_coerce_pointee();
         self.validate_items();
@@ -744,24 +760,21 @@ impl<'h> TyCtxt<'h> {
         }
         let remaining: Vec<_> = counts.into_iter().map(AtomicUsize::new).collect();
         let started: Vec<_> = remaining.iter().map(|_| AtomicBool::new(false)).collect();
-        (self.first_body..self.hir.bodies.len())
-            .into_par_iter()
-            .for_each(|i| {
-                let body = self.hir.body(BodyId(i as u32));
-                if self.hir.is_checked(body.owner) {
-                    let owner = self.hir.def_krates[body.owner.0 as usize];
-                    if !started[owner as usize].swap(true, Ordering::Relaxed) {
-                        checked(owner, false);
-                    }
-                    self.check_coroutines(BodyId(i as u32));
-                    self.validate_body(BodyId(i as u32));
-                    if remaining[owner as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
-                        checked(owner, true);
-                    }
-                } else if self.validate_std {
-                    self.validate_body(BodyId(i as u32));
+        self.for_each_body(|id, body| {
+            if self.hir.is_checked(body.owner) {
+                let owner = self.hir.def_krates[body.owner.0 as usize];
+                if !started[owner as usize].swap(true, Ordering::Relaxed) {
+                    checked(owner, false);
                 }
-            });
+                self.check_coroutines(id);
+                self.validate_body(id);
+                if remaining[owner as usize].fetch_sub(1, Ordering::AcqRel) == 1 {
+                    checked(owner, true);
+                }
+            } else if self.validate_std {
+                self.validate_body(id);
+            }
+        });
         self.validate_named_opaques();
     }
 }
