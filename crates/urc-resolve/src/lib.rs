@@ -28,6 +28,7 @@ mod paths;
 mod proc_macro;
 pub use proc_macro::{source_of as proc_macro_source, supported as supported_proc_macro_bridge};
 mod test_harness;
+mod used;
 
 pub use defs::*;
 pub use directory::forget_current_directory;
@@ -273,6 +274,7 @@ pub struct Resolver<'s> {
     pub(crate) open_files: Vec<std::path::PathBuf>,
 
     pub(crate) imports: Vec<imports::Import>,
+    pub(crate) used: used::Used,
     pending_imports: Vec<usize>,
     imports_seen: usize,
     pub invocations: Vec<Invocation>,

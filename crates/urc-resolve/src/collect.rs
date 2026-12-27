@@ -86,6 +86,7 @@ fn empty_resolver(sess: &Session, crate_name: Symbol) -> Resolver<'_> {
         crate_preludes: Default::default(),
         crate_has_prelude_import: Default::default(),
         uses: Vec::new(),
+        used: Default::default(),
         current_import: std::sync::atomic::AtomicUsize::new(usize::MAX),
     };
     r.crate_editions.insert(crate::CrateNum::LOCAL, edition);

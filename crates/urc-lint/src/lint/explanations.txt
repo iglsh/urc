@@ -8678,10 +8678,14 @@ detect assignments that will never be read.
 unnecessary braces around an expression.
 unused_doc_comments
 detects doc comments that aren't used by rustdoc.
+unused_imports
+imports that are never used.
 unused_import_braces
 unnecessary braces around an imported item.
 unused_labels
 detects labels that are never used.
+unused_macros
+detects macros that were not used.
 unused_must_use
 unused result of a type flagged as `#[must_use]`.
 unused_mut

@@ -10,6 +10,7 @@ mod delimiters;
 mod docs;
 mod functions;
 mod ifs;
+mod imports;
 mod len;
 mod literals;
 mod liveness;
@@ -167,6 +168,7 @@ pub fn early_expr(cx: &mut EarlyCx<'_>, e: &Expr) {
 
 pub fn late_crate(cx: &Cx<'_>) {
     dead::check(cx);
+    imports::check(cx);
 }
 
 pub fn late_item(cx: &Cx<'_>, item: &hir::Item) {

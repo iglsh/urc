@@ -306,6 +306,7 @@ impl Resolver<'_> {
 
     /// The expansion of a macro (compiling `macro_rules!` on first use).
     pub(crate) fn macro_impl(&mut self, def: DefId) -> (MacroImpl, bool, Edition, CrateNum) {
+        self.note_macro(def);
         if let Some(m) = self.macros.get(&def) {
             return (m.kind.clone(), m.macro_2_0, m.edition, m.krate);
         }
