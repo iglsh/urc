@@ -1114,7 +1114,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 }
                 "repr" => {
                     for l in &list {
-                        let l = l.as_str();
+                        let l = l.trim_start_matches("r#");
                         match l {
                             "C" => out.repr.c = true,
                             "transparent" => out.repr.transparent = true,
@@ -1819,8 +1819,9 @@ impl<'a, 's> LowerCtx<'a, 's> {
 }
 
 pub(crate) fn strip_block(e: &ast::Expr) -> &ast::Expr {
-    // `{ N }` as a const argument is `N`.
+    // `{ N }` as a const argument is `N`, unless the block has items (which are its scope).
     if let ast::ExprKind::Block(b, None) = &e.kind
+        && b.id == ast::NodeId::DUMMY
         && b.stmts.len() == 1
         && let ast::StmtKind::Expr(inner) = &b.stmts[0].kind
     {
