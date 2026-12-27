@@ -1606,6 +1606,7 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
     }
 
     fn run(&mut self) -> Result<(), Failure> {
+        use rayon::prelude::*;
         let cx = self.cx;
         let limit = cx.tcx.hir.recursion_limit.max(RECURSION_LIMIT);
         for round in 0.. {
@@ -1624,15 +1625,22 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
             if statics.is_empty() && requested.is_empty() && glues.is_empty() {
                 break;
             }
+            let mut new = Vec::new();
             for def in statics {
                 if !cx.prebuilt.is_empty()
                     && let Some(node) = cx.prebuilt.find(cx.static_symbol(def))
                     && matches!(cx.prebuilt.nodes[node as usize].kind, NodeKind::Static(..))
                 {
                     self.reach(node);
-                    continue;
+                } else {
+                    new.push(def);
                 }
-                match self.static_image(def) {
+            }
+            let images: Vec<_> = (new.par_iter())
+                .map(|&def| self.static_image(def))
+                .collect();
+            for (def, image) in new.into_iter().zip(images) {
+                match image {
                     Ok(Some(image)) => {
                         self.search_image(&image);
                         self.static_images.insert(def, image);
@@ -1651,12 +1659,17 @@ impl<'c, 'a, 'h> Emission<'c, 'a, 'h> {
                 });
             }
             self.compile_all(&requested)?;
-            for ((ty, shallow), name) in glues {
-                if let Some(node) = cx.prebuilt.function(name) {
-                    self.reach(node);
-                    continue;
+            let mut new = Vec::new();
+            for (glue, name) in glues {
+                match cx.prebuilt.function(name) {
+                    Some(node) => self.reach(node),
+                    None => new.push((glue, name)),
                 }
-                let glue = cx.compile_drop_glue(ty, shallow, name);
+            }
+            let glues: Vec<_> = (new.par_iter())
+                .map(|&((ty, shallow), name)| cx.compile_drop_glue(ty, shallow, name))
+                .collect();
+            for glue in glues {
                 self.compiled.push(glue.map_err(Failure::Other)?);
             }
             self.search();
@@ -1849,15 +1862,18 @@ pub fn codegen(
         // explicitly exported Rust runtime entry points beside that boundary,
         // so their C callers do not branch across the entire Rust image.
         compiled.sort_by_key(|function| function.global);
-        for function in &mut compiled {
-            if let Err(error) = aarch64::extend_call_range(&mut function.code, &mut function.relocs)
-            {
-                return CodegenOutput {
-                    object: Vec::new(),
-                    assembly: None,
-                    errors: vec![format!("{}: {error}", function.symbol)],
-                };
-            }
+        use rayon::prelude::*;
+        let failed = compiled.par_iter_mut().find_map_first(|function| {
+            aarch64::extend_call_range(&mut function.code, &mut function.relocs)
+                .err()
+                .map(|error| format!("{}: {error}", function.symbol))
+        });
+        if let Some(error) = failed {
+            return CodegenOutput {
+                object: Vec::new(),
+                assembly: None,
+                errors: vec![error],
+            };
         }
     }
     let mut obj = Object {

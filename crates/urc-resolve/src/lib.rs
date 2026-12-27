@@ -367,10 +367,13 @@ impl Resolver<'_> {
     }
 
     pub(crate) fn record_source_env(&mut self, krate: CrateNum, name: &str) {
-        if !self
-            .source_contexts
-            .get(&krate)
-            .is_some_and(|context| context.environment.iter().any(|(key, _)| key == name))
+        // Igel knows what it sets itself, but not that the code depends on where the package is.
+        let says_where = matches!(name, "CARGO_MANIFEST_DIR" | "CARGO_MANIFEST_PATH");
+        if says_where
+            || !self
+                .source_contexts
+                .get(&krate)
+                .is_some_and(|context| context.environment.iter().any(|(key, _)| key == name))
         {
             self.source_env
                 .entry(krate)
