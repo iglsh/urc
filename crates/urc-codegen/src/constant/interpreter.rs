@@ -190,7 +190,12 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
     }
 
     /// Notes why the program can't go on, as it's said to the user.
-    fn fail(&mut self, msg: &AssertKind, data: &urc_mir::mir::BasicBlockData, span: urc_span::Span) {
+    fn fail(
+        &mut self,
+        msg: &AssertKind,
+        data: &urc_mir::mir::BasicBlockData,
+        span: urc_span::Span,
+    ) {
         let message = match msg {
             AssertKind::BoundsCheck { len, index } => {
                 let bits = |frame: &mut Self, op| frame.operand(op).ok().and_then(|v| v.bits());
@@ -240,27 +245,29 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 else {
                     return;
                 };
-                let dividend = (self.body.blocks[target.index()].stmts.iter())
-                    .find_map(|stmt| match &stmt.kind {
+                let dividend = (self.body.blocks[target.index()].stmts.iter()).find_map(|stmt| {
+                    match &stmt.kind {
                         StatementKind::Assign(_, Rvalue::BinaryOp(op, a, _))
                             if matches!(op, BinOp::Div | BinOp::Rem) =>
                         {
                             Some(a)
                         }
                         _ => None,
-                    });
+                    }
+                });
                 let dividend = dividend.and_then(|op| {
                     let ty = self.operand_ty(op);
                     let bits = self.operand(op).ok()?.bits()?;
-                    Some(format!(" `{}`", number(bits, ty, self.cx.tcx.pointer_width)))
+                    Some(format!(
+                        " `{}`",
+                        number(bits, ty, self.cx.tcx.pointer_width)
+                    ))
                 });
                 let of = dividend.unwrap_or_default();
                 if matches!(msg, AssertKind::DivisionByZero) {
                     format!("attempt to divide{of} by zero")
                 } else {
-                    format!(
-                        "attempt to calculate the remainder of{of} with a divisor of zero"
-                    )
+                    format!("attempt to calculate the remainder of{of} with a divisor of zero")
                 }
             }
             // Others are about what the program does with memory.
@@ -1451,7 +1458,9 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                 reason.push_str(": ");
                 reason.push_str(message);
             }
-            let message = reason.split_once("program panics").map_or("", |(_, rest)| rest);
+            let message = reason
+                .split_once("program panics")
+                .map_or("", |(_, rest)| rest);
             let message = match message.strip_prefix(": ") {
                 Some(message) => format!("evaluation panicked: {message}"),
                 None => match inputs.first().and_then(|input| self.panic_text(input)) {
@@ -1459,7 +1468,11 @@ impl<'c, 'a, 'h, 'b> Frame<'c, 'a, 'h, 'b> {
                     None => "evaluation panicked".to_owned(),
                 },
             };
-            self.cx.const_failure.lock().unwrap().get_or_insert((span, message));
+            self.cx
+                .const_failure
+                .lock()
+                .unwrap()
+                .get_or_insert((span, message));
             return Err(reason);
         }
 

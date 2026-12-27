@@ -84,8 +84,14 @@ fn check_parameters(
             }
         }
     }
-    let is_open = |param: &&hir::GenericParam, found: &FxHashSet<u32>| !found.contains(&param.index);
-    if !header.generics.params.iter().any(|param| is_open(&param, &found)) {
+    let is_open =
+        |param: &&hir::GenericParam, found: &FxHashSet<u32>| !found.contains(&param.index);
+    if !header
+        .generics
+        .params
+        .iter()
+        .any(|param| is_open(&param, &found))
+    {
         return;
     }
     // `T: Trait<Assoc = U>` determines `U` if `T` is.
@@ -167,7 +173,10 @@ fn check_inherent(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, self_ty:
                 tcx.emit(
                     Diag::error("cannot define inherent `impl` for a dyn auto trait")
                         .code("E0785")
-                        .span(header.self_ty.span, "impl requires at least one non-auto trait")
+                        .span(
+                            header.self_ty.span,
+                            "impl requires at least one non-auto trait",
+                        )
                         .note("define and implement a new trait or type instead"),
                 );
                 return;
@@ -220,7 +229,10 @@ fn check_inherent(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, self_ty:
                  defined",
             )
             .code("E0116")
-            .span(header_span(tcx, imp), "impl for type defined outside of crate")
+            .span(
+                header_span(tcx, imp),
+                "impl for type defined outside of crate",
+            )
             .note("define and implement a trait or new type instead"),
         );
     }
@@ -332,7 +344,11 @@ fn uncovered_error(
     message: String,
     label: String,
 ) -> bool {
-    let param = header.generics.params.iter().find(|param| param.index == index);
+    let param = header
+        .generics
+        .params
+        .iter()
+        .find(|param| param.index == index);
     let span = param.map_or(header.self_ty.span, |param| param.span);
     tcx.emit(
         Diag::error(message)
@@ -342,7 +358,9 @@ fn uncovered_error(
                 "implementing a foreign trait is only possible if at least one of the types for \
                  which it is implemented is local",
             )
-            .note("only traits defined in the current crate can be implemented for a type parameter"),
+            .note(
+                "only traits defined in the current crate can be implemented for a type parameter",
+            ),
     );
     false
 }
@@ -356,9 +374,14 @@ fn check_special(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, tr: Trait
         let name = tcx.hir.name(tr.def);
         let is_unsize = Some(tr.def) == tcx.lang_item("unsize");
         tcx.emit(
-            Diag::error(format!("explicit impls for the `{name}` trait are not permitted"))
-                .code(if is_unsize { "E0328" } else { "E0322" })
-                .span(header_span(tcx, imp), format!("impl of `{name}` not allowed")),
+            Diag::error(format!(
+                "explicit impls for the `{name}` trait are not permitted"
+            ))
+            .code(if is_unsize { "E0328" } else { "E0322" })
+            .span(
+                header_span(tcx, imp),
+                format!("impl of `{name}` not allowed"),
+            ),
         );
         return;
     }
@@ -375,9 +398,10 @@ fn check_special(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, tr: Trait
 fn check_copy(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, self_ty: Ty) {
     let span = match *self_ty.kind() {
         // Derived.
-        TyKind::Adt(def, _) if tcx.hir.item(imp).span.ctxt != tcx.hir.span(def).ctxt => {
-            tcx.hir.get_item(def).map_or(header.self_ty.span, |item| item.name_span)
-        }
+        TyKind::Adt(def, _) if tcx.hir.item(imp).span.ctxt != tcx.hir.span(def).ctxt => tcx
+            .hir
+            .get_item(def)
+            .map_or(header.self_ty.span, |item| item.name_span),
         _ => header.self_ty.span,
     };
     let refused = "the trait `Copy` cannot be implemented for this type";
@@ -415,8 +439,7 @@ fn check_copy(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, self_ty: Ty)
         }
         let goal = Predicate::Trait(TraitRef::new(copy, Args::from_tys(&[ty])));
         if eval(tcx, &env.env, goal) == Eval::Fails {
-            let base =
-                diag.unwrap_or_else(|| Diag::error(refused).code("E0204").span(span, ""));
+            let base = diag.unwrap_or_else(|| Diag::error(refused).code("E0204").span(span, ""));
             diag = Some(base.label(declared, "this field does not implement `Copy`"));
         }
     }
@@ -437,12 +460,14 @@ pub(super) fn fields(tcx: &TyCtxt<'_>, def: DefId) -> Vec<(Ty, Span)> {
 fn check_drop(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, self_ty: Ty) {
     let TyKind::Adt(def, args) = *self_ty.kind() else {
         tcx.emit(
-            Diag::error("the `Drop` trait may only be implemented for local structs, enums, and unions")
-                .code("E0120")
-                .span(
-                    header.self_ty.span,
-                    "must be a struct, enum, or union in the current crate",
-                ),
+            Diag::error(
+                "the `Drop` trait may only be implemented for local structs, enums, and unions",
+            )
+            .code("E0120")
+            .span(
+                header.self_ty.span,
+                "must be a struct, enum, or union in the current crate",
+            ),
         );
         return;
     };
@@ -472,7 +497,10 @@ fn check_drop(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, self_ty: Ty)
                 .code("E0366")
                 .span(header_span(tcx, imp), "");
             diag = match index {
-                Some(_) => diag.note(format!("`{}` is mentioned multiple times", arg_name(tcx, *arg))),
+                Some(_) => diag.note(format!(
+                    "`{}` is mentioned multiple times",
+                    arg_name(tcx, *arg)
+                )),
                 None => diag.note(format!(
                     "`{}` is not a generic parameter",
                     arg_name(tcx, *arg)
@@ -536,7 +564,10 @@ fn arg_name(tcx: &TyCtxt<'_>, arg: GenericArg) -> String {
 fn has_lifetimes(ty: Ty) -> bool {
     let mut found = false;
     ty.walk(&mut |ty| {
-        found |= matches!(ty.kind(), TyKind::Ref(..) | TyKind::FnPtr(_) | TyKind::Dynamic(_));
+        found |= matches!(
+            ty.kind(),
+            TyKind::Ref(..) | TyKind::FnPtr(_) | TyKind::Dynamic(_)
+        );
     });
     found
 }
@@ -569,7 +600,10 @@ fn overlap(tcx: &TyCtxt<'_>, a: (DefId, Args), b: (DefId, Args)) -> Option<Args>
     if may_differ(a.1, b.1) || args_hide_lifetimes(a.1) && args_hide_lifetimes(b.1) {
         return None;
     }
-    if [a.1, b.1].iter().any(|args| args.flags() & flags::HAS_ERROR != 0 || has_opaque(*args)) {
+    if [a.1, b.1]
+        .iter()
+        .any(|args| args.flags() & flags::HAS_ERROR != 0 || has_opaque(*args))
+    {
         return None;
     }
     let env = ParamEnv::of_predicates(tcx, None, Vec::new());
@@ -591,7 +625,9 @@ fn overlap(tcx: &TyCtxt<'_>, a: (DefId, Args), b: (DefId, Args)) -> Option<Args>
     infcx.unify_args(first, second).ok()?;
     let bounds = |imp: DefId, args: Args| {
         (tcx.predicates_of(imp).iter())
-            .filter(|predicate| matches!(predicate, Predicate::Trait(_) | Predicate::Projection(..)))
+            .filter(|predicate| {
+                matches!(predicate, Predicate::Trait(_) | Predicate::Projection(..))
+            })
             .map(|predicate| predicate.subst(args))
             .collect::<Vec<_>>()
     };

@@ -240,14 +240,16 @@ impl Checker<'_, '_> {
     }
 
     fn emit(&self, message: String, span: Span, place: Place) {
-        let mut diag = Diag::error(message).code("E0015").span(span, "").note(format!(
-            "calls in {} are limited to constant functions, tuple structs and tuple variants",
-            place.0
-        ));
+        let mut diag = Diag::error(message)
+            .code("E0015")
+            .span(span, "")
+            .note(format!(
+                "calls in {} are limited to constant functions, tuple structs and tuple variants",
+                place.0
+            ));
         if place.0 == "statics" {
-            diag = diag.note(
-                "consider wrapping this expression in `std::sync::LazyLock::new(|| ...)`",
-            );
+            diag = diag
+                .note("consider wrapping this expression in `std::sync::LazyLock::new(|| ...)`");
         }
         self.tcx.emit(diag);
     }

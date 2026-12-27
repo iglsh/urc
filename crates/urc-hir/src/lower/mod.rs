@@ -546,7 +546,10 @@ impl<'a, 's> LowerCtx<'a, 's> {
         };
         let mut index = parent_count + has_self as u32;
         for p in &g.params {
-            out.may_dangle |= p.attrs.iter().any(|attr| attr.has_name(Symbol::intern("may_dangle")));
+            out.may_dangle |= p
+                .attrs
+                .iter()
+                .any(|attr| attr.has_name(Symbol::intern("may_dangle")));
             let kind = match &p.kind {
                 ast::GenericParamKind::Lifetime => {
                     out.lifetimes += 1;
@@ -1157,7 +1160,9 @@ impl<'a, 's> LowerCtx<'a, 's> {
                         out.doc_hidden = true;
                     }
                 }
-                n if n.starts_with("rustc_") || n == "marker" || n == "fundamental" => out.rustc.push(Symbol::intern(n)),
+                n if n.starts_with("rustc_") || n == "marker" || n == "fundamental" => {
+                    out.rustc.push(Symbol::intern(n))
+                }
                 _ => {}
             }
         }

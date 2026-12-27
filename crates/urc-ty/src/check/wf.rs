@@ -43,7 +43,10 @@ pub(super) fn check<'h>(tcx: &TyCtxt<'h>, item: &'h hir::Item) {
     // A trait alias has no meaning of its own, nor does that of a type.
     if matches!(
         item.kind,
-        ItemKind::Other | ItemKind::ForeignTy | ItemKind::TraitAlias { .. } | ItemKind::GlobalAsm(_)
+        ItemKind::Other
+            | ItemKind::ForeignTy
+            | ItemKind::TraitAlias { .. }
+            | ItemKind::GlobalAsm(_)
     ) {
         return;
     }
@@ -96,7 +99,11 @@ pub(super) fn check<'h>(tcx: &TyCtxt<'h>, item: &'h hir::Item) {
                 && let Some(sync) = tcx.lang_item("sync")
             {
                 let goal = Predicate::Trait(TraitRef::new(sync, Args::from_tys(&[own])));
-                checker.require(goal, ty.span, "shared static variables must have a type that implements `Sync`");
+                checker.require(
+                    goal,
+                    ty.span,
+                    "shared static variables must have a type that implements `Sync`",
+                );
             }
         }
         ItemKind::Struct { data, generics } => {
@@ -177,6 +184,10 @@ impl<'a, 'h> Checker<'a, 'h> {
             goal => goal,
         };
         if is_obvious(tcx, goal) {
+            return false;
+        }
+        // `fn(&())` can be another type for each lifetime, with implementations for one.
+        if normal.flags() & flags::HAS_ALIAS != 0 && normal.flags() & flags::HAS_PARAMS == 0 {
             return false;
         }
         let closed = normal.flags() == 0;
@@ -377,11 +388,11 @@ impl<'a, 'h> Checker<'a, 'h> {
     fn fields(&mut self, data: &'h hir::VariantData, def: DefId, last_unsized: bool) {
         let tcx = self.env.tcx;
         let adt = tcx.adt_def(def);
-        let Some(variant) = (adt.variants.iter())
-            .find(|variant| variant.fields.len() == data.fields.len() && {
+        let Some(variant) = (adt.variants.iter()).find(|variant| {
+            variant.fields.len() == data.fields.len() && {
                 (variant.fields.iter().zip(&data.fields)).all(|(a, b)| a.span == b.span)
-            })
-        else {
+            }
+        }) else {
             return;
         };
         for (i, (field, written)) in variant.fields.iter().zip(&data.fields).enumerate() {
@@ -429,6 +440,10 @@ impl<'a, 'h> Checker<'a, 'h> {
     /// What a trait asks of its own parameters.
     fn trait_args(&mut self, tr: TraitRef, span: Span) {
         let tcx = self.env.tcx;
+        // What a function takes can depend on lifetimes of the bound.
+        if tcx.fn_trait_kind(tr.def).is_some() {
+            return;
+        }
         for predicate in tcx.predicates_of(tr.def).iter() {
             let Predicate::Trait(asked) = predicate else {
                 continue;
@@ -450,15 +465,15 @@ impl<'a, 'h> Checker<'a, 'h> {
 
     fn header(&mut self, def: DefId, header: &'h hir::ImplItem) {
         let tcx = self.env.tcx;
+        if header.negative {
+            return;
+        }
         self.check_written(tcx.type_of(def), &header.self_ty);
         self.bounds(&header.generics, def);
         self.reported = false;
         let (Some(of_trait), Some(tr)) = (&header.of_trait, tcx.impl_trait_ref(def)) else {
             return;
         };
-        if header.negative {
-            return;
-        }
         for predicate in tcx.predicates_of(tr.def).iter() {
             let Predicate::Trait(asked) = predicate else {
                 continue;
@@ -532,7 +547,11 @@ impl<'a, 'h> Checker<'a, 'h> {
             let mut all = vec![GenericArg::Ty(ty)];
             all.extend_from_slice(&asked.args.subst(args).as_slice()[1..]);
             let goal = Predicate::Trait(TraitRef::new(asked.def, Args::new(&all)));
-            self.require(goal, written.span, &format!("required by a bound in `{name}`"));
+            self.require(
+                goal,
+                written.span,
+                &format!("required by a bound in `{name}`"),
+            );
         }
     }
 }
@@ -556,8 +575,9 @@ fn find(ty: &hir::Ty, matches: &dyn Fn(&hir::Ty) -> bool) -> Option<Span> {
         | hir::TyKind::Slice(ty)
         | hir::TyKind::Array(ty, _) => find(ty, matches),
         hir::TyKind::Tup(items) => items.iter().find_map(|ty| find(ty, matches)),
-        hir::TyKind::Path(hir::QPath::Resolved(_, path)) => (path.segments.iter())
-            .find_map(|segment| segment.args.as_deref().and_then(in_args)),
+        hir::TyKind::Path(hir::QPath::Resolved(_, path)) => {
+            (path.segments.iter()).find_map(|segment| segment.args.as_deref().and_then(in_args))
+        }
         _ => None,
     };
     inner.or_else(|| matches(ty).then_some(ty.span))
@@ -587,7 +607,8 @@ fn is_obvious(tcx: &TyCtxt<'_>, goal: Predicate) -> bool {
 pub(super) fn unsatisfied(tcx: &TyCtxt<'_>, tr: TraitRef, span: Span) -> Diag {
     let name = type_name(tcx, tr.self_ty());
     let trait_ = def_name(tcx, tr.def);
-    let diag = |message: String, label: String| Diag::error(message).code("E0277").span(span, label);
+    let diag =
+        |message: String, label: String| Diag::error(message).code("E0277").span(span, label);
     if Some(tr.def) == tcx.lang_item("sized") {
         return diag(
             format!("the size for values of type `{name}` cannot be known at compilation time"),
@@ -606,7 +627,9 @@ pub(super) fn unsatisfied(tcx: &TyCtxt<'_>, tr: TraitRef, span: Span) -> Diag {
                 format!("`{name}` cannot be {how} between threads safely"),
                 format!("`{name}` cannot be {how} between threads safely"),
             )
-            .help(format!("the trait `{trait_}` is not implemented for `{name}`"));
+            .help(format!(
+                "the trait `{trait_}` is not implemented for `{name}`"
+            ));
         }
         match tcx.def_path(tr.def).as_str() {
             "core::fmt::Display" => {
@@ -626,7 +649,9 @@ pub(super) fn unsatisfied(tcx: &TyCtxt<'_>, tr: TraitRef, span: Span) -> Diag {
                     format!("`{name}` is not an iterator"),
                     format!("`{name}` is not an iterator"),
                 )
-                .help(format!("the trait `Iterator` is not implemented for `{name}`"));
+                .help(format!(
+                    "the trait `Iterator` is not implemented for `{name}`"
+                ));
             }
             _ => {}
         }
@@ -677,7 +702,11 @@ fn object_violation(tcx: &TyCtxt<'_>, trait_: DefId) -> Option<Violation> {
             }
         }
     }
-    tcx.known.objects.write().unwrap().insert(trait_, found.clone());
+    tcx.known
+        .objects
+        .write()
+        .unwrap()
+        .insert(trait_, found.clone());
     found
 }
 
@@ -701,6 +730,21 @@ fn names_self(ty: Ty) -> bool {
             found
         }
     }
+}
+
+/// Whether what implements a trait is `Sized`.
+fn is_sized_trait(tcx: &TyCtxt<'_>, trait_: DefId, seen: &mut Vec<DefId>) -> bool {
+    if seen.contains(&trait_) {
+        return false;
+    }
+    seen.push(trait_);
+    let sized = tcx.lang_item("sized");
+    (tcx.predicates_of(trait_).iter()).any(|predicate| match predicate {
+        Predicate::Trait(tr) if matches!(tr.self_ty().kind(), TyKind::Param(0, _)) => {
+            Some(tr.def) == sized || is_sized_trait(tcx, tr.def, seen)
+        }
+        _ => false,
+    })
 }
 
 fn own_violation(tcx: &TyCtxt<'_>, trait_: DefId) -> Option<Violation> {
@@ -744,7 +788,13 @@ fn own_violation(tcx: &TyCtxt<'_>, trait_: DefId) -> Option<Violation> {
         };
         let name = item.name;
         let own = tcx.predicates_of(def);
-        let only_sized = own.iter().skip(predicates.len()).any(|own| *own == self_sized);
+        // `where Self: Clone` says so too.
+        let only_sized = own.iter().skip(predicates.len()).any(|own| match own {
+            Predicate::Trait(tr) if tr.self_ty() == self_ty => {
+                *own == self_sized || is_sized_trait(tcx, tr.def, &mut Vec::new())
+            }
+            _ => false,
+        });
         if only_sized {
             continue;
         }
@@ -791,7 +841,9 @@ fn own_violation(tcx: &TyCtxt<'_>, trait_: DefId) -> Option<Violation> {
                 if opaque {
                     return violation(
                         output,
-                        format!("method `{name}` references an `impl Trait` type in its return type"),
+                        format!(
+                            "method `{name}` references an `impl Trait` type in its return type"
+                        ),
                     );
                 }
                 if names_self(sig.output()) {
@@ -831,14 +883,21 @@ pub(super) fn check_body(tcx: &TyCtxt<'_>, id: BodyId) {
             continue;
         };
         // A `ref` binding is a reference to what it matches.
-        if matches!(results.binding_modes.get(&id), Some(hir::BindingMode::Ref { .. })) {
+        if matches!(
+            results.binding_modes.get(&id),
+            Some(hir::BindingMode::Ref { .. })
+        ) {
             continue;
         }
         checker.reported = false;
         checker.check(local, pat.span);
         if let Some(sized) = tcx.lang_item("sized") {
             let goal = Predicate::Trait(TraitRef::new(sized, Args::from_tys(&[local])));
-            checker.require(goal, pat.span, "all local variables must have a statically known size");
+            checker.require(
+                goal,
+                pat.span,
+                "all local variables must have a statically known size",
+            );
         }
     }
 }

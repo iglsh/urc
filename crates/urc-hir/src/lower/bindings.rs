@@ -113,11 +113,11 @@ impl LowerCtx<'_, '_> {
                     let label = format!("pattern doesn't bind `{name}`");
                     missing = Some(match missing {
                         Some(diag) => diag.label(span, label),
-                        None => Diag::error(format!(
-                            "variable `{name}` is not bound in all patterns"
-                        ))
-                        .code("E0408")
-                        .span(span, label),
+                        None => {
+                            Diag::error(format!("variable `{name}` is not bound in all patterns"))
+                                .code("E0408")
+                                .span(span, label)
+                        }
                     });
                 }
                 Some(pat) if mode(pat) != mode(first) => {

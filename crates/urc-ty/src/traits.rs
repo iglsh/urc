@@ -75,10 +75,7 @@ impl ParamEnv {
         mut preds: Vec<Predicate>,
     ) -> std::sync::Arc<ParamEnv> {
         elaborate(tcx, &mut preds);
-        let env = ParamEnv {
-            def,
-            preds,
-        };
+        let env = ParamEnv { def, preds };
         if !env.preds.iter().any(pred_has_aliases) {
             std::sync::Arc::new(env)
         } else {
@@ -108,8 +105,7 @@ impl ParamEnv {
                             }
                         }
                         Predicate::Projection(a, t) => {
-                            if let Projected::Normalized(n, nested) = solver.project(a)
-                            {
+                            if let Projected::Normalized(n, nested) = solver.project(a) {
                                 let _ = infcx.unify(n, t);
                                 next.extend(nested);
                             }
@@ -125,9 +121,7 @@ impl ParamEnv {
                 .zip(normalized)
                 .map(|(&p, n)| {
                     let n = match n {
-                        Predicate::Trait(t) => {
-                            Predicate::Trait(infcx.resolve_trait_ref(t))
-                        }
+                        Predicate::Trait(t) => Predicate::Trait(infcx.resolve_trait_ref(t)),
                         Predicate::Projection(a, t) => Predicate::Projection(
                             AliasTy {
                                 args: infcx.resolve_args(a.args),
@@ -143,7 +137,7 @@ impl ParamEnv {
             // `URC_DEBUG_ENV=<part of a path>`: show what an item's where-clauses become.
             if let Ok(filter) = std::env::var("URC_DEBUG_ENV")
                 && let Some(def) = def
-            && tcx.def_path(def).contains(&filter)
+                && tcx.def_path(def).contains(&filter)
             {
                 eprintln!("param env of `{}`:", tcx.def_path(def));
                 let show = |p: &Predicate| pred_to_string(tcx, *p);
@@ -151,10 +145,7 @@ impl ParamEnv {
                     eprintln!("  {}\n    => {}", show(before), show(after));
                 }
             }
-            std::sync::Arc::new(ParamEnv {
-                def,
-                preds,
-            })
+            std::sync::Arc::new(ParamEnv { def, preds })
         }
     }
 }
@@ -758,14 +749,6 @@ impl<'a, 'h> Solver<'a, 'h> {
         self.search_steps.set(steps + 1);
         self.nesting.set(n + 1);
         Some(Nest(&self.nesting))
-    }
-
-    /// Whether the bounds in scope say that a parameter is `Sized`.
-    fn is_sized_param(&self, param: Ty) -> bool {
-        self.tcx.common_lang.sized.is_some_and(|sized| {
-            let bound = TraitRef::new(sized, Args::from_tys(&[param]));
-            self.env.preds.contains(&Predicate::Trait(bound))
-        })
     }
 
     fn has_unresolved_projection(&self, t: Ty) -> bool {

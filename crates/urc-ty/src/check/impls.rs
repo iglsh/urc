@@ -136,11 +136,9 @@ pub(super) fn check(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem) {
     if !missing.is_empty() && !header.items.iter().any(unexpanded) {
         let names: Vec<String> = missing.iter().map(|name| format!("`{name}`")).collect();
         let names = names.join(", ");
-        let mut diag = Diag::error(format!(
-            "not all trait items implemented, missing: {names}"
-        ))
-        .code("E0046")
-        .span(span, format!("missing {names} in implementation"));
+        let mut diag = Diag::error(format!("not all trait items implemented, missing: {names}"))
+            .code("E0046")
+            .span(span, format!("missing {names} in implementation"));
         if tcx.hir.is_local(trait_) {
             for &def in &declared.items {
                 let name = tcx.hir.name(def);
@@ -369,11 +367,14 @@ fn same_generics(
     own: &hir::Generics,
     expected: &hir::Generics,
 ) -> bool {
-    let is_type = |param: &&hir::GenericParam| {
-        matches!(param.kind, hir::GenericParamKind::Type { .. })
-    };
+    let is_type =
+        |param: &&hir::GenericParam| matches!(param.kind, hir::GenericParamKind::Type { .. });
     let kinds = |generics: &hir::Generics| -> Vec<bool> {
-        generics.params.iter().map(|param| is_type(&param)).collect()
+        generics
+            .params
+            .iter()
+            .map(|param| is_type(&param))
+            .collect()
     };
     let (own_kinds, expected_kinds) = (kinds(own), kinds(expected));
     if own_kinds == expected_kinds {
@@ -392,7 +393,10 @@ fn same_generics(
             "{what} `{name}` has an incompatible generic parameter for trait `{}`",
             def_name(tcx, trait_)
         );
-        let different = own_kinds.iter().zip(&expected_kinds).position(|(a, b)| a != b);
+        let different = own_kinds
+            .iter()
+            .zip(&expected_kinds)
+            .position(|(a, b)| a != b);
         let span = different.map_or(span, |index| own.params[index].span);
         tcx.emit(Diag::error(message).code("E0053").span(span, ""));
         return false;
@@ -419,7 +423,12 @@ fn same_generics(
 }
 
 /// The arguments for a trait's item that make it the one of an impl.
-pub(super) fn declaration_args(tcx: &TyCtxt<'_>, tr: TraitRef, def: DefId, declaration: DefId) -> Args {
+pub(super) fn declaration_args(
+    tcx: &TyCtxt<'_>,
+    tr: TraitRef,
+    def: DefId,
+    declaration: DefId,
+) -> Args {
     let own = tcx.identity_args(def);
     let own = &own.as_slice()[tcx.generics_of(def).parent_count as usize..];
     let parent = tcx.generics_of(declaration).parent_count as usize;
@@ -563,10 +572,13 @@ pub(super) fn bound_span(generics: &hir::Generics, predicate: Predicate) -> Opti
     let Predicate::Trait(tr) = predicate else {
         return None;
     };
-    let bounds = generics.predicates.iter().filter_map(|written| match written {
-        hir::WherePredicate::Bound { ty, bounds } => Some((ty, bounds)),
-        hir::WherePredicate::Eq { .. } => None,
-    });
+    let bounds = generics
+        .predicates
+        .iter()
+        .filter_map(|written| match written {
+            hir::WherePredicate::Bound { ty, bounds } => Some((ty, bounds)),
+            hir::WherePredicate::Eq { .. } => None,
+        });
     let mut found = None;
     for (ty, bounds) in bounds {
         for bound in bounds {
@@ -577,10 +589,9 @@ pub(super) fn bound_span(generics: &hir::Generics, predicate: Predicate) -> Opti
                 continue;
             }
             let about_it = match (&ty.kind, tr.self_ty().kind()) {
-                (
-                    hir::TyKind::Path(hir::QPath::Resolved(None, path)),
-                    TyKind::Param(index, _),
-                ) => matches!(path.res, hir::Res::TyParam { index: own, .. } if own == *index),
+                (hir::TyKind::Path(hir::QPath::Resolved(None, path)), TyKind::Param(index, _)) => {
+                    matches!(path.res, hir::Res::TyParam { index: own, .. } if own == *index)
+                }
                 _ => false,
             };
             if about_it {

@@ -403,10 +403,12 @@ impl<'a, 'h> Checker<'a, 'h> {
             Diag::error(format!("non-exhaustive patterns: {patterns} not covered"))
                 .span(span, label)
         };
-        self.found.borrow_mut().push(diag.code("E0004").note(format!(
-            "the matched value is of type `{}`",
-            self.type_name(ty)
-        )));
+        self.found
+            .borrow_mut()
+            .push(diag.code("E0004").note(format!(
+                "the matched value is of type `{}`",
+                self.type_name(ty)
+            )));
     }
 
     /// Whether a value is in the place an expression names (see [`Column::valid`]).
@@ -1013,7 +1015,7 @@ impl<'a, 'h> Checker<'a, 'h> {
                     let ctor = Ctor::Slice(slice);
                     if slices.clone().any(|seen| seen.covers(slice)) {
                         present.push(ctor);
-                    } else if is_empty && slice.arity() != 0 {
+                    } else if is_empty && len.unwrap_or(slice.arity()) != 0 {
                         missing_empty.push(ctor);
                     } else {
                         missing.push(ctor);

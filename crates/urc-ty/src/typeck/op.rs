@@ -629,22 +629,24 @@ fn wrong_cast(fcx: &FnCtxt<'_, '_>, from: Ty, to: Ty) -> Option<Diag> {
                 .help("compare with zero instead"),
         ),
         (Bool | Char, Float(_)) => invalid().map(|diag| diag.help("cast through an integer first")),
-        (Adt(def, _), Float(_)) if fcx.tcx.adt_def(def).is_enum() => invalid().map(|diag| diag.help("cast through an integer first")),
+        (Adt(def, _), Float(_)) if fcx.tcx.adt_def(def).is_enum() => {
+            invalid().map(|diag| diag.help("cast through an integer first"))
+        }
         (_, Char) if is_int(from) && from != Ty::U8 => Some(
-            Diag::error(format!("only `u8` can be cast as `char`, not `{from_name}`"))
-                .code("E0604"),
+            Diag::error(format!(
+                "only `u8` can be cast as `char`, not `{from_name}`"
+            ))
+            .code("E0604"),
         ),
         (Float(_), RawPtr(..)) | (RawPtr(..) | FnPtr(_), Float(_)) => invalid(),
         (Ref(..), _) if is_int(to) => invalid(),
         (RawPtr(pointee, _), _) if is_int(to) && is_wide(pointee) == Some(true) => invalid(),
-        (_, RawPtr(pointee, _)) if is_int(from) && is_wide(pointee) == Some(true) => {
-            Some(
-                Diag::error(format!(
-                    "cannot cast `{from_name}` to a pointer that is wide"
-                ))
-                .code("E0606"),
-            )
-        }
+        (_, RawPtr(pointee, _)) if is_int(from) && is_wide(pointee) == Some(true) => Some(
+            Diag::error(format!(
+                "cannot cast `{from_name}` to a pointer that is wide"
+            ))
+            .code("E0606"),
+        ),
         (RawPtr(a, _), RawPtr(b, _)) if is_wide(a) == Some(false) && is_wide(b) == Some(true) => {
             Some(
                 Diag::error(format!(

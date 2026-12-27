@@ -235,7 +235,8 @@ fn def_name(tcx: &TyCtxt<'_>, def: DefId) -> String {
 pub(crate) fn type_name(tcx: &TyCtxt<'_>, ty: Ty) -> String {
     let name = trimmed(tcx, &ty.to_string());
     // The defaults that nobody writes.
-    name.replace(", Global>", ">").replace(", RandomState>", ">")
+    name.replace(", Global>", ">")
+        .replace(", RandomState>", ">")
 }
 
 /// `T: Trait<U>`.

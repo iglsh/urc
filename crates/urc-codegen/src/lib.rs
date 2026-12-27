@@ -61,7 +61,8 @@ pub fn const_interpreter(target: &Target) -> urc_ty::ConstInterpreter {
 /// can't be.
 pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
     use rayon::prelude::*;
-    let mcx = MonoCtxt::new(tcx, true);
+    // Functions check what the program's do; the constants themselves always do.
+    let mcx = MonoCtxt::new(tcx, tcx.overflow_checks);
     let bodies: Vec<_> = tcx.validated_constants().collect();
     if bodies.is_empty() {
         return;
@@ -102,7 +103,11 @@ pub fn check_constants(tcx: &TyCtxt<'_>, target: &Target) {
             }
             _ => "evaluation of this constant failed here".to_owned(),
         };
-        tcx.emit(urc_span::Diag::error(message).code("E0080").span(span, label));
+        tcx.emit(
+            urc_span::Diag::error(message)
+                .code("E0080")
+                .span(span, label),
+        );
     }
 }
 

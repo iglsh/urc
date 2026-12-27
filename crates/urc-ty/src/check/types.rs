@@ -176,19 +176,26 @@ fn check_unused(tcx: &TyCtxt<'_>, def: DefId, generics: &hir::Generics) {
         return;
     }
     let determined = |index: u32| {
-        tcx.predicates_of(def).iter().any(|predicate| match predicate {
-            Predicate::Projection(_, ty) => {
-                let mut found = Use::Never;
-                usage(*ty, def, index, &mut found);
-                found == Use::Used
-            }
-            _ => false,
-        })
+        tcx.predicates_of(def)
+            .iter()
+            .any(|predicate| match predicate {
+                Predicate::Projection(_, ty) => {
+                    let mut found = Use::Never;
+                    usage(*ty, def, index, &mut found);
+                    found == Use::Used
+                }
+                _ => false,
+            })
     };
     let has_marker = tcx.lang_item("phantom_data").is_some();
     for (param, found) in uses {
         let name = param.name;
-        let is_twice = generics.params.iter().filter(|other| other.name == name).count() > 1;
+        let is_twice = generics
+            .params
+            .iter()
+            .filter(|other| other.name == name)
+            .count()
+            > 1;
         if found == Use::Used || is_twice || determined(param.index) {
             continue;
         }
@@ -197,8 +204,10 @@ fn check_unused(tcx: &TyCtxt<'_>, def: DefId, generics: &hir::Generics) {
                 .code("E0392")
                 .span(param.span, "unused type parameter")
         } else {
-            Diag::error(format!("type parameter `{name}` is only used recursively"))
-                .span(param.span, "type parameter must be used non-recursively in the definition")
+            Diag::error(format!("type parameter `{name}` is only used recursively")).span(
+                param.span,
+                "type parameter must be used non-recursively in the definition",
+            )
         };
         if has_marker {
             diag = diag.help(format!(
@@ -285,12 +294,10 @@ fn check_discriminants(tcx: &TyCtxt<'_>, item: &hir::Item, variants: &[hir::Vari
         .span(super::header_span(tcx, item.def), "");
         for index in all {
             let variant = &variants[index];
-            let span = variant
-                .discr
-                .map_or(variant.span, |body| {
-                    let body = tcx.hir.body(body);
-                    body.expr(body.value).span
-                });
+            let span = variant.discr.map_or(variant.span, |body| {
+                let body = tcx.hir.body(body);
+                body.expr(body.value).span
+            });
             diag = diag.label(span, format!("`{value}` assigned here"));
         }
         tcx.emit(diag);
@@ -314,7 +321,10 @@ fn check_size(tcx: &TyCtxt<'_>, item: &hir::Item) {
         let mut cycle = search.path.clone();
         cycle.dedup();
         // One error for all types in the cycle.
-        if cycle.iter().any(|&def| def < item.def && tcx.hir.is_checked(def)) {
+        if cycle
+            .iter()
+            .any(|&def| def < item.def && tcx.hir.is_checked(def))
+        {
             return;
         }
         cycle.retain(|&def| tcx.hir.is_checked(def));
@@ -334,9 +344,7 @@ fn check_size(tcx: &TyCtxt<'_>, item: &hir::Item) {
                 .code("E0072")
                 .span(super::header_span(tcx, item.def), "")
                 .label(span, "recursive without indirection")
-                .help(
-                    "insert some indirection (e.g., a `Box`, `Rc`, or `&`) to break the cycle",
-                ),
+                .help("insert some indirection (e.g., a `Box`, `Rc`, or `&`) to break the cycle"),
         );
         return;
     }
