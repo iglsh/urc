@@ -234,22 +234,25 @@ pub(crate) fn expand(
                 }
                 // The public builders have the same behavior on source sysroots
                 // with different versions of core's private derive helpers.
-                let builder = match s.kind {
-                    FieldsKind::Tuple => "debug_tuple",
-                    FieldsKind::Named => "debug_struct",
+                let (builder, helper) = match s.kind {
+                    FieldsKind::Tuple => ("debug_tuple", "::core::fmt::DebugTuple"),
+                    FieldsKind::Named => ("debug_struct", "::core::fmt::DebugStruct"),
                     FieldsKind::Unit => unreachable!("a unit shape has no fields"),
                 };
-                let mut out = format!("{{ let mut __debug = f.{builder}(\"{}\");", s.name);
+                let mut out = format!(
+                    "{{ let mut __debug = ::core::fmt::Formatter::{builder}(f, \"{}\");",
+                    s.name
+                );
                 for (i, field) in s.fields.iter().enumerate() {
                     let value = access(i);
                     if matches!(s.kind, FieldsKind::Named) {
                         let name = field.trim_start_matches("r#");
-                        let _ = write!(out, "__debug.field(\"{name}\", {value});");
+                        let _ = write!(out, "{helper}::field(&mut __debug, \"{name}\", {value});");
                     } else {
-                        let _ = write!(out, "__debug.field({value});");
+                        let _ = write!(out, "{helper}::field(&mut __debug, {value});");
                     }
                 }
-                out.push_str("__debug.finish() }");
+                let _ = write!(out, "{helper}::finish(&mut __debug) }}");
                 out
             };
             let body = match &shape {

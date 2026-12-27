@@ -511,7 +511,16 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
 
     /// The metadata of a pointer to `pointee`: `None` for thin pointers.
     pub fn pointee_metadata(&self, pointee: Ty) -> Option<Scalar> {
-        match *self.tcx.pointee_tail(pointee)?.kind() {
+        let mut tail = self.tcx.pointee_tail(pointee)?;
+        // The last field can have the type that a projection stands for.
+        while matches!(tail.kind(), TyKind::Alias(..)) {
+            let known = crate::normalize_erasing(self.tcx, tail);
+            if known == tail {
+                break;
+            }
+            tail = self.tcx.pointee_tail(known)?;
+        }
+        match *tail.kind() {
             TyKind::Slice(_) | TyKind::Str => Some(Scalar::full(
                 Primitive::Int(self.usize_int(), false),
                 self.ptr,
@@ -809,7 +818,8 @@ impl<'a, 'h> LayoutCx<'a, 'h> {
         let env = urc_ty::traits::ParamEnv::for_item(self.tcx, adt.def);
         let infcx = urc_ty::infer::InferCtxt::new(self.tcx);
         let solver =
-            urc_ty::traits::Solver::new(self.tcx, &infcx, &env, &urc_ty::traits::NoClosures);
+            urc_ty::traits::Solver::new(self.tcx, &infcx, &env, &urc_ty::traits::NoClosures)
+                .revealing();
         let goal = urc_ty::TraitRef::new(sized, Args::from_tys(&[last.ty]));
         let answer = solver.evaluate(urc_ty::Predicate::Trait(goal)) == urc_ty::traits::Eval::Fails;
         self.unsized_tails.write().unwrap().insert(adt.def, answer);

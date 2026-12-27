@@ -36,7 +36,7 @@ pub fn normalize_erasing(tcx: &TyCtxt<'_>, t: Ty) -> Ty {
 
 fn normalize_with(tcx: &TyCtxt<'_>, env: &ParamEnv, t: Ty) -> Ty {
     let infcx = InferCtxt::new(tcx);
-    let solver = Solver::new(tcx, &infcx, env, &NoClosures);
+    let solver = Solver::new(tcx, &infcx, env, &NoClosures).revealing();
     let mut pending = Vec::new();
     // After type checking: opaque types are what they hide.
     let n = solver.normalize_revealing(t, &mut pending);

@@ -459,6 +459,8 @@ pub struct Solver<'a, 'h> {
     /// without this, a type made of `n` adapters takes 2^n steps.
     closed_answers: std::cell::RefCell<FxHashMap<Predicate, Eval>>,
     shared_cache: Option<&'a SolverCache>,
+    /// After type checking, `impl Trait` types are what they hide, also in what others need.
+    reveal: bool,
 }
 
 const MAX_DEPTH: u32 = 128;
@@ -499,7 +501,14 @@ impl<'a, 'h> Solver<'a, 'h> {
             projection_cache: std::cell::RefCell::new(FxHashMap::default()),
             closed_answers: std::cell::RefCell::new(FxHashMap::default()),
             shared_cache: None,
+            reveal: false,
         }
+    }
+
+    /// For code generation: `impl Trait` types are what they hide.
+    pub fn revealing(mut self) -> Self {
+        self.reveal = true;
+        self
     }
 
     pub(crate) fn with_cache(mut self, cache: &'a SolverCache) -> Self {
@@ -2781,7 +2790,7 @@ impl<'a, 'h> Solver<'a, 'h> {
             pending,
             depth: 0,
             keep_ambiguous: false,
-            reveal: false,
+            reveal: self.reveal,
         };
         n.fold_ty(ty)
     }
@@ -2816,7 +2825,7 @@ impl<'a, 'h> Solver<'a, 'h> {
                     pending,
                     depth: 0,
                     keep_ambiguous: true,
-                    reveal: false,
+                    reveal: self.reveal,
                 };
                 Predicate::Projection(
                     AliasTy {
@@ -2847,7 +2856,7 @@ impl<'a, 'h> Solver<'a, 'h> {
             pending: &mut pending,
             depth: 0,
             keep_ambiguous: true,
-            reveal: false,
+            reveal: self.reveal,
         };
         n.fold_ty(t)
     }
@@ -2862,7 +2871,7 @@ impl<'a, 'h> Solver<'a, 'h> {
             pending,
             depth: 0,
             keep_ambiguous: true,
-            reveal: false,
+            reveal: self.reveal,
         };
         let args = crate::fold::fold_slice(tr.args.as_slice(), |argument| match argument {
             GenericArg::Ty(ty) => GenericArg::Ty(n.fold_ty(ty)),
