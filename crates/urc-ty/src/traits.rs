@@ -555,6 +555,8 @@ pub struct Solver<'a, 'h> {
     shared_cache: Option<&'a SolverCache>,
     /// After type checking, `impl Trait` types are what they hide, also in what others need.
     reveal: bool,
+    /// The crate whose impls are compared: what other crates may have impls for isn't known.
+    comparing: Option<u32>,
 }
 
 const MAX_DEPTH: u32 = 128;
@@ -600,6 +602,7 @@ impl<'a, 'h> Solver<'a, 'h> {
             revealed: Default::default(),
             revealing: Default::default(),
             shared_cache: None,
+            comparing: None,
             reveal: false,
         }
     }
@@ -607,6 +610,11 @@ impl<'a, 'h> Solver<'a, 'h> {
     /// For code generation: `impl Trait` types are what they hide.
     pub fn revealing(mut self) -> Self {
         self.reveal = true;
+        self
+    }
+
+    pub(crate) fn comparing(mut self, crate_: u32) -> Self {
+        self.comparing = Some(crate_);
         self
     }
 
@@ -941,6 +949,22 @@ impl<'a, 'h> Solver<'a, 'h> {
         }
         if self.has_unresolved_projection(self_ty) {
             return SelectResult::Ambiguous;
+        }
+        if (self.comparing)
+            .is_some_and(|crate_| !crate::check::coherence::is_knowable(self.tcx, tr, crate_))
+        {
+            // Nobody can implement it without what it asks for.
+            let refuted = (self.tcx.predicates_of(tr.def).iter()).any(|predicate| {
+                matches!(predicate, Predicate::Trait(asked) if asked.def != tr.def
+                        && matches!(asked.self_ty().kind(), TyKind::Param(0, _)))
+                    && self.infcx.probe(|| {
+                        self.evaluate_depth(predicate.subst(tr.args), depth + 1) == Eval::Fails
+                    })
+            });
+            return match refuted {
+                true => SelectResult::Err,
+                false => SelectResult::Ambiguous,
+            };
         }
         self.goals.borrow_mut().push(tr);
         let result = self.select_among(tr, self_ty, depth);
@@ -2666,9 +2690,11 @@ impl<'a, 'h> Solver<'a, 'h> {
                     }
                     let ty = self.normalize_keep(self.infcx.resolve_vars(ty));
                     let t = self.normalize_keep(self.infcx.resolve_vars(t));
+                    let differ = matches!((t.kind(), ty.kind()),
+                        (TyKind::Tuple(a), TyKind::Tuple(b)) if a.as_slice().len() != b.as_slice().len());
                     if self.infcx.unify(t, ty).is_ok() {
                         Eval::Holds
-                    } else if waits(t) || waits(ty) {
+                    } else if !differ && (waits(t) || waits(ty)) {
                         Eval::Ambiguous
                     } else {
                         Eval::Fails

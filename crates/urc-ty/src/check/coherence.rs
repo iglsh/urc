@@ -262,6 +262,42 @@ fn is_of_crate(tcx: &TyCtxt<'_>, ty: Ty, crate_: u32) -> bool {
     }
 }
 
+/// Whether an impl for this can be in a crate for the types it has itself. For others, that's
+/// whether one can be in a crate that uses this one and has types for what isn't known.
+fn can_be_implemented(tcx: &TyCtxt<'_>, tr: TraitRef, crate_: Option<u32>) -> bool {
+    for arg in tr.args.as_slice() {
+        let GenericArg::Ty(mut ty) = *arg else {
+            continue;
+        };
+        loop {
+            match *ty.kind() {
+                TyKind::Infer(InferTy::TyVar(_)) | TyKind::Param(..) => return crate_.is_none(),
+                TyKind::Alias(..) if ty.has_infer() => return crate_.is_none(),
+                _ => {}
+            }
+            if crate_.is_some_and(|crate_| is_of_crate(tcx, ty, crate_)) {
+                return true;
+            }
+            match fundamental(tcx, ty) {
+                Some(inner) => ty = inner,
+                None => break,
+            }
+        }
+    }
+    false
+}
+
+/// Whether there being no impl now says that there won't be: neither do crates that use this
+/// one add it for their types, nor can a later version of the trait's crate.
+pub(crate) fn is_knowable(tcx: &TyCtxt<'_>, tr: TraitRef, crate_: u32) -> bool {
+    if can_be_implemented(tcx, tr, None) {
+        return false;
+    }
+    krate(tcx, tr.def) == crate_
+        || has_attr(tcx, tr.def, "fundamental")
+        || can_be_implemented(tcx, tr, Some(crate_))
+}
+
 /// Another crate's trait needs a type of this one in the impl.
 fn check_orphan(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, tr: TraitRef) -> bool {
     let crate_ = krate(tcx, imp);
@@ -608,7 +644,11 @@ fn overlap(tcx: &TyCtxt<'_>, a: (DefId, Args), b: (DefId, Args)) -> Option<Args>
     }
     let env = ParamEnv::of_predicates(tcx, None, Vec::new());
     let infcx = InferCtxt::new(tcx);
-    let solver = Solver::new(tcx, &infcx, &env, &NoClosures);
+    let mut solver = Solver::new(tcx, &infcx, &env, &NoClosures);
+    // Negative impls say more there.
+    if !tcx.hir.has_feature_for(a.0, "with_negative_coherence") {
+        solver = solver.comparing(krate(tcx, a.0));
+    }
     solver.limit(20_000);
     let (own, other) = (solver.fresh_args(a.0), solver.fresh_args(b.0));
     let mut pending = Vec::new();
@@ -648,11 +688,7 @@ fn overlap(tcx: &TyCtxt<'_>, a: (DefId, Args), b: (DefId, Args)) -> Option<Args>
         return None;
     }
     solver.solve_now(goals.clone());
-    let excluded = |goal: Predicate| match goal {
-        // Its value can be known without what that depends on.
-        Predicate::Projection(..) => solver.evaluate(goal) != Eval::Holds,
-        _ => solver.evaluate(goal) == Eval::Fails,
-    };
+    let excluded = |goal: Predicate| solver.evaluate(goal) == Eval::Fails;
     if goals.into_iter().any(excluded) || solver.is_exhausted() {
         return None;
     }
@@ -723,9 +759,11 @@ fn check_overlap(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem, tr: Trait
         let Some(args) = overlap(tcx, (imp, tr.args), (other, other_ref.args)) else {
             return;
         };
-        if specialized(imp) && tcx.impl_specializes(imp, other)
-            || specialized(other) && tcx.impl_specializes(other, imp)
-            || (specialized(imp) || specialized(other))
+        // Those that are for the same types aren't more special than one another.
+        let specializes = |a, b| tcx.impl_specializes(a, b) && !tcx.impl_specializes(b, a);
+        if specialized(imp) && specializes(imp, other)
+            || specialized(other) && specializes(other, imp)
+            || (specialized(imp) || krate(tcx, other) == krate(tcx, imp) && specialized(other))
                 && (has_alias(tr.args) || has_alias(other_ref.args))
         {
             return;
