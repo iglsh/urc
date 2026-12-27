@@ -99,11 +99,9 @@ pub(super) fn check<'h>(tcx: &TyCtxt<'h>, item: &'h hir::Item) {
                 && let Some(sync) = tcx.lang_item("sync")
             {
                 let goal = Predicate::Trait(TraitRef::new(sync, Args::from_tys(&[own])));
-                checker.require(
-                    goal,
-                    ty.span,
-                    "shared static variables must have a type that implements `Sync`",
-                );
+                checker.require(goal, ty.span, || {
+                    "shared static variables must have a type that implements `Sync`".to_owned()
+                });
             }
         }
         ItemKind::Struct { data, generics } => {
@@ -204,7 +202,9 @@ impl<'a, 'h> Checker<'a, 'h> {
         }
     }
 
-    fn require(&mut self, goal: Predicate, span: Span, note: &str) {
+    /// Reports a bound that doesn't hold. The note is only written for an error: naming a
+    /// definition looks through all others.
+    fn require(&mut self, goal: Predicate, span: Span, note: impl FnOnce() -> String) {
         if self.reported || !self.fails(goal) {
             return;
         }
@@ -224,6 +224,7 @@ impl<'a, 'h> Checker<'a, 'h> {
             ),
         );
         let mut diag = unsatisfied(self.env.tcx, self.cause(tr), span);
+        let note = note();
         if !note.is_empty() {
             diag = diag.note(note);
         }
@@ -281,7 +282,7 @@ impl<'a, 'h> Checker<'a, 'h> {
             Place::Other => "",
         };
         let goal = Predicate::Trait(TraitRef::new(sized, Args::from_tys(&[ty])));
-        self.require(goal, span, note);
+        self.require(goal, span, || note.to_owned());
     }
 
     fn check_written(&mut self, ty: Ty, written: &'h hir::Ty) {
@@ -309,7 +310,7 @@ impl<'a, 'h> Checker<'a, 'h> {
                 let count = tcx.generics_of(trait_).count() as usize;
                 if alias.args.len() >= count {
                     let of = TraitRef::new(trait_, alias.args.truncate(count));
-                    self.require(Predicate::Trait(of), span, "");
+                    self.require(Predicate::Trait(of), span, String::new);
                 }
                 self.check_args(alias.args, span);
             }
@@ -361,14 +362,14 @@ impl<'a, 'h> Checker<'a, 'h> {
         for predicate in tcx.predicates_of(def).iter() {
             if let Predicate::Trait(_) = predicate {
                 let goal = predicate.subst(args);
-                let note = match *predicate {
+                let note = || match *predicate {
                     Predicate::Trait(tr) if Some(tr.def) == tcx.lang_item("sized") => format!(
                         "required by an implicit `Sized` bound in `{}`",
                         def_name(tcx, def)
                     ),
                     _ => format!("required by a bound in `{}`", def_name(tcx, def)),
                 };
-                self.require(goal, span, &note);
+                self.require(goal, span, note);
             }
         }
     }
@@ -453,8 +454,8 @@ impl<'a, 'h> Checker<'a, 'h> {
             if asked.def == tr.def || about_self {
                 continue;
             }
-            let note = format!("required by a bound in `{}`", def_name(tcx, tr.def));
-            self.require(predicate.subst(tr.args), span, &note);
+            let note = || format!("required by a bound in `{}`", def_name(tcx, tr.def));
+            self.require(predicate.subst(tr.args), span, note);
         }
         for arg in &tr.args.as_slice()[1..] {
             if let GenericArg::Ty(ty) = *arg {
@@ -481,7 +482,7 @@ impl<'a, 'h> Checker<'a, 'h> {
             if asked.def == tr.def {
                 continue;
             }
-            let note = format!("required by a bound in `{}`", def_name(tcx, tr.def));
+            let note = || format!("required by a bound in `{}`", def_name(tcx, tr.def));
             // An impl's self type is where a missing supertrait shows.
             let about_self = matches!(asked.self_ty().kind(), TyKind::Param(0, _));
             let span = if about_self {
@@ -489,7 +490,7 @@ impl<'a, 'h> Checker<'a, 'h> {
             } else {
                 of_trait.span
             };
-            self.require(predicate.subst(tr.args), span, &note);
+            self.require(predicate.subst(tr.args), span, note);
         }
         for arg in &tr.args.as_slice()[1..] {
             if let GenericArg::Ty(ty) = *arg {
@@ -533,7 +534,6 @@ impl<'a, 'h> Checker<'a, 'h> {
                 index: 0,
             },
         ));
-        let name = def_name(tcx, declared);
         if !tcx.relaxes_sized(bounds) {
             self.sized(ty, written.span, Place::Other);
         }
@@ -547,11 +547,9 @@ impl<'a, 'h> Checker<'a, 'h> {
             let mut all = vec![GenericArg::Ty(ty)];
             all.extend_from_slice(&asked.args.subst(args).as_slice()[1..]);
             let goal = Predicate::Trait(TraitRef::new(asked.def, Args::new(&all)));
-            self.require(
-                goal,
-                written.span,
-                &format!("required by a bound in `{name}`"),
-            );
+            self.require(goal, written.span, || {
+                format!("required by a bound in `{}`", def_name(tcx, declared))
+            });
         }
     }
 }
@@ -893,11 +891,9 @@ pub(super) fn check_body(tcx: &TyCtxt<'_>, id: BodyId) {
         checker.check(local, pat.span);
         if let Some(sized) = tcx.lang_item("sized") {
             let goal = Predicate::Trait(TraitRef::new(sized, Args::from_tys(&[local])));
-            checker.require(
-                goal,
-                pat.span,
-                "all local variables must have a statically known size",
-            );
+            checker.require(goal, pat.span, || {
+                "all local variables must have a statically known size".to_owned()
+            });
         }
     }
 }

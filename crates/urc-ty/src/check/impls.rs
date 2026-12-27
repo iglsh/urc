@@ -46,19 +46,20 @@ pub(super) fn check(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem) {
         return;
     };
     let span = header_span(tcx, imp);
-    let trait_name = def_name(tcx, trait_);
     if !header.negative {
         let diag = match (declared.is_unsafe, header.is_unsafe) {
             (true, false) => Some(
                 Diag::error(format!(
-                    "the trait `{trait_name}` requires an `unsafe impl` declaration"
+                    "the trait `{}` requires an `unsafe impl` declaration",
+                    def_name(tcx, trait_)
                 ))
                 .code("E0200"),
             ),
             (false, true) if header.generics.may_dangle => None,
             (false, true) => Some(
                 Diag::error(format!(
-                    "implementing the trait `{trait_name}` is not unsafe"
+                    "implementing the trait `{}` is not unsafe",
+                    def_name(tcx, trait_)
                 ))
                 .code("E0199"),
             ),
@@ -103,7 +104,7 @@ pub(super) fn check(tcx: &TyCtxt<'_>, imp: DefId, header: &hir::ImplItem) {
             }
             _ => {
                 let other = same.or_else(|| tcx.assoc_item(trait_, item.name, !is_value(def)));
-                not_a_member(tcx, item, &trait_name, other);
+                not_a_member(tcx, item, trait_, other);
             }
         }
     }
@@ -176,7 +177,8 @@ fn needs_no_item(tcx: &TyCtxt<'_>, imp: DefId, tr: TraitRef, def: DefId) -> bool
     eval(tcx, &ParamEnv::for_item(tcx, imp), goal) != Eval::Holds
 }
 
-fn not_a_member(tcx: &TyCtxt<'_>, item: &hir::Item, trait_name: &str, other: Option<DefId>) {
+fn not_a_member(tcx: &TyCtxt<'_>, item: &hir::Item, trait_: DefId, other: Option<DefId>) {
+    let trait_name = def_name(tcx, trait_);
     let name = item.name;
     let (code, kind, other_code, other_kind) = match &item.kind {
         ItemKind::Fn(_) => ("E0407", "method", "E0324", "an associated method"),
