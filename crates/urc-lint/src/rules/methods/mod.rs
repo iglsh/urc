@@ -19,4 +19,5 @@ pub fn check(cx: &BodyCx<'_>, e: ExprId) {
     iter::check(cx, e, name, method);
     strings::check(cx, e, name, method);
     clones::check(cx, e, name, method);
+    super::loops::adapter(cx, e, &method);
 }

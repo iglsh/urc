@@ -3,11 +3,14 @@
 mod attributes;
 mod borrows;
 mod casts;
+mod closures;
+mod conversions;
 mod docs;
 mod functions;
 mod ifs;
 mod len;
 mod literals;
+mod loops;
 mod matches;
 mod methods;
 pub mod operators;
@@ -131,9 +134,13 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         ExprKind::Block(block, _) => {
             returns::block(cx, e, block);
             ifs::needless_bool_end(cx, e, block);
+            closures::called_once(cx, e, &block.stmts);
             block.stmts.iter().for_each(|stmt| statement(cx, stmt));
         }
-        ExprKind::Loop { body, .. } => body.stmts.iter().for_each(|stmt| statement(cx, stmt)),
+        ExprKind::Loop { body, .. } => {
+            body.stmts.iter().for_each(|stmt| statement(cx, stmt));
+            loops::check(cx, e);
+        }
         ExprKind::Binary(op, a, b) => {
             operators::binary(cx, e, *op, *a, *b);
             if !cx.span(e).from_expansion() {
@@ -162,12 +169,17 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         ExprKind::AssignOp(op, a, b) => operators::assign_op(cx, e, *op, *a, *b),
         ExprKind::MethodCall { .. } => {
             methods::check(cx, e);
+            closures::arguments(cx, e);
+            conversions::method(cx, e);
             casts::call(cx, e);
         }
         ExprKind::Call(f, args) => {
             casts::call(cx, e);
             casts::legacy_method(cx, e, *f);
             transmutes::call(cx, e, *f, args);
+            closures::arguments(cx, e);
+            closures::called(cx, e, *f);
+            conversions::call(cx, e, *f, args);
         }
         ExprKind::AddrOf(BorrowKind::Ref, _, place) => {
             casts::borrow(cx, e, *place);
@@ -181,6 +193,9 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         }
         ExprKind::Match { scrutinee, arms, source } => {
             operators::assertion(cx, e, *scrutinee);
+            if *source == hir::MatchSource::ForLoop {
+                loops::check(cx, e);
+            }
             if *source == hir::MatchSource::Normal {
                 question::match_(cx, e, *scrutinee, arms);
                 matches::check(cx, e, *scrutinee, arms);

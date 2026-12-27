@@ -818,6 +818,41 @@ Use instead:
 let name = "foo";
 if name.starts_with('_') {};
 ```
+clippy::char_indices_as_byte_indices
+### What it does
+Checks for usage of a character position yielded by `.chars().enumerate()` in a context where a **byte index** is expected,
+such as an argument to a specific `str` method or indexing into a `str` or `String`.
+
+### Why is this bad?
+A character (more specifically, a Unicode scalar value) that is yielded by `str::chars` can take up multiple bytes,
+so a character position does not necessarily have the same byte index at which the character is stored.
+Thus, using the character position where a byte index is expected can unexpectedly return wrong values
+or panic when the string consists of multibyte characters.
+
+For example, the character `a` in `äa` is stored at byte index 2 but has the character position 1.
+Using the character position 1 to index into the string will lead to a panic as it is in the middle of the first character.
+
+Instead of `.chars().enumerate()`, the correct iterator to use is `.char_indices()`, which yields byte indices.
+
+This pattern is technically fine if the strings are known to only use the ASCII subset,
+though in those cases it would be better to use `bytes()` directly to make the intent clearer,
+but there is also no downside to just using `.char_indices()` directly and supporting non-ASCII strings.
+
+You may also want to read the [chapter on strings in the Rust Book](https://doc.rust-lang.org/book/ch08-02-strings.html)
+which goes into this in more detail.
+
+### Example
+```rust
+for (idx, c) in s.chars().enumerate() {
+    let _ = s[idx..]; // ⚠️ Panics for strings consisting of multibyte characters
+}
+```
+Use instead:
+```rust
+for (idx, c) in s.char_indices() {
+    let _ = s[idx..];
+}
+```
 clippy::char_lit_as_u8
 ### What it does
 Checks for expressions where a character literal is cast
@@ -1723,6 +1758,34 @@ fn this_is_fine() {}
 #[allow(dead_code)]
 fn this_is_fine_too() {}
 ```
+clippy::empty_loop
+### What it does
+Checks for empty `loop` expressions.
+
+### Why is this bad?
+These busy loops burn CPU cycles without doing
+anything. It is _almost always_ a better idea to `panic!` than to have
+a busy loop.
+
+If panicking isn't possible, think of the environment and either:
+  - block on something
+  - sleep the thread for some microseconds
+  - yield or pause the thread
+
+For `std` targets, this can be done with
+[`std::thread::sleep`](https://doc.rust-lang.org/std/thread/fn.sleep.html)
+or [`std::thread::yield_now`](https://doc.rust-lang.org/std/thread/fn.yield_now.html).
+
+For `no_std` targets, doing this is more complicated, especially because
+`#[panic_handler]`s can't panic. To stop/pause the thread, you will
+probably need to invoke some target-specific intrinsic. Examples include:
+  - [`x86_64::instructions::hlt`](https://docs.rs/x86_64/0.12.2/x86_64/instructions/fn.hlt.html)
+  - [`cortex_m::asm::wfi`](https://docs.rs/cortex-m/0.6.3/cortex_m/asm/fn.wfi.html)
+
+### Example
+```rust
+loop {}
+```
 clippy::equatable_if_let
 ### What it does
 Checks for pattern matchings that can be expressed using equality.
@@ -1847,6 +1910,28 @@ Use instead:
 let x = String::new();
 let y: &str = &x;
 ```
+clippy::explicit_counter_loop
+### What it does
+Checks `for` loops over slices with an explicit counter
+and suggests the use of `.enumerate()`.
+
+### Why is this bad?
+Using `.enumerate()` makes the intent more clear,
+declutters the code and may be faster in some instances.
+
+### Example
+```rust
+let mut i = 0;
+for item in &v {
+    bar(i, *item);
+    i += 1;
+}
+```
+
+Use instead:
+```rust
+for (i, item) in v.iter().enumerate() { bar(i, *item); }
+```
 clippy::explicit_deref_methods
 ### What it does
 Checks for explicit `deref()` or `deref_mut()` method calls.
@@ -1875,6 +1960,53 @@ This lint excludes all of:
 let _ = d.unwrap().deref();
 let _ = Foo::deref(&foo);
 let _ = <Foo as Deref>::deref(&foo);
+```
+clippy::explicit_into_iter_loop
+### What it does
+Checks for loops on `y.into_iter()` where `y` will do, and
+suggests the latter.
+
+### Why is this bad?
+Readability.
+
+### Example
+```rust
+// with `y` a `Vec` or slice:
+for x in y.into_iter() {
+    // ..
+}
+```
+can be rewritten to
+```rust
+for x in y {
+    // ..
+}
+```
+clippy::explicit_iter_loop
+### What it does
+Checks for loops on `x.iter()` where `&x` will do, and
+suggests the latter.
+
+### Why is this bad?
+Readability.
+
+### Known problems
+False negatives. We currently only warn on some known
+types.
+
+### Example
+```rust
+// with `y` a `Vec` or slice:
+for x in y.iter() {
+    // ..
+}
+```
+
+Use instead:
+```rust
+for x in &y {
+    // ..
+}
 ```
 clippy::extend_with_drain
 ### What it does
@@ -2244,6 +2376,29 @@ use std::fmt::Write as _; // import without risk of name clashing
 
 let mut s = String::new();
 let _ = write!(s, "0x{:X}", 1024);
+```
+clippy::for_kv_map
+### What it does
+Checks for iterating a map (`HashMap` or `BTreeMap`) and
+ignoring either the keys or values.
+
+### Why is this bad?
+Readability. There are `keys` and `values` methods that
+can be used to express that don't need the values or keys.
+
+### Example
+```rust
+for (k, _) in &map {
+    ..
+}
+```
+
+could be replaced by
+
+```rust
+for k in map.keys() {
+    ..
+}
 ```
 clippy::four_forward_slashes
 ### What it does
@@ -2973,6 +3128,24 @@ let some_vec = vec![0, 1, 2, 3];
 some_vec.len();
 &some_vec[..].len();
 ```
+clippy::iter_next_loop
+### What it does
+Checks for loops on `x.next()`.
+
+### Why is this bad?
+`next()` returns either `Some(value)` if there was a
+value, or `None` otherwise. The insidious thing is that `Option<_>`
+implements `IntoIterator`, so that possibly one value will be iterated,
+leading to some hard to find bugs. No one will want to write such code
+[except to win an Underhanded Rust
+Contest](https://www.reddit.com/r/rust/comments/3hb0wm/underhanded_rust_contest/cu5yuhr).
+
+### Example
+```rust
+for x in y.next() {
+    ..
+}
+```
 clippy::iter_next_slice
 ### What it does
 Checks for usage of `iter().next()` or `iter_mut().next()` on a Slice or an Array
@@ -3363,6 +3536,57 @@ Use instead:
 ```rust
 Some(0).filter(|&x| x % 2 == 0);
 ```
+clippy::manual_find
+### What it does
+Checks for manual implementations of `Iterator::find`
+
+### Why is this bad?
+It doesn't affect performance, but using `find` is shorter and easier to read.
+
+### Example
+
+```rust
+fn example(arr: Vec<i32>) -> Option<i32> {
+    for el in arr {
+        if el == 1 {
+            return Some(el);
+        }
+    }
+    None
+}
+```
+Use instead:
+```rust
+fn example(arr: Vec<i32>) -> Option<i32> {
+    arr.into_iter().find(|&el| el == 1)
+}
+```
+clippy::manual_flatten
+### What it does
+Checks for unnecessary `if let` usage in a for loop
+where only the `Some` or `Ok` variant of the iterator element is used.
+
+### Why is this bad?
+It is verbose and can be simplified
+by first calling the `flatten` method on the `Iterator`.
+
+### Example
+
+```rust
+let x = vec![Some(1), Some(2), Some(3)];
+for n in x {
+    if let Some(n) = n {
+        println!("{}", n);
+    }
+}
+```
+Use instead:
+```rust
+let x = vec![Some(1), Some(2), Some(3)];
+for n in x.into_iter().flatten() {
+    println!("{}", n);
+}
+```
 clippy::manual_is_multiple_of
 ### What it does
 Checks for manual implementation of `.is_multiple_of()` on
@@ -3422,6 +3646,25 @@ match Some(0) {
 Use instead:
 ```rust
 Some(0).map(|x| x + 1);
+```
+clippy::manual_memcpy
+### What it does
+Checks for for-loops that manually copy items between
+slices that could be optimized by having a memcpy.
+
+### Why is this bad?
+It is not as fast as a memcpy.
+
+### Example
+```rust
+for i in 0..src.len() {
+    dst[i + 64] = src[i];
+}
+```
+
+Use instead:
+```rust
+dst[64..(src.len() + 64)].clone_from_slice(&src[..]);
 ```
 clippy::manual_next_back
 ### What it does
@@ -3524,6 +3767,25 @@ Use instead:
 let x: i32 = 24;
 let rem = x.rem_euclid(4);
 ```
+clippy::manual_slice_fill
+### What it does
+Checks for manually filling a slice with a value.
+
+### Why is this bad?
+Using the `fill` method is more idiomatic and concise.
+
+### Example
+```rust
+let mut some_slice = [1, 2, 3, 4, 5];
+for i in 0..some_slice.len() {
+    some_slice[i] = 0;
+}
+```
+Use instead:
+```rust
+let mut some_slice = [1, 2, 3, 4, 5];
+some_slice.fill(0);
+```
 clippy::manual_str_repeat
 ### What it does
 Checks for manual implementations of `str::repeat`
@@ -3591,6 +3853,30 @@ let y: String = x.unwrap_or_default();
 
 let x: Option<Vec<String>> = Some(Vec::new());
 let y: Vec<String> = x.unwrap_or_default();
+```
+clippy::manual_while_let_some
+### What it does
+Looks for loops that check for emptiness of a `Vec` in the condition and pop an element
+in the body as a separate operation.
+
+### Why is this bad?
+Such loops can be written in a more idiomatic way by using a while-let loop and directly
+pattern matching on the return value of `Vec::pop()`.
+
+### Example
+```rust
+let mut numbers = vec![1, 2, 3, 4, 5];
+while !numbers.is_empty() {
+    let number = numbers.pop().unwrap();
+    // use `number`
+}
+```
+Use instead:
+```rust
+let mut numbers = vec![1, 2, 3, 4, 5];
+while let Some(number) = numbers.pop() {
+    // use `number`
+}
 ```
 clippy::map_all_any_identity
 ### What it does
@@ -4044,6 +4330,91 @@ match x {
     Err(_) => panic!("err"),
 }
 ```
+clippy::mem_replace_option_with_none
+### What it does
+Checks for `mem::replace()` on an `Option` with
+`None`.
+
+### Why is this bad?
+`Option` already has the method `take()` for
+taking its current value (Some(..) or None) and replacing it with
+`None`.
+
+### Example
+```rust
+use std::mem;
+
+let mut an_option = Some(0);
+let replaced = mem::replace(&mut an_option, None);
+```
+Is better expressed with:
+```rust
+let mut an_option = Some(0);
+let taken = an_option.take();
+```
+clippy::mem_replace_option_with_some
+### What it does
+Checks for `mem::replace()` on an `Option` with `Some(…)`.
+
+### Why is this bad?
+`Option` already has the method `replace()` for
+taking its current value (Some(…) or None) and replacing it with
+`Some(…)`.
+
+### Example
+```rust
+let mut an_option = Some(0);
+let replaced = std::mem::replace(&mut an_option, Some(1));
+```
+Is better expressed with:
+```rust
+let mut an_option = Some(0);
+let taken = an_option.replace(1);
+```
+clippy::mem_replace_with_default
+### What it does
+Checks for `std::mem::replace` on a value of type
+`T` with `T::default()`.
+
+### Why is this bad?
+`std::mem` module already has the method `take` to
+take the current value and replace it with the default value of that type.
+
+### Example
+```rust
+let mut text = String::from("foo");
+let replaced = std::mem::replace(&mut text, String::default());
+```
+Is better expressed with:
+```rust
+let mut text = String::from("foo");
+let taken = std::mem::take(&mut text);
+```
+clippy::mem_replace_with_uninit
+### What it does
+Checks for `mem::replace(&mut _, mem::uninitialized())`
+and `mem::replace(&mut _, mem::zeroed())`.
+
+### Why is this bad?
+This will lead to undefined behavior even if the
+value is overwritten later, because the uninitialized value may be
+observed in the case of a panic.
+
+### Example
+```rust
+use std::mem;
+
+#[allow(deprecated, invalid_value)]
+fn myfunc (v: &mut Vec<i32>) {
+    let taken_v = unsafe { mem::replace(v, mem::uninitialized()) };
+    let new_v = may_panic(taken_v); // undefined behavior on panic
+    mem::forget(mem::replace(v, new_v));
+}
+```
+
+The [take_mut](https://docs.rs/take_mut) crate offers a sound solution,
+at the cost of either lazily creating a replacement value or aborting
+on panic, to ensure that the uninitialized value cannot be observed.
 clippy::misnamed_getters
 ### What it does
 Checks for getter methods that return a field that doesn't correspond
@@ -4194,6 +4565,34 @@ pub unsafe fn start_apocalypse(u: &mut Universe) {
 
 - This lint doesn't trigger for functions attributed with `#[target_feature(enable = "...")]`,
   even if your MSRV is lower than 1.86, where these functions would be unconditionally unsafe.
+clippy::missing_spin_loop
+### What it does
+Checks for empty spin loops
+
+### Why is this bad?
+The loop body should have something like `thread::park()` or at least
+`std::hint::spin_loop()` to avoid needlessly burning cycles and conserve
+energy. Perhaps even better use an actual lock, if possible.
+
+### Known problems
+This lint doesn't currently trigger on `while let` or
+`loop { match .. { .. } }` loops, which would be considered idiomatic in
+combination with e.g. `AtomicBool::compare_exchange_weak`.
+
+### Example
+
+```rust
+use core::sync::atomic::{AtomicBool, Ordering};
+let b = AtomicBool::new(true);
+// give a ref to `b` to another thread,wait for it to become false
+while b.load(Ordering::Acquire) {};
+```
+Use instead:
+```rust
+while b.load(Ordering::Acquire) {
+    std::hint::spin_loop()
+}
+```
 clippy::missing_transmute_annotations
 ### What it does
 Checks if transmute calls have all generics specified.
@@ -4420,6 +4819,36 @@ be safe.
 ### Example
 ```rust
 fn foo(&Foo) -> &mut Bar { .. }
+```
+clippy::mut_range_bound
+### What it does
+Checks for loops with a range bound that is a mutable variable.
+
+### Why is this bad?
+One might think that modifying the mutable variable changes the loop bounds. It doesn't.
+
+### Known problems
+False positive when mutation is followed by a `break`, but the `break` is not immediately
+after the mutation:
+
+```rust
+let mut x = 5;
+for _ in 0..x {
+    x += 1; // x is a range bound that is mutated
+    ..; // some other expression
+    break; // leaves the loop, so mutation is not an issue
+}
+```
+
+False positive on nested loops ([#6072](https://github.com/rust-lang/rust-clippy/issues/6072))
+
+### Example
+```rust
+let mut foo = 42;
+for i in 0..foo {
+    foo -= 1;
+    println!("{i}"); // prints numbers from 0 to 41, not 0 to 21
+}
 ```
 clippy::needless_arbitrary_self_type
 ### What it does
@@ -4753,6 +5182,31 @@ x.as_ref();
 ```
 clippy::needless_parens_on_range_literals
 
+clippy::needless_range_loop
+### What it does
+Checks for looping over the range of `0..len` of some
+collection just to get the values by index.
+
+### Why is this bad?
+Just iterating the collection itself makes the intent
+more clear and is probably faster because it eliminates
+the bounds check that is done when indexing.
+
+### Example
+```rust
+let vec = vec!['a', 'b', 'c'];
+for i in 0..vec.len() {
+    println!("{}", vec[i]);
+}
+```
+
+Use instead:
+```rust
+let vec = vec!['a', 'b', 'c'];
+for i in vec {
+    println!("{}", i);
+}
+```
 clippy::needless_raw_strings
 ### What it does
 Checks for raw string literals where a string literal can be used instead.
@@ -4866,6 +5320,22 @@ let a = x * -1;
 Use instead:
 ```rust
 let a = -x;
+```
+clippy::never_loop
+### What it does
+Checks for loops that will always `break`, `return` or
+`continue` an outer loop.
+
+### Why is this bad?
+This loop never loops, all it does is obfuscating the
+code.
+
+### Example
+```rust
+loop {
+    ..;
+    break;
+}
 ```
 clippy::new_ret_no_self
 ### What it does
@@ -5624,6 +6094,60 @@ if let all = v {
 // or
 println!("all elements: {v:#?}");
 ```
+clippy::redundant_closure
+### What it does
+Checks for closures which just call another function where
+the function can be called directly. `unsafe` functions, calls where types
+get adjusted or where the callee is marked `#[track_caller]` are ignored.
+
+### Why is this bad?
+Needlessly creating a closure adds code for no benefit
+and gives the optimizer more work.
+
+### Example
+```rust
+xs.map(|x| foo(x))
+```
+
+Use instead:
+```rust
+// where `foo(_)` is a plain function that takes the exact argument type of `x`.
+xs.map(foo)
+```
+clippy::redundant_closure_call
+### What it does
+Detects closures called in the same expression where they
+are defined.
+
+### Why is this bad?
+It is unnecessarily adding to the expression's
+complexity.
+
+### Example
+```rust
+let a = (|| 42)();
+```
+
+Use instead:
+```rust
+let a = 42;
+```
+clippy::redundant_closure_for_method_calls
+### What it does
+Checks for closures which only invoke a method on the closure
+argument and can be replaced by referencing the method directly.
+
+### Why is this bad?
+It's unnecessary to create the closure.
+
+### Example
+```rust
+Some('a').map(|s| s.to_uppercase());
+```
+may be rewritten as
+```rust
+Some('a').map(char::to_uppercase);
+```
 clippy::redundant_field_names
 ### What it does
 Checks for fields in struct literals where shorthands
@@ -6059,6 +6583,36 @@ if first == bar {
     }
 }
 ```
+clippy::same_item_push
+### What it does
+Checks whether a for loop is being used to push a constant
+value into a Vec.
+
+### Why is this bad?
+This kind of operation can be expressed more succinctly with
+`vec![item; SIZE]` or `vec.resize(NEW_SIZE, item)` and using these alternatives may also
+have better performance.
+
+### Example
+```rust
+let item1 = 2;
+let item2 = 3;
+let mut vec: Vec<u8> = Vec::new();
+for _ in 0..20 {
+    vec.push(item1);
+}
+for _ in 0..30 {
+    vec.push(item2);
+}
+```
+
+Use instead:
+```rust
+let item1 = 2;
+let item2 = 3;
+let mut vec: Vec<u8> = vec![item1; 20];
+vec.resize(20 + 30, item2);
+```
 clippy::search_is_some
 ### What it does
 Checks for an iterator or string search (such as `find()`,
@@ -6280,6 +6834,28 @@ Better as
 fn main() {
     regex::Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap();
 }
+```
+clippy::single_element_loop
+### What it does
+Checks whether a for loop has a single element.
+
+### Why is this bad?
+There is no reason to have a loop of a
+single element.
+
+### Example
+```rust
+let item1 = 2;
+for item in &[item1] {
+    println!("{}", item);
+}
+```
+
+Use instead:
+```rust
+let item1 = 2;
+let item = &item1;
+println!("{}", item);
 ```
 clippy::single_match
 ### What it does
@@ -7377,6 +7953,27 @@ You must always iterate, map and collect the values:
 ```rust
 vec![2_u16].into_iter().map(u32::from).collect::<Vec<_>>();
 ```
+clippy::unused_enumerate_index
+### What it does
+Checks for uses of the `enumerate` method where the index is unused (`_`)
+
+### Why is this bad?
+The index from `.enumerate()` is immediately dropped.
+
+### Example
+```rust
+let v = vec![1, 2, 3, 4];
+for (_, x) in v.iter().enumerate() {
+    println!("{x}");
+}
+```
+Use instead:
+```rust
+let v = vec![1, 2, 3, 4];
+for x in v.iter() {
+    println!("{x}");
+}
+```
 clippy::unusual_byte_groupings
 ### What it does
 Warns if hexadecimal or binary literals are not grouped
@@ -7521,6 +8118,24 @@ use foo::baz;
 #[macro_use]
 extern crate baz;
 ```
+clippy::useless_conversion
+### What it does
+Checks for `Into`, `TryInto`, `From`, `TryFrom`, or `IntoIterator` calls
+which uselessly convert to the same type.
+
+### Why is this bad?
+Redundant code.
+
+### Example
+```rust
+// format!() returns a `String`
+let s: String = format!("hello").into();
+```
+
+Use instead:
+```rust
+let s: String = format!("hello");
+```
 clippy::useless_transmute
 ### What it does
 Checks for transmutes to the original type of the object
@@ -7591,6 +8206,102 @@ Use instead:
 
 ```rust
 if x.trailing_zeros() >= 4 { }
+```
+clippy::while_float
+### What it does
+Checks for while loops comparing floating point values.
+
+### Why is this bad?
+If you increment floating point values, errors can compound,
+so, use integers instead if possible.
+
+### Known problems
+The lint will catch all while loops comparing floating point
+values without regarding the increment.
+
+### Example
+```rust
+let mut x = 0.0;
+while x < 42.0 {
+    x += 1.0;
+}
+```
+
+Use instead:
+```rust
+let mut x = 0;
+while x < 42 {
+    x += 1;
+}
+```
+clippy::while_immutable_condition
+### What it does
+Checks whether variables used within while loop condition
+can be (and are) mutated in the body.
+
+### Why is this bad?
+If the condition is unchanged, entering the body of the loop
+will lead to an infinite loop.
+
+### Known problems
+If the `while`-loop is in a closure, the check for mutation of the
+condition variables in the body can cause false negatives. For example when only `Upvar` `a` is
+in the condition and only `Upvar` `b` gets mutated in the body, the lint will not trigger.
+
+### Example
+```rust
+let i = 0;
+while i > 10 {
+    println!("let me loop forever!");
+}
+```
+clippy::while_let_loop
+### What it does
+Detects `loop + match` combinations that are easier
+written as a `while let` loop.
+
+### Why is this bad?
+The `while let` loop is usually shorter and more
+readable.
+
+### Example
+```rust
+let y = Some(1);
+loop {
+    let x = match y {
+        Some(x) => x,
+        None => break,
+    };
+    // ..
+}
+```
+Use instead:
+```rust
+let y = Some(1);
+while let Some(x) = y {
+    // ..
+};
+```
+clippy::while_let_on_iterator
+### What it does
+Checks for `while let` expressions on iterators.
+
+### Why is this bad?
+Readability. A simple `for` loop is shorter and conveys
+the intent better.
+
+### Example
+```rust
+while let Some(val) = iter.next() {
+    ..
+}
+```
+
+Use instead:
+```rust
+for val in &mut iter {
+    ..
+}
 ```
 clippy::wildcard_in_or_patterns
 ### What it does

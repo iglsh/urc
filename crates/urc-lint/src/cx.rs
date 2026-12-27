@@ -895,7 +895,12 @@ impl<'a> BodyCx<'a> {
             PatKind::Path(path) => !self.is_struct(path),
             PatKind::TupleStruct { path, .. } | PatKind::Struct { path, .. } if !self.is_struct(path) => true,
             PatKind::Slice { before, after, has_rest, .. } => {
-                !has_rest || !before.is_empty() || !after.is_empty()
+                let len = before.len() + after.len();
+                let fits = match self.peel_refs(self.types.pat_tys[p.index()]).kind() {
+                    Kind::Array(_, size) => size.try_to_usize().is_some_and(|size| *has_rest || size == len as u64),
+                    _ => *has_rest && len == 0,
+                };
+                !fits || self.body.pat_children(p).into_iter().any(|p| self.is_refutable(p))
             }
             _ => self.body.pat_children(p).into_iter().any(|p| self.is_refutable(p)),
         }
@@ -904,10 +909,8 @@ impl<'a> BodyCx<'a> {
     fn is_struct(&self, path: &QPath) -> bool {
         let QPath::Resolved(_, path) = path else { return false };
         match path.res {
-            Res::Def(DefKind::Struct, _) | Res::SelfCtor(_) | Res::SelfTyAlias { .. } => true,
-            Res::Def(DefKind::Ctor(..), def) => {
-                self.hir.parent(def).is_some_and(|of| self.hir.def_kind(of) == DefKind::Struct)
-            }
+            Res::Def(DefKind::Struct | DefKind::Ctor(CtorOf::Struct, _), _) => true,
+            Res::SelfCtor(_) | Res::SelfTyAlias { .. } => true,
             _ => false,
         }
     }

@@ -267,6 +267,14 @@ pub fn is_default(cx: &BodyCx<'_>, e: ExprId) -> bool {
     if let ExprKind::Lit(lit) = cx.kind(e) {
         return matches!(lit.kind, urc_syntax::token::LitKind::Str) && lit.symbol.as_str().is_empty();
     }
+    match cx.kind(e) {
+        ExprKind::Tuple(parts) => return parts.iter().all(|&part| is_default(cx, part)),
+        ExprKind::AddrOf(_, Mutability::Not, inner) => {
+            return matches!(cx.kind(*inner), ExprKind::Array(parts) if parts.is_empty());
+        }
+        ExprKind::Path(_) => return cx.is_none(e),
+        _ => {}
+    }
     match cx.std_call(e) {
         Some("Default::default") => return true,
         Some(
