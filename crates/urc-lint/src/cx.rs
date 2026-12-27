@@ -335,6 +335,11 @@ impl<'a> Cx<'a> {
         !self.is_copy(ty) && urc_mir::layout::LayoutCx::new(self.tcx).needs_drop(ty)
     }
 
+    /// Whether it's a type with a `Drop` of its own.
+    pub fn needs_drop_itself(&self, ty: Type) -> bool {
+        matches!(*ty.kind(), Kind::Adt(def, _) if self.tcx.has_drop_impl(def))
+    }
+
     /// Whether dropping it does something people wait for (locks, files), not only free memory.
     pub fn has_significant_drop(&self, ty: Type) -> bool {
         match *ty.kind() {

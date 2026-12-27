@@ -4,6 +4,7 @@
 //! `needless_arbitrary_self_type`, `single_component_path_imports`, `unsafe_removed_from_name`,
 //! `items_after_test_module` and `else_if_without_else`.
 
+use super::units;
 use crate::attrs;
 use crate::diag::{Applicability, Finding};
 use crate::early::EarlyCx;
@@ -197,6 +198,7 @@ pub fn generics(cx: &mut EarlyCx<'_>, generics: &Generics) {
 }
 
 pub fn function(cx: &mut EarlyCx<'_>, f: &Fn) {
+    units::function(cx, f);
     let bounded: Vec<&GenericParam> =
         (f.generics.params.iter()).filter(|param| !param.bounds.is_empty()).collect();
     for predicate in &f.generics.where_clause.predicates {
@@ -375,6 +377,7 @@ fn fields_pattern(cx: &mut EarlyCx<'_>, pat: &Pat, path: &Path, fields: &[PatFie
 // Expressions
 
 pub fn expression(cx: &mut EarlyCx<'_>, e: &Expr) {
+    units::expression(cx, e);
     double_parens(cx, e);
     match &e.kind {
         ExprKind::Struct(s) => field_names(cx, s),
@@ -613,6 +616,7 @@ fn missing_commas(cx: &mut EarlyCx<'_>, elements: &[P<Expr>]) {
 }
 
 pub fn block(cx: &mut EarlyCx<'_>, block: &Block) {
+    units::block(cx, block);
     for pair in block.stmts.windows(2) {
         if let (StmtKind::Expr(first), StmtKind::Expr(second) | StmtKind::Semi(second)) =
             (&pair[0].kind, &pair[1].kind)

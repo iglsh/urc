@@ -871,7 +871,7 @@ fn is_partial(cx: &BodyCx<'_>, ty: Type) -> bool {
 /// `assert_eq!(a, a)`, by the `match` that it is.
 pub fn assertion(cx: &BodyCx<'_>, e: ExprId, scrutinee: ExprId) {
     let span = cx.span(e);
-    if !span.from_expansion() || !cx.wants(EQ_OP) {
+    if !span.from_expansion() || !(cx.wants(EQ_OP) || cx.wants(UNIT_CMP)) {
         return;
     }
     let expn = span.ctxt.outer_expn().data();
@@ -886,16 +886,17 @@ pub fn assertion(cx: &BodyCx<'_>, e: ExprId, scrutinee: ExprId) {
     let (ExprKind::AddrOf(_, _, a), ExprKind::AddrOf(_, _, b)) = (cx.kind(*a), cx.kind(*b)) else {
         return;
     };
-    let is_plain = |e| !crate::tree::any(cx.body, e, &mut |e| cx.span(e).from_expansion());
-    if !is_plain(*a) || !Same::without_effects(cx).exprs(*a, *b) || cx.is_test() {
-        return;
-    }
     let mut outer = expn.clone();
     let mut name = name.to_owned();
     // `debug_assert_eq` is made of the other.
     if outer.call_site.from_expansion() {
         outer = outer.call_site.ctxt.outer_expn().data();
         name = outer.name.as_str().to_owned();
+    }
+    super::units::asserted(cx, e, &name, *a, *b, outer.call_site);
+    let is_plain = |e| !crate::tree::any(cx.body, e, &mut |e| cx.span(e).from_expansion());
+    if !is_plain(*a) || !Same::without_effects(cx).exprs(*a, *b) || cx.is_test() {
+        return;
     }
     let span = cx.span(*a).to(cx.span(*b));
     let message = format!("identical args used in this `{name}!` macro call");

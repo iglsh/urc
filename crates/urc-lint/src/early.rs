@@ -8,7 +8,7 @@ use crate::lint::levels::{Levels, Msrv, SetId, Source};
 use crate::lint::{self, Level, LintId};
 use crate::rules;
 use urc_resolve::{CrateNum, DefId, DefKind, ItemNode, Resolver};
-use urc_span::{FxHashMap, Span, Symbol, source_map};
+use urc_span::{Edition, FxHashMap, Span, Symbol, source_map};
 use urc_syntax::ast::*;
 
 pub struct EarlyCx<'a> {
@@ -158,6 +158,10 @@ impl<'a> EarlyCx<'a> {
         rules::early_crate(self, attributes);
         self.in_test = false;
         self.children(self.inputs.root);
+    }
+
+    pub fn edition(&self) -> Edition {
+        self.inputs.tcx.hir.edition_of(self.inputs.root)
     }
 
     /// The whole of the crate's first file.

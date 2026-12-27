@@ -19,6 +19,7 @@ mod returns;
 mod style;
 mod transmutes;
 mod types;
+mod units;
 
 use crate::cx::{BodyCx, Cx};
 use crate::early::{EarlyCx, FnPlace};
@@ -89,9 +90,19 @@ pub fn early_assoc_item(cx: &mut EarlyCx<'_>, item: &AssocItem) {
 
 pub fn early_generics(cx: &mut EarlyCx<'_>, generics: &Generics) {
     style::generics(cx, generics);
+    generics.params.iter().for_each(|param| units::bounds(cx, &param.bounds));
+    for predicate in &generics.where_clause.predicates {
+        if let WherePredicateKind::Bound { bounds, .. } = &predicate.kind {
+            units::bounds(cx, bounds);
+        }
+    }
 }
 
-pub fn early_ty(_cx: &mut EarlyCx<'_>, _ty: &Ty) {}
+pub fn early_ty(cx: &mut EarlyCx<'_>, ty: &Ty) {
+    if let TyKind::ImplTrait(_, bounds) | TyKind::TraitObject(bounds, _) = &ty.kind {
+        units::bounds(cx, bounds);
+    }
+}
 
 pub fn early_pat(cx: &mut EarlyCx<'_>, pat: &Pat) {
     literals::pattern(cx, pat);
@@ -135,14 +146,17 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             returns::block(cx, e, block);
             ifs::needless_bool_end(cx, e, block);
             closures::called_once(cx, e, &block.stmts);
-            block.stmts.iter().for_each(|stmt| statement(cx, stmt));
+            units::late(cx, &block.stmts, block.tail);
+            block.stmts.iter().for_each(|stmt| statement(cx, stmt, e));
         }
         ExprKind::Loop { body, .. } => {
-            body.stmts.iter().for_each(|stmt| statement(cx, stmt));
+            units::late(cx, &body.stmts, body.tail);
+            body.stmts.iter().for_each(|stmt| statement(cx, stmt, e));
             loops::check(cx, e);
         }
         ExprKind::Binary(op, a, b) => {
             operators::binary(cx, e, *op, *a, *b);
+            units::compared(cx, e, *op, *a);
             if !cx.span(e).from_expansion() {
                 ifs::bool_comparison(cx, e, *op, *a, *b);
                 len::compared(cx, e, *op, *a, *b);
@@ -170,6 +184,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         ExprKind::MethodCall { .. } => {
             methods::check(cx, e);
             closures::arguments(cx, e);
+            units::arguments(cx, e);
             conversions::method(cx, e);
             casts::call(cx, e);
         }
@@ -178,6 +193,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             casts::legacy_method(cx, e, *f);
             transmutes::call(cx, e, *f, args);
             closures::arguments(cx, e);
+            units::arguments(cx, e);
             closures::called(cx, e, *f);
             conversions::call(cx, e, *f, args);
         }
@@ -206,7 +222,10 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
     }
 }
 
-fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt) {
+fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt, block: hir::ExprId) {
+    units::binding(cx, stmt);
+    units::statement(cx, stmt, block);
+    units::unused(cx, stmt);
     question::let_else(cx, stmt);
     if let hir::StmtKind::Let { ty: Some(ty), .. } = &stmt.kind {
         types::local(cx, ty, cx.levels.of_node(stmt.span).unwrap_or(cx.set));
@@ -215,4 +234,5 @@ fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt) {
 
 pub fn late_pat(cx: &BodyCx<'_>, p: hir::PatId) {
     borrows::pattern(cx, p);
+    units::pattern(cx, p);
 }

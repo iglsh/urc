@@ -3384,6 +3384,20 @@ fn foo() -> String {
     String::new()
 }
 ```
+clippy::let_unit_value
+### What it does
+Checks for binding a unit value.
+
+### Why is this bad?
+A unit value cannot usefully be used anywhere. So
+binding one is kind of pointless.
+
+### Example
+```rust
+let x = {
+    1;
+};
+```
 clippy::lines_filter_map_ok
 ### What it does
 Checks for usage of `lines.filter_map(Result::ok)` or `lines.flat_map(Result::ok)`
@@ -5106,6 +5120,49 @@ if check() {
     println!("Check successful!");
 }
 ```
+clippy::needless_late_init
+### What it does
+Checks for late initializations that can be replaced by a `let` statement
+with an initializer.
+
+### Why is this bad?
+Assigning in the `let` statement is less repetitive.
+
+### Example
+```rust
+let a;
+a = 1;
+
+let b;
+match 3 {
+    0 => b = "zero",
+    1 => b = "one",
+    _ => b = "many",
+}
+
+let c;
+if true {
+    c = 1;
+} else {
+    c = -1;
+}
+```
+Use instead:
+```rust
+let a = 1;
+
+let b = match 3 {
+    0 => "zero",
+    1 => "one",
+    _ => "many",
+};
+
+let c = if true {
+    1
+} else {
+    -1
+};
+```
 clippy::needless_match
 ### What it does
 Checks for unnecessary `match` or match-like `if let` returns for `Option` and `Result`
@@ -5490,6 +5547,19 @@ pub unsafe fn foo(x: *const u8) {
 // sound call if the caller knows the pointer is valid
 unsafe { foo(valid_ptr); }
 ```
+clippy::no_effect
+### What it does
+Checks for statements which have no effect.
+
+### Why is this bad?
+Unlike dead code, these statements are actually
+executed. However, as they have no effect, all they do is make the code less
+readable.
+
+### Example
+```rust
+0;
+```
 clippy::no_effect_replace
 ### What it does
 Checks for `replace` statements which have no effect.
@@ -5501,6 +5571,19 @@ It's either a mistake or confusing.
 ```rust
 "1234".replace("12", "12");
 "1234".replacen("12", "12", 1);
+```
+clippy::no_effect_underscore_binding
+### What it does
+Checks for binding to underscore prefixed variable without side-effects.
+
+### Why is this bad?
+Unlike dead code, these bindings are actually
+executed. However, as they have no effect and shouldn't be used further on, all they
+do is make the code less readable.
+
+### Example
+```rust
+let _i_serve_no_purpose = 1;
 ```
 clippy::octal_escapes
 ### What it does
@@ -7572,6 +7655,55 @@ fn main() {
     // ...
 }
 ```
+clippy::unit_arg
+### What it does
+Checks for passing a unit value as an argument to a function without using a
+unit literal (`()`).
+
+### Why is this bad?
+This is likely the result of an accidental semicolon.
+
+### Example
+```rust
+foo({
+    let a = bar();
+    baz(a);
+})
+```
+clippy::unit_cmp
+### What it does
+Checks for comparisons to unit. This includes all binary
+comparisons (like `==` and `<`) and asserts.
+
+### Why is this bad?
+Unit is always equal to itself, and thus is just a
+clumsily written constant. Mostly this happens when someone accidentally
+adds semicolons at the end of the operands.
+
+### Example
+```rust
+if {
+    foo();
+} == {
+    bar();
+} {
+    baz();
+}
+```
+is equal to
+```rust
+{
+    foo();
+    bar();
+    baz();
+}
+```
+
+For asserts:
+```rust
+assert_eq!({ foo(); }, { bar(); });
+```
+will always succeed
 clippy::unnecessary_cast
 ### What it does
 Checks for casts to the same type, casts of int literals to integer
@@ -7752,6 +7884,19 @@ pub fn a(x: Option<i32>, result: Result<i32, i32>) -> (bool, bool, bool) {
     )
 }
 ```
+clippy::unnecessary_operation
+### What it does
+Checks for expression statements that can be reduced to a
+sub-expression.
+
+### Why is this bad?
+Expressions by themselves often have no side-effects.
+Having such expressions reduces readability.
+
+### Example
+```rust
+compute_array()[0];
+```
 clippy::unnecessary_result_map_or_else
 ### What it does
 Checks for usage of `.map_or_else()` "map closure" for `Result` type.
@@ -7845,6 +7990,32 @@ match f {
     Foo { b: 0, .. } => {},
     Foo { .. } => {},
 }
+```
+clippy::unneeded_struct_pattern
+### What it does
+Checks for struct patterns that match against unit variant.
+
+### Why is this bad?
+Struct pattern `{ }` or `{ .. }` is not needed for unit variant.
+
+### Example
+```rust
+match Some(42) {
+    Some(v) => v,
+    None { .. } => 0,
+};
+// Or
+match Some(42) {
+    Some(v) => v,
+    None { } => 0,
+};
+```
+Use instead:
+```rust
+match Some(42) {
+    Some(v) => v,
+    None => 0,
+};
 ```
 clippy::unneeded_wildcard_pattern
 ### What it does
@@ -7973,6 +8144,25 @@ let v = vec![1, 2, 3, 4];
 for x in v.iter() {
     println!("{x}");
 }
+```
+clippy::unused_unit
+### What it does
+Checks for unit (`()`) expressions that can be removed.
+
+### Why is this bad?
+Such expressions add no value, but can make the code
+less readable. Depending on formatting they can make a `break` or `return`
+statement look like a function call.
+
+### Example
+```rust
+fn return_unit() -> () {
+    ()
+}
+```
+is equivalent to
+```rust
+fn return_unit() {}
 ```
 clippy::unusual_byte_groupings
 ### What it does
