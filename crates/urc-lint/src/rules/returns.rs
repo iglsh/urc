@@ -3,6 +3,7 @@
 use crate::cx::BodyCx;
 use crate::diag::{Applicability, Finding};
 use crate::lint::{LET_AND_RETURN, NEEDLESS_RETURN};
+use crate::tree::Role;
 use urc_hir::*;
 use urc_span::Span;
 
@@ -28,6 +29,10 @@ fn last(cx: &BodyCx<'_>, e: ExprId, semi: Option<Span>) {
         ExprKind::Block(block, None) => match (block.tail, block.stmts.last()) {
             (Some(tail), _) => last(cx, tail, None),
             (None, Some(stmt)) => {
+                let end = block.span.shrink_to_hi();
+                if cx.snippet(stmt.span.shrink_to_hi().to(end)).contains("#[cfg") {
+                    return;
+                }
                 if let StmtKind::Expr(e) = stmt.kind {
                     last(cx, e, Some(stmt.span));
                 }
@@ -51,7 +56,12 @@ fn last(cx: &BodyCx<'_>, e: ExprId, semi: Option<Span>) {
 
 fn needless_return(cx: &BodyCx<'_>, e: ExprId, value: Option<ExprId>, semi: Option<Span>) {
     let span = cx.span(e);
-    if span.from_expansion() {
+    let is_written = cx.text(e).starts_with("return") && !cx.levels.has_attributes(span);
+    if span.from_expansion() || !is_written || value.is_some_and(|value| cx.leaves_temporary(value)) {
+        return;
+    }
+    let is_arm = cx.role(e) == Role::Arm;
+    if is_arm && value.is_none() && cx.parent(e).is_some_and(|parent| !cx.ty(parent).is_unit()) {
         return;
     }
     let whole = match semi {
@@ -62,12 +72,9 @@ fn needless_return(cx: &BodyCx<'_>, e: ExprId, value: Option<ExprId>, semi: Opti
     let finding = match value {
         Some(value) => {
             let text = cx.text_in(value, span).to_owned();
-            // `return if … {} else {};` as a statement would end after the `if`'s value; as
-            // the last expression it's fine.
             finding.suggest("remove `return`", whole, text, Applicability::Exact)
         }
         None => {
-            let is_arm = cx.role(e) == crate::tree::Role::Arm;
             let (message, text) = match is_arm {
                 true => ("replace `return` with a unit value", "()"),
                 false => ("remove `return`", ""),
@@ -100,10 +107,11 @@ pub fn block(cx: &BodyCx<'_>, e: ExprId, block: &Block) {
     let is_same = cx.pat_local(*pat).is_some_and(|local| cx.local(returned) == Some(local));
     let ctxt = block.span.ctxt;
     if !is_same
+        || block.span.from_expansion()
         || [cx.span(tail).ctxt, span.ctxt, cx.span(*init).ctxt] != [ctxt; 3]
         || cx.has_comment(span.to(cx.span(tail)))
         || cx.inputs.attributes_in(*span)
-        || borrows_from_block(cx, *init)
+        || cx.leaves_temporary(*init)
     {
         return;
     }
@@ -125,11 +133,3 @@ pub fn block(cx: &BodyCx<'_>, e: ExprId, block: &Block) {
     cx.lint(e, finding);
 }
 
-/// Whether a temporary in it may borrow from a local, which it would outlive as the last
-/// expression of a block before the 2024 edition.
-fn borrows_from_block(cx: &BodyCx<'_>, init: ExprId) -> bool {
-    crate::tree::any(cx.body, init, &mut |e| {
-        let is_call = matches!(cx.kind(e), ExprKind::Call(..) | ExprKind::MethodCall { .. });
-        is_call && cx.needs_drop(cx.ty(e)) && cx.may_borrow(cx.ty(e))
-    })
-}

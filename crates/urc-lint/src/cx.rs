@@ -1,13 +1,14 @@
 //! What rules on the HIR can ask: types, traits, names of the standard library, source text.
 
 use crate::Inputs;
-use crate::diag::{Finding, Report};
+use crate::diag::{Applicability, Finding, Report};
 use crate::lint::LintId;
 use crate::lint::levels::{Levels, Msrv, SetId};
 use crate::tree::{self, Links, Role};
 use std::cell::RefCell;
 use std::sync::Arc;
 use urc_hir::*;
+use urc_syntax::token::LitKind;
 use urc_span::{Span, Symbol, source_map};
 use urc_ty::infer::InferCtxt;
 use urc_ty::traits::{Eval, NoClosures, ParamEnv, Solver};
@@ -269,6 +270,30 @@ impl<'a> Cx<'a> {
     }
 }
 
+/// Whether a segment has arguments, none of them `_`.
+fn has_all_args(segment: &PathSegment) -> bool {
+    fn is_whole(ty: &Ty) -> bool {
+        match &ty.kind {
+            TyKind::Infer => false,
+            TyKind::Path(QPath::Resolved(_, path)) => {
+                (path.segments.iter().filter_map(|s| s.args.as_ref())).all(|args| args_whole(args))
+            }
+            TyKind::Ref(_, _, ty) | TyKind::Ptr(_, ty) | TyKind::Slice(ty) => is_whole(ty),
+            TyKind::Array(ty, _) => is_whole(ty),
+            TyKind::Tup(types) => types.iter().all(is_whole),
+            _ => true,
+        }
+    }
+    fn args_whole(args: &GenericArgs) -> bool {
+        args.args.iter().all(|arg| match arg {
+            GenericArg::Type(ty) => is_whole(ty),
+            GenericArg::Const(ConstArg::Infer) | GenericArg::Infer => false,
+            GenericArg::Const(_) => true,
+        })
+    }
+    segment.args.as_ref().is_some_and(|args| !args.args.is_empty() && args_whole(args))
+}
+
 pub fn has_comment(text: &str) -> bool {
     if !text.contains("//") && !text.contains("/*") {
         return false;
@@ -428,6 +453,66 @@ impl<'a> BodyCx<'a> {
     pub fn lint_pat(&self, p: PatId, finding: Finding) {
         let set = self.levels.of_node(self.pat_span(p)).unwrap_or(self.set);
         self.emit_at(set, finding);
+    }
+
+    /// Reports that an expression should be written another way.
+    pub fn replace(&self, lint: LintId, e: ExprId, message: &str, help: &str, text: String) {
+        if self.wants(lint) {
+            let span = self.span(e);
+            let finding = Finding::new(lint, span, message);
+            self.lint(e, finding.suggest(help, span, text, Applicability::Exact));
+        }
+    }
+
+    /// The same, for a fix that may need a second look.
+    pub fn replace_maybe(&self, lint: LintId, e: ExprId, message: &str, help: &str, text: String) {
+        if self.wants(lint) {
+            let span = self.span(e);
+            let finding = Finding::new(lint, span, message);
+            self.lint(e, finding.suggest(help, span, text, Applicability::Maybe));
+        }
+    }
+
+    /// From the name of a method to the end of the call.
+    pub fn call_span(&self, e: ExprId, method: &Method<'_>) -> Span {
+        Span {
+            lo: method.name_span.lo,
+            ..self.span(e)
+        }
+    }
+
+    /// Reports that the last call can go: `help` says so.
+    pub fn drop_call(&self, lint: LintId, e: ExprId, m: &Method<'_>, message: &str, help: &str) {
+        if self.wants(lint) {
+            let span = Span {
+                lo: self.span(m.receiver).hi,
+                ..self.span(e)
+            };
+            let finding = Finding::new(lint, span, message);
+            self.lint(e, finding.suggest(help, span, "", Applicability::Exact));
+        }
+    }
+
+    /// Reports that a call and the one before it can be a single call.
+    pub fn merge_calls(
+        &self,
+        lint: LintId,
+        e: ExprId,
+        first: &Method<'_>,
+        message: &str,
+        help: &str,
+        text: String,
+    ) {
+        if self.wants(lint) {
+            let span = self.call_span(e, first);
+            let finding = Finding::new(lint, span, message);
+            self.lint(e, finding.suggest(help, span, text, Applicability::Exact));
+        }
+    }
+
+    /// The name of the standard library's function that a path means.
+    pub fn std_path(&self, e: ExprId) -> Option<&'static str> {
+        self.std_name(self.path_def(e)?)
     }
 
     pub fn is_on(&self, e: ExprId, lint: LintId) -> bool {
@@ -733,6 +818,191 @@ impl<'a> BodyCx<'a> {
         }
     }
 
+    /// Whether it's `|x| x` or `identity`.
+    pub fn is_identity(&self, f: ExprId) -> bool {
+        if let Some(def) = self.path_def(f) {
+            return self.std_name(def) == Some("convert::identity");
+        }
+        self.closure1(f).is_some_and(|(pat, body)| {
+            let body = self.peel_blocks(body);
+            !self.is_adjusted(body) && self.mirrors(pat, body)
+        })
+    }
+
+    /// Whether an expression builds again what a pattern took apart.
+    pub fn mirrors(&self, pat: PatId, e: ExprId) -> bool {
+        if self.types.pat_adjustments.get(&pat).is_some_and(|refs| !refs.is_empty()) {
+            return false;
+        }
+        match (self.pat(pat), self.kind(e)) {
+            (
+                PatKind::Binding {
+                    mode: BindingMode::Value { .. },
+                    local,
+                    sub: None,
+                },
+                _,
+            ) => self.local(e) == Some(*local),
+            (PatKind::Tuple { pats, rest: None }, ExprKind::Tuple(es)) => {
+                pats.len() == es.len()
+                    && pats.iter().zip(es).all(|(&pat, &e)| self.mirrors(pat, e))
+            }
+            _ => false,
+        }
+    }
+
+    /// The pattern of the `let` that an expression is the initializer of, with its type.
+    pub fn let_of(&self, e: ExprId) -> Option<(PatId, Option<&'a Ty>)> {
+        if self.role(e) != Role::Init {
+            return None;
+        }
+        let (ExprKind::Block(block, _) | ExprKind::Loop { body: block, .. }) =
+            self.kind(self.parent(e)?)
+        else {
+            return None;
+        };
+        block.stmts.iter().find_map(|stmt| match &stmt.kind {
+            StmtKind::Let { pat, ty, init, .. } if *init == Some(e) => Some((*pat, ty.as_ref())),
+            _ => None,
+        })
+    }
+
+    /// Whether the type of an expression doesn't hang on what's done with it. After clippy's
+    /// `expr_type_is_certain`.
+    pub fn is_certain(&self, e: ExprId) -> bool {
+        match self.kind(e) {
+            ExprKind::Lit(lit) => {
+                !matches!(lit.kind, LitKind::Integer | LitKind::Float) || !lit.suffix.as_str().is_empty()
+            }
+            ExprKind::Path(QPath::Resolved(_, path)) => match path.res {
+                Res::Local(local) => self.is_local_certain(LocalId(local)),
+                Res::Def(DefKind::Const | DefKind::Static { .. } | DefKind::AssocConst, _) => true,
+                Res::ConstParam { .. } => true,
+                Res::Def(_, def) => {
+                    self.tcx.generics_of(def).count() == 0
+                        || path.segments.iter().any(|segment| has_all_args(segment))
+                }
+                _ => false,
+            },
+            ExprKind::Path(QPath::TypeRelative(ty, segment)) => {
+                let is_generic = self.path_def(e).is_none_or(|def| {
+                    self.tcx.generics_of(def).own_count() != 0
+                });
+                (!is_generic || has_all_args(segment)) && self.is_ty_certain(ty)
+            }
+            ExprKind::Call(f, args) => {
+                self.is_certain(*f)
+                    || matches!(self.path_res(*f), Some(Res::Def(DefKind::Ctor(..), _)))
+                        && !args.is_empty()
+                        && args.iter().all(|&arg| self.is_certain(arg))
+                        && self.wrapped(e).is_none_or(|(name, _)| name == "Some")
+            }
+            ExprKind::MethodCall {
+                receiver, segment, ..
+            } => {
+                let is_generic = self.callee(e).is_none_or(|def| {
+                    self.tcx.generics_of(def).own_count() != 0
+                });
+                (!is_generic || has_all_args(segment)) && self.is_certain(*receiver)
+            }
+            ExprKind::Field(base, _) => self.is_certain(*base),
+            ExprKind::Index(base, _, _) => self.is_certain(*base),
+            ExprKind::AddrOf(_, _, inner) | ExprKind::Unary(_, inner) => self.is_certain(*inner),
+            ExprKind::Tuple(es) => es.iter().all(|&e| self.is_certain(e)),
+            ExprKind::Array(es) => es.iter().any(|&e| self.is_certain(e)),
+            ExprKind::Cast(_, ty) => self.is_ty_certain(ty),
+            ExprKind::Struct { .. } => match self.ty(e).kind() {
+                Kind::Adt(_, args) => args.is_empty(),
+                _ => false,
+            },
+            ExprKind::Block(block, _) => block.tail.is_some_and(|tail| self.is_certain(tail)),
+            ExprKind::If { then, els, .. } => {
+                self.is_certain(*then) || els.is_some_and(|els| self.is_certain(els))
+            }
+            ExprKind::Match { .. } if let Some(e) = self.tried(e) => self.is_certain(e),
+            ExprKind::Match { arms, .. } => arms.iter().any(|arm| self.is_certain(arm.body)),
+            _ => false,
+        }
+    }
+
+    pub fn is_local_certain(&self, local: LocalId) -> bool {
+        let pat = self.body.local(local).pat;
+        if self.body.kind == BodyKind::Fn && self.body.params.contains(&pat) {
+            return true;
+        }
+        if let Some((init, ty)) = self.let_with(pat) {
+            return match ty {
+                Some(ty) => self.is_ty_certain(ty),
+                None => init.is_some_and(|init| self.is_certain(init)),
+            };
+        }
+        false
+    }
+
+    /// The initializer and type of the `let` whose pattern this is.
+    pub fn let_with(&self, pat: PatId) -> Option<(Option<ExprId>, Option<&'a Ty>)> {
+        self.body.exprs.iter().find_map(|e| {
+            let (ExprKind::Block(block, _) | ExprKind::Loop { body: block, .. }) = &e.kind else {
+                return None;
+            };
+            block.stmts.iter().find_map(|stmt| match &stmt.kind {
+                StmtKind::Let { pat: p, ty, init, .. } if *p == pat => Some((*init, ty.as_ref())),
+                _ => None,
+            })
+        })
+    }
+
+    fn is_ty_certain(&self, ty: &Ty) -> bool {
+        match &ty.kind {
+            TyKind::Path(QPath::Resolved(_, path)) => {
+                let Some(segment) = path.segments.last() else {
+                    return false;
+                };
+                match path.res {
+                    Res::Def(DefKind::Struct | DefKind::Enum | DefKind::Union, def) => {
+                        self.tcx.generics_of(def).count() == 0 || has_all_args(segment)
+                    }
+                    Res::Def(DefKind::Trait, _) => false,
+                    _ => true,
+                }
+            }
+            TyKind::Path(_) => false,
+            TyKind::Ref(_, _, ty) | TyKind::Ptr(_, ty) | TyKind::Slice(ty) | TyKind::Array(ty, _) => {
+                self.is_ty_certain(ty)
+            }
+            TyKind::Tup(types) => types.iter().all(|ty| self.is_ty_certain(ty)),
+            TyKind::Infer => false,
+            _ => true,
+        }
+    }
+
+    pub fn lit(&self, e: ExprId) -> Option<&'a Lit> {
+        match self.kind(e) {
+            ExprKind::Lit(lit) => Some(lit),
+            _ => None,
+        }
+    }
+
+    /// The value of an integer literal.
+    pub fn int_lit(&self, e: ExprId) -> Option<u128> {
+        let lit = self.lit(e)?;
+        match lit.kind {
+            LitKind::Integer => urc_ty::consteval::parse_int_lit(lit.symbol.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn is_lit(&self, e: ExprId, value: u128) -> bool {
+        self.int_lit(e) == Some(value)
+    }
+
+    pub fn bool_lit(&self, e: ExprId) -> Option<bool> {
+        match self.lit(e)? {
+            lit if lit.kind == LitKind::Bool => Some(lit.symbol.as_str() == "true"),
+            _ => None,
+        }
+    }
+
     /// The body of `|| …`.
     pub fn closure0(&self, e: ExprId) -> Option<ExprId> {
         match self.kind(e) {
@@ -782,6 +1052,43 @@ impl<'a> BodyCx<'a> {
             PatKind::Binding { mode, local, sub: None } => Some((*local, *mode)),
             _ => None,
         }
+    }
+
+    /// Whether a value in it that isn't moved on, dropped at the end of the statement, may
+    /// borrow from a local: as the last expression of a block it could outlive that.
+    pub fn leaves_temporary(&self, e: ExprId) -> bool {
+        tree::any_here(self.body, e, &mut |e| {
+            let is_new = matches!(
+                self.kind(e),
+                ExprKind::Call(..) | ExprKind::MethodCall { .. } | ExprKind::Struct { .. }
+            );
+            let is_kept = match self.role(e) {
+                Role::Receiver => {
+                    let steps = self.types.adjustments.get(&e);
+                    steps.is_some_and(|steps| !steps.is_empty())
+                        || self.parent(e).is_some_and(|p| matches!(self.kind(p), ExprKind::Index(..)))
+                }
+                Role::Operand | Role::Scrutinee => true,
+                _ => false,
+            };
+            is_new && is_kept && self.needs_drop(self.ty(e)) && self.may_borrow(self.ty(e))
+        })
+    }
+
+    /// Whether its value is known when compiling: literals, constants and operators on them.
+    pub fn is_constant(&self, e: ExprId) -> bool {
+        !tree::any(self.body, e, &mut |e| match self.kind(e) {
+            ExprKind::Lit(_) | ExprKind::Tuple(_) | ExprKind::Array(_) => false,
+            ExprKind::Binary(..) | ExprKind::Unary(..) => self.types.overloaded.contains_key(&e),
+            ExprKind::Cast(..) | ExprKind::AddrOf(..) => false,
+            ExprKind::Block(block, None) => !block.stmts.is_empty(),
+            ExprKind::Path(_) => !matches!(
+                self.path_res(e),
+                Some(Res::Def(DefKind::Const | DefKind::AssocConst | DefKind::Ctor(..), _))
+            ),
+            ExprKind::Call(f, _) => !matches!(self.path_res(*f), Some(Res::Def(DefKind::Ctor(..), _))),
+            _ => true,
+        })
     }
 
     /// Whether an expression has no effects and always gives the same (or can't fail).

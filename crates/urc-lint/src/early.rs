@@ -453,6 +453,7 @@ impl<'a> EarlyCx<'a> {
         if e.attrs.is_empty() {
             return self.expr_inside(e);
         }
+        self.levels.record_attributes(e.span);
         self.with(&e.attrs, e.span, |cx| {
             rules::early_attributes(cx, &e.attrs, e.span);
             cx.expr_inside(e);

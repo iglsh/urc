@@ -68,6 +68,8 @@ pub struct Levels {
     /// The sets of the nodes in bodies that aren't their item's.
     nodes: FxHashMap<Node, SetId>,
     defs: FxHashMap<DefId, SetId>,
+    /// The expressions with attributes.
+    attributed: FxHashSet<Node>,
     /// The definitions that are only there when testing.
     tests: FxHashSet<DefId>,
     expectations: Vec<Expectation>,
@@ -92,6 +94,7 @@ impl Levels {
             nodes: FxHashMap::default(),
             defs: FxHashMap::default(),
             tests: FxHashSet::default(),
+            attributed: FxHashSet::default(),
             expectations: Vec::new(),
             silent: LintId::all()
                 .map(|id| id.lint().group.default_level() == Level::Allow)
@@ -178,6 +181,14 @@ impl Levels {
 
     pub fn record_def(&mut self, def: DefId, set: SetId) {
         self.defs.insert(def, set);
+    }
+
+    pub fn record_attributes(&mut self, span: Span) {
+        self.attributed.insert(node(span));
+    }
+
+    pub fn has_attributes(&self, span: Span) -> bool {
+        self.attributed.contains(&node(span))
     }
 
     pub fn record_test(&mut self, def: DefId) {

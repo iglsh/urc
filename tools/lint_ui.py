@@ -219,7 +219,9 @@ def main():
             for (lint, line, file), count in found.items():
                 scores[lint][kind] += count
                 if kind != "matched" and (verbose == "all" or verbose and verbose in lint):
-                    print(f"{kind:>7} {lint.removeprefix('clippy::')} {test.name}:{line}")
+                    source = test.path.read_text().splitlines()[line - 1:line] if file == test.path.name else [file]
+                    print(f"{kind:>7} {lint.removeprefix('clippy::')} {test.name}:{line}: "
+                          + "".join(source).strip()[:110])
     total = Counter()
     for lint, score in sorted(scores.items(), key=lambda s: (-s[1]["false"], -s[1]["missed"])):
         total.update(score)

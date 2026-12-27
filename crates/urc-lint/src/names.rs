@@ -31,6 +31,10 @@ impl StdNames {
         self.krates.contains(&tcx.hir.def_krates[def.0 as usize])
     }
 
+    pub fn is_std_crate(&self, krate: u32) -> bool {
+        self.krates.contains(&krate)
+    }
+
     pub fn ty(&self, tcx: &TyCtxt<'_>, def: DefId) -> Option<&'static str> {
         self.is_std(tcx, def).then(|| tcx.hir.name(def).as_str())
     }

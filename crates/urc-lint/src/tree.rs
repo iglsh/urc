@@ -1,6 +1,22 @@
 //! Bodies as trees: what's directly inside an expression, and what it is there.
 
 use urc_hir::*;
+use urc_span::Span;
+
+pub trait SpanExt {
+    fn with_lo(self, lo: u32) -> Self;
+    fn with_hi(self, hi: u32) -> Self;
+}
+
+impl SpanExt for Span {
+    fn with_lo(self, lo: u32) -> Span {
+        Span { lo, ..self }
+    }
+
+    fn with_hi(self, hi: u32) -> Span {
+        Span { hi, ..self }
+    }
+}
 
 /// What an expression is to the one around it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

@@ -15,14 +15,11 @@ SOURCE = CRATE / "src"
 
 
 def used():
-    """The lints that rules name."""
+    """The names in capitals that rules use: of these, the ones that are lints have a rule."""
     names = set()
     for path in SOURCE.rglob("*.rs"):
         if path.name != "table.rs":
-            text = path.read_text()
-            names |= set(re.findall(r"\blint::([A-Z][A-Z0-9_]+)\b", text))
-            for group in re.findall(r"\blint::\{(.*?)\}", text, re.S):
-                names |= set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", group))
+            names |= set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", path.read_text()))
     return names
 
 
@@ -79,9 +76,6 @@ def main():
             title = name.lower() if group.startswith("Rustc") else f"clippy::{name.lower()}"
             explanations.append(f"\x1e{title}\n{long}\n")
     out += ["}", ""]
-    unknown = rules - seen
-    if unknown:
-        sys.exit(f"no such lints: {sorted(unknown)}")
     out.append("pub const RUSTC_GROUPS: &[(&str, &[&str])] = &[")
     for name, members in rustc_groups():
         out.append(f'    ("{name}", &[')

@@ -1,4 +1,815 @@
-clippy::let_and_return
+clippy::bind_instead_of_map
+### What it does
+Checks for usage of `_.and_then(|x| Some(y))`, `_.and_then(|x| Ok(y))`
+or `_.or_else(|x| Err(y))`.
+
+### Why is this bad?
+This can be written more concisely as `_.map(|x| y)` or `_.map_err(|x| y)`.
+
+### Example
+```rust
+let _ = opt().and_then(|s| Some(s.len()));
+let _ = res().and_then(|s| if s.len() == 42 { Ok(10) } else { Ok(20) });
+let _ = res().or_else(|s| if s.len() == 42 { Err(10) } else { Err(20) });
+```
+
+The correct use would be:
+
+```rust
+let _ = opt().map(|s| s.len());
+let _ = res().map(|s| if s.len() == 42 { 10 } else { 20 });
+let _ = res().map_err(|s| if s.len() == 42 { 10 } else { 20 });
+```
+clippy::bytes_count_to_len
+### What it does
+It checks for `str::bytes().count()` and suggests replacing it with
+`str::len()`.
+
+### Why is this bad?
+`str::bytes().count()` is longer and may not be as performant as using
+`str::len()`.
+
+### Example
+```rust
+"hello".bytes().count();
+String::from("hello").bytes().count();
+```
+Use instead:
+```rust
+"hello".len();
+String::from("hello").len();
+```
+clippy::bytes_nth
+### What it does
+Checks for the use of `.bytes().nth()`.
+
+### Why is this bad?
+`.as_bytes().get()` is more efficient and more
+readable.
+
+### Example
+```rust
+"Hello".bytes().nth(3);
+```
+
+Use instead:
+```rust
+"Hello".as_bytes().get(3);
+```
+clippy::case_sensitive_file_extension_comparisons
+### What it does
+Checks for calls to `ends_with` with possible file extensions
+and suggests to use a case-insensitive approach instead.
+
+### Why is this bad?
+`ends_with` is case-sensitive and may not detect files with a valid extension.
+
+### Example
+```rust
+fn is_rust_file(filename: &str) -> bool {
+    filename.ends_with(".rs")
+}
+```
+Use instead:
+```rust
+fn is_rust_file(filename: &str) -> bool {
+    let filename = std::path::Path::new(filename);
+    filename.extension()
+        .map_or(false, |ext| ext.eq_ignore_ascii_case("rs"))
+}
+```
+clippy::chars_last_cmp
+### What it does
+Checks for usage of `_.chars().last()` or
+`_.chars().next_back()` on a `str` to check if it ends with a given char.
+
+### Why is this bad?
+Readability, this can be written more concisely as
+`_.ends_with(_)`.
+
+### Example
+```rust
+name.chars().last() == Some('_') || name.chars().next_back() == Some('-');
+```
+
+Use instead:
+```rust
+name.ends_with('_') || name.ends_with('-');
+```
+clippy::chars_next_cmp
+### What it does
+Checks for usage of `.chars().next()` on a `str` to check
+if it starts with a given char.
+
+### Why is this bad?
+Readability, this can be written more concisely as
+`_.starts_with(_)`.
+
+### Example
+```rust
+let name = "foo";
+if name.chars().next() == Some('_') {};
+```
+
+Use instead:
+```rust
+let name = "foo";
+if name.starts_with('_') {};
+```
+clippy::clear_with_drain
+### What it does
+Checks for usage of `.drain(..)` for the sole purpose of clearing a container.
+
+### Why is this bad?
+This creates an unnecessary iterator that is dropped immediately.
+
+Calling `.clear()` also makes the intent clearer.
+
+### Example
+```rust
+let mut v = vec![1, 2, 3];
+v.drain(..);
+```
+Use instead:
+```rust
+let mut v = vec![1, 2, 3];
+v.clear();
+```
+clippy::cloned_instead_of_copied
+### What it does
+Checks for usage of `cloned()` on an `Iterator` or `Option` where
+`copied()` could be used instead.
+
+### Why is this bad?
+`copied()` is better because it guarantees that the type being cloned
+implements `Copy`.
+
+### Example
+```rust
+[1, 2, 3].iter().cloned();
+```
+Use instead:
+```rust
+[1, 2, 3].iter().copied();
+```
+clippy::clone_on_copy
+### What it does
+Checks for usage of `.clone()` on a `Copy` type.
+
+### Why is this bad?
+The only reason `Copy` types implement `Clone` is for
+generics, not for using the `clone` method on a concrete type.
+
+### Example
+```rust
+42u64.clone();
+```
+clippy::clone_on_ref_ptr
+### What it does
+Checks for usage of `.clone()` on a ref-counted pointer,
+(`Rc`, `Arc`, `rc::Weak`, or `sync::Weak`), and suggests calling Clone via unified
+function syntax instead (e.g., `Rc::clone(foo)`).
+
+### Why restrict this?
+Calling `.clone()` on an `Rc`, `Arc`, or `Weak`
+can obscure the fact that only the pointer is being cloned, not the underlying
+data.
+
+### Example
+```rust
+let x = Rc::new(1);
+
+x.clone();
+```
+
+Use instead:
+```rust
+Rc::clone(&x);
+```
+clippy::double_ended_iterator_last
+### What it does
+
+Checks for `Iterator::last` being called on a `DoubleEndedIterator`, which can be replaced
+with `DoubleEndedIterator::next_back`.
+
+### Why is this bad?
+
+`Iterator::last` is implemented by consuming the iterator, which is unnecessary if
+the iterator is a `DoubleEndedIterator`. Since Rust traits do not allow specialization,
+`Iterator::last` cannot be optimized for `DoubleEndedIterator`.
+
+### Known issues
+
+The suggestion may change code behavior when an iterator adapter has side effects. For example,
+a `move` closure passed to `filter` may mutate captured state. Replacing `last()` with `next_back()`
+changes the order in which the closure is evaluated, which could change the final result.
+
+### Example
+```rust
+let last_arg = "echo hello world".split(' ').last();
+```
+Use instead:
+```rust
+let last_arg = "echo hello world".split(' ').next_back();
+```
+clippy::drain_collect
+### What it does
+Checks for calls to `.drain()` that clear the collection, immediately followed by a call to `.collect()`.
+
+> "Collection" in this context refers to any type with a `drain` method:
+> `Vec`, `VecDeque`, `BinaryHeap`, `HashSet`,`HashMap`, `String`
+
+### Why is this bad?
+Using `mem::take` is faster as it avoids the allocation.
+When using `mem::take`, the old collection is replaced with an empty one and ownership of
+the old collection is returned.
+
+### Known issues
+`mem::take(&mut vec)` is almost equivalent to `vec.drain(..).collect()`, except that
+it also moves the **capacity**. The user might have explicitly written it this way
+to keep the capacity on the original `Vec`.
+
+### Example
+```rust
+fn remove_all(v: &mut Vec<i32>) -> Vec<i32> {
+    v.drain(..).collect()
+}
+```
+Use instead:
+```rust
+use std::mem;
+fn remove_all(v: &mut Vec<i32>) -> Vec<i32> {
+    mem::take(v)
+}
+```
+clippy::err_expect
+### What it does
+Checks for `.err().expect()` calls on the `Result` type.
+
+### Why is this bad?
+`.expect_err()` can be called directly to avoid the extra type conversion from `err()`.
+
+### Example
+```rust
+let x: Result<u32, &str> = Ok(10);
+x.err().expect("Testing err().expect()");
+```
+Use instead:
+```rust
+let x: Result<u32, &str> = Ok(10);
+x.expect_err("Testing expect_err");
+```
+clippy::expect_used
+### What it does
+Checks for `.expect()` or `.expect_err()` calls on `Result`s and `.expect()` call on `Option`s.
+
+### Why restrict this?
+Usually it is better to handle the `None` or `Err` case.
+Still, for a lot of quick-and-dirty code, `expect` is a good choice, which is why
+this lint is `Allow` by default.
+
+`result.expect()` will let the thread panic on `Err`
+values. Normally, you want to implement more sophisticated error handling,
+and propagate errors upwards with `?` operator.
+
+### Examples
+```rust
+option.expect("one");
+result.expect("one");
+```
+
+Use instead:
+```rust
+option?;
+
+// or
+
+result?;
+```
+clippy::extend_with_drain
+### What it does
+Checks for use of `extend()` and `drain()` methods to transfer items from one `Vec`,
+`VecDeque`, or `BinaryHeap` to another.
+
+### Why is this bad?
+Using `append()` instead of `extend()` is more concise, and faster because the
+`append()` method can take advantage of knowledge of the collection’s structure.
+
+### Example
+```rust
+let mut a = vec![1, 2, 3];
+let mut b = vec![4, 5, 6];
+
+a.extend(b.drain(..));
+```
+
+Use instead:
+```rust
+let mut a = vec![1, 2, 3];
+let mut b = vec![4, 5, 6];
+
+a.append(&mut b);
+```
+clippy::filter_map_bool_then
+### What it does
+Checks for usage of `bool::then` in `Iterator::filter_map`.
+
+### Why is this bad?
+This can be written with `filter` then `map` instead, which would reduce nesting and
+separates the filtering from the transformation phase. This comes with no cost to
+performance and is just cleaner.
+
+### Limitations
+Does not lint `bool::then_some`, as it eagerly evaluates its arguments rather than lazily.
+This can create differing behavior, so better safe than sorry.
+
+### Example
+```rust
+_ = v.into_iter().filter_map(|i| (i % 2 == 0).then(|| really_expensive_fn(i)));
+```
+Use instead:
+```rust
+_ = v.into_iter().filter(|i| i % 2 == 0).map(|i| really_expensive_fn(i));
+```
+clippy::filter_map_identity
+### What it does
+Checks for usage of `filter_map(|x| x)`.
+
+### Why is this bad?
+Readability, this can be written more concisely by using `flatten`.
+
+### Example
+```rust
+iter.filter_map(|x| x);
+```
+Use instead:
+```rust
+iter.flatten();
+```
+clippy::filter_map_next
+### What it does
+Checks for usage of `_.filter_map(_).next()`.
+
+### Why is this bad?
+Readability, this can be written more concisely as
+`_.find_map(_)`.
+
+### Example
+```rust
+ (0..3).filter_map(|x| if x == 2 { Some(x) } else { None }).next();
+```
+Can be written as
+
+```rust
+ (0..3).find_map(|x| if x == 2 { Some(x) } else { None });
+```
+clippy::filter_next
+### What it does
+Checks for usage of `_.filter(_).next()`.
+
+### Why is this bad?
+Readability, this can be written more concisely as
+`_.find(_)`.
+
+### Example
+```rust
+vec.iter().filter(|x| **x == 0).next();
+```
+
+Use instead:
+```rust
+vec.iter().find(|x| **x == 0);
+```
+clippy::flat_map_identity
+### What it does
+Checks for usage of `flat_map(|x| x)`.
+
+### Why is this bad?
+Readability, this can be written more concisely by using `flatten`.
+
+### Example
+```rust
+iter.flat_map(|x| x);
+```
+Can be written as
+```rust
+iter.flatten();
+```
+clippy::flat_map_option
+### What it does
+Checks for usage of `Iterator::flat_map()` where `filter_map()` could be
+used instead.
+
+### Why is this bad?
+`filter_map()` is known to always produce 0 or 1 output items per input item,
+rather than however many the inner iterator type produces.
+Therefore, it maintains the upper bound in `Iterator::size_hint()`,
+and communicates to the reader that the input items are not being expanded into
+multiple output items without their having to notice that the mapping function
+returns an `Option`.
+
+### Example
+```rust
+let nums: Vec<i32> = ["1", "2", "whee!"].iter().flat_map(|x| x.parse().ok()).collect();
+```
+Use instead:
+```rust
+let nums: Vec<i32> = ["1", "2", "whee!"].iter().filter_map(|x| x.parse().ok()).collect();
+```
+clippy::format_push_string
+### What it does
+Detects cases where the result of a `format!` call is
+appended to an existing `String`.
+
+### Why is this bad?
+Introduces an extra, avoidable heap allocation.
+
+### Known problems
+`format!` returns a `String` but `write!` returns a `Result`.
+Thus you are forced to ignore the `Err` variant to achieve the same API.
+
+While using `write!` in the suggested way should never fail, this isn't necessarily clear to the programmer.
+
+### Example
+```rust
+let mut s = String::new();
+s += &format!("0x{:X}", 1024);
+s.push_str(&format!("0x{:X}", 1024));
+```
+Use instead:
+```rust
+use std::fmt::Write as _; // import without risk of name clashing
+
+let mut s = String::new();
+let _ = write!(s, "0x{:X}", 1024);
+```
+clippy::get_first
+### What it does
+Checks for usage of `x.get(0)` instead of
+`x.first()` or `x.front()`.
+
+### Why is this bad?
+Using `x.first()` for `Vec`s and slices or `x.front()`
+for `VecDeque`s is easier to read and has the same result.
+
+### Example
+```rust
+let x = vec![2, 3, 5];
+let first_element = x.get(0);
+```
+
+Use instead:
+```rust
+let x = vec![2, 3, 5];
+let first_element = x.first();
+```
+clippy::get_last_with_len
+### What it does
+Checks for usage of `x.get(x.len() - 1)` instead of
+`x.last()`.
+
+### Why is this bad?
+Using `x.last()` is easier to read and has the same
+result.
+
+Note that using `x[x.len() - 1]` is semantically different from
+`x.last()`.  Indexing into the array will panic on out-of-bounds
+accesses, while `x.get()` and `x.last()` will return `None`.
+
+There is another lint (`get_unwrap`) that covers the case of using
+`x.get(index).unwrap()` instead of `x[index]`.
+
+### Example
+```rust
+let x = vec![2, 3, 5];
+let last_element = x.get(x.len() - 1);
+```
+
+Use instead:
+```rust
+let x = vec![2, 3, 5];
+let last_element = x.last();
+```
+clippy::get_unwrap
+### What it does
+Checks for usage of `.get().unwrap()` (or
+`.get_mut().unwrap`) on a standard library type which implements `Index`
+
+### Why restrict this?
+Using the Index trait (`[]`) is more clear and more
+concise.
+
+### Known problems
+Not a replacement for error handling: Using either
+`.unwrap()` or the Index trait (`[]`) carries the risk of causing a `panic`
+if the value being accessed is `None`. If the use of `.get().unwrap()` is a
+temporary placeholder for dealing with the `Option` type, then this does
+not mitigate the need for error handling. If there is a chance that `.get()`
+will be `None` in your program, then it is advisable that the `None` case
+is handled in a future refactor instead of using `.unwrap()` or the Index
+trait.
+
+### Example
+```rust
+let mut some_vec = vec![0, 1, 2, 3];
+let last = some_vec.get(3).unwrap();
+*some_vec.get_mut(0).unwrap() = 1;
+```
+The correct use would be:
+```rust
+let mut some_vec = vec![0, 1, 2, 3];
+let last = some_vec[3];
+some_vec[0] = 1;
+```
+clippy::implicit_clone
+### What it does
+Checks for the usage of `_.to_owned()`, `vec.to_vec()`, or similar when calling `_.clone()` would be clearer.
+
+### Why is this bad?
+These methods do the same thing as `_.clone()` but may be confusing as
+to why we are calling `to_vec` on something that is already a `Vec` or calling `to_owned` on something that is already owned.
+
+### Example
+```rust
+let a = vec![1, 2, 3];
+let b = a.to_vec();
+let c = a.to_owned();
+```
+Use instead:
+```rust
+let a = vec![1, 2, 3];
+let b = a.clone();
+let c = a.clone();
+```
+clippy::inefficient_to_string
+### What it does
+Checks for usage of `.to_string()` on an `&&T` where
+`T` implements `ToString` directly (like `&&str` or `&&String`).
+
+### Why is this bad?
+In versions of the compiler before Rust 1.82.0, this bypasses the specialized
+implementation of `ToString` and instead goes through the more expensive string
+formatting facilities.
+
+### Example
+```rust
+// Generic implementation for `T: Display` is used (slow)
+["foo", "bar"].iter().map(|s| s.to_string());
+
+// OK, the specialized impl is used
+["foo", "bar"].iter().map(|&s| s.to_string());
+```
+clippy::inspect_for_each
+### What it does
+Checks for usage of `inspect().for_each()`.
+
+### Why is this bad?
+It is the same as performing the computation
+inside `inspect` at the beginning of the closure in `for_each`.
+
+### Example
+```rust
+[1,2,3,4,5].iter()
+.inspect(|&x| println!("inspect the number: {}", x))
+.for_each(|&x| {
+    assert!(x >= 0);
+});
+```
+Can be written as
+```rust
+[1,2,3,4,5].iter()
+.for_each(|&x| {
+    println!("inspect the number: {}", x);
+    assert!(x >= 0);
+});
+```
+clippy::into_iter_on_ref
+### What it does
+Checks for `into_iter` calls on references which should be replaced by `iter`
+or `iter_mut`.
+
+### Why is this bad?
+Readability. Calling `into_iter` on a reference will not move out its
+content into the resulting iterator, which is confusing. It is better just call `iter` or
+`iter_mut` directly.
+
+### Example
+```rust
+(&vec).into_iter();
+```
+
+Use instead:
+```rust
+(&vec).iter();
+```
+clippy::is_digit_ascii_radix
+### What it does
+Finds usages of [`char::is_digit`](https://doc.rust-lang.org/stable/std/primitive.char.html#method.is_digit) that
+can be replaced with [`is_ascii_digit`](https://doc.rust-lang.org/stable/std/primitive.char.html#method.is_ascii_digit) or
+[`is_ascii_hexdigit`](https://doc.rust-lang.org/stable/std/primitive.char.html#method.is_ascii_hexdigit).
+
+### Why is this bad?
+`is_digit(..)` is slower and requires specifying the radix.
+
+### Example
+```rust
+let c: char = '6';
+c.is_digit(10);
+c.is_digit(16);
+```
+Use instead:
+```rust
+let c: char = '6';
+c.is_ascii_digit();
+c.is_ascii_hexdigit();
+```
+clippy::iterator_step_by_zero
+### What it does
+Checks for calling `.step_by(0)` on iterators which panics.
+
+### Why is this bad?
+This very much looks like an oversight. Use `panic!()` instead if you
+actually intend to panic.
+
+### Example
+```rust
+for x in (0..100).step_by(0) {
+    //..
+}
+```
+clippy::iter_cloned_collect
+### What it does
+Checks for the use of `.cloned().collect()` on slice to
+create a `Vec`.
+
+### Why is this bad?
+`.to_vec()` is clearer
+
+### Example
+```rust
+let s = [1, 2, 3, 4, 5];
+let s2: Vec<isize> = s[..].iter().cloned().collect();
+```
+The better use would be:
+```rust
+let s = [1, 2, 3, 4, 5];
+let s2: Vec<isize> = s.to_vec();
+```
+clippy::iter_count
+### What it does
+Checks for the use of `.iter().count()`.
+
+### Why is this bad?
+`.len()` is more efficient and more
+readable.
+
+### Example
+```rust
+let some_vec = vec![0, 1, 2, 3];
+
+some_vec.iter().count();
+&some_vec[..].iter().count();
+```
+
+Use instead:
+```rust
+let some_vec = vec![0, 1, 2, 3];
+
+some_vec.len();
+&some_vec[..].len();
+```
+clippy::iter_next_slice
+### What it does
+Checks for usage of `iter().next()` or `iter_mut().next()` on a Slice or an Array
+
+### Why is this bad?
+These can be shortened into `.first()` or `.first_mut()`
+
+### Example
+```rust
+a[2..].iter().next();
+b.iter().next();
+c.iter_mut().next();
+```
+should be written as:
+```rust
+a.get(2);
+b.first();
+c.first_mut();
+```
+clippy::iter_nth
+### What it does
+Checks for usage of `.iter().nth()`/`.iter_mut().nth()` on standard library types that have
+equivalent `.get()`/`.get_mut()` methods.
+
+### Why is this bad?
+`.get()` and `.get_mut()` are equivalent but more concise.
+
+### Example
+```rust
+let some_vec = vec![0, 1, 2, 3];
+let bad_vec = some_vec.iter().nth(3);
+let bad_slice = &some_vec[..].iter().nth(3);
+```
+The correct use would be:
+```rust
+let some_vec = vec![0, 1, 2, 3];
+let bad_vec = some_vec.get(3);
+let bad_slice = &some_vec[..].get(3);
+```
+clippy::iter_nth_zero
+### What it does
+Checks for the use of `iter.nth(0)`.
+
+### Why is this bad?
+`iter.next()` is equivalent to
+`iter.nth(0)`, as they both consume the next element,
+ but is more readable.
+
+### Example
+```rust
+let x = s.iter().nth(0);
+```
+
+Use instead:
+```rust
+let x = s.iter().next();
+```
+clippy::iter_overeager_cloned
+### What it does
+Checks for usage of `_.cloned().<func>()` where call to `.cloned()` can be postponed.
+
+### Why is this bad?
+It's often inefficient to clone all elements of an iterator, when eventually, only some
+of them will be consumed.
+
+### Known Problems
+This `lint` removes the side of effect of cloning items in the iterator.
+A code that relies on that side-effect could fail.
+
+### Examples
+```rust
+vec.iter().cloned().take(10);
+vec.iter().cloned().last();
+```
+
+Use instead:
+```rust
+vec.iter().take(10).cloned();
+vec.iter().last().cloned();
+```
+clippy::iter_skip_next
+### What it does
+Checks for usage of `.skip(x).next()` on iterators.
+
+### Why is this bad?
+`.nth(x)` is cleaner
+
+### Example
+```rust
+let some_vec = vec![0, 1, 2, 3];
+let bad_vec = some_vec.iter().skip(3).next();
+let bad_slice = &some_vec[..].iter().skip(3).next();
+```
+The correct use would be:
+```rust
+let some_vec = vec![0, 1, 2, 3];
+let bad_vec = some_vec.iter().nth(3);
+let bad_slice = &some_vec[..].iter().nth(3);
+```
+clippy::iter_skip_zero
+### What it does
+Checks for usage of `.skip(0)` on iterators.
+
+### Why is this bad?
+This was likely intended to be `.skip(1)` to skip the first element, as `.skip(0)` does
+nothing. If not, the call should be removed.
+
+### Example
+```rust
+let v = vec![1, 2, 3];
+let x = v.iter().skip(0).collect::<Vec<_>>();
+let y = v.iter().collect::<Vec<_>>();
+assert_eq!(x, y);
+```
+clippy::iter_with_drain
+### What it does
+Checks for usage of `.drain(..)` on `Vec` and `VecDeque` for iteration.
+
+### Why is this bad?
+`.into_iter()` is simpler with better performance.
+
+### Example
+```rust
+let mut foo = vec![0, 1, 2, 3];
+let bar: HashSet<usize> = foo.drain(..).collect();
+```
+Use instead:
+```rust
+let foo = vec![0, 1, 2, 3];
+let bar: HashSet<usize> = foo.into_iter().collect();
+```
+clippy::let_and_return
 ### What it does
 Checks for `let`-bindings, which are subsequently
 returned.
@@ -26,6 +837,373 @@ fn foo() -> String {
     String::new()
 }
 ```
+clippy::lines_filter_map_ok
+### What it does
+Checks for usage of `lines.filter_map(Result::ok)` or `lines.flat_map(Result::ok)`
+when `lines` has type `std::io::Lines`.
+
+### Why is this bad?
+`Lines` instances might produce a never-ending stream of `Err`, in which case
+`filter_map(Result::ok)` will enter an infinite loop while waiting for an
+`Ok` variant. Calling `next()` once is sufficient to enter the infinite loop,
+even in the absence of explicit loops in the user code.
+
+This situation can arise when working with user-provided paths. On some platforms,
+`std::fs::File::open(path)` might return `Ok(fs)` even when `path` is a directory,
+but any later attempt to read from `fs` will return an error.
+
+### Known problems
+This lint suggests replacing `filter_map()` or `flat_map()` applied to a `Lines`
+instance in all cases. There are two cases where the suggestion might not be
+appropriate or necessary:
+
+- If the `Lines` instance can never produce any error, or if an error is produced
+  only once just before terminating the iterator, using `map_while()` is not
+  necessary but will not do any harm.
+- If the `Lines` instance can produce intermittent errors then recover and produce
+  successful results, using `map_while()` would stop at the first error.
+
+### Example
+```rust
+let mut lines = BufReader::new(File::open("some-path")?).lines().filter_map(Result::ok);
+// If "some-path" points to a directory, the next statement never terminates:
+let first_line: Option<String> = lines.next();
+```
+Use instead:
+```rust
+let mut lines = BufReader::new(File::open("some-path")?).lines().map_while(Result::ok);
+let first_line: Option<String> = lines.next();
+```
+clippy::manual_contains
+### What it does
+Checks for usage of `iter().any()` on slices when it can be replaced with `contains()` and suggests doing so.
+
+### Why is this bad?
+`contains()` is more concise and idiomatic, while also being faster in some cases.
+
+### Example
+```rust
+fn foo(values: &[u8]) -> bool {
+    values.iter().any(|&v| v == 10)
+}
+```
+Use instead:
+```rust
+fn foo(values: &[u8]) -> bool {
+    values.contains(&10)
+}
+```
+clippy::manual_next_back
+### What it does
+Checks for `.rev().next()` on a `DoubleEndedIterator`
+
+### Why is this bad?
+`.next_back()` is cleaner.
+
+### Example
+```rust
+foo.iter().rev().next();
+```
+Use instead:
+```rust
+foo.iter().next_back();
+```
+clippy::manual_pattern_char_comparison
+### What it does
+Checks for manual `char` comparison in string patterns
+
+### Why is this bad?
+This can be written more concisely using a `char` or an array of `char`.
+This is more readable and more optimized when comparing to only one `char`.
+
+### Example
+```rust
+"Hello World!".trim_end_matches(|c| c == '.' || c == ',' || c == '!' || c == '?');
+```
+Use instead:
+```rust
+"Hello World!".trim_end_matches(['.', ',', '!', '?']);
+```
+clippy::manual_str_repeat
+### What it does
+Checks for manual implementations of `str::repeat`
+
+### Why is this bad?
+These are both harder to read, as well as less performant.
+
+### Example
+```rust
+let x: String = std::iter::repeat('x').take(10).collect();
+```
+
+Use instead:
+```rust
+let x: String = "x".repeat(10);
+```
+clippy::map_all_any_identity
+### What it does
+Checks for usage of `.map(…)`, followed by `.all(identity)` or `.any(identity)`.
+
+### Why is this bad?
+The `.all(…)` or `.any(…)` methods can be called directly in place of `.map(…)`.
+
+### Example
+```rust
+let e1 = v.iter().map(|s| s.is_empty()).all(|a| a);
+let e2 = v.iter().map(|s| s.is_empty()).any(std::convert::identity);
+```
+Use instead:
+```rust
+let e1 = v.iter().all(|s| s.is_empty());
+let e2 = v.iter().any(|s| s.is_empty());
+```
+clippy::map_clone
+### What it does
+Checks for usage of `map(|x| x.clone())` or
+dereferencing closures for `Copy` types, on `Iterator` or `Option`,
+and suggests `cloned()` or `copied()` instead
+
+### Why is this bad?
+Readability, this can be written more concisely
+
+### Example
+```rust
+let x = vec![42, 43];
+let y = x.iter();
+let z = y.map(|i| *i);
+```
+
+The correct use would be:
+
+```rust
+let x = vec![42, 43];
+let y = x.iter();
+let z = y.cloned();
+```
+clippy::map_collect_result_unit
+### What it does
+Checks for usage of `_.map(_).collect::<Result<(), _>()`.
+
+### Why is this bad?
+Using `try_for_each` instead is more readable and idiomatic.
+
+### Example
+```rust
+(0..3).map(|t| Err(t)).collect::<Result<(), _>>();
+```
+Use instead:
+```rust
+(0..3).try_for_each(|t| Err(t));
+```
+clippy::map_err_ignore
+### What it does
+Checks for instances of `map_err(|_| Some::Enum)`
+
+### Why restrict this?
+This `map_err` throws away the original error rather than allowing the enum to
+contain and report the cause of the error.
+
+### Example
+Before:
+```rust
+use std::fmt;
+
+#[derive(Debug)]
+enum Error {
+    Indivisible,
+    Remainder(u8),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Indivisible => write!(f, "could not divide input by three"),
+            Error::Remainder(remainder) => write!(
+                f,
+                "input is not divisible by three, remainder = {}",
+                remainder
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+fn divisible_by_3(input: &str) -> Result<(), Error> {
+    input
+        .parse::<i32>()
+        .map_err(|_| Error::Indivisible)
+        .map(|v| v % 3)
+        .and_then(|remainder| {
+            if remainder == 0 {
+                Ok(())
+            } else {
+                Err(Error::Remainder(remainder as u8))
+            }
+        })
+}
+```
+
+After:
+```rust
+use std::{fmt, num::ParseIntError};
+
+#[derive(Debug)]
+enum Error {
+    Indivisible(ParseIntError),
+    Remainder(u8),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Indivisible(_) => write!(f, "could not divide input by three"),
+            Error::Remainder(remainder) => write!(
+                f,
+                "input is not divisible by three, remainder = {}",
+                remainder
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Indivisible(source) => Some(source),
+            _ => None,
+        }
+    }
+}
+
+fn divisible_by_3(input: &str) -> Result<(), Error> {
+    input
+        .parse::<i32>()
+        .map_err(Error::Indivisible)
+        .map(|v| v % 3)
+        .and_then(|remainder| {
+            if remainder == 0 {
+                Ok(())
+            } else {
+                Err(Error::Remainder(remainder as u8))
+            }
+        })
+}
+```
+clippy::map_flatten
+### What it does
+Checks for usage of `_.map(_).flatten(_)` on `Iterator`, `Option`, and `Result`.
+
+### Why is this bad?
+Readability. This can be written more concisely with `Iterator::flat_map`, `Option::and_then`, and
+`Result::and_then`.
+
+### Example
+```rust
+let vec = vec![vec![1]];
+vec.iter().map(|x| x.iter()).flatten();
+
+let opt = Some(5);
+opt.map(|x| Some(x * 2)).flatten();
+
+let res: Result<i32, String> = Ok(5);
+res.map(|x| Ok(x * 2)).flatten();
+```
+
+Use instead:
+```rust
+let vec = vec![vec![1]];
+vec.iter().flat_map(|x| x.iter());
+
+let opt = Some(5);
+opt.and_then(|x| Some(x * 2));
+
+let res: Result<i32, String> = Ok(5);
+res.and_then(|x| Ok(x * 2));
+```
+clippy::map_identity
+### What it does
+Checks for instances of `map(f)` where `f` is the identity function.
+
+### Why is this bad?
+It can be written more concisely without the call to `map`.
+
+### Example
+```rust
+let x = [1, 2, 3];
+let y: Vec<_> = x.iter().map(|x| x).map(|x| 2*x).collect();
+```
+Use instead:
+```rust
+let x = [1, 2, 3];
+let y: Vec<_> = x.iter().map(|x| 2*x).collect();
+```
+clippy::map_unwrap_or
+### What it does
+Checks the usage of `map(_).unwrap_or(_)`, `map(_).unwrap_or_default()`
+or `map(_).unwrap_or_else(_)` for `Option` and `Result` types.
+
+### Why is this bad?
+Readability, these can be written more concisely (resp.) as
+`map_or(_, _)`, `map_or_default(_)` or `map_or_else(_, _)`.
+
+### Known problems
+The order of the arguments is not in execution order
+
+### Examples
+```rust
+option.map(|a| a + 1).unwrap_or(0);
+option.map(|a| a > 10).unwrap_or(false);
+result.map(|a| vec![a]).unwrap_or_default();
+result.map(|a| a + 1).unwrap_or_else(some_function);
+```
+
+Use instead:
+```rust
+option.map_or(0, |a| a + 1);
+option.is_some_and(|a| a > 10);
+result.map_or_default(|a| vec![a]);
+result.map_or_else(some_function, |a| a + 1);
+```
+clippy::needless_as_bytes
+
+clippy::needless_option_as_deref
+### What it does
+Checks for no-op uses of `Option::{as_deref, as_deref_mut}`,
+for example, `Option<&T>::as_deref()` returns the same type.
+
+### Why is this bad?
+Redundant code and improving readability.
+
+### Example
+```rust
+let a = Some(&1);
+let b = a.as_deref(); // goes from Option<&i32> to Option<&i32>
+```
+
+Use instead:
+```rust
+let a = Some(&1);
+let b = a;
+```
+clippy::needless_option_take
+### What it does
+Checks for calling `take` function after `as_ref`.
+
+### Why is this bad?
+Redundant code. `take` writes `None` to its argument.
+In this case the modification is useless as it's a temporary that cannot be read from afterwards.
+
+### Example
+```rust
+let x = Some(3);
+x.as_ref().take();
+```
+Use instead:
+```rust
+let x = Some(3);
+x.as_ref();
+```
 clippy::needless_return
 ### What it does
 Checks for return statements at the end of a block.
@@ -45,6 +1223,808 @@ simplify to
 fn foo(x: usize) -> usize {
     x
 }
+```
+clippy::needless_splitn
+### What it does
+Checks for usage of `str::splitn` (or `str::rsplitn`) where using `str::split` would be the same.
+### Why is this bad?
+The function `split` is simpler and there is no performance difference in these cases, considering
+that both functions return a lazy iterator.
+### Example
+```rust
+let str = "key=value=add";
+let _ = str.splitn(3, '=').next().unwrap();
+```
+
+Use instead:
+```rust
+let str = "key=value=add";
+let _ = str.split('=').next().unwrap();
+```
+clippy::no_effect_replace
+### What it does
+Checks for `replace` statements which have no effect.
+
+### Why is this bad?
+It's either a mistake or confusing.
+
+### Example
+```rust
+"1234".replace("12", "12");
+"1234".replacen("12", "12", 1);
+```
+clippy::ok_expect
+### What it does
+Checks for usage of `ok().expect(..)`.
+
+Note: This lint only triggers for code marked compatible
+with versions of the compiler older than Rust 1.82.0.
+
+### Why is this bad?
+Because you usually call `expect()` on the `Result`
+directly to get a better error message.
+
+### Example
+```rust
+x.ok().expect("why did I do this again?");
+```
+
+Use instead:
+```rust
+x.expect("why did I do this again?");
+```
+clippy::option_as_ref_deref
+### What it does
+Checks for usage of `_.as_ref().map(Deref::deref)` or its aliases (such as `String::as_str`).
+
+### Why is this bad?
+Readability, this can be written more concisely as
+`_.as_deref()`.
+
+### Example
+```rust
+opt.as_ref().map(String::as_str)
+```
+Can be written as
+```rust
+opt.as_deref()
+```
+clippy::option_map_or_none
+### What it does
+Checks for usage of `_.map_or(None, _)`.
+
+### Why is this bad?
+Readability, this can be written more concisely as
+`_.and_then(_)`.
+
+### Known problems
+The order of the arguments is not in execution order.
+
+### Example
+```rust
+opt.map_or(None, |a| Some(a + 1));
+```
+
+Use instead:
+```rust
+opt.and_then(|a| Some(a + 1));
+```
+clippy::option_map_unit_fn
+### What it does
+Checks for usage of `option.map(f)` where f is a function
+or closure that returns the unit type `()`.
+
+### Why is this bad?
+Readability, this can be written more clearly with
+an if let statement
+
+### Example
+```rust
+let x: Option<String> = do_stuff();
+x.map(log_err_msg);
+x.map(|msg| log_err_msg(format_msg(msg)));
+```
+
+The correct use would be:
+
+```rust
+let x: Option<String> = do_stuff();
+if let Some(msg) = x {
+    log_err_msg(msg);
+}
+
+if let Some(msg) = x {
+    log_err_msg(format_msg(msg));
+}
+```
+clippy::or_then_unwrap
+### What it does
+Checks for `.or(…).unwrap()` calls to Options and Results.
+
+### Why is this bad?
+You should use `.unwrap_or(…)` instead for clarity.
+
+### Example
+```rust
+// Result
+let value = result.or::<Error>(Ok(fallback)).unwrap();
+
+// Option
+let value = option.or(Some(fallback)).unwrap();
+```
+Use instead:
+```rust
+// Result
+let value = result.unwrap_or(fallback);
+
+// Option
+let value = option.unwrap_or(fallback);
+```
+clippy::range_zip_with_len
+### What it does
+Checks for zipping a collection with the range of
+`0.._.len()`.
+
+### Why is this bad?
+The code is better expressed with `.enumerate()`.
+
+### Example
+```rust
+let _ = x.iter().zip(0..x.len());
+```
+
+Use instead:
+```rust
+let _ = x.iter().enumerate();
+```
+clippy::redundant_iter_cloned
+### What it does
+Checks for calls to `Iterator::cloned` where the original value could be used
+instead.
+
+### Why is this bad?
+It is not always possible for the compiler to eliminate useless allocations and
+deallocations generated by redundant `clone()`s.
+
+### Example
+```rust
+let x = vec![String::new()];
+let _ = x.iter().cloned().map(|x| x.len());
+```
+Use instead:
+```rust
+let x = vec![String::new()];
+let _ = x.iter().map(|x| x.len());
+```
+clippy::repeat_once
+### What it does
+Checks for usage of `.repeat(1)` and suggest the following method for each types.
+- `.to_string()` for `str`
+- `.clone()` for `String`
+- `.to_vec()` for `slice`
+
+The lint will evaluate constant expressions and values as arguments of `.repeat(..)` and emit a message if
+they are equivalent to `1`. (Related discussion in [rust-clippy#7306](https://github.com/rust-lang/rust-clippy/issues/7306))
+
+### Why is this bad?
+For example, `String.repeat(1)` is equivalent to `.clone()`. If cloning
+the string is the intention behind this, `clone()` should be used.
+
+### Example
+```rust
+let x = String::from("hello world").repeat(1);
+```
+Use instead:
+```rust
+let x = String::from("hello world").clone();
+```
+clippy::result_map_or_into_option
+### What it does
+Checks for usage of `_.map_or(None, Some)`.
+
+### Why is this bad?
+Readability, this can be written more concisely as
+`_.ok()`.
+
+### Example
+```rust
+assert_eq!(Some(1), r.map_or(None, Some));
+```
+
+Use instead:
+```rust
+assert_eq!(Some(1), r.ok());
+```
+clippy::result_map_unit_fn
+### What it does
+Checks for usage of `result.map(f)` where f is a function
+or closure that returns the unit type `()`.
+
+### Why is this bad?
+Readability, this can be written more clearly with
+an if let statement
+
+### Example
+```rust
+let x: Result<String, String> = do_stuff();
+x.map(log_err_msg);
+x.map(|msg| log_err_msg(format_msg(msg)));
+```
+
+The correct use would be:
+
+```rust
+let x: Result<String, String> = do_stuff();
+if let Ok(msg) = x {
+    log_err_msg(msg);
+};
+if let Ok(msg) = x {
+    log_err_msg(format_msg(msg));
+};
+```
+clippy::search_is_some
+### What it does
+Checks for an iterator or string search (such as `find()`,
+`position()`, or `rposition()`) followed by a call to `is_some()` or `is_none()`.
+
+### Why is this bad?
+Readability, this can be written more concisely as:
+* `_.any(_)`, or `_.contains(_)` for `is_some()`,
+* `!_.any(_)`, or `!_.contains(_)` for `is_none()`.
+
+### Example
+```rust
+let vec = vec![1];
+vec.iter().find(|x| **x == 0).is_some();
+
+"hello world".find("world").is_none();
+```
+
+Use instead:
+```rust
+let vec = vec![1];
+vec.iter().any(|x| *x == 0);
+
+!"hello world".contains("world");
+```
+clippy::single_char_add_str
+### What it does
+Warns when using `push_str`/`insert_str` with a single-character string literal
+where `push`/`insert` with a `char` would work fine.
+
+### Why is this bad?
+It's less clear that we are pushing a single character.
+
+### Example
+```rust
+string.insert_str(0, "R");
+string.push_str("R");
+```
+
+Use instead:
+```rust
+string.insert(0, 'R');
+string.push('R');
+```
+clippy::single_char_pattern
+### What it does
+Checks for string methods that receive a single-character
+`str` as an argument, e.g., `_.split("x")`.
+
+### Why is this bad?
+While this can make a perf difference on some systems,
+benchmarks have proven inconclusive. But at least using a
+char literal makes it clear that we are looking at a single
+character.
+
+### Known problems
+Does not catch multi-byte unicode characters. This is by
+design, on many machines, splitting by a non-ascii char is
+actually slower. Please do your own measurements instead of
+relying solely on the results of this lint.
+
+### Example
+```rust
+_.split("x");
+```
+
+Use instead:
+```rust
+_.split('x');
+```
+clippy::skip_while_next
+### What it does
+Checks for usage of `_.skip_while(condition).next()`.
+
+### Why is this bad?
+Readability, this can be written more concisely as
+`_.find(!condition)`.
+
+### Example
+```rust
+vec.iter().skip_while(|x| **x == 0).next();
+```
+
+Use instead:
+```rust
+vec.iter().find(|x| **x != 0);
+```
+clippy::some_filter
+### What it does
+Checks for usage of `Some(x).filter(|_| predicate)`.
+
+### Why is this bad?
+Readability, this can be written more concisely as `predicate.then_some(x)`.
+
+### Example
+```rust
+let x = false;
+Some(0).filter(|_| x);
+```
+Use instead:
+```rust
+let x = false;
+x.then_some(0);
+```
+clippy::stable_sort_primitive
+### What it does
+When sorting primitive values (integers, bools, chars, as well
+as arrays, slices, and tuples of such items), it is typically better to
+use an unstable sort than a stable sort.
+
+### Why is this bad?
+Typically, using a stable sort consumes more memory and cpu cycles.
+Because values which compare equal are identical, preserving their
+relative order (the guarantee that a stable sort provides) means
+nothing, while the extra costs still apply.
+
+### Known problems
+
+As pointed out in
+[issue #8241](https://github.com/rust-lang/rust-clippy/issues/8241),
+a stable sort can instead be significantly faster for certain scenarios
+(eg. when a sorted vector is extended with new data and resorted).
+
+For more information and benchmarking results, please refer to the
+issue linked above.
+
+### Example
+```rust
+let mut vec = vec![2, 1, 3];
+vec.sort();
+```
+Use instead:
+```rust
+let mut vec = vec![2, 1, 3];
+vec.sort_unstable();
+```
+clippy::string_extend_chars
+### What it does
+Checks for the use of `.extend(s.chars())` where s is a
+`&str` or `String`.
+
+### Why is this bad?
+`.push_str(s)` is clearer
+
+### Example
+```rust
+let abc = "abc";
+let def = String::from("def");
+let mut s = String::new();
+s.extend(abc.chars());
+s.extend(def.chars());
+```
+The correct use would be:
+```rust
+let abc = "abc";
+let def = String::from("def");
+let mut s = String::new();
+s.push_str(abc);
+s.push_str(&def);
+```
+clippy::string_lit_chars_any
+### What it does
+Checks for `<string_lit>.chars().any(|i| i == c)`.
+
+### Why is this bad?
+It's significantly slower than using a pattern instead, like
+`matches!(c, '\\' | '.' | '+')`.
+
+Despite this being faster, this is not `perf` as this is pretty common, and is a rather nice
+way to check if a `char` is any in a set. In any case, this `restriction` lint is available
+for situations where that additional performance is absolutely necessary.
+
+### Example
+```rust
+"\\.+*?()|[]{}^$#&-~".chars().any(|x| x == c);
+```
+Use instead:
+```rust
+matches!(c, '\\' | '.' | '+' | '*' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~');
+```
+clippy::str_split_at_newline
+### What it does
+
+Checks for usages of `str.trim().split("\n")` and `str.trim().split("\r\n")`.
+
+### Why is this bad?
+
+Hard-coding the line endings makes the code less compatible. `str.lines` should be used instead.
+
+### Example
+```rust
+"some\ntext\nwith\nnewlines\n".trim().split('\n');
+```
+Use instead:
+```rust
+"some\ntext\nwith\nnewlines\n".lines();
+```
+
+### Known Problems
+
+This lint cannot detect if the split is intentionally restricted to a single type of newline (`"\n"` or
+`"\r\n"`), for example during the parsing of a specific file format in which precisely one newline type is
+valid.
+clippy::suspicious_map
+### What it does
+Checks for calls to `map` followed by a `count`.
+
+### Why is this bad?
+It looks suspicious. Maybe `map` was confused with `filter`.
+If the `map` call is intentional, this should be rewritten
+using `inspect`. Or, if you intend to drive the iterator to
+completion, you can just use `for_each` instead.
+
+### Example
+```rust
+let _ = (0..3).map(|x| x + 2).count();
+```
+clippy::suspicious_splitn
+### What it does
+Checks for calls to [`splitn`](https://doc.rust-lang.org/std/primitive.str.html#method.splitn)
+and related functions with either zero or one splits.
+
+### Why is this bad?
+These calls don't actually split the value and are
+likely to be intended as a different number.
+
+### Example
+```rust
+for x in s.splitn(1, ":") {
+    // ..
+}
+```
+
+Use instead:
+```rust
+for x in s.splitn(2, ":") {
+    // ..
+}
+```
+clippy::suspicious_to_owned
+### What it does
+Checks for the usage of `_.to_owned()`, on a `Cow<'_, _>`.
+
+### Why is this bad?
+Calling `to_owned()` on a `Cow` creates a clone of the `Cow`
+itself, without taking ownership of the `Cow` contents (i.e.
+it's equivalent to calling `Cow::clone`).
+The similarly named `into_owned` method, on the other hand,
+clones the `Cow` contents, effectively turning any `Cow::Borrowed`
+into a `Cow::Owned`.
+
+Given the potential ambiguity, consider replacing `to_owned`
+with `clone` for better readability or, if getting a `Cow::Owned`
+was the original intent, using `into_owned` instead.
+
+### Example
+```rust
+let s = "Hello world!";
+let cow = Cow::Borrowed(s);
+
+let data = cow.to_owned();
+assert!(matches!(data, Cow::Borrowed(_)))
+```
+Use instead:
+```rust
+let s = "Hello world!";
+let cow = Cow::Borrowed(s);
+
+let data = cow.clone();
+assert!(matches!(data, Cow::Borrowed(_)))
+```
+or
+```rust
+let s = "Hello world!";
+let cow = Cow::Borrowed(s);
+
+let _data: String = cow.into_owned();
+```
+clippy::trim_split_whitespace
+### What it does
+Warns about calling `str::trim` (or variants) before `str::split_whitespace`.
+
+### Why is this bad?
+`split_whitespace` already ignores leading and trailing whitespace.
+
+### Example
+```rust
+" A B C ".trim().split_whitespace();
+```
+Use instead:
+```rust
+" A B C ".split_whitespace();
+```
+clippy::unnecessary_filter_map
+### What it does
+Checks for `filter_map` calls that could be replaced by `filter` or `map`.
+More specifically it checks if the closure provided is only performing one of the
+filter or map operations and suggests the appropriate option.
+
+### Why is this bad?
+Complexity. The intent is also clearer if only a single
+operation is being performed.
+
+### Example
+```rust
+let _ = (0..3).filter_map(|x| if x > 2 { Some(x) } else { None });
+
+// As there is no transformation of the argument this could be written as:
+let _ = (0..3).filter(|&x| x > 2);
+```
+
+```rust
+let _ = (0..4).filter_map(|x| Some(x + 1));
+
+// As there is no conditional check on the argument this could be written as:
+let _ = (0..4).map(|x| x + 1);
+```
+clippy::unnecessary_fold
+### What it does
+Checks for usage of `fold` when a more succinct alternative exists.
+Specifically, this checks for `fold`s which could be replaced by `any`, `all`,
+`sum` or `product`, and for folds over an `Option`'s iterator which could be
+replaced by `map_or`.
+
+### Why is this bad?
+Readability.
+
+### Example
+```rust
+(0..3).fold(false, |acc, x| acc || x > 2);
+opt.iter().fold(0, |acc, x| acc | x);
+```
+
+Use instead:
+```rust
+(0..3).any(|x| x > 2);
+opt.as_ref().map_or(0, |x| 0 | x);
+```
+clippy::unnecessary_lazy_evaluations
+### What it does
+As the counterpart to `or_fun_call`, this lint looks for unnecessary
+lazily evaluated closures on `Option` and `Result`.
+
+This lint suggests changing the following functions, when eager evaluation results in
+simpler code:
+ - `unwrap_or_else` to `unwrap_or`
+ - `and_then` to `and`
+ - `or_else` to `or`
+ - `get_or_insert_with` to `get_or_insert`
+ - `ok_or_else` to `ok_or`
+ - `map_or_else` to `map_or`
+ - `then` to `then_some` (for msrv >= 1.62.0)
+
+### Why is this bad?
+Using eager evaluation is shorter and simpler in some cases.
+
+### Known problems
+It is possible, but not recommended for `Deref` and `Index` to have
+side effects. Eagerly evaluating them can change the semantics of the program.
+
+### Example
+```rust
+let opt: Option<u32> = None;
+
+opt.unwrap_or_else(|| 42);
+```
+Use instead:
+```rust
+let opt: Option<u32> = None;
+
+opt.unwrap_or(42);
+```
+clippy::unnecessary_literal_unwrap
+### What it does
+Checks for `.unwrap()` related calls on `Result`s and `Option`s that are constructed.
+
+### Why is this bad?
+It is better to write the value directly without the indirection.
+
+### Examples
+```rust
+let val1 = Some(1).unwrap();
+let val2 = Ok::<_, ()>(1).unwrap();
+let val3 = Err::<(), _>(1).unwrap_err();
+```
+
+Use instead:
+```rust
+let val1 = 1;
+let val2 = 1;
+let val3 = 1;
+```
+clippy::unnecessary_map_or
+### What it does
+Converts some constructs mapping an enum value for equality or variant checks.
+
+### Why is this bad?
+Calls such as `opt.map_or(false, |val| val == 5)` are needlessly long and cumbersome,
+and can be reduced to, for example, `opt == Some(5)` assuming `opt` implements `PartialEq`.
+Also, calls such as `opt.map_or(true, |val| val == 5)` can be reduced to
+`opt.is_none_or(|val| val == 5)`.
+Calls that map the two variants of a `Result` to opposite boolean constants can be
+reduced to `is_ok()` or `is_err()`.
+This lint offers readability and conciseness improvements.
+
+### Example
+```rust
+pub fn a(x: Option<i32>, result: Result<i32, i32>) -> (bool, bool, bool) {
+    (
+        x.map_or(false, |n| n == 5),
+        x.map_or(true, |n| n > 5),
+        result.map_or_else(|_| false, |_| true),
+    )
+}
+```
+Use instead:
+```rust
+pub fn a(x: Option<i32>, result: Result<i32, i32>) -> (bool, bool, bool) {
+    (
+        x == Some(5),
+        x.is_none_or(|n| n > 5),
+        result.is_ok(),
+    )
+}
+```
+clippy::unnecessary_result_map_or_else
+### What it does
+Checks for usage of `.map_or_else()` "map closure" for `Result` type.
+
+### Why is this bad?
+This can be written more concisely by using `unwrap_or_else()`.
+
+### Example
+```rust
+let x: Result<u32, ()> = Ok(0);
+let y = x.map_or_else(|err| handle_error(err), |n| n);
+```
+Use instead:
+```rust
+let x: Result<u32, ()> = Ok(0);
+let y = x.unwrap_or_else(|err| handle_error(err));
+```
+clippy::unnecessary_sort_by
+### What it does
+Checks for usage of `Vec::sort_by` passing in a closure
+which compares the two arguments, either directly or indirectly.
+
+### Why is this bad?
+It is more clear to use `Vec::sort_by_key` (or `Vec::sort` if
+possible) than to use `Vec::sort_by` and a more complicated
+closure.
+
+### Known problems
+If the suggested `Vec::sort_by_key` uses Reverse and it isn't already
+imported by a use statement, then it will need to be added manually.
+
+### Example
+```rust
+vec.sort_by(|a, b| a.foo().cmp(&b.foo()));
+```
+Use instead:
+```rust
+vec.sort_by_key(|a| a.foo());
+```
+clippy::unwrap_or_default
+### What it does
+Checks for usages of the following functions with an argument that constructs a default value
+(e.g., `Default::default` or `String::new`):
+- `unwrap_or`
+- `unwrap_or_else`
+- `or_insert`
+- `or_insert_with`
+
+### Why is this bad?
+Readability. Using `unwrap_or_default` in place of `unwrap_or`/`unwrap_or_else`, or `or_default`
+in place of `or_insert`/`or_insert_with`, is simpler and more concise.
+
+### Known problems
+In some cases, the argument of `unwrap_or`, etc. is needed for type inference. The lint uses a
+heuristic to try to identify such cases. However, the heuristic can produce false negatives.
+
+### Examples
+```rust
+x.unwrap_or(Default::default());
+map.entry(42).or_insert_with(String::new);
+```
+
+Use instead:
+```rust
+x.unwrap_or_default();
+map.entry(42).or_default();
+```
+clippy::unwrap_used
+### What it does
+Checks for `.unwrap()` or `.unwrap_err()` calls on `Result`s and `.unwrap()` call on `Option`s.
+
+### Why restrict this?
+It is better to handle the `None` or `Err` case,
+or at least call `.expect(_)` with a more helpful message. Still, for a lot of
+quick-and-dirty code, `unwrap` is a good choice, which is why this lint is
+`Allow` by default.
+
+`result.unwrap()` will let the thread panic on `Err` values.
+Normally, you want to implement more sophisticated error handling,
+and propagate errors upwards with `?` operator.
+
+Even if you want to panic on errors, not all `Error`s implement good
+messages on display. Therefore, it may be beneficial to look at the places
+where they may get displayed. Activate this lint to do just that.
+
+### Examples
+```rust
+option.unwrap();
+result.unwrap();
+```
+
+Use instead:
+```rust
+option.expect("more helpful message");
+result.expect("more helpful message");
+```
+
+If [expect_used](#expect_used) is enabled, instead:
+```rust
+option?;
+
+// or
+
+result?;
+```
+clippy::useless_asref
+### What it does
+Checks for usage of `.as_ref()` or `.as_mut()` where the
+types before and after the call are the same.
+
+### Why is this bad?
+The call is unnecessary.
+
+### Example
+```rust
+let x: &[i32] = &[1, 2, 3, 4, 5];
+do_stuff(x.as_ref());
+```
+The correct use would be:
+```rust
+let x: &[i32] = &[1, 2, 3, 4, 5];
+do_stuff(x);
+```
+clippy::vec_resize_to_zero
+### What it does
+Finds occurrences of `Vec::resize(0, an_int)`
+
+### Why is this bad?
+This is probably an argument inversion mistake.
+
+### Example
+```rust
+vec![1, 2, 3, 4, 5].resize(0, 5)
+```
+
+Use instead:
+```rust
+vec![1, 2, 3, 4, 5].clear()
 ```
 unfulfilled_lint_expectations
 unfulfilled lint expectation.
