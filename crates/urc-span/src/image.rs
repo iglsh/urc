@@ -166,6 +166,26 @@ mod arena {
         SECOND.store(second.into(), Relaxed);
     }
 
+    /// Leaves how many blocks there were for the second recording.
+    pub fn note_count() {
+        let count = NEXT.load(Relaxed) as u64;
+        for (index, byte) in count.to_le_bytes().into_iter().enumerate() {
+            block(PLAN - 8 + index).store(byte, Relaxed);
+        }
+    }
+
+    /// Whether as many blocks were needed as the first time. If not, what the first recording
+    /// says of a block is about another one, and the image is full of what doesn't last.
+    pub fn is_repeated() -> bool {
+        let count = std::array::from_fn(|index| block(PLAN - 8 + index).load(Relaxed));
+        let (first, second) = (u64::from_le_bytes(count), NEXT.load(Relaxed) as u64);
+        let left = LIVE_SCRATCH.load(Relaxed);
+        if (first != second || left != 0) && std::env::var_os("URC_DEBUG_IMAGE").is_some() {
+            eprintln!("urc: {first} blocks, then {second}, {left} left");
+        }
+        first == second && left == 0
+    }
+
     fn block(number: usize) -> &'static AtomicU8 {
         // SAFETY: `start` got a table of `PLAN` bytes.
         unsafe { &*(BLOCKS.load(Relaxed) as *const AtomicU8).add(number) }
@@ -180,14 +200,14 @@ mod arena {
     pub fn alloc(layout: Layout) -> *mut u8 {
         let (index, size) = class(layout.size());
         let number = NEXT.fetch_add(1, Relaxed);
-        if number == PLAN {
+        if number >= PLAN - 8 {
             return std::ptr::null_mut();
         }
         let second = SECOND.load(Relaxed) != 0;
         let lasts = !second || block(number).load(Relaxed) & LASTS != 0;
         let region = if lasts { &LASTING } else { &PASSING };
         if second {
-            // Should the recordings differ, the image only gets larger than it has to be.
+            // Should the recordings differ, [`is_repeated`] says so.
             LIVE_SCRATCH.fetch_add((!lasts).into(), Relaxed);
         } else {
             block(number).store(LASTS | (index as u8) << 1, Relaxed);
@@ -246,9 +266,7 @@ mod arena {
 
     /// How much of the arena has something in it.
     pub fn used() -> usize {
-        let scratch = LIVE_SCRATCH.load(Relaxed) != 0;
-        let region = if scratch { &PASSING } else { &LASTING };
-        region.end.load(Relaxed) - START
+        LASTING.end.load(Relaxed) - START
     }
 }
 
@@ -310,7 +328,7 @@ mod files {
 
     /// Runs `make` with its allocations, and those behind `roots`, going to the arena, and
     /// writes that to a file. None of the roots may have been used before. This process has to
-    /// be a restarted one.
+    /// be a restarted one. The error is `Interrupted` if it could work another time.
     pub fn record<T>(
         path: &Path,
         roots: &[&dyn Root],
@@ -344,6 +362,7 @@ mod files {
                 RECORDING.store(true, Ordering::Relaxed);
                 let value = std::hint::black_box(make().map(Box::new));
                 RECORDING.store(false, Ordering::Relaxed);
+                arena::note_count();
                 libc::_exit(value.is_none().into());
             }
             let mut status = 0;
@@ -360,6 +379,9 @@ mod files {
         }
         RECORDING.store(false, Ordering::Relaxed);
         let value = value.ok_or_else(|| io::Error::other("there is nothing to record"))?;
+        if !arena::is_repeated() {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
         let header = Header {
             magic: MAGIC,
             length: arena::used().next_multiple_of(PAGE) as u64,

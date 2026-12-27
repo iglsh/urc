@@ -718,10 +718,18 @@ pub(crate) fn compile_jobs(
     if code == 0 && !has_image {
         image::make_in_background(&sess.opts);
     }
-    if code == 0 && extends && !has_dependencies && !uses.is_empty() {
+    // Packages that are only depended on get compiled once.
+    let checked = !compiles_code(&sess.opts) && !dependencies::is_immutable(&input);
+    if code == 0 && extends && !has_dependencies && (checked || !uses.is_empty()) {
         image::make_of_dependencies(&sess.opts, &uses);
     }
     code
+}
+
+/// Whether machine code is asked for.
+fn compiles_code(opts: &Options) -> bool {
+    use urc_span::session::EmitKind;
+    (opts.emit.iter()).any(|(kind, _)| !matches!(kind, EmitKind::Metadata | EmitKind::DepInfo))
 }
 
 fn finish_compile(

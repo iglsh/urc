@@ -21,6 +21,8 @@ use urc_span::target::Target;
 
 /// The argument of the processes that make an image.
 const RECORD: &str = "--urc-record-image";
+/// Set for a process that makes an image after that failed once.
+const AGAIN: &str = "URC_RECORD_AGAIN";
 
 /// How long an image may take. After that, whoever was making it is thought to be gone.
 const PATIENCE: Duration = Duration::from_secs(120);
@@ -148,6 +150,24 @@ impl Place {
         self.directory.join(format!("{}.failed", self.name))
     }
 
+    /// Whether a process is making an image for other dependencies.
+    fn is_another_made(&self) -> bool {
+        let files = std::fs::read_dir(&self.directory).into_iter().flatten();
+        files.flatten().any(|file| {
+            let path = file.path();
+            let recent = || {
+                let modified = file.metadata().and_then(|file| file.modified());
+                modified.is_ok_and(|time| time.elapsed().is_ok_and(|age| age < PATIENCE))
+            };
+            path.extension()
+                .is_some_and(|extension| extension == "claim")
+                && path.with_extension("uses").exists()
+                && recent()
+                && std::fs::read_to_string(&path)
+                    .is_ok_and(|maker| maker.parse().is_ok_and(is_running))
+        })
+    }
+
     /// Exists while a process makes the image, whose number is in it, or after it failed to.
     fn claim(&self) -> PathBuf {
         self.directory.join(format!("{}.claim", self.name))
@@ -269,7 +289,8 @@ pub(crate) fn make_of_dependencies(opts: &Options, uses: &dependencies::Uses) {
 }
 
 fn spawn(place: &Place) {
-    if claim(place).is_err() {
+    // Each takes a core for seconds: a workspace's crates have theirs made one at a time.
+    if place.dependencies && place.is_another_made() || claim(place).is_err() {
         return;
     }
     let _ = command(place).and_then(|mut command| {
@@ -346,6 +367,17 @@ pub(crate) fn run(args: &[String]) -> Option<i32> {
     let place = Place::of(&opts, kind == "dependencies")?;
     let _ = std::fs::write(place.claim(), std::process::id().to_string());
     if let Err(error) = record(&opts, &place) {
+        // Something changed meanwhile. The next compiler has it made if this happens again.
+        #[cfg(unix)]
+        if error.kind() == std::io::ErrorKind::Interrupted
+            && std::env::var_os(AGAIN).is_none()
+            && let Ok(executable) = std::env::current_exe()
+        {
+            use std::os::unix::process::CommandExt;
+            let arguments = std::env::args_os().skip(1);
+            let mut command = Command::new(executable);
+            let _ = command.args(arguments).env(AGAIN, "1").exec();
+        }
         eprintln!("error: no compiler image: {error}");
         return Some(1);
     }
@@ -385,7 +417,8 @@ fn record(opts: &Options, place: &Place) -> std::io::Result<()> {
     } else {
         let _ = std::fs::write(place.claim(), "failed");
         let _ = std::fs::remove_file(&unfinished);
-        if place.dependencies {
+        let interrupted = |error: &std::io::Error| error.kind() == std::io::ErrorKind::Interrupted;
+        if place.dependencies && !result.as_ref().is_err_and(interrupted) {
             let _ = std::fs::write(place.failure(), "");
         }
     }
