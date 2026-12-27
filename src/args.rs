@@ -27,6 +27,8 @@ pub struct DevFlags {
     pub dump: Vec<String>,
     /// Publish a source interface for a subsequent workspace checking pass.
     pub interface_only: bool,
+    /// `--urc-lint`: report what the linter finds, by the levels that `-W` and the like give.
+    pub lint: Option<urc_lint::Options>,
 }
 
 fn split_kv(s: &str) -> (&str, Option<&str>) {
@@ -178,6 +180,8 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
     let mut o = Options::default();
     let mut given: Vec<String> = Vec::new();
     let mut dev = DevFlags::default();
+    let mut lint = false;
+    let mut lint_flags = Vec::new();
     let mut prints = Vec::new();
     let mut version = false;
     let mut verbose = false;
@@ -344,7 +348,8 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
                 } else {
                     a[..2].to_string()
                 };
-                let _ = take(&mut i, &flag, &args)?;
+                let names = take(&mut i, &flag, &args)?;
+                lint_flags.push((flag, names));
             }
             _ if matches(&a, "-C") || matches(&a, "--codegen") => {
                 let flag = if a.starts_with("--codegen") {
@@ -423,6 +428,7 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
                 *slot = Some(take(&mut i, flag, &args)?);
             }
             "--urc-time" => o.time_passes = true,
+            "--urc-lint" => lint = true,
             "--urc-interface-only" => dev.interface_only = true,
             _ if a.starts_with("--urc-dump=") => dev
                 .dump
@@ -449,6 +455,9 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
     }
     if !given.iter().any(|k| k == "overflow-checks") {
         o.overflow_checks = o.debug_assertions;
+    }
+    if lint {
+        dev.lint = Some(crate::lint::options(&o, lint_flags));
     }
     if version {
         return Ok(Command::Version { verbose });

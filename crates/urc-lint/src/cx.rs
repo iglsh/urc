@@ -1,0 +1,938 @@
+//! What rules on the HIR can ask: types, traits, names of the standard library, source text.
+
+use crate::Inputs;
+use crate::diag::{Finding, Report};
+use crate::lint::LintId;
+use crate::lint::levels::{Levels, Msrv, SetId};
+use crate::tree::{self, Links, Role};
+use std::cell::RefCell;
+use std::sync::Arc;
+use urc_hir::*;
+use urc_span::{Span, Symbol, source_map};
+use urc_ty::infer::InferCtxt;
+use urc_ty::traits::{Eval, NoClosures, ParamEnv, Solver};
+use urc_ty::typeck::TypeckResults;
+use urc_ty::{Args, Predicate, TraitRef, Ty as Type, TyCtxt, TyKind as Kind};
+
+/// For the rules about one definition.
+pub struct Cx<'a> {
+    pub inputs: &'a Inputs<'a>,
+    pub tcx: &'a TyCtxt<'a>,
+    pub hir: &'a Crate,
+    pub levels: &'a Levels,
+    pub def: DefId,
+    /// The levels at the definition.
+    pub set: SetId,
+    pub reports: RefCell<Vec<Report>>,
+}
+
+impl<'a> Cx<'a> {
+    pub fn new(inputs: &'a Inputs<'a>, levels: &'a Levels, def: DefId) -> Cx<'a> {
+        let mut at = Some(def);
+        let set = std::iter::from_fn(|| {
+            let def = at?;
+            at = inputs.tcx.hir.parent(def);
+            Some(levels.of_def(def))
+        })
+        .flatten()
+        .next();
+        Cx {
+            inputs,
+            tcx: inputs.tcx,
+            hir: inputs.tcx.hir,
+            levels,
+            def,
+            set: set.unwrap_or(Levels::ROOT),
+            reports: RefCell::default(),
+        }
+    }
+
+    /// Whether findings of a lint can be shown anywhere in the crate.
+    pub fn wants(&self, lint: LintId) -> bool {
+        !self.levels.is_silent(lint)
+    }
+
+    pub fn emit_at(&self, set: SetId, finding: Finding) {
+        if !self.wants(finding.lint) || !crate::is_reportable(self.inputs, finding.span) {
+            return;
+        }
+        if let Some(level) = self.levels.report(set, finding.lint) {
+            self.reports.borrow_mut().push(Report { finding, level });
+        }
+    }
+
+    /// Reports something about the definition itself.
+    pub fn emit(&self, finding: Finding) {
+        self.emit_at(self.set, finding);
+    }
+
+    pub fn emit_for(&self, def: DefId, finding: Finding) {
+        self.emit_at(self.levels.of_def(def).unwrap_or(self.set), finding);
+    }
+
+    /// Whether the crate wants to compile with nothing older than this version, or doesn't say.
+    pub fn msrv(&self, major: u32, minor: u32) -> bool {
+        self.levels.msrv(self.set).is_none_or(|msrv| msrv >= Msrv(major, minor))
+    }
+
+    pub fn is_local(&self, def: DefId) -> bool {
+        self.hir.def_krates[def.0 as usize] == self.inputs.krate.0
+    }
+
+    pub fn is_exported(&self, def: DefId) -> bool {
+        self.inputs.exported().contains(&def)
+    }
+
+    pub fn is_test(&self) -> bool {
+        std::iter::successors(Some(self.def), |&def| self.hir.parent(def))
+            .any(|def| self.levels.is_test(def))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // The standard library
+
+    /// What a definition of the standard library is called: its name after that of what it's
+    /// in (`Option::map`, `mem::replace`, `str::len`, `Iterator::next`).
+    pub fn std_name(&self, def: DefId) -> Option<&'static str> {
+        self.inputs.std_names.get(self.tcx, def)
+    }
+
+    /// The name of a type of the standard library (`Vec`, `HashMap`).
+    pub fn std_ty(&self, ty: Type) -> Option<&'static str> {
+        match *ty.kind() {
+            Kind::Adt(def, _) => self.inputs.std_names.ty(self.tcx, def),
+            _ => None,
+        }
+    }
+
+    pub fn is(&self, ty: Type, name: &str) -> bool {
+        self.std_ty(ty) == Some(name)
+    }
+
+    /// A trait of the standard library.
+    pub fn std_trait(&self, name: &str) -> Option<DefId> {
+        self.inputs.std_traits.get(&Symbol::intern(name)).copied()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Types
+
+    pub fn holds(&self, trait_: DefId, ty: Type, rest: &[Type]) -> bool {
+        if ty.has_errors() || ty.has_infer() {
+            return false;
+        }
+        let env = ParamEnv::for_item(self.tcx, self.def);
+        let infcx = InferCtxt::new(self.tcx);
+        let solver = Solver::new(self.tcx, &infcx, &env, &NoClosures);
+        let types: Vec<Type> = std::iter::once(ty).chain(rest.iter().copied()).collect();
+        let goal = TraitRef::new(trait_, Args::from_tys(&types));
+        solver.evaluate(Predicate::Trait(goal)) == Eval::Holds
+    }
+
+    /// Whether a type has a trait of the standard library, for certain.
+    pub fn implements(&self, ty: Type, trait_: &str) -> bool {
+        let lang = match trait_ {
+            "Copy" => self.tcx.common_lang.copy,
+            "Clone" => self.tcx.common_lang.clone,
+            "Sized" => self.tcx.common_lang.sized,
+            _ => None,
+        };
+        (lang.or_else(|| self.std_trait(trait_))).is_some_and(|trait_| self.holds(trait_, ty, &[]))
+    }
+
+    pub fn is_copy(&self, ty: Type) -> bool {
+        match *ty.kind() {
+            Kind::Bool | Kind::Char | Kind::Int(_) | Kind::Uint(_) | Kind::Float(_) => true,
+            Kind::Never | Kind::RawPtr(..) | Kind::FnDef(..) | Kind::FnPtr(_) => true,
+            Kind::Ref(_, mutability) => mutability == Mutability::Not,
+            Kind::Str | Kind::Slice(_) | Kind::Dynamic(_) => false,
+            _ => self.implements(ty, "Copy"),
+        }
+    }
+
+    /// With the aliases in it replaced by what they are here.
+    pub fn normalize(&self, ty: Type) -> Type {
+        urc_mir::normalize_in(self.tcx, self.def, ty)
+    }
+
+    /// `<ty as Iterator>::Item`
+    pub fn item_ty(&self, ty: Type) -> Option<Type> {
+        self.projection("Iterator", "Item", ty)
+    }
+
+    pub fn projection(&self, trait_: &str, name: &str, ty: Type) -> Option<Type> {
+        let trait_ = self.std_trait(trait_)?;
+        if !self.holds(trait_, ty, &[]) {
+            return None;
+        }
+        let def = self.tcx.assoc_item(trait_, Symbol::intern(name), false)?;
+        let alias = urc_ty::AliasTy {
+            def,
+            args: Args::from_tys(&[ty]),
+            index: 0,
+        };
+        let alias = Type::new(Kind::Alias(urc_ty::AliasKind::Projection, alias));
+        let ty = self.normalize(alias);
+        (ty != alias && !ty.has_infer()).then_some(ty)
+    }
+
+    /// Size in bytes, for types without parameters.
+    pub fn size_of(&self, ty: Type) -> Option<u64> {
+        if ty.has_params() || ty.has_errors() || ty.has_infer() {
+            return None;
+        }
+        let ty = urc_mir::normalize_erasing(self.tcx, ty);
+        let layouts = urc_mir::layout::LayoutCx::new(self.tcx);
+        layouts.layout_of(ty).ok().map(|layout| layout.size)
+    }
+
+    pub fn needs_drop(&self, ty: Type) -> bool {
+        !self.is_copy(ty) && urc_mir::layout::LayoutCx::new(self.tcx).needs_drop(ty)
+    }
+
+    /// Whether dropping it does something people wait for (locks, files), not only free memory.
+    pub fn has_significant_drop(&self, ty: Type) -> bool {
+        match *ty.kind() {
+            Kind::Adt(def, args) => {
+                if self.std_ty(ty).is_some_and(|name| {
+                    matches!(name, "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "Ref"
+                        | "RefMut" | "MappedMutexGuard" | "ReentrantLockGuard" | "PeekMut")
+                }) {
+                    return true;
+                }
+                let is_std = self.std_ty(ty).is_some();
+                if !is_std && self.tcx.has_drop_impl(def) {
+                    return true;
+                }
+                (args.as_slice().iter()).any(|arg| {
+                    arg.as_ty().is_some_and(|ty| self.has_significant_drop(ty))
+                }) || (!is_std
+                    && self.tcx.adt_def(def).variants.iter().any(|variant| {
+                        variant.fields.iter().any(|field| {
+                            field.ty != ty && self.drop_of_field(field.ty)
+                        })
+                    }))
+            }
+            Kind::Tuple(types) => types.as_slice().iter().any(|&ty| self.has_significant_drop(ty)),
+            Kind::Array(ty, _) | Kind::Slice(ty) => self.has_significant_drop(ty),
+            _ => false,
+        }
+    }
+
+    fn drop_of_field(&self, ty: Type) -> bool {
+        matches!(*ty.kind(), Kind::Adt(def, _) if self.std_ty(ty).is_none() && self.tcx.has_drop_impl(def))
+    }
+
+    /// Whether a value of the type may hold a reference. Types here are without lifetimes, so
+    /// a struct may if its definition has a lifetime.
+    pub fn may_borrow(&self, ty: Type) -> bool {
+        match *ty.kind() {
+            Kind::Ref(..) | Kind::Dynamic(_) | Kind::Closure(..) | Kind::Coroutine(..) => true,
+            Kind::Alias(..) | Kind::Param(..) => true,
+            Kind::Adt(def, args) => {
+                let has_lifetime = self.hir.get_item(def).is_none_or(|item| {
+                    let (ItemKind::Struct { generics, .. }
+                    | ItemKind::Union { generics, .. }
+                    | ItemKind::Enum { generics, .. }) = &item.kind
+                    else {
+                        return true;
+                    };
+                    !generics.lifetimes.is_empty()
+                });
+                has_lifetime
+                    || (args.as_slice().iter())
+                        .any(|arg| arg.as_ty().is_some_and(|ty| self.may_borrow(ty)))
+            }
+            Kind::Tuple(types) => types.as_slice().iter().any(|&ty| self.may_borrow(ty)),
+            Kind::Array(ty, _) | Kind::Slice(ty) => self.may_borrow(ty),
+            _ => false,
+        }
+    }
+
+    pub fn peel_refs(&self, mut ty: Type) -> Type {
+        while let Kind::Ref(inner, _) = *ty.kind() {
+            ty = inner;
+        }
+        ty
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Source text
+
+    pub fn snippet(&self, span: Span) -> &'static str {
+        source_map().snippet(span).unwrap_or("..")
+    }
+
+    /// Whether there's a comment in the text.
+    pub fn has_comment(&self, span: Span) -> bool {
+        has_comment(self.snippet(span))
+    }
+}
+
+pub fn has_comment(text: &str) -> bool {
+    if !text.contains("//") && !text.contains("/*") {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                // Raw strings end where as many `#` follow the quote as came before it.
+                let hashes = bytes[..at].iter().rev().take_while(|b| **b == b'#').count();
+                let is_raw = at > hashes && bytes[at - hashes - 1] == b'r';
+                at += 1;
+                while at < bytes.len() {
+                    if bytes[at] == b'\\' && !is_raw {
+                        at += 1;
+                    } else if bytes[at] == b'"'
+                        && (!is_raw
+                            || bytes[at + 1..].iter().take_while(|b| **b == b'#').count() >= hashes)
+                    {
+                        break;
+                    }
+                    at += 1;
+                }
+            }
+            b'\'' if bytes.get(at + 1) == Some(&b'\\') => at += 2,
+            b'\'' if bytes.get(at + 2) == Some(&b'\'') => at += 2,
+            b'/' if matches!(bytes.get(at + 1), Some(b'/' | b'*')) => return true,
+            _ => {}
+        }
+        at += 1;
+    }
+    false
+}
+
+/// For the rules about a body.
+pub struct BodyCx<'a> {
+    pub cx: Cx<'a>,
+    pub id: BodyId,
+    pub body: &'a Body,
+    pub types: Arc<TypeckResults>,
+    pub links: Links,
+}
+
+impl<'a> std::ops::Deref for BodyCx<'a> {
+    type Target = Cx<'a>;
+    fn deref(&self) -> &Cx<'a> {
+        &self.cx
+    }
+}
+
+/// A method call.
+#[derive(Clone, Copy)]
+pub struct Method<'b> {
+    pub name: &'static str,
+    pub name_span: Span,
+    pub receiver: ExprId,
+    pub args: &'b [ExprId],
+}
+
+pub struct ForLoop {
+    pub pat: PatId,
+    pub iter: ExprId,
+    pub body: ExprId,
+    pub id: LoopId,
+}
+
+pub struct Range {
+    pub start: Option<ExprId>,
+    pub end: Option<ExprId>,
+    pub closed: bool,
+}
+
+impl<'a> BodyCx<'a> {
+    pub fn new(cx: Cx<'a>, id: BodyId) -> BodyCx<'a> {
+        let body = cx.hir.body(id);
+        BodyCx {
+            types: cx.tcx.typeck(id),
+            links: tree::links(body),
+            id,
+            body,
+            cx,
+        }
+    }
+
+    pub fn kind(&self, e: ExprId) -> &'a ExprKind {
+        &self.body.expr(e).kind
+    }
+
+    pub fn span(&self, e: ExprId) -> Span {
+        self.body.expr(e).span
+    }
+
+    pub fn pat(&self, p: PatId) -> &'a PatKind {
+        &self.body.pat(p).kind
+    }
+
+    pub fn pat_span(&self, p: PatId) -> Span {
+        self.body.pat(p).span
+    }
+
+    /// Whether desugaring made it up.
+    pub fn is_made_up(&self, e: ExprId) -> bool {
+        self.links.made_up[e.index()]
+    }
+
+    /// The type as the expression is written.
+    pub fn ty(&self, e: ExprId) -> Type {
+        self.types.expr_ty(e)
+    }
+
+    /// The type that what's around it sees.
+    pub fn ty_adjusted(&self, e: ExprId) -> Type {
+        self.types.expr_ty_adjusted(e)
+    }
+
+    pub fn is_adjusted(&self, e: ExprId) -> bool {
+        self.types.adjustments.get(&e).is_some_and(|steps| !steps.is_empty())
+    }
+
+    pub fn parent(&self, e: ExprId) -> Option<ExprId> {
+        self.links.of[e.index()].parent
+    }
+
+    pub fn role(&self, e: ExprId) -> Role {
+        self.links.of[e.index()].role
+    }
+
+    /// The expressions around it, innermost first.
+    pub fn around(&self, e: ExprId) -> impl Iterator<Item = ExprId> {
+        std::iter::successors(self.parent(e), |&e| self.parent(e))
+    }
+
+    /// The nearest expression around it that somebody wrote.
+    pub fn real_parent(&self, e: ExprId) -> Option<ExprId> {
+        self.around(e).find(|&e| !self.is_made_up(e))
+    }
+
+    fn set_of(&self, e: ExprId) -> SetId {
+        if !self.levels.has_nodes() {
+            return self.set;
+        }
+        std::iter::once(e)
+            .chain(self.around(e))
+            .find_map(|e| self.levels.of_node(self.span(e)))
+            .unwrap_or(self.set)
+    }
+
+    /// Reports something about an expression.
+    pub fn lint(&self, e: ExprId, finding: Finding) {
+        // A statement's attributes hold for all of it.
+        let own = self.levels.of_node(finding.span);
+        self.emit_at(own.unwrap_or_else(|| self.set_of(e)), finding);
+    }
+
+    /// Reports something about a pattern (or another part of the body with that span).
+    pub fn lint_pat(&self, p: PatId, finding: Finding) {
+        let set = self.levels.of_node(self.pat_span(p)).unwrap_or(self.set);
+        self.emit_at(set, finding);
+    }
+
+    pub fn is_on(&self, e: ExprId, lint: LintId) -> bool {
+        self.wants(lint) && self.levels.is_on(self.set_of(e), lint)
+    }
+
+    /// Whether the code has to be `const`.
+    pub fn in_const(&self, e: ExprId) -> bool {
+        let is_const = match self.body.kind {
+            BodyKind::Fn => matches!(&self.hir.get_item(self.def).map(|item| &item.kind),
+                Some(ItemKind::Fn(f)) if f.sig.is_const),
+            _ => true,
+        };
+        is_const || self.around(e).any(|e| matches!(self.kind(e), ExprKind::ConstBlock(_)))
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Shapes
+
+    /// Without the blocks that hold nothing but it.
+    pub fn peel_blocks(&self, mut e: ExprId) -> ExprId {
+        while let ExprKind::Block(block, None) = self.kind(e)
+            && block.stmts.is_empty()
+            && !block.unsafe_
+            && block.scope.is_none()
+            && let Some(tail) = block.tail
+        {
+            e = tail;
+        }
+        e
+    }
+
+    /// The same, also for a block with one statement.
+    pub fn peel_stmt_block(&self, e: ExprId) -> ExprId {
+        let e = self.peel_blocks(e);
+        if let ExprKind::Block(block, None) = self.kind(e)
+            && !block.unsafe_
+            && block.scope.is_none()
+            && block.tail.is_none()
+            && let [stmt] = block.stmts.as_slice()
+            && let StmtKind::Expr(e) = stmt.kind
+        {
+            return self.peel_stmt_block(e);
+        }
+        e
+    }
+
+    pub fn peel_refs_of(&self, mut e: ExprId) -> ExprId {
+        while let ExprKind::AddrOf(BorrowKind::Ref, _, inner) = self.kind(e) {
+            e = *inner;
+        }
+        e
+    }
+
+    pub fn method(&self, e: ExprId) -> Option<Method<'a>> {
+        match self.kind(e) {
+            ExprKind::MethodCall {
+                receiver,
+                segment,
+                args,
+            } => Some(Method {
+                name: segment.ident.as_str(),
+                name_span: segment.ident.span,
+                receiver: *receiver,
+                args,
+            }),
+            _ => None,
+        }
+    }
+
+    /// What a method call or a call of a function by its name calls.
+    pub fn callee(&self, e: ExprId) -> Option<DefId> {
+        match self.kind(e) {
+            ExprKind::MethodCall { .. } => Some(self.types.type_dependent.get(&e)?.def),
+            ExprKind::Call(f, _) => self.path_def(*f),
+            _ => None,
+        }
+    }
+
+    /// The definition that a path expression means.
+    pub fn path_def(&self, e: ExprId) -> Option<DefId> {
+        match self.kind(e) {
+            ExprKind::Path(QPath::Resolved(_, path)) => match path.res {
+                Res::Def(_, def) => Some(def),
+                _ => None,
+            },
+            ExprKind::Path(QPath::TypeRelative(..)) => Some(self.types.type_dependent.get(&e)?.def),
+            ExprKind::Path(QPath::LangItem(name, _)) => self.hir.lang_items.get(name).copied(),
+            _ => None,
+        }
+    }
+
+    pub fn path_res(&self, e: ExprId) -> Option<Res> {
+        match self.kind(e) {
+            ExprKind::Path(QPath::Resolved(_, path)) => Some(path.res),
+            _ => None,
+        }
+    }
+
+    /// The name of what's called, if it's of the standard library (see [`Cx::std_name`]).
+    pub fn std_call(&self, e: ExprId) -> Option<&'static str> {
+        self.std_name(self.callee(e)?)
+    }
+
+    /// A call of the standard library's method with this name.
+    pub fn std_method(&self, e: ExprId, name: &str) -> Option<Method<'a>> {
+        let method = self.method(e)?;
+        // The name of the method first: it's cheaper to compare.
+        (name.ends_with(method.name) && self.std_call(e) == Some(name)).then_some(method)
+    }
+
+    pub fn local(&self, e: ExprId) -> Option<LocalId> {
+        match self.path_res(e)? {
+            Res::Local(local) => Some(LocalId(local)),
+            _ => None,
+        }
+    }
+
+    /// The local that a pattern binds, if that's all it does.
+    pub fn pat_local(&self, p: PatId) -> Option<LocalId> {
+        match self.pat(p) {
+            PatKind::Binding {
+                local, sub: None, ..
+            } => Some(*local),
+            _ => None,
+        }
+    }
+
+    /// The name of a variant or constructor of the standard library that a pattern or path
+    /// means (`Some`, `None`, `Ok`, `Err`).
+    pub fn variant(&self, path: &QPath) -> Option<&'static str> {
+        let def = match path {
+            QPath::LangItem(name, _) => return Some(name.as_str()),
+            QPath::Resolved(_, path) => match path.res {
+                Res::Def(DefKind::Variant | DefKind::Ctor(..), def) => def,
+                _ => return None,
+            },
+            QPath::TypeRelative(..) => return None,
+        };
+        let name = self.hir.name(def).as_str();
+        let parent = self.hir.parent(def)?;
+        let is_std = self.inputs.std_names.is_std(self.tcx, parent);
+        (is_std && matches!(self.hir.name(parent).as_str(), "Option" | "Result")).then_some(name)
+    }
+
+    /// `Some(x)` and the like: the name and what's in it.
+    pub fn wrapped(&self, e: ExprId) -> Option<(&'static str, ExprId)> {
+        match self.kind(e) {
+            ExprKind::Call(f, args) if args.len() == 1 => match self.kind(*f) {
+                ExprKind::Path(path) => Some((self.variant(path)?, args[0])),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn is_none(&self, e: ExprId) -> bool {
+        matches!(self.kind(e), ExprKind::Path(path) if self.variant(path) == Some("None"))
+    }
+
+    /// `Some(p)` as a pattern.
+    pub fn wrapped_pat(&self, p: PatId) -> Option<(&'static str, PatId)> {
+        match self.pat(p) {
+            PatKind::TupleStruct { path, pats, .. } if pats.len() == 1 => {
+                Some((self.variant(path)?, pats[0]))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn unit_pat(&self, p: PatId) -> Option<&'static str> {
+        match self.pat(p) {
+            PatKind::Path(path) => self.variant(path),
+            _ => None,
+        }
+    }
+
+    pub fn for_loop(&self, e: ExprId) -> Option<ForLoop> {
+        if self.is_made_up(e) {
+            return None;
+        }
+        let ExprKind::Match {
+            scrutinee,
+            arms,
+            source: MatchSource::ForLoop,
+        } = self.kind(e)
+        else {
+            return None;
+        };
+        let ExprKind::Call(_, args) = self.kind(*scrutinee) else {
+            return None;
+        };
+        let ExprKind::Loop { body, id, .. } = self.kind(arms[0].body) else {
+            return None;
+        };
+        let StmtKind::Expr(next) = body.stmts.first()?.kind else {
+            return None;
+        };
+        let ExprKind::Match { arms, .. } = self.kind(next) else {
+            return None;
+        };
+        let PatKind::TupleStruct { pats, .. } = self.pat(arms[1].pat) else {
+            return None;
+        };
+        Some(ForLoop {
+            pat: pats[0],
+            iter: args[0],
+            body: arms[1].body,
+            id: *id,
+        })
+    }
+
+    /// The condition and body of a `while` loop.
+    pub fn while_loop(&self, e: ExprId) -> Option<(ExprId, ExprId)> {
+        let ExprKind::Loop {
+            body,
+            source: LoopSource::While,
+            ..
+        } = self.kind(e)
+        else {
+            return None;
+        };
+        match self.kind(body.tail?) {
+            ExprKind::If { cond, then, .. } => Some((*cond, *then)),
+            _ => None,
+        }
+    }
+
+    /// What `?` is written after.
+    pub fn tried(&self, e: ExprId) -> Option<ExprId> {
+        match self.kind(e) {
+            ExprKind::Match {
+                scrutinee,
+                source: MatchSource::Try,
+                ..
+            } => match self.kind(*scrutinee) {
+                ExprKind::Call(_, args) => args.first().copied(),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn range(&self, e: ExprId) -> Option<Range> {
+        match self.kind(e) {
+            ExprKind::Struct {
+                path: QPath::LangItem(name, _),
+                fields,
+                ..
+            } => {
+                let field = |wanted: &str| {
+                    let is_it = |field: &&ExprField| field.name.as_str() == wanted;
+                    fields.iter().find(is_it).map(|field| field.expr)
+                };
+                Some(Range {
+                    start: field("start"),
+                    end: field("end"),
+                    closed: name.as_str() == "RangeToInclusive",
+                })
+            }
+            ExprKind::Path(QPath::LangItem(name, _)) if name.as_str() == "RangeFull" => {
+                Some(Range {
+                    start: None,
+                    end: None,
+                    closed: false,
+                })
+            }
+            ExprKind::Call(f, args) if args.len() == 2 => match self.kind(*f) {
+                ExprKind::Path(QPath::LangItem(name, _))
+                    if name.as_str() == "range_inclusive_new" =>
+                {
+                    Some(Range {
+                        start: Some(args[0]),
+                        end: Some(args[1]),
+                        closed: true,
+                    })
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn is_unit(&self, e: ExprId) -> bool {
+        match self.kind(e) {
+            ExprKind::Tuple(es) => es.is_empty(),
+            ExprKind::Block(block, None) => block.stmts.is_empty() && block.tail.is_none(),
+            _ => false,
+        }
+    }
+
+    /// The parameter and body of a closure with one of each.
+    pub fn closure1(&self, e: ExprId) -> Option<(PatId, ExprId)> {
+        match self.kind(e) {
+            ExprKind::Closure(id) => {
+                let closure = &self.body.closures[id.index()];
+                match (closure.kind, closure.params.as_slice()) {
+                    (ClosureKind::Closure, [(pat, _)]) => Some((*pat, closure.body)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The body of `|| …`.
+    pub fn closure0(&self, e: ExprId) -> Option<ExprId> {
+        match self.kind(e) {
+            ExprKind::Closure(id) => {
+                let closure = &self.body.closures[id.index()];
+                (closure.kind == ClosureKind::Closure && closure.params.is_empty())
+                    .then_some(closure.body)
+            }
+            _ => None,
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Uses
+
+    pub fn uses(&self, e: ExprId, local: LocalId) -> bool {
+        tree::any(self.body, e, &mut |e| self.local(e) == Some(local))
+    }
+
+    pub fn count_uses(&self, e: ExprId, local: LocalId) -> usize {
+        let mut count = 0;
+        tree::any(self.body, e, &mut |e| {
+            count += (self.local(e) == Some(local)) as usize;
+            false
+        });
+        count
+    }
+
+    /// Whether running it can leave the body or a loop around it.
+    pub fn can_leave(&self, e: ExprId) -> bool {
+        tree::any_here(self.body, e, &mut |e| {
+            matches!(
+                self.kind(e),
+                ExprKind::Return(_)
+                    | ExprKind::Break { .. }
+                    | ExprKind::Continue { .. }
+                    | ExprKind::Become(_)
+                    | ExprKind::Yield(_)
+                    | ExprKind::Await(_)
+            )
+        })
+    }
+
+    /// Whether the locals of a pattern, `ref` and all, are left as they are.
+    pub fn binding(&self, p: PatId) -> Option<(LocalId, BindingMode)> {
+        match self.pat(p) {
+            PatKind::Binding { mode, local, sub: None } => Some((*local, *mode)),
+            _ => None,
+        }
+    }
+
+    /// Whether an expression has no effects and always gives the same (or can't fail).
+    pub fn is_pure(&self, e: ExprId) -> bool {
+        !tree::any(self.body, e, &mut |e| match self.kind(e) {
+            ExprKind::Lit(_)
+            | ExprKind::Path(_)
+            | ExprKind::Tuple(_)
+            | ExprKind::Array(_)
+            | ExprKind::Repeat(..)
+            | ExprKind::Struct { .. }
+            | ExprKind::Cast(..)
+            | ExprKind::AddrOf(..)
+            | ExprKind::Field(..)
+            | ExprKind::Closure(_)
+            | ExprKind::If { .. } => false,
+            ExprKind::Block(block, None) => !block.stmts.is_empty(),
+            ExprKind::Binary(..) | ExprKind::Unary(..) => self.types.overloaded.contains_key(&e),
+            ExprKind::Index(..) => self.types.overloaded.contains_key(&e),
+            ExprKind::Call(f, _) => {
+                !matches!(self.path_res(*f), Some(Res::Def(DefKind::Ctor(..), _) | Res::SelfCtor(_)))
+            }
+            ExprKind::MethodCall { .. } => !matches!(
+                self.std_call(e),
+                Some("slice::len" | "str::len" | "Vec::len" | "String::len" | "slice::is_empty"
+                    | "str::is_empty" | "Vec::is_empty" | "String::is_empty" | "Option::is_some"
+                    | "Option::is_none" | "Result::is_ok" | "Result::is_err" | "Option::as_ref"
+                    | "Option::as_deref" | "Vec::as_slice" | "String::as_str" | "str::as_bytes")
+            ),
+            _ => true,
+        })
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Source text
+
+    /// The text of an expression as somebody reading `ctxt`'s code sees it: the macro call it
+    /// comes from, if it isn't written there.
+    pub fn text_in(&self, e: ExprId, outer: Span) -> &'static str {
+        let mut span = self.span(e);
+        while span.ctxt != outer.ctxt {
+            let origin = span.ctxt.outer_expn().data().call_site;
+            if origin.is_dummy() || span.ctxt == urc_span::SyntaxContext::ROOT {
+                break;
+            }
+            span = origin;
+        }
+        self.snippet(span)
+    }
+
+    pub fn text(&self, e: ExprId) -> &'static str {
+        self.snippet(self.span(e))
+    }
+
+    /// The text of an expression, in parentheses if what's put around it binds stronger.
+    pub fn text_at(&self, e: ExprId, around: Prec, outer: Span) -> String {
+        let text = self.text_in(e, outer);
+        let is_macro = self.span(e).ctxt != outer.ctxt;
+        match self.precedence(e) < around && !is_macro {
+            true => format!("({text})"),
+            false => text.to_owned(),
+        }
+    }
+
+    pub fn precedence(&self, e: ExprId) -> Prec {
+        if self.for_loop(e).is_none() && self.range(e).is_some() {
+            return Prec::Range;
+        }
+        match self.kind(e) {
+            ExprKind::Closure(_) | ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Yield(_) => {
+                Prec::Jump
+            }
+            ExprKind::Assign(..) | ExprKind::AssignOp(..) => Prec::Assign,
+            ExprKind::Binary(op, ..) => Prec::of(*op),
+            ExprKind::Let { .. } => Prec::And,
+            ExprKind::Cast(..) => Prec::Cast,
+            ExprKind::Unary(..) | ExprKind::AddrOf(..) => Prec::Prefix,
+            _ => Prec::Postfix,
+        }
+    }
+
+    /// The negation of a condition, as text.
+    pub fn negated(&self, e: ExprId, outer: Span) -> String {
+        match self.kind(e) {
+            ExprKind::Unary(UnOp::Not, inner) if self.ty(*inner) == Type::BOOL => {
+                self.text_in(*inner, outer).to_owned()
+            }
+            ExprKind::Binary(op, a, b) if op.is_comparison() => {
+                let is_total = !self.cx.peel_refs(self.ty(*a)).is_float()
+                    && (matches!(op, BinOpKind::Eq | BinOpKind::Ne)
+                        || self.implements(self.cx.peel_refs(self.ty(*a)), "Ord"));
+                let op = match op {
+                    BinOpKind::Eq => "!=",
+                    BinOpKind::Ne => "==",
+                    BinOpKind::Lt => ">=",
+                    BinOpKind::Le => ">",
+                    BinOpKind::Gt => "<=",
+                    _ => "<",
+                };
+                if !is_total {
+                    return format!("!({})", self.text_in(e, outer));
+                }
+                let prec = Prec::BitOr;
+                format!(
+                    "{} {op} {}",
+                    self.text_at(*a, prec, outer),
+                    self.text_at(*b, prec, outer)
+                )
+            }
+            _ => format!("!{}", self.text_at(e, Prec::Prefix, outer)),
+        }
+    }
+
+    /// Whether two expressions are written the same and mean the same.
+    pub fn same(&self, a: ExprId, b: ExprId) -> bool {
+        crate::same::Same::new(self).exprs(a, b)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Prec {
+    Jump,
+    Assign,
+    Range,
+    Or,
+    And,
+    Compare,
+    BitOr,
+    BitXor,
+    BitAnd,
+    Shift,
+    Sum,
+    Product,
+    Cast,
+    Prefix,
+    Postfix,
+}
+
+impl Prec {
+    pub fn of(op: BinOpKind) -> Prec {
+        use BinOpKind::*;
+        match op {
+            Or => Prec::Or,
+            And => Prec::And,
+            Eq | Ne | Lt | Le | Gt | Ge => Prec::Compare,
+            BitOr => Prec::BitOr,
+            BitXor => Prec::BitXor,
+            BitAnd => Prec::BitAnd,
+            Shl | Shr => Prec::Shift,
+            Add | Sub => Prec::Sum,
+            Mul | Div | Rem => Prec::Product,
+        }
+    }
+}

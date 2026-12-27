@@ -27,6 +27,7 @@ urc-resolve = { path = "crates/urc-resolve", version = "=0.1.1" }
 urc-hir = { path = "crates/urc-hir", version = "=0.1.1" }
 urc-ty = { path = "crates/urc-ty", version = "=0.1.1" }
 urc-mir = { path = "crates/urc-mir", version = "=0.1.1" }
+urc-lint = { path = "crates/urc-lint", version = "=0.1.1" }
 urc-codegen = { path = "crates/urc-codegen", version = "=0.1.1" }
 rayon.workspace = true
 mimalloc.workspace = true

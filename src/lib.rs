@@ -7,6 +7,7 @@ mod crate_attributes;
 mod dependencies;
 mod image;
 mod instances;
+mod lint;
 mod native_link;
 mod runtime;
 mod source_metadata;
@@ -497,7 +498,11 @@ pub(crate) fn compile_jobs(
     // Reclaim the expanded AST alongside checking/codegen/linking when an
     // idle worker can do it. A single-worker compilation frees it immediately
     // so it cannot retain both representations until the end of the build.
-    let resolver = if extends {
+    let mut linted = None;
+    let resolver = if dev.lint.is_some() {
+        linted = Some(Kept::new(resolver, extends));
+        None
+    } else if extends {
         // Little of it is this crate's.
         std::mem::forget(resolver);
         None
@@ -606,6 +611,13 @@ pub(crate) fn compile_jobs(
             timer.stage("check moves and borrows");
             if sess.dcx.has_errors() {
                 return abort(&sess);
+            }
+        }
+        if let (Some(options), Some(resolver)) = (&dev.lint, &linted) {
+            let failed = lint::check(&sess, resolver, &tcx, options);
+            timer.stage("lint");
+            if failed {
+                return 1;
             }
         }
         if sess.opts.batch_check {
