@@ -184,11 +184,7 @@ pub enum Named {
 pub fn find(name: &str) -> Named {
     static NAMES: OnceLock<FxHashMap<String, LintId>> = OnceLock::new();
     let names = NAMES.get_or_init(|| LintId::all().map(|id| (id.full_name(), id)).collect());
-    let name = name.replace('-', "_").replace("clippy_", "clippy::");
-    let name = match names.contains_key(&name) || !name.starts_with("clippy::clippy::") {
-        true => name,
-        false => name["clippy::".len()..].to_owned(),
-    };
+    let name = name.replace('-', "_");
     if let Some(&id) = names.get(&name) {
         return Named::Lints(vec![id]);
     }

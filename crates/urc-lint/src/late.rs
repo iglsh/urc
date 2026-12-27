@@ -58,7 +58,7 @@ fn body(inputs: &Inputs<'_>, levels: &Levels, id: BodyId) -> Vec<Report> {
     rules::late_body(&cx);
     for index in 0..cx.body.exprs.len() {
         let e = ExprId(index as u32);
-        if !cx.is_made_up(e) {
+        if !cx.is_made_up(e) && !levels.is_mixed(cx.span(e)) {
             rules::late_expr(&cx, e);
         }
     }

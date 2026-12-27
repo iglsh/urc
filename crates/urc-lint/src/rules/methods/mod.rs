@@ -3,7 +3,7 @@
 mod clones;
 mod iter;
 mod option;
-mod strings;
+pub mod strings;
 
 use crate::cx::BodyCx;
 use urc_hir::ExprId;

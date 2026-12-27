@@ -13,8 +13,9 @@ pub fn check(cx: &BodyCx<'_>, e: ExprId, name: &str, m: Method<'_>) {
         "Option::cloned" => cloned_instead_of_copied(cx, e, m),
         "AsRef::as_ref" | "AsMut::as_mut" => useless_as_ref(cx, e, m),
         "ToOwned::to_owned" | "slice::to_vec" | "ToString::to_string" | "Path::to_path_buf" => {
-            implicit_clone(cx, e, m);
-            if m.name == "to_owned" && cx.is(cx.ty(e), "Cow") {
+            if m.name != "to_owned" || !cx.is(cx.ty(e), "Cow") {
+                implicit_clone(cx, e, m);
+            } else {
                 let base = cx.text_at(m.receiver, Prec::Postfix, cx.span(e));
                 let message = "this `to_owned` call clones the `Cow` itself and does not cause its contents to become owned";
                 let finding = Finding::new(SUSPICIOUS_TO_OWNED, cx.span(e), message)

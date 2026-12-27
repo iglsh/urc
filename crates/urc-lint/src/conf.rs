@@ -103,6 +103,7 @@ conf! {
     unreadable_literal_lint_fractions: bool = true,
     upper_case_acronyms_aggressive: bool = false,
     vec_box_size_threshold: u64 = 4096,
+    verbose_bit_mask_threshold: u64 = 1,
     warn_on_all_wildcard_imports: bool = false,
 }
 

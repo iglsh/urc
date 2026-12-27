@@ -349,7 +349,7 @@ fn count(cx: &BodyCx<'_>, e: ExprId, called: &str, first: Method<'_>) {
     let what = match cx.std_ty(ty) {
         Some(name @ ("Vec" | "VecDeque" | "HashSet" | "HashMap" | "BTreeMap" | "BTreeSet" | "LinkedList" | "BinaryHeap")) => name,
         None if matches!(ty.kind(), Kind::Slice(_)) => "slice",
-        None if matches!(ty.kind(), Kind::Array(..)) => "array",
+        None if matches!(ty.kind(), Kind::Array(..)) && ty != cx.ty(first.receiver) => "array",
         _ => return,
     };
     if method == "into_iter" && matches!(what, "slice" | "array") && matches!(cx.ty(first.receiver).kind(), Kind::Ref(..)) {

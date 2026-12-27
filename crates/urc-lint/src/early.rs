@@ -471,7 +471,10 @@ impl<'a> EarlyCx<'a> {
         if self.set != self.base_set() {
             self.levels.record_node(e.span, self.set);
         }
-        rules::early_expr(self, e);
+        match is_mixed(e) {
+            true => self.levels.record_mixed(e.span),
+            false => rules::early_expr(self, e),
+        }
         self.around.push(e);
         self.expr_children(e);
         self.around.pop();
@@ -575,6 +578,24 @@ impl<'a> EarlyCx<'a> {
             _ => {}
         }
     }
+}
+
+/// Whether a macro put it together from parts that are written elsewhere.
+fn is_mixed(e: &Expr) -> bool {
+    let token = match &e.kind {
+        ExprKind::MethodCall(call) => call.seg.ident.span,
+        ExprKind::Binary(op, ..) | ExprKind::AssignOp(op, ..) => op.span,
+        ExprKind::Assign(_, _, span) | ExprKind::Index(_, _, span) => *span,
+        ExprKind::Field(_, name) => name.span,
+        ExprKind::Call(f, args) => {
+            let is_whole = args.iter().all(|arg| {
+                arg.span.ctxt != e.span.ctxt || e.span.lo <= arg.span.lo && arg.span.hi < e.span.hi
+            });
+            return !is_whole || f.span.ctxt == e.span.ctxt && f.span.lo != e.span.lo;
+        }
+        _ => return false,
+    };
+    token.ctxt != e.span.ctxt
 }
 
 /// The definitions that are blocks, by what they are in the body of.

@@ -54,6 +54,9 @@ impl<'a> Cx<'a> {
     }
 
     pub fn emit_at(&self, set: SetId, finding: Finding) {
+        if self.levels.is_mixed(finding.span) {
+            return;
+        }
         if !self.wants(finding.lint) || !crate::is_reportable(self.inputs, finding.span) {
             return;
         }

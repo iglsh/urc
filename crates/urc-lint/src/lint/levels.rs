@@ -68,6 +68,9 @@ pub struct Levels {
     /// The sets of the nodes in bodies that aren't their item's.
     nodes: FxHashMap<Node, SetId>,
     defs: FxHashMap<DefId, SetId>,
+    /// The expressions that a macro put together from parts written elsewhere (`$a + $b`): their
+    /// spans look like source.
+    mixed: FxHashSet<Node>,
     /// The expressions with attributes.
     attributed: FxHashSet<Node>,
     /// The definitions that are only there when testing.
@@ -94,6 +97,7 @@ impl Levels {
             nodes: FxHashMap::default(),
             defs: FxHashMap::default(),
             tests: FxHashSet::default(),
+            mixed: FxHashSet::default(),
             attributed: FxHashSet::default(),
             expectations: Vec::new(),
             silent: LintId::all()
@@ -181,6 +185,14 @@ impl Levels {
 
     pub fn record_def(&mut self, def: DefId, set: SetId) {
         self.defs.insert(def, set);
+    }
+
+    pub fn record_mixed(&mut self, span: Span) {
+        self.mixed.insert(node(span));
+    }
+
+    pub fn is_mixed(&self, span: Span) -> bool {
+        self.mixed.contains(&node(span))
     }
 
     pub fn record_attributes(&mut self, span: Span) {

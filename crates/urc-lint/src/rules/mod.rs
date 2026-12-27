@@ -1,6 +1,7 @@
 //! The rules, a module per family. These functions say what is looked at by which.
 
 mod methods;
+mod operators;
 mod returns;
 
 use crate::cx::{BodyCx, Cx};
@@ -41,6 +42,10 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
     use hir::ExprKind;
     match cx.kind(e) {
         ExprKind::Block(block, _) => returns::block(cx, e, block),
+        ExprKind::Binary(op, a, b) => operators::binary(cx, e, *op, *a, *b),
+        ExprKind::Unary(op, inner) => operators::unary(cx, e, *op, *inner),
+        ExprKind::Assign(a, b) => operators::assign(cx, e, *a, *b),
+        ExprKind::AssignOp(op, a, b) => operators::assign_op(cx, e, *op, *a, *b),
         ExprKind::MethodCall { .. } => methods::check(cx, e),
         ExprKind::Closure(id) => returns::closure(cx, &cx.body.closures[id.index()]),
         _ => {}

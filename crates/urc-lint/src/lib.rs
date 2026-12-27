@@ -6,6 +6,7 @@
 
 mod attrs;
 mod conf;
+mod consts;
 mod cx;
 pub mod diag;
 mod early;
