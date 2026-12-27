@@ -8,12 +8,10 @@ Release progress and open blockers: [urc release-readiness roadmap](ROADMAP.md).
 It separates verified native behavior from the language, safety, standard-library
 and platform work still needed for broad Rust compatibility.
 
-The [upstream standard-library report](docs/upstream-std-2026-11-10.md)
-documents opt-in native programs compiled from Rust 1.98.1 core/alloc/std sources,
-including collections, threads, files, processes and a real `ureq` HTTP workload.
-Use the prepared source sysroot with `-Cpanic=abort`; unwinding, native TLS,
-complete std conformance, broader ecosystem coverage and Rust safety checking
-remain release blockers.
+Programs use the standard library of the installed toolchain, compiled from its `rust-src`.
+Panics unwind, and build scripts and procedural macros are compiled with `urc` as well. rustc's
+own source, Bun's Rust source and 280 of the most used crates, dependencies included, compile without errors; what's
+still missing, borrow checking above all, is in the roadmap.
 
 ## Why `rustc` debug builds are slow, and what `urc` does about it
 
@@ -25,7 +23,7 @@ When running `cargo build` in debug mode, time is lost in two bottlenecks:
 `urc` replaces both:
 
 - **Direct machine code generation**: Emits AArch64 and x86-64 machine instructions, Mach-O objects on macOS, and x86-64 ELF objects on Linux in a single pass straight from MIR. No LLVM, no intermediate textual IR, no register allocation thrashing.
-- **Stackless async code generation**: `async fn`, async blocks and `.await` lower to inline future frames with state dispatch, fresh poll contexts and conditional cleanup on completion or cancellation. MIR and layout share frame descriptions, and cleanup skips fields that cannot need dropping. Async closures with parameters and generator `yield` remain unsupported; general borrowing and scope cleanup are still incomplete.
+- **Stackless async code generation**: `async fn`, async blocks and `.await` lower to inline future frames with state dispatch, fresh poll contexts and conditional cleanup on completion or cancellation. MIR and layout share frame descriptions, and cleanup skips fields that cannot need dropping. Frames hold only what's needed after an `.await`, and values that never exist together share space.
 - **Data-oriented, parallel frontend**:
   - Lock-free, sharded symbol table with pre-interned keywords (keyword checks are single integer comparisons).
   - Whole-crate flat span space (`u32` byte-offset pairs + syntax context).
@@ -173,9 +171,9 @@ Supported flags include:
 `urc` is designed to be orchestrated by `igl`:
 
 1. `igl` evaluates the crate graph and invokes `urc` for debug builds.
-2. With `--compiler urc`, target crates use urc and unsupported features produce a compiler error. Build scripts, procedural macros, and their host dependencies use rustc.
+2. With `--compiler urc`, every crate uses urc, build scripts and procedural macros included (`IGEL_URC_HOST=rustc` keeps rustc for those).
 3. Metadata-only workspace checks share one compiler context, preserving producer cfgs, editions, environments and dependency aliases. Every requested crate is checked before results enter the cache; `IGEL_URC_BATCH=0` selects per-crate checks.
-4. Procedural macros expand through the host proc-macro server.
+4. Procedural macros are loaded by the compiler itself, or run in the toolchain's proc-macro server if rustc compiled them.
 5. Final object files link through the embedded linker or the system linker.
 
 ## Roadmap
@@ -185,14 +183,16 @@ Supported flags include:
 - [x] Milestone 3: Frontend checking and source-backed metadata for `core` (historical snapshot: <1s).
 - [x] Milestone 4: Frontend checking and source-backed metadata for `alloc` (historical snapshot: ~1.2s).
 - [x] Milestone 5: Standalone binary executable generation with direct AArch64/x86-64 machine code and `#[panic_handler]`.
-- [x] Configured upstream `std` source sysroot and native workload execution (macOS arm64, aborting panics).
+- [x] Configured upstream `std` source sysroot and native workload execution (macOS arm64).
 - [x] Selected upstream std integration tests execute with the native test harness.
 - [ ] Milestone 6: Complete std conformance and serialized checked multi-crate metadata.
-- [ ] Build and execute Bun and rustc with Igel and URC. See the [upstream build checkpoints](ROADMAP.md#upstream-build-checkpoints).
-- [ ] Milestone 7: Top 100 crates.io packages compiling natively.
+- [x] Compile the sources of rustc and Bun; the resulting rustc checks `core`.
+- [ ] Build and execute complete Bun and rustc with Igel and URC. See the [upstream build checkpoints](ROADMAP.md#upstream-build-checkpoints).
+- [x] Milestone 7: Top 100 crates.io packages compiling natively.
 - [x] Milestone 8: Native AArch64 machine code generation on macOS.
 - [x] Demand-driven native emission and initial hyprlift optimization tier, including native staticlib output.
-- [ ] Full ownership/lifetime checking and automatic lexical cleanup.
+- [x] Automatic lexical cleanup and unwinding.
+- [ ] Full ownership/lifetime checking.
 - [ ] Content-addressed per-function machine code cache and serialized checked interfaces.
 
 ## License

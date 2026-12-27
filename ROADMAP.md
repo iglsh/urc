@@ -1,6 +1,6 @@
 # URC (Ultra Rust Compiler) release readiness
 
-Updated 2026-12-13 (caller locations, abort-mode payloads and integer intrinsics). **Status: experimental; not a rustc replacement for release
+Updated 2026-12-27. **Status: experimental; not a rustc replacement for release
 builds or safety checking.** The goal is broad Rust compatibility with fast
 compilation. A supported program must execute correctly, not merely compile.
 
@@ -13,41 +13,39 @@ The upstream-std, panic-abort native host passes the bounded compiler-host smoke
 
 ## Current priority
 
-Correctness and stability come first. Performance tuning is deferred until the
-required language/runtime behavior and release gates work reliably. Do not
-substitute successful linking, shorter deadlines or skipped cleanup for
-correct executable behavior.
+Correctness and stability come first, checked by compiling real projects (rustc,
+Bun, the most used crates) and running their tests with both compilers. After
+that comes compile speed, for small programs as much as for workspaces.
 
 ## Verified foundation
 
+Checked on macOS arm64 against rustc 1.98.1 unless a line says otherwise.
+
 - [x] Independent lexer, parser, macro expansion, name resolution, HIR, type
-  inference, MIR, monomorphization and direct native emission.
-- [x] Native AArch64 and x86-64 Mach-O emission; x86-64 ELF backend exists.
-  Latest execution validation is on macOS arm64; cross-linking is also tested
-  for macOS x86-64. Linux and Windows release readiness is not established.
-- [x] Igel source-interface batching and native workspace builds. On Apple
-  Silicon, `target/debug/igl b --compiler urc` built 237 units with no cache
-  hits using embedded URC. The generated Igel binary reports its version.
-  Host build scripts and proc macros still run through rustc. A cold-cache
-  second-stage build using the URC-built Igel binary now compiles and runs
-  a one-package smoke project in 102 seconds. The earlier binary exceeded
-  120 seconds on the same check. Native code generation uses the
-  compiler's hash tables for type identity, worklists and symbol lookups.
-- [x] 155 native program fixtures at O0 and O2: 310 compile/execute checks.
-  Coverage includes generics, trait objects, async state machines, closures,
-  boxed `FnOnce`, partial moves, destructors, allocation cleanup and constants.
-- [x] 54 compile regressions, compiler unit tests, 12 native ABI tests and
-  invalid-program comparisons with rustc. Full compiler workspace/all-targets
-  validation passes 170 test functions; the separate Igel native suite passes
-  19 and igel-common passes 91.
-- [x] Checked Rust 1.98.1 source sysroot for upstream core/alloc/std and exact
-  dependency interfaces. Native workloads pass with aborting panics on macOS
-  arm64: 40 rustc/urc build variants and 48 executions in Rust 2021/2024,
-  O0/O2. The complete upstream std test suite and native TLS remain open.
-- [x] Filesystem, process, threads/channels, time and standard-input regression
-  tests exist for implemented bundled-runtime behavior. Full API parity is open.
-- [x] Direct-precision float parsing, float constants and casts, and immutable
-  float promotion; regressions include double rounding and expired stack data.
+  inference, MIR, monomorphization, optimizer (hyprlift), native emission and
+  built-in linker (hyprlnk). No LLVM.
+- [x] The standard library is compiled from the toolchain's own `rust-src`
+  (`library/`), not a copy. On macOS its checked form is kept as a memory image
+  that later compilations map, so small programs don't pay for it again.
+- [x] Panics unwind: `catch_unwind`, drops while unwinding, panics across
+  threads and `should_panic` on macOS arm64. The bundled fallback std only aborts.
+- [x] Proc macros and build scripts are compiled with URC and loaded in the
+  compiler. `IGEL_URC_HOST=rustc` uses rustc for them; toolchains whose
+  proc-macro bridge URC doesn't know (1.88) fall back to rustc by themselves.
+- [x] Igel builds and tests a whole workspace in one compiler process
+  (`IGEL_URC_BATCH=0` starts one per crate). A unit that doesn't compile is
+  retried separately, and `--no-fail-fast` goes on with the others.
+- [x] What build scripts ask of a compiler: `rustc -` (source from standard
+  input), the toolchain's version, `E0658` for unstable library items and
+  `E0554` for `#![feature]` on stable, `RUSTC_BOOTSTRAP`.
+- [x] Futures have about the size rustc gives them: only what's live over an
+  `.await` is kept, values that never exist together share space. Drop order of
+  arguments, captures and partly moved arrays agrees with rustc.
+- [x] Native AArch64 and x86-64 Mach-O emission; an x86-64 ELF backend exists.
+  Execution on Linux and Windows is not established.
+- [x] The suite (`python3 tools/run_tests.py`) runs every run-pass program at O0
+  and O2 against output recorded from rustc. It passes in three modes: plain,
+  `URC_BASE=1` (std compiled ahead, in-process) and `URC_IMAGE=wait` (from an image).
 
 Evidence: [float correctness](../docs/compiler-floating-point-2026-11-06.md),
 [ownership cleanup](../docs/compiler-cleanup-2026-11-06.md),
@@ -212,110 +210,13 @@ toolchain used for host build scripts and proc macros with the results.
   suite now exercises `Box<Path>`, `Rc<Path>`, `Arc<Path>` and
   `CloneToUninit` without corrupting the call frame. The native DST fixture
   checks slice lengths and vtable size and alignment.
-- [ ] Build and run rustc. Igel's locked `-p rustc-main` probe at Rust
-  `5ec8cf47b045e3edffe3b65a1df6f3271c15833f` disagrees with the upstream
-  lockfile. The scratch checkout reaches URC compilation with its pinned
-  `beta-2026-11-10` host compiler and a matching prepared std source sysroot.
-  Textual macro shadowing, the `AllocatorClone` import and the opaque
-  iterator alias in the `rustc_data_structures` constructor are resolved.
-  With `CFG_RELEASE` set, the build gets past `object`, `unic-langid-macros`
-  and `rustc_apfloat` after fixes to enum discriminant casts, derive input
-  and shift inference. Subsequent probes get past `gimli` with associated
-  type default inference, `wasm-encoder` with sysroot prelude resolution,
-  `bstr` with corrected `include_bytes!` reference depth, and `rustc_ast`
-  with implicit `Box` patterns. Bounded const evaluation of byte-slice
-  matches and loops gets past `objc2`'s const-generic method family
-  selection. Igel now recognizes the legacy `proc_macro` manifest key.
-  URC preserves both expanded input to block-local derives and the defining
-  crate of a generated helper's `$crate` references. A standalone Igel build
-  using `unic-langid` 0.9.6 now compiles and prints `en-US`. The incremental
-  rustc build gets past `rustc_errors` and reaches `rustc_type_ir` and
-  `rustc_target`. A standalone Igel build using `derive-where` 1.7.0 now
-  runs after fixes for absolute attribute paths and derive helper attributes.
-  Regression programs also verify named enum field defaults and declarative
-  derive rules at both optimization levels. The subsequent rustc build
-  reaches `rustc_hir` and `rustc_next_trait_solver`. A standalone reduction
-  of the `rustc_type_ir` diagnostics now verifies method lookup and
-  associated-type equality inherited through supertraits. The retry
-  compiles `rustc_type_ir`. On the same revision, Igel now also builds
-  `rustc_parse` after resolving projected closure parameter types before
-  checking the body, and `rustc_next_trait_solver` after normalizing
-  associated-type defaults during call checking. The full `rustc-main`
-  retry reported one compiler error in `rustc_hir`: the
-  `std::iter::iter!` builtin needs generator support. A standalone
-  iterator that yields from a loop reproduces the failure with the matched
-  beta sysroot. The upstream use in `rustc_hir::UseTree::resolutions`
-  captures a borrowed tree and suspends in nested loops over recursive
-  child iterators. Compiler bootstrap and a clean, locked build remain open.
-- [ ] Build and run Bun. At `c87f97d40a931ea35fed57f179d59013a3537087`,
-  Bun's build script fetched its pinned Rust path dependencies and ran
-  code generation with its WebKit inputs. The Igel probe uses the
-  `bun_executable` Rust library package with host nightly `2026-11-14` and
-  a matching prepared std source sysroot. Igel now discovers implicit
-  workspace path members such as `bun_css_derive`. URC now preserves a
-  forwarded macro path as one fragment, which gets past `konst_macro_rules`.
-  Ignoring doc comments in macro matchers gets past `konst`. The retry
-  compiles `bun_malloc` after fixes to C callback coercions and wrapper
-  sizes in array patterns. Explicit generic const calls now resolve the
-  byte-array sizes in `bun_pod`. Proven transmutations among primitive
-  values and byte arrays cut the reported trait errors from 54 to 20.
-  Early layout evaluation now resolves the byte-array lengths for all
-  20 reported ABI-struct cases on Apple Silicon, including
-  `sockaddr_storage` with transparent `MaybeUninit` fields. Proving
-  that padding-free C structs can be read as bytes drops the retry to
-  17 errors. Evaluating the caller's safety assumption and checking
-  destination bit validity now lets Igel build `bun_pod` with URC.
-  The broader build gets past `derive_more`, `bun_alloc`, `bun_hpack`,
-  and `bun_highway` after fixes for macro-generated imports, nested
-  slice receivers, and static access. Fixes for borrowed integer shifts
-  allow the separate `bun_webp` package build to finish. The next
-  retry resolves `bun_core`'s cyclic public re-export and proves its
-  transparent half-float wrapper can be read as bytes. Crate-level
-  configuration excludes Bun's bundled ICU implementation on macOS.
-  With `BUN_CODEGEN_DIR` pointing to Bun's generated files, the full
-  package build gets past `bun_ptr` with `#[derive(CoercePointee)]` support
-  for transparent wrappers with one `?Sized` type parameter. Evaluating
-  named constant array lengths in derived field types lets `bun_dns_client`
-  build. Host attribute macros now receive items with evaluated outer
-  `cfg` attributes removed, matching rustc’s input for `bun_sys`.
-  The next build reaches `bun_lsquic_sys`, `bun_sql`, and `bun_spawn_sys`.
-  Safe C-ABI function items and pointers now pass the callback trait
-  check used by `bun_lsquic_sys`. The full package retry passes
-  `bun_sql` with edition-aware never fallback for a discarded `Result`
-  and `bun_spawn_sys` with a `WinRusage` zero-initialization proof.
-  The zero-initialization proof covers default-layout
-  structs where field reordering cannot change their size or alignment.
-  The next retry passes `bun_sema_parser` after evaluating lengths
-  through aliases of borrowed constant array literals. Tracking pending
-  globs during named imports fixes missing values in `bun_lint`.
-  Updating downstream globs when their source binding changes fixes
-  stale type imports in `bun_sema`, reducing its diagnostics from 1,296
-  to eight. The subsequent build passes `bun_sema` after resolving
-  restricted field visibility and evaluating constant unit-enum array
-  lengths. The full build also reports smart-pointer method lookup
-  failures in `bun_spawn` and `bun_http`. A separate `bun_format` build
-  passes after allowing a later `?` expression to widen an inferred
-  array element type from an array reference to a slice.
-  Custom receiver lookup now searches the pointer's dereference targets
-  for methods while passing the pointer itself to the call. The build
-  proceeds past `bun_spawn` and `bun_http`. A standalone regression
-  exercises virtual calls through a validated transparent pointer
-  wrapper. Caching host toolchain
-  discovery per producer directory lowers the number of `rustc --print
-  sysroot` invocations from 61 to one in a 60-expansion macro probe.
-  Early const evaluation now handles closed struct-valued constants
-  and constructor calls in the array bound used by `bun_resolver`.
-  Closed inherent associated types resolve through enum variant paths,
-  as used by `bun_bundler`. Fieldless integer-repr enum fields can now
-  contribute initialized bytes to a layout proof, as required by
-  `bun_standalone_graph`. The rebuild gets through all three packages.
-  Checking for a declared zero discriminant also resolves the
-  `CompileOptions` zero-initialization proof in `bun_aot`. Applying
-  the callback's expected signature to explicit `&mut [_]` annotations
-  clears the remaining closure inference error. The full rebuild now
-  stops in `bun_install` on transmutability proofs for `PackageVersion`
-  and `NpmPackage`.
-  The full native link and build timings remain open.
+- [x] Compile rustc's source (268 crates of `rustc-main`): no errors, 209 to 290 s. The
+  resulting rustc runs and checks all of `core`.
+- [ ] Use the self-built rustc for `alloc`, `std` and code generation.
+- [x] Compile Bun's Rust source (231 crates of `bun_executable`, nightly-2026-11-14):
+  no errors. 13 s in one process (196 units compiled, 35 from cache), 48 s with one
+  process per crate.
+- [ ] Link and run Bun: needs its C++ and WebKit parts, which weren't built here.
 - [ ] Run the broader upstream std test suites, including cases with dev
   dependencies and in-tree library tests. The upstream test adapter
   records abort-mode panics through a child-local panic hook. An expanded
@@ -333,19 +234,48 @@ toolchain used for host build scripts and proc macros with the results.
   and exit status. The selected harness suites match on 110 passing tests
   and one ignored test. Tests that replace the hook or require panic
   recovery still need coverage and runtime support.
-- [ ] Compile a pinned snapshot of the top 100 crates.io crates after the
-  upstream build and std gates. Record the ranking metric and snapshot date,
-  package versions, feature sets, target, toolchain and per-crate outcomes.
+- [x] Compile the most used crates of crates.io together: 280 crates, no errors.
+- [x] Run the examples in the documentation of `core`, `alloc` and `std`: 4,354 of 4,392
+  pass. rustc refuses 23 of the others too (they aren't complete programs); most of the other
+  15 use unstable features. Left out: `f16`, `f128`, coroutines and `type_info`.
+- [ ] Run the crates' own test suites. See the list below.
+
+Crates whose own test suites pass with URC exactly as with rustc 1.98.1, with the number of
+tests (macOS arm64, debug, as of 2026-12-26; doctests aside): 105 crates, 26,319 tests.
+
+idna 12664, typenum 1762, proptest 1520, pulldown-cmark 1177, derive_more 870, gimli 491,
+crossbeam-channel 384, httparse 362, rayon 332, tokio-util 317, winnow 313, base64 303, globset
+290, chrono 286, nom 268, num-integer 262, regex-automata 208, csv 183, textwrap 154, ignore
+151, encoding_rs 151, aho-corasick 150, regex-syntax 149, serde_json 147, hyper-util 142,
+zerocopy 142, hyper 133, darling 123, tokio-stream 118, heck 111, rayon-core 110, similar 107,
+rand 104, flate2 97, pest 96, strsim 96, clap_builder 83, once_cell 75, anyhow 73, url 71,
+quickcheck 69, num-traits 67, h2 66, smallvec 65, fixedbitset 65, tempfile 63, uuid 62, tracing
+58, thiserror 55, bitflags 54, walkdir 49, bincode 46, postcard 46, ryu 46, reqwest 45, quote
+41, crossbeam-epoch 40, indoc 39, humantime 38, crossbeam-deque 38, unicode-width 36, semver 34,
+rustix 33, log 32, fastrand 32, miniz_oxide 29, subtle 28, mime 23, unicode-segmentation 23,
+pin-project-lite 22, anstream 19, nix 19, tinyvec 19, env_logger 19, glob 18, zeroize 18,
+percent-encoding 18, toml_edit 17, matchers 17, crc32fast 17, hex 16, object 15, memmap2 15,
+sha2 14, unicode-normalization 13, sharded-slab 13, rand_chacha 13, hmac 11, socket2 11,
+rand_core 11, itoa 11, getrandom 9, lazy_static 9, scopeguard 8, toml 8, regex 7, rustc-hash 7,
+adler2 6, unicode-ident 5, bumpalo 5, http-body 4, sha1 3, md-5 2, ppv-lite86 2, futures-channel
+1.
+
+Also equal, without a count recorded: futures-util, memchr, itertools, hashbrown, bytes,
+indexmap, http, crossbeam-utils, parking_lot, num-bigint, arrayvec, either, slab, byteorder.
+
+Known differences: `ahash` 0.7.6 has a `no_panic` test that only links if
+the compiler proves panics impossible (29 of 30 pass). The suites of `bstr`, `tower`, `syn` and `jiff` couldn't be run from
+the published packages; that of `roaring` takes too long with both compilers.
 
 ## Release blockers, in priority order
 
 | Priority | Work | Completion gate |
 | --- | --- | --- |
 | P0 | Wrong code, memory safety and runtime stubs | Differential executable tests cover the fix at O0/O2; no invented success values for unsupported operations. Audit bundled std modules and classify each API as implemented, explicitly unsupported or unimplemented. |
-| P0 | Borrow checking, lifetimes and aliasing | Accept valid programs and reject invalid programs across an explicitly versioned rustc comparison corpus, including NLL, reborrows, variance, move paths and drop checking. Current type checking is insufficient. |
-| P0 | Panic and cleanup semantics | Complete abort-mode coverage for destructors, callbacks, threads and tests. Expand source-location comparisons for complex expansions and additional platforms. Native unwinding, teardown during unwinding and panic recovery remain open. |
-| P0 | Standard library compatibility | Extend the configured upstream source sysroot and native workloads to the complete std test suite and each claimed target; close native TLS, panic and remaining intrinsic/const gaps. Current macOS abort-mode execution does not meet the complete gate. |
-| P1 | Language completeness | Expand coverage for trait solving, higher-ranked bounds, generic associated types, generic opaque aliases, coercions, const generics/evaluation, async closures, generators and all supported editions. Track minimized failures individually. |
+| P0 | Borrow checking, lifetimes and aliasing | Accept valid programs and reject invalid programs across an explicitly versioned rustc comparison corpus, including NLL, reborrows, variance, move paths and drop checking. There is no borrow checking yet. |
+| P0 | Panic and cleanup semantics | Unwinding works on macOS arm64. Open: x86-64 and ELF unwinding at runtime, the return value when a local's destructor panics (leaked), stack probes for large frames. |
+| P0 | Standard library compatibility | Extend the native workloads to the complete std test suite and each claimed target; close remaining intrinsic/const gaps. |
+| P1 | Language completeness | Expand coverage for trait solving, higher-ranked bounds, generic associated types, generic opaque aliases, coercions, const generics/evaluation and all supported editions. Known gaps: `gen fn`, `async Fn()` bounds, `f16`/`f128`, 16-byte atomics, `const` arguments that are structs or strings, function pointers in constant evaluation, gating of unstable syntax, lints that deny by default. |
 | P1 | ABI and platform correctness | Rust/C aggregate returns, varargs, unwinding boundaries, SIMD, atomics, TLS, alignment, relocations and dynamic libraries pass execution tests on each advertised target. Cross-linking alone does not count as execution. |
 | P1 | Real ecosystem workloads | Build and execute representative CLI, serde/derive, regex, networking, async runtime, database, FFI and large-workspace projects, including their test suites. Record versions, features, commands and failures. |
 | P1 | Diagnostics and failure containment | Unsupported features produce actionable errors with spans; malformed/adversarial input cannot silently miscompile, hang indefinitely or emit a successful artifact after failure. |

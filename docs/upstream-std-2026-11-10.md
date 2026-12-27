@@ -30,7 +30,7 @@ locked registry sources are cached. It checks every producer using urc before
 publishing the completed preparation report. It never modifies the installed
 toolchain. Std source dependencies are pinned to cfg-if 1.0.4, hashbrown 0.17.1,
 libc 0.2.185 and rustc-demangle 0.1.28; std_detect, unwind and panic_abort come
-from rust-src. Optional backtrace symbolization is disabled.
+from rust-src. Backtraces name functions through `dladdr`; they have no files or lines yet.
 
 The output contains checked **source interfaces**, not precompiled rustc std
 libraries. URC loads those exact producers and emits the functions needed by
@@ -116,7 +116,7 @@ gates on macOS, uploading JSON evidence. The hosted CI run still needs to execut
   destruction pass. This upstream fallback does not destroy main-thread TLS
   on ordinary process exit on the tested host. The bundled runtime's main TLS
   cleanup tests do not establish this behavior for upstream std.
-- Optional backtrace symbolization, the complete upstream std test suite,
+- Files and lines in backtraces, the complete upstream std test suite,
   remaining intrinsics and const-evaluation cases (including constant supertrait
   upcasts), and the broader Unix/non-Unix target matrix remain open.
 - HTTPS, async runtimes and most registry crates have not been validated by
