@@ -69,6 +69,114 @@ let b = 0;
 
 a += b;
 ```
+clippy::as_conversions
+### What it does
+Checks for usage of `as` conversions.
+
+Note that this lint is specialized in linting *every single* use of `as`
+regardless of whether good alternatives exist or not. If you want more
+precise lints for `as`, please consider using these separate lints:
+
+- `clippy::cast_lossless`
+- `clippy::cast_possible_truncation`
+- `clippy::cast_possible_wrap`
+- `clippy::cast_precision_loss`
+- `clippy::cast_sign_loss`
+- `clippy::char_lit_as_u8`
+- `clippy::fn_to_numeric_cast`
+- `clippy::fn_to_numeric_cast_with_truncation`
+- `clippy::ptr_as_ptr`
+- `clippy::unnecessary_cast`
+- `invalid_reference_casting`
+
+There is a good explanation the reason why this lint should work in this
+way and how it is useful [in this
+issue](https://github.com/rust-lang/rust-clippy/issues/5122).
+
+### Why restrict this?
+`as` conversions will perform many kinds of
+conversions, including silently lossy conversions and dangerous coercions.
+There are cases when it makes sense to use `as`, so the lint is
+Allow by default.
+
+### Example
+```rust
+let a: u32;
+...
+f(a as u16);
+```
+
+Use instead:
+```rust
+f(a.try_into()?);
+
+// or
+
+f(a.try_into().expect("Unexpected u16 overflow in f"));
+```
+clippy::as_pointer_underscore
+### What it does
+Checks for the usage of `as *const _` or `as *mut _` conversion using inferred type.
+
+### Why restrict this?
+The conversion might include a dangerous cast that might go undetected due to the type being inferred.
+
+### Example
+```rust
+fn as_usize<T>(t: &T) -> usize {
+    // BUG: `t` is already a reference, so we will here
+    // return a dangling pointer to a temporary value instead
+    &t as *const _ as usize
+}
+```
+Use instead:
+```rust
+fn as_usize<T>(t: &T) -> usize {
+    t as *const T as usize
+}
+```
+clippy::as_ptr_cast_mut
+### What it does
+Checks for the result of a `&self`-taking `as_ptr` being cast to a mutable pointer.
+
+### Why is this bad?
+Since `as_ptr` takes a `&self`, the pointer won't have write permissions unless interior
+mutability is used, making it unlikely that having it as a mutable pointer is correct.
+
+### Example
+```rust
+let mut vec = Vec::<u8>::with_capacity(1);
+let ptr = vec.as_ptr() as *mut u8;
+unsafe { ptr.write(4) }; // UNDEFINED BEHAVIOUR
+```
+Use instead:
+```rust
+let mut vec = Vec::<u8>::with_capacity(1);
+let ptr = vec.as_mut_ptr();
+unsafe { ptr.write(4) };
+```
+clippy::as_underscore
+### What it does
+Checks for the usage of `as _` conversion using inferred type.
+
+### Why restrict this?
+The conversion might include lossy conversion or a dangerous cast that might go
+undetected due to the type being inferred.
+
+The lint is allowed by default as using `_` is less wordy than always specifying the type.
+
+### Example
+```rust
+fn foo(n: usize) {}
+let n: u16 = 256;
+foo(n as _);
+```
+Use instead:
+```rust
+fn foo(n: usize) {}
+let n: u16 = 256;
+foo(n as usize);
+```
 clippy::bad_bit_mask
 ### What it does
 Checks for incompatible bit masks in comparisons.
@@ -188,6 +296,33 @@ Better:
 ```rust
 fn foo(bar: &T) { ... }
 ```
+clippy::borrow_as_ptr
+### What it does
+Checks for the usage of `&expr as *const T` or
+`&mut expr as *mut T`, and suggest using `&raw const` or
+`&raw mut` instead.
+
+### Why is this bad?
+This would improve readability and avoid creating a reference
+that points to an uninitialized value or unaligned place.
+Read the `&raw` explanation in the Reference for more information.
+
+### Example
+```rust
+let val = 1;
+let p = &val as *const i32;
+
+let mut val_mut = 1;
+let p_mut = &mut val_mut as *mut i32;
+```
+Use instead:
+```rust
+let val = 1;
+let p = &raw const val;
+
+let mut val_mut = 1;
+let p_mut = &raw mut val_mut;
+```
 clippy::box_collection
 ### What it does
 Checks for usage of `Box<T>` where T is a collection such as Vec anywhere in the code.
@@ -286,6 +421,271 @@ fn is_rust_file(filename: &str) -> bool {
         .map_or(false, |ext| ext.eq_ignore_ascii_case("rs"))
 }
 ```
+clippy::cast_abs_to_unsigned
+### What it does
+Checks for usage of the `abs()` method that cast the result to unsigned.
+
+### Why is this bad?
+The `unsigned_abs()` method avoids panic when called on the MIN value.
+
+### Example
+```rust
+let x: i32 = -42;
+let y: u32 = x.abs() as u32;
+```
+Use instead:
+```rust
+let x: i32 = -42;
+let y: u32 = x.unsigned_abs();
+```
+clippy::cast_enum_constructor
+### What it does
+Checks for casts from an enum tuple constructor to an integer.
+
+### Why is this bad?
+The cast is easily confused with casting a c-like enum value to an integer.
+
+### Example
+```rust
+enum E { X(i32) };
+let _ = E::X as usize;
+```
+clippy::cast_enum_truncation
+### What it does
+Checks for casts from an enum type to an integral type that will definitely truncate the
+value.
+
+### Why is this bad?
+The resulting integral value will not match the value of the variant it came from.
+
+### Example
+```rust
+enum E { X = 256 };
+let _ = E::X as u8;
+```
+clippy::cast_lossless
+### What it does
+Checks for casts between numeric types that can be replaced by safe
+conversion functions.
+
+### Why is this bad?
+Rust's `as` keyword will perform many kinds of conversions, including
+silently lossy conversions. Conversion functions such as `i32::from`
+will only perform lossless conversions. Using the conversion functions
+prevents conversions from becoming silently lossy if the input types
+ever change, and makes it clear for people reading the code that the
+conversion is lossless.
+
+### Example
+```rust
+fn as_u64(x: u8) -> u64 {
+    x as u64
+}
+```
+
+Using `::from` would look like this:
+
+```rust
+fn as_u64(x: u8) -> u64 {
+    u64::from(x)
+}
+```
+clippy::cast_nan_to_int
+### What it does
+Checks for a known NaN float being cast to an integer
+
+### Why is this bad?
+NaNs are cast into zero, so one could simply use this and make the
+code more readable. The lint could also hint at a programmer error.
+
+### Example
+```rust
+let _ = (0.0_f32 / 0.0) as u64;
+```
+Use instead:
+```rust
+let _ = 0_u64;
+```
+clippy::cast_possible_truncation
+### What it does
+Checks for casts between numeric types that may
+truncate large values. This is expected behavior, so the cast is `Allow` by
+default. It suggests user either explicitly ignore the lint,
+or use `try_from()` and handle the truncation, default, or panic explicitly.
+
+### Why is this bad?
+In some problem domains, it is good practice to avoid
+truncation. This lint can be activated to help assess where additional
+checks could be beneficial.
+
+### Example
+```rust
+fn as_u8(x: u64) -> u8 {
+    x as u8
+}
+```
+Use instead:
+```rust
+fn as_u8(x: u64) -> u8 {
+    if let Ok(x) = u8::try_from(x) {
+        x
+    } else {
+        todo!();
+    }
+}
+// Or
+#[allow(clippy::cast_possible_truncation)]
+fn as_u16(x: u64) -> u16 {
+    x as u16
+}
+```
+clippy::cast_possible_wrap
+### What it does
+Checks for casts from an unsigned type to a signed type of
+the same size, or possibly smaller due to target-dependent integers.
+Performing such a cast is a no-op for the compiler (that is, nothing is
+changed at the bit level), and the binary representation of the value is
+reinterpreted. This can cause wrapping if the value is too big
+for the target signed type. However, the cast works as defined, so this lint
+is `Allow` by default.
+
+### Why is this bad?
+While such a cast is not bad in itself, the results can
+be surprising when this is not the intended behavior:
+
+### Example
+```rust
+let _ = u32::MAX as i32; // will yield a value of `-1`
+```
+
+Use instead:
+```rust
+let _ = i32::try_from(u32::MAX).ok();
+```
+
+If the wrapping is intended, you can use:
+```rust
+let _ = u32::MAX.cast_signed();
+let _ = (-1i32).cast_unsigned();
+```
+clippy::cast_precision_loss
+### What it does
+Checks for casts from any numeric type to a float type where
+the receiving type cannot store all values from the original type without
+rounding errors. This possible rounding is to be expected, so this lint is
+`Allow` by default.
+
+Basically, this warns on casting any integer with 32 or more bits to `f32`
+or any 64-bit integer to `f64`.
+
+### Why is this bad?
+It's not bad at all. But in some applications it can be
+helpful to know where precision loss can take place. This lint can help find
+those places in the code.
+
+### Example
+```rust
+let x = u64::MAX;
+x as f64;
+```
+clippy::cast_ptr_alignment
+### What it does
+Checks for casts, using `as` or `pointer::cast`, from a
+less strictly aligned pointer to a more strictly aligned pointer.
+
+### Why is this bad?
+Dereferencing the resulting pointer may be undefined behavior.
+
+### Known problems
+Using [`std::ptr::read_unaligned`](https://doc.rust-lang.org/std/ptr/fn.read_unaligned.html) and [`std::ptr::write_unaligned`](https://doc.rust-lang.org/std/ptr/fn.write_unaligned.html) or
+similar on the resulting pointer is fine. Is over-zealous: casts with
+manual alignment checks or casts like `u64` -> `u8` -> `u16` can be
+fine. Miri is able to do a more in-depth analysis.
+
+### Example
+```rust
+let _ = (&1u8 as *const u8) as *const u16;
+let _ = (&mut 1u8 as *mut u8) as *mut u16;
+
+(&1u8 as *const u8).cast::<u16>();
+(&mut 1u8 as *mut u8).cast::<u16>();
+```
+clippy::cast_sign_loss
+### What it does
+Checks for casts from a signed to an unsigned numeric
+type. In this case, negative values wrap around to large positive values,
+which can be quite surprising in practice. However, since the cast works as
+defined, this lint is `Allow` by default.
+
+### Why is this bad?
+Possibly surprising results. You can activate this lint
+as a one-time check to see where numeric wrapping can arise.
+
+### Example
+```rust
+let y: i8 = -1;
+y as u64; // will return 18446744073709551615
+```
+clippy::cast_slice_different_sizes
+### What it does
+Checks for `as` casts between raw pointers to slices with differently sized elements.
+
+### Why is this bad?
+The produced raw pointer to a slice does not update its length metadata. The produced
+pointer will point to a different number of bytes than the original pointer because the
+length metadata of a raw slice pointer is in elements rather than bytes.
+Producing a slice reference from the raw pointer will either create a slice with
+less data (which can be surprising) or create a slice with more data and cause Undefined Behavior.
+
+### Example
+// Missing data
+```rust
+let a = [1_i32, 2, 3, 4];
+let p = &a as *const [i32] as *const [u8];
+unsafe {
+    println!("{:?}", &*p);
+}
+```
+// Undefined Behavior (note: also potential alignment issues)
+```rust
+let a = [1_u8, 2, 3, 4];
+let p = &a as *const [u8] as *const [u32];
+unsafe {
+    println!("{:?}", &*p);
+}
+```
+Instead use `ptr::slice_from_raw_parts` to construct a slice from a data pointer and the correct length
+```rust
+let a = [1_i32, 2, 3, 4];
+let old_ptr = &a as *const [i32];
+// The data pointer is cast to a pointer to the target `u8` not `[u8]`
+// The length comes from the known length of 4 i32s times the 4 bytes per i32
+let new_ptr = core::ptr::slice_from_raw_parts(old_ptr as *const u8, 16);
+unsafe {
+    println!("{:?}", &*new_ptr);
+}
+```
+clippy::cast_slice_from_raw_parts
+### What it does
+Checks for a raw slice being cast to a slice pointer
+
+### Why is this bad?
+This can result in multiple `&mut` references to the same location when only a pointer is
+required.
+`ptr::slice_from_raw_parts` is a safe alternative that doesn't require
+the same [safety requirements] to be upheld.
+
+### Example
+```rust
+let _: *const [u8] = std::slice::from_raw_parts(ptr, len) as *const _;
+let _: *mut [u8] = std::slice::from_raw_parts_mut(ptr, len) as *mut _;
+```
+Use instead:
+```rust
+let _: *const [u8] = std::ptr::slice_from_raw_parts(ptr, len);
+let _: *mut [u8] = std::ptr::slice_from_raw_parts_mut(ptr, len);
+```
+[safety requirements]: https://doc.rust-lang.org/std/slice/fn.from_raw_parts.html#safety
 clippy::chars_last_cmp
 ### What it does
 Checks for usage of `_.chars().last()` or
@@ -323,6 +723,28 @@ Use instead:
 ```rust
 let name = "foo";
 if name.starts_with('_') {};
+```
+clippy::char_lit_as_u8
+### What it does
+Checks for expressions where a character literal is cast
+to `u8` and suggests using a byte literal instead.
+
+### Why is this bad?
+In general, casting values to smaller types is
+error-prone and should be avoided where possible. In the particular case of
+converting a character literal to `u8`, it is easy to avoid by just using a
+byte literal instead. As an added bonus, `b'a'` is also slightly shorter
+than `'a' as u8`.
+
+### Example
+```rust
+'x' as u8
+```
+
+A better version, using the byte literal:
+
+```rust
+b'x'
 ```
 clippy::clear_with_drain
 ### What it does
@@ -555,6 +977,39 @@ if arr.is_empty() {
     ..
 }
 ```
+clippy::confusing_method_to_numeric_cast
+### What it does
+Checks for casts of a primitive method pointer like `max`/`min` to any integer type.
+
+### Why restrict this?
+Casting a function pointer to an integer can have surprising results and can occur
+accidentally if parentheses are omitted from a function call. If you aren't doing anything
+low-level with function pointers then you can opt out of casting functions to integers in
+order to avoid mistakes. Alternatively, you can use this lint to audit all uses of function
+pointer casts in your code.
+
+### Example
+```rust
+let _ = u16::max as usize;
+```
+
+Use instead:
+```rust
+let _ = u16::MAX as usize;
+```
+clippy::crosspointer_transmute
+### What it does
+Checks for transmutes between a type `T` and `*T`.
+
+### Why is this bad?
+It's easy to mistakenly transmute between a type and a
+pointer to that type.
+
+### Example
+```rust
+core::intrinsics::transmute(t) // where the result type is the same as
+                               // `*t` or `&t`'s
+```
 clippy::decimal_literal_representation
 ### What it does
 Warns if there is a better representation for a numeric literal.
@@ -708,6 +1163,56 @@ fn foo(a: i32, _a: i32) {}
 Use instead:
 ```rust
 fn bar(a: i32, _b: i32) {}
+```
+clippy::eager_transmute
+### What it does
+Checks for integer validity checks, followed by a transmute that is (incorrectly) evaluated
+eagerly (e.g. using `bool::then_some`).
+
+### Why is this bad?
+Eager evaluation means that the `transmute` call is executed regardless of whether the condition is true or false.
+This can introduce unsoundness and other subtle bugs.
+
+### Example
+Consider the following function which is meant to convert an unsigned integer to its enum equivalent via transmute.
+
+```rust
+#[repr(u8)]
+enum Opcode {
+    Add = 0,
+    Sub = 1,
+    Mul = 2,
+    Div = 3
+}
+
+fn int_to_opcode(op: u8) -> Option<Opcode> {
+    (op < 4).then_some(unsafe { std::mem::transmute(op) })
+}
+```
+This may appear fine at first given that it checks that the `u8` is within the validity range of the enum,
+*however* the transmute is evaluated eagerly, meaning that it executes even if `op >= 4`!
+
+This makes the function unsound, because it is possible for the caller to cause undefined behavior
+(creating an enum with an invalid bitpattern) entirely in safe code only by passing an incorrect value,
+which is normally only a bug that is possible in unsafe code.
+
+One possible way in which this can go wrong practically is that the compiler sees it as:
+```rust
+let temp: Foo = unsafe { std::mem::transmute(op) };
+(0 < 4).then_some(temp)
+```
+and optimizes away the `(0 < 4)` check based on the assumption that since a `Foo` was created from `op` with the validity range `0..3`,
+it is **impossible** for this condition to be false.
+
+In short, it is possible for this function to be optimized in a way that makes it [never return `None`](https://godbolt.org/z/ocrcenevq),
+even if passed the value `4`.
+
+This can be avoided by instead using lazy evaluation. For the example above, this should be written:
+```rust
+fn int_to_opcode(op: u8) -> Option<Opcode> {
+    (op < 4).then(|| unsafe { std::mem::transmute(op) })
+             ^^^^ ^^ `bool::then` only executes the closure if the condition is true!
+}
 ```
 clippy::else_if_without_else
 ### What it does
@@ -1100,6 +1605,92 @@ For the scenario where no meaningful absolute error can be defined, refer to
 [the floating point guide](https://www.floating-point-gui.de/errors/comparison)
 for a reference implementation of relative error based comparison of floating point values.
 `MIN_NORMAL` in the reference implementation is equivalent to `MIN_POSITIVE` in Rust.
+clippy::fn_to_numeric_cast
+### What it does
+Checks for casts of function pointers to something other than `usize`.
+
+### Why is this bad?
+Casting a function pointer to anything other than `usize`/`isize` is
+not portable across architectures. If the target type is too small the
+address would be truncated, and target types larger than `usize` are
+unnecessary.
+
+Casting to `isize` also doesn't make sense, since addresses are never
+signed.
+
+### Example
+```rust
+fn fun() -> i32 { 1 }
+let _ = fun as i64;
+```
+
+Use instead:
+```rust
+let _ = fun as usize;
+```
+clippy::fn_to_numeric_cast_any
+### What it does
+Checks for casts of a function pointer to any integer type.
+
+### Why restrict this?
+Casting a function pointer to an integer can have surprising results and can occur
+accidentally if parentheses are omitted from a function call. If you aren't doing anything
+low-level with function pointers then you can opt out of casting functions to integers in
+order to avoid mistakes. Alternatively, you can use this lint to audit all uses of function
+pointer casts in your code.
+
+### Example
+```rust
+// fn1 is cast as `usize`
+fn fn1() -> u16 {
+    1
+};
+let _ = fn1 as usize;
+```
+
+Use instead:
+```rust
+// maybe you intended to call the function?
+fn fn2() -> u16 {
+    1
+};
+let _ = fn2() as usize;
+
+// or
+
+// maybe you intended to cast it to a function type?
+fn fn3() -> u16 {
+    1
+}
+let _ = fn3 as fn() -> u16;
+```
+clippy::fn_to_numeric_cast_with_truncation
+### What it does
+Checks for casts of a function pointer to a numeric type not wide enough to
+store an address.
+
+### Why is this bad?
+Such a cast discards some bits of the function's address. If this is intended, it would be more
+clearly expressed by casting to `usize` first, then casting the `usize` to the intended type (with
+a comment) to perform the truncation.
+
+### Example
+```rust
+fn fn1() -> i16 {
+    1
+};
+let _ = fn1 as i32;
+```
+
+Use instead:
+```rust
+// Cast to usize first, then comment with the reason for the truncation
+fn fn1() -> i16 {
+    1
+};
+let fn_ptr = fn1 as usize;
+let fn_ptr_truncated = fn_ptr as i32;
+```
 clippy::format_push_string
 ### What it does
 Detects cases where the result of a `format!` call is
@@ -1914,6 +2505,23 @@ Negatively impacts readability.
 ```rust
 let x: u64 = 6186491_8973511;
 ```
+clippy::legacy_numeric_constants
+### What it does
+Checks for usage of `<integer>::max_value()`, `std::<integer>::MAX`,
+`std::<float>::EPSILON`, etc.
+
+### Why is this bad?
+All of these have been superseded by the associated constants on their respective types,
+such as `i128::MAX`. These legacy items may be deprecated in a future version of rust.
+
+### Example
+```rust
+let eps = std::f32::EPSILON;
+```
+Use instead:
+```rust
+let eps = f32::EPSILON;
+```
 clippy::len_without_is_empty
 ### What it does
 Checks for items that implement `.len()` but not
@@ -2079,6 +2687,26 @@ Use instead:
 fn foo(values: &[u8]) -> bool {
     values.contains(&10)
 }
+```
+clippy::manual_dangling_ptr
+### What it does
+Checks for casts of small constant literals or `mem::align_of` results to raw pointers.
+
+### Why is this bad?
+This creates a dangling pointer and is better expressed as
+{`std`, `core`}`::ptr::`{`dangling`, `dangling_mut`}.
+
+### Example
+```rust
+let ptr = 4 as *const u32;
+let aligned = std::mem::align_of::<u32>() as *const u32;
+let mut_ptr: *mut i64 = 8 as *mut _;
+```
+Use instead:
+```rust
+let ptr = std::ptr::dangling::<u32>();
+let aligned = std::ptr::dangling::<u32>();
+let mut_ptr: *mut i64 = std::ptr::dangling_mut();
 ```
 clippy::manual_div_ceil
 ### What it does
@@ -2858,6 +3486,48 @@ let mut a = 5;
 let b = 2;
 // ...
 a += a + b;
+```
+clippy::missing_transmute_annotations
+### What it does
+Checks if transmute calls have all generics specified.
+
+### Why is this bad?
+If not, one or more unexpected types could be used during `transmute()`, potentially leading
+to Undefined Behavior or other problems.
+
+This is particularly dangerous in case a seemingly innocent/unrelated change causes type
+inference to result in a different type. For example, if `transmute()` is the tail
+expression of an `if`-branch, and the `else`-branch type changes, the compiler may silently
+infer a different type to be returned by `transmute()`. That is because the compiler is
+free to change the inference of a type as long as that inference is technically correct,
+regardless of the programmer's unknown expectation.
+
+Both type-parameters, the input- and the output-type, to any `transmute()` should
+be given explicitly: Setting the input-type explicitly avoids confusion about what the
+argument's type actually is. Setting the output-type explicitly avoids type-inference
+to infer a technically correct yet unexpected type.
+
+### Example
+```rust
+let mut x: i32 = 0;
+// Avoid "naked" calls to `transmute()`!
+x = std::mem::transmute([1u16, 2u16]);
+
+// `first_answers` is intended to transmute a slice of bool to a slice of u8.
+// But the programmer forgot to index the first element of the outer slice,
+// so we are actually transmuting from "pointers to slices" instead of
+// transmuting from "a slice of bool", causing a nonsensical result.
+let the_answers: &[&[bool]] = &[&[true, false, true]];
+let first_answers: &[u8] = std::mem::transmute(the_answers);
+```
+Use instead:
+```rust
+let x = std::mem::transmute::<[u16; 2], i32>([1u16, 2u16]);
+
+// The explicit type parameters on `transmute()` makes the intention clear,
+// and cause a type-error if the actual types don't match our expectation.
+let the_answers: &[&[bool]] = &[&[true, false, true]];
+let first_answers: &[u8] = std::mem::transmute::<&[bool], &[u8]>(the_answers[0]);
 ```
 clippy::mistyped_literal_suffixes
 ### What it does
@@ -3890,6 +4560,60 @@ Use instead:
 ```rust
 fn foo(&[u32]) { .. }
 ```
+clippy::ptr_as_ptr
+### What it does
+Checks for `as` casts between raw pointers that don't change their
+constness, namely `*const T` to `*const U` and `*mut T` to `*mut U`.
+
+### Why is this bad?
+Though `as` casts between raw pointers are not terrible,
+`pointer::cast` is safer because it cannot accidentally change the
+pointer's mutability, nor cast the pointer to other types like `usize`.
+
+### Example
+```rust
+let ptr: *const u32 = &42_u32;
+let mut_ptr: *mut u32 = &mut 42_u32;
+let _ = ptr as *const i32;
+let _ = mut_ptr as *mut i32;
+```
+Use instead:
+```rust
+let ptr: *const u32 = &42_u32;
+let mut_ptr: *mut u32 = &mut 42_u32;
+let _ = ptr.cast::<i32>();
+let _ = mut_ptr.cast::<i32>();
+```
+clippy::ptr_cast_constness
+### What it does
+Checks for `as` casts between raw pointers that change their constness, namely `*const T` to
+`*mut T` and `*mut T` to `*const T`.
+
+### Why is this bad?
+Though `as` casts between raw pointers are not terrible, `pointer::cast_mut` and
+`pointer::cast_const` are safer because they cannot accidentally cast the pointer to another
+type. Or, when null pointers are involved, `null()` and `null_mut()` can be used directly.
+
+### Example
+```rust
+let ptr: *const u32 = &42_u32;
+let mut_ptr = ptr as *mut u32;
+let ptr = mut_ptr as *const u32;
+let ptr1 = std::ptr::null::<u32>() as *mut u32;
+let ptr2 = std::ptr::null_mut::<u32>() as *const u32;
+let ptr3 = std::ptr::null::<u32>().cast_mut();
+let ptr4 = std::ptr::null_mut::<u32>().cast_const();
+```
+Use instead:
+```rust
+let ptr: *const u32 = &42_u32;
+let mut_ptr = ptr.cast_mut();
+let ptr = mut_ptr.cast_const();
+let ptr1 = std::ptr::null_mut::<u32>();
+let ptr2 = std::ptr::null::<u32>();
+let ptr3 = std::ptr::null_mut::<u32>();
+let ptr4 = std::ptr::null::<u32>();
+```
 clippy::question_mark
 ### What it does
 Checks for expressions that could be replaced by the `?` operator.
@@ -4204,6 +4928,24 @@ This code can be rewritten as
 ```rust
  const FOO: &[(&str, &str, fn(&Bar) -> bool)] = &[...]
  static FOO: &[(&str, &str, fn(&Bar) -> bool)] = &[...]
+```
+clippy::ref_as_ptr
+### What it does
+Checks for casts of references to pointer using `as`
+and suggests `std::ptr::from_ref` and `std::ptr::from_mut` instead.
+
+### Why is this bad?
+Using `as` casts may result in silently changing mutability or type.
+
+### Example
+```rust
+let a_ref = &1;
+let a_ptr = a_ref as *const _;
+```
+Use instead:
+```rust
+let a_ref = &1;
+let a_ptr = std::ptr::from_ref(a_ref);
 ```
 clippy::repeat_once
 ### What it does
@@ -4981,6 +5723,167 @@ fn im_too_long() {
     println!("");
 }
 ```
+clippy::transmutes_expressible_as_ptr_casts
+### What it does
+Checks for transmutes that could be a pointer cast.
+
+### Why is this bad?
+Readability. The code tricks people into thinking that
+something complex is going on.
+
+### Example
+
+```rust
+unsafe { std::mem::transmute::<*const [i32], *const [u16]>(p) };
+```
+Use instead:
+```rust
+p as *const [u16];
+```
+clippy::transmute_bytes_to_str
+### What it does
+Checks for transmutes from a `&[u8]` to a `&str`.
+
+### Why is this bad?
+Not every byte slice is a valid UTF-8 string.
+
+### Known problems
+- [`from_utf8`] which this lint suggests using is slower than `transmute`
+as it needs to validate the input.
+If you are certain that the input is always a valid UTF-8,
+use [`from_utf8_unchecked`] which is as fast as `transmute`
+but has a semantically meaningful name.
+- You might want to handle errors returned from [`from_utf8`] instead of calling `unwrap`.
+
+[`from_utf8`]: https://doc.rust-lang.org/std/str/fn.from_utf8.html
+[`from_utf8_unchecked`]: https://doc.rust-lang.org/std/str/fn.from_utf8_unchecked.html
+
+### Example
+```rust
+let b: &[u8] = &[1_u8, 2_u8];
+unsafe {
+    let _: &str = std::mem::transmute(b); // where b: &[u8]
+}
+
+// should be:
+let _ = std::str::from_utf8(b).unwrap();
+```
+clippy::transmute_int_to_bool
+### What it does
+Checks for transmutes from an integer to a `bool`.
+
+### Why is this bad?
+This might result in an invalid in-memory representation of a `bool`.
+
+### Example
+```rust
+let x = 1_u8;
+unsafe {
+    let _: bool = std::mem::transmute(x); // where x: u8
+}
+
+// should be:
+let _: bool = x != 0;
+```
+clippy::transmute_int_to_non_zero
+### What it does
+Checks for transmutes from `T` to `NonZero<T>`, and suggests the `new_unchecked`
+method instead.
+
+### Why is this bad?
+Transmutes work on any types and thus might cause unsoundness when those types change
+elsewhere. `new_unchecked` only works for the appropriate types instead.
+
+### Example
+```rust
+let _: NonZero<u32> = unsafe { std::mem::transmute(123) };
+```
+Use instead:
+```rust
+let _: NonZero<u32> = unsafe { NonZero::new_unchecked(123) };
+```
+clippy::transmute_null_to_fn
+### What it does
+Checks for null function pointer creation through transmute.
+
+### Why is this bad?
+Creating a null function pointer is undefined behavior.
+
+More info: <https://doc.rust-lang.org/nomicon/ffi.html#the-nullable-pointer-optimization>
+
+### Known problems
+Not all cases can be detected at the moment of this writing.
+For example, variables which hold a null pointer and are then fed to a `transmute`
+call, aren't detectable yet.
+
+### Example
+```rust
+let null_fn: fn() = unsafe { std::mem::transmute( std::ptr::null::<()>() ) };
+```
+Use instead:
+```rust
+let null_fn: Option<fn()> = None;
+```
+clippy::transmute_ptr_to_ptr
+### What it does
+Checks for transmutes from a pointer to a pointer, or
+from a reference to a reference.
+
+### Why is this bad?
+Transmutes are dangerous, and these can instead be
+written as casts.
+
+### Example
+```rust
+let ptr = &1u32 as *const u32;
+unsafe {
+    // pointer-to-pointer transmute
+    let _: *const f32 = std::mem::transmute(ptr);
+    // ref-ref transmute
+    let _: &f32 = std::mem::transmute(&1u32);
+}
+// These can be respectively written:
+let _ = ptr as *const f32;
+let _ = unsafe{ &*(&1u32 as *const u32 as *const f32) };
+```
+clippy::transmute_ptr_to_ref
+### What it does
+Checks for transmutes from a pointer to a reference.
+
+### Why is this bad?
+This can always be rewritten with `&` and `*`.
+
+### Known problems
+- `mem::transmute` in statics and constants is stable from Rust 1.46.0,
+while dereferencing raw pointer is not stable yet.
+If you need to do this in those places,
+you would have to use `transmute` instead.
+
+### Example
+```rust
+unsafe {
+    let _: &T = std::mem::transmute(p); // where p: *const T
+}
+
+// can be written:
+let _: &T = &*p;
+```
+clippy::transmuting_null
+### What it does
+Checks for transmute calls which would receive a null pointer.
+
+### Why is this bad?
+Transmuting a null pointer is undefined behavior.
+
+### Known problems
+Not all cases can be detected at the moment of this writing.
+For example, variables which hold a null pointer and are then fed to a `transmute`
+call, aren't detectable yet.
+
+### Example
+```rust
+let null_ref: &u64 = unsafe { std::mem::transmute(0 as *const u64) };
+```
 clippy::trim_split_whitespace
 ### What it does
 Warns about calling `str::trim` (or variants) before `str::split_whitespace`.
@@ -5060,6 +5963,36 @@ fn main() {
 
     // ...
 }
+```
+clippy::unnecessary_cast
+### What it does
+Checks for casts to the same type, casts of int literals to integer
+types, casts of float literals to float types, and casts between raw
+pointers that don't change type or constness.
+
+### Why is this bad?
+It's just unnecessary.
+
+### Known problems
+When the expression on the left is a function call, the lint considers
+the return type to be a type alias if it's aliased through a `use`
+statement (like `use std::io::Result as IoResult`). It will not lint
+such cases.
+
+This check will only work on primitive types without any intermediate
+references: raw pointers and trait objects may or may not work.
+
+### Example
+```rust
+let _ = 2i32 as i32;
+let _ = 0.5 as f32;
+```
+
+Better:
+
+```rust
+let _ = 2_i32;
+let _ = 0.5_f32;
 ```
 clippy::unnecessary_filter_map
 ### What it does
@@ -5340,6 +6273,32 @@ Use instead:
 ```rust
 123832_i32
 ```
+clippy::unsound_collection_transmute
+### What it does
+Checks for transmutes between collections whose
+types have different ABI, size or alignment.
+
+### Why is this bad?
+This is undefined behavior.
+
+### Known problems
+Currently, we cannot know whether a type is a
+collection, so we just lint the ones that come with `std`.
+
+### Example
+```rust
+// different size, therefore likely out-of-bounds memory access
+// You absolutely do not want this in your code!
+unsafe {
+    std::mem::transmute::<_, Vec<u32>>(vec![2_u16])
+};
+```
+
+You must always iterate, map and collect the values:
+
+```rust
+vec![2_u16].into_iter().map(u32::from).collect::<Vec<_>>();
+```
 clippy::unusual_byte_groupings
 ### What it does
 Warns if hexadecimal or binary literals are not grouped
@@ -5436,6 +6395,19 @@ The correct use would be:
 ```rust
 let x: &[i32] = &[1, 2, 3, 4, 5];
 do_stuff(x);
+```
+clippy::useless_transmute
+### What it does
+Checks for transmutes to the original type of the object
+and transmutes that could be a cast.
+
+### Why is this bad?
+Readability. The code tricks people into thinking that
+something complex is going on.
+
+### Example
+```rust
+core::intrinsics::transmute(t); // where the result type is the same as `t`'s
 ```
 clippy::vec_box
 ### What it does
@@ -5568,6 +6540,22 @@ impl X {
     }
 }
 ```
+clippy::wrong_transmute
+### What it does
+Checks for transmutes that can't ever be correct on any
+architecture.
+
+### Why is this bad?
+It's basically guaranteed to be undefined behavior.
+
+### Known problems
+When accessing C, users might want to store pointer
+sized objects in `extradata` arguments to save an allocation.
+
+### Example
+```rust
+let ptr: *const T = core::intrinsics::transmute('x')
+```
 clippy::zero_divided_by_zero
 ### What it does
 Checks for `0.0 / 0.0`.
@@ -5611,6 +6599,23 @@ printf("%d\n", a);
 ```
 
 prints `83` (as `83 == 0o123` while `123 == 0o173`).
+clippy::zero_ptr
+### What it does
+Catch casts from `0` to some pointer type
+
+### Why is this bad?
+This generally means `null` and is better expressed as
+{`std`, `core`}`::ptr::`{`null`, `null_mut`}.
+
+### Example
+```rust
+let a = 0 as *const u32;
+```
+
+Use instead:
+```rust
+let a = std::ptr::null::<u32>();
+```
 non_exhaustive_omitted_patterns
 detect when patterns of types marked `non_exhaustive` are missed.
 unfulfilled_lint_expectations

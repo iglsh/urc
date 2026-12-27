@@ -211,12 +211,48 @@ impl<'a> Cx<'a> {
 
     /// Size in bytes, for types without parameters.
     pub fn size_of(&self, ty: Type) -> Option<u64> {
+        self.layout(ty).map(|(size, _)| size)
+    }
+
+    pub fn align_of(&self, ty: Type) -> Option<u64> {
+        self.layout(ty).map(|(_, align)| align)
+    }
+
+    pub fn is_sized(&self, ty: Type) -> bool {
+        match ty.kind() {
+            Kind::Slice(_) | Kind::Str | Kind::Dynamic(_) => false,
+            Kind::Adt(..) | Kind::Param(..) | Kind::Alias(..) => self.implements(ty, "Sized"),
+            _ => true,
+        }
+    }
+
+    /// Whether some bits aren't a value of the type.
+    pub fn has_niche(&self, ty: Type) -> bool {
         if ty.has_params() || ty.has_errors() || ty.has_infer() {
+            return false;
+        }
+        let ty = urc_mir::normalize_erasing(self.tcx, ty);
+        let layouts = urc_mir::layout::LayoutCx::new(self.tcx);
+        layouts.layout_of(ty).is_ok_and(|layout| layout.niche.is_some())
+    }
+
+    fn layout(&self, ty: Type) -> Option<(u64, u64)> {
+        if ty.has_params() || ty.has_errors() || ty.has_infer() || matches!(ty.kind(), Kind::Foreign(..)) {
             return None;
         }
         let ty = urc_mir::normalize_erasing(self.tcx, ty);
         let layouts = urc_mir::layout::LayoutCx::new(self.tcx);
-        layouts.layout_of(ty).ok().map(|layout| layout.size)
+        layouts.layout_of(ty).ok().map(|layout| (layout.size, layout.align))
+    }
+
+    /// The type that a written one means here.
+    pub fn tcx_ty(&self, ty: &Ty) -> Type {
+        urc_ty::lower_ty::TyLowerer::new(self.tcx, self.def).lower(ty)
+    }
+
+    /// The crate to name in suggestions for what `core` has too.
+    pub fn std(&self) -> &'static str {
+        if self.inputs.is_no_std() { "core" } else { "std" }
     }
 
     /// The size, or for types that don't have one yet what their parts have at least.
@@ -682,6 +718,17 @@ impl<'a> BodyCx<'a> {
         e
     }
 
+    /// The same, also for `unsafe` ones.
+    pub fn peel_unsafe(&self, mut e: ExprId) -> ExprId {
+        while let ExprKind::Block(block, None) = self.kind(e)
+            && block.stmts.is_empty()
+            && let Some(tail) = block.tail
+        {
+            e = tail;
+        }
+        e
+    }
+
     /// The same, also for a block with one statement.
     pub fn peel_stmt_block(&self, e: ExprId) -> ExprId {
         let e = self.peel_blocks(e);
@@ -1076,7 +1123,9 @@ impl<'a> BodyCx<'a> {
                 receiver, segment, ..
             } => {
                 let is_generic = self.callee(e).is_none_or(|def| {
+                    let of_trait = self.hir.parent(def).filter(|&of| self.hir.def_kind(of) == DefKind::Trait);
                     self.tcx.generics_of(def).own_count() != 0
+                        || of_trait.is_some_and(|of| self.tcx.generics_of(of).count() > 1)
                 });
                 (!is_generic || has_all_args(segment)) && self.is_certain(*receiver)
             }
@@ -1188,6 +1237,18 @@ impl<'a> BodyCx<'a> {
                 _ => None,
             })
         })
+    }
+
+    /// What a variable that never changes was set to, or the expression itself.
+    pub fn initializer(&self, mut e: ExprId) -> ExprId {
+        while let Some(local) = self.local(e)
+            && let pat = self.body.local(local).pat
+            && matches!(self.pat(pat), PatKind::Binding { mode: BindingMode::Value { mutable: false }, .. })
+            && let Some((Some(init), _)) = self.let_with(pat)
+        {
+            e = init;
+        }
+        e
     }
 
     fn is_ty_certain(&self, ty: &Ty) -> bool {

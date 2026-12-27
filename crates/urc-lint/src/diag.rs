@@ -15,6 +15,7 @@ pub enum Applicability {
     Maybe,
     /// It has parts to fill in.
     Placeholders,
+    Unspecified,
 }
 
 impl Applicability {
@@ -23,6 +24,7 @@ impl Applicability {
             Applicability::Exact => "MachineApplicable",
             Applicability::Maybe => "MaybeIncorrect",
             Applicability::Placeholders => "HasPlaceholders",
+            Applicability::Unspecified => "Unspecified",
         }
     }
 }

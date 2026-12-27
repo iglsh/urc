@@ -1,5 +1,6 @@
 //! The rules, a module per family. These functions say what is looked at by which.
 
+mod casts;
 mod functions;
 mod ifs;
 mod len;
@@ -10,6 +11,7 @@ pub mod operators;
 mod question;
 mod returns;
 mod style;
+mod transmutes;
 mod types;
 
 use crate::cx::{BodyCx, Cx};
@@ -24,6 +26,9 @@ pub fn early_attributes(_cx: &mut EarlyCx<'_>, _attributes: &[Attribute], _span:
 
 pub fn early_item(cx: &mut EarlyCx<'_>, item: &Item) {
     style::item(cx, item);
+    if let ItemKind::Use(tree) = &item.kind {
+        casts::legacy_import(cx, tree, &[]);
+    }
 }
 
 pub fn early_fn(cx: &mut EarlyCx<'_>, f: &Fn, _name: Ident, span: Span, place: FnPlace) {
@@ -71,7 +76,7 @@ pub fn late_body(cx: &BodyCx<'_>) {
 }
 
 pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
-    use hir::ExprKind;
+    use hir::{BorrowKind, ExprKind};
     match cx.kind(e) {
         ExprKind::Block(block, _) => {
             returns::block(cx, e, block);
@@ -100,7 +105,21 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         ExprKind::Unary(op, inner) => operators::unary(cx, e, *op, *inner),
         ExprKind::Assign(a, b) => operators::assign(cx, e, *a, *b),
         ExprKind::AssignOp(op, a, b) => operators::assign_op(cx, e, *op, *a, *b),
-        ExprKind::MethodCall { .. } => methods::check(cx, e),
+        ExprKind::MethodCall { .. } => {
+            methods::check(cx, e);
+            casts::call(cx, e);
+        }
+        ExprKind::Call(f, args) => {
+            casts::call(cx, e);
+            casts::legacy_method(cx, e, *f);
+            transmutes::call(cx, e, *f, args);
+        }
+        ExprKind::AddrOf(BorrowKind::Ref, _, place) => casts::borrow(cx, e, *place),
+        ExprKind::Path(_) => casts::legacy_constant(cx, e),
+        ExprKind::Cast(inner, ty) => {
+            casts::check(cx, e, *inner, ty);
+            casts::slices(cx, e);
+        }
         ExprKind::Match { scrutinee, arms, source } => {
             operators::assertion(cx, e, *scrutinee);
             if *source == hir::MatchSource::Normal {

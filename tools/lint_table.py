@@ -86,8 +86,15 @@ def main():
     deprecated, renamed = text.split("RENAMED(RENAMED_VERSION)")
     for old, new in re.findall(r'\("(\S+?)", "(\S+?)"\)', renamed):
         out.append(f'    ("{old}", "{new}"),')
+    rustc_text = (checkout.parents[2] / "compiler/rustc_lint/src/lib.rs").read_text()
+    for old, new in re.findall(r'register_renamed\("(\w+)", "(\w+)"\)', rustc_text):
+        out.append(f'    ("{old}", "{new}"),')
+    for group, old in re.findall(r'register_group_alias\("(\w+)", "(\w+)"\)', rustc_text):
+        out.append(f'    ("{old}", "{group}"),')
     out += ["];", "", "pub const REMOVED: &[&str] = &["]
     for old in re.findall(r'\("(clippy::\w+)", "', deprecated):
+        out.append(f'    "{old}",')
+    for old in re.findall(r'register_removed\(\s*"(\w+)"', rustc_text):
         out.append(f'    "{old}",')
     out.append("];")
     (SOURCE / "lint/table.rs").write_text("\n".join(out) + "\n")
