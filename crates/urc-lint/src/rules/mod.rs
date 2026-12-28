@@ -3,6 +3,7 @@
 mod attributes;
 mod borrows;
 mod casts;
+mod chains;
 mod closures;
 mod conversions;
 mod dead;
@@ -262,6 +263,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         ExprKind::Assign(a, b) => {
             operators::assign(cx, e, *a, *b);
             pointers::assign(cx, e, *a);
+            chains::retain(cx, e, *a, *b);
         }
         ExprKind::AssignOp(op, a, b) => {
             operators::assign_op(cx, e, *op, *a, *b);
@@ -276,6 +278,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             formatting::expect(cx, e);
             formatting::explicit_write(cx, e);
             io::method(cx, e);
+            chains::method(cx, e);
             text::method(cx, e);
             closures::arguments(cx, e);
             units::arguments(cx, e);
@@ -295,6 +298,8 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             conversions::call(cx, e, *f, args);
             pointers::call(cx, e, args);
             io::call(cx, e, args);
+            chains::call(cx, e, *f);
+            chains::range(cx, e);
             text::call(cx, e, args);
             useless::call(cx, e, *f, args);
             useless::invalid_value(cx, e);
@@ -317,6 +322,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             operators::assertion(cx, e, *scrutinee);
             if *source == hir::MatchSource::ForLoop {
                 loops::check(cx, e);
+                chains::unbounded(cx, e);
                 useless::for_loop(cx, e);
             }
             if *source == hir::MatchSource::Normal {
@@ -325,6 +331,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
                 text::matched(cx, e, *scrutinee, arms);
             }
         }
+        ExprKind::Struct { .. } => chains::range(cx, e),
         ExprKind::Closure(id) => returns::closure(cx, &cx.body.closures[id.index()]),
         _ => {}
     }

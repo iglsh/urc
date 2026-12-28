@@ -1234,6 +1234,17 @@ impl<'a> BodyCx<'a> {
             let is_borrowed = steps.into_iter().any(|step| {
                 matches!(step.kind, urc_ty::typeck::Adjust::Borrow(Mutability::Mut))
             });
+            // A part of it is changed.
+            let mut e = e;
+            while let Some(parent) = self.parent(e)
+                && let ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) = self.kind(parent)
+                && !matches!(self.role(e), Role::Right | Role::Arg(_))
+            {
+                e = parent;
+            }
+            let steps = self.types.adjustments.get(&e).into_iter().flatten();
+            let is_borrowed = is_borrowed
+                || steps.into_iter().any(|step| matches!(step.kind, urc_ty::typeck::Adjust::Borrow(Mutability::Mut)));
             is_borrowed
                 || match (self.parent(e).map(|parent| self.kind(parent)), self.role(e)) {
                     (Some(ExprKind::Assign(..) | ExprKind::AssignOp(..)), Role::Left) => true,

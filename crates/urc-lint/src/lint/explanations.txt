@@ -510,6 +510,33 @@ Use instead:
 ```rust
 b"Hello"
 ```
+clippy::by_ref_peekable_peek
+### What it does
+Checks for usages of `Iterator::by_ref().peekable().peek()`.
+
+### Why is this bad?
+While it might look like this will allow peeking on the first
+element of an iterator without consuming it and without consuming
+the iterator itself, it will in practice consume the first element.
+
+The implementation of `Peekable::peek()` produces the first element
+of the underlying iterator, and stores it internally so that it can
+be later produced. As a consequence, it advances the underlying
+iterator, whose `.next()` method will now produce its second element.
+
+### Example
+```rust
+let mut iter = [1, 2, 3].into_iter();
+let x = iter.by_ref().peekable().peek();  // 1
+let y = iter.by_ref().peekable().peek();  // 2
+```
+If this does what you intended, use the following instead, which is
+shorter and clearer:
+```rust
+let mut iter = [1, 2, 3].into_iter();
+let x = iter.next().as_ref();  // 1
+let y = iter.next().as_ref();  // 2
+```
 clippy::case_sensitive_file_extension_comparisons
 ### What it does
 Checks for calls to `ends_with` with possible file extensions
@@ -892,6 +919,26 @@ A better version, using the byte literal:
 ```rust
 b'x'
 ```
+clippy::chunks_exact_to_as_chunks
+### What it does
+Checks for usage of `chunks_exact` or `chunks_exact_mut` with a constant chunk size.
+
+### Why is this bad?
+`as_chunks` provides better ergonomics and type safety by returning arrays instead of slices.
+It was stabilized in Rust 1.88.
+
+### Example
+```rust
+let slice = [1, 2, 3, 4, 5, 6];
+let mut it = slice.chunks_exact(2);
+for chunk in it {}
+```
+Use instead:
+```rust
+let slice = [1, 2, 3, 4, 5, 6];
+let (chunks, remainder) = slice.as_chunks::<2>();
+for chunk in chunks {}
+```
 clippy::clear_with_drain
 ### What it does
 Checks for usage of `.drain(..)` for the sole purpose of clearing a container.
@@ -1209,6 +1256,22 @@ readable than a decimal representation.
 `255` => `0xFF`
 `65_535` => `0xFFFF`
 `4_042_322_160` => `0xF0F0_F0F0`
+```
+clippy::default_instead_of_iter_empty
+### What it does
+It checks for `std::iter::Empty::default()` and suggests replacing it with
+`std::iter::empty()`.
+### Why is this bad?
+`std::iter::empty()` is the more idiomatic way.
+### Example
+```rust
+let _ = std::iter::Empty::<usize>::default();
+let iter: std::iter::Empty<usize> = std::iter::Empty::default();
+```
+Use instead:
+```rust
+let _ = std::iter::empty::<usize>();
+let iter: std::iter::Empty<usize> = std::iter::empty();
 ```
 clippy::deprecated_cfg_attr
 ### What it does
@@ -2518,6 +2581,29 @@ for k in map.keys() {
     ..
 }
 ```
+clippy::for_unbounded_range
+### What it does
+Checks for unbounded for loops over char or integers.
+
+### Why is this bad?
+Using a unbounded range over char and integers will unexpectedly not handle overflows so it will lead to panics
+or infinite loops.
+
+Instead there should be a max value set, usually the `MAX` constant for a given type such as `'\0'..char::MAX`
+or `250..u8::MAX`.
+
+### Example
+```rust
+for i in 250u8.. {
+  println!("{i}");
+}
+```
+Use instead:
+```rust
+for i in 250u8..=u8::MAX {
+  println!("{i}");
+}
+```
 clippy::four_forward_slashes
 ### What it does
 Checks for outer doc comments written with 4 forward slashes (`////`).
@@ -2968,6 +3054,20 @@ enum Wrapper {
 let wrapper = Wrapper::Data(42);
 let Wrapper::Data(data) = wrapper;
 ```
+clippy::infinite_iter
+### What it does
+Checks for iteration that is guaranteed to be infinite.
+
+### Why is this bad?
+While there may be places where this is acceptable
+(e.g., in event streams), in most cases this is simply an error.
+
+### Example
+```rust
+use std::iter;
+
+iter::repeat(1_u8).collect::<Vec<_>>();
+```
 clippy::inherent_to_string
 ### What it does
 Checks for the definition of inherent methods with a signature of `to_string(&self) -> String`.
@@ -3314,6 +3414,29 @@ let some_vec = vec![0, 1, 2, 3];
 some_vec.len();
 &some_vec[..].len();
 ```
+clippy::iter_kv_map
+### What it does
+
+Checks for iterating a map (`HashMap` or `BTreeMap`) and
+ignoring either the keys or values.
+
+### Why is this bad?
+
+Readability. There are `keys` and `values` methods that
+can be used to express that we only need the keys or the values.
+
+### Example
+
+```rust
+let map: HashMap<u32, u32> = HashMap::new();
+let values = map.iter().map(|(_, value)| value).collect::<Vec<_>>();
+```
+
+Use instead:
+```rust
+let map: HashMap<u32, u32> = HashMap::new();
+let values = map.values().collect::<Vec<_>>();
+```
 clippy::iter_next_loop
 ### What it does
 Checks for loops on `x.next()`.
@@ -3388,6 +3511,24 @@ let x = s.iter().nth(0);
 Use instead:
 ```rust
 let x = s.iter().next();
+```
+clippy::iter_out_of_bounds
+### What it does
+Looks for iterator combinator calls such as `.take(x)` or `.skip(x)`
+where `x` is greater than the amount of items that an iterator will produce.
+
+### Why is this bad?
+Taking or skipping more items than there are in an iterator either creates an iterator
+with all items from the original iterator or an iterator with no items at all.
+This is most likely not what the user intended to do.
+
+### Example
+```rust
+for _ in [1, 2, 3].iter().take(4) {}
+```
+Use instead:
+```rust
+for _ in [1, 2, 3].iter() {}
 ```
 clippy::iter_overeager_cloned
 ### What it does
@@ -3792,6 +3933,25 @@ Use instead:
 ```rust
 Some(0).filter(|&x| x % 2 == 0);
 ```
+clippy::manual_filter_map
+### What it does
+Checks for usage of `_.filter(_).map(_)` that can be written more simply
+as `filter_map(_)`.
+
+### Why is this bad?
+Redundant code in the `filter` and `map` operations is poor style and
+less performant.
+
+```rust
+(0_i32..10)
+    .filter(|n| n.checked_add(1).is_some())
+    .map(|n| n.checked_add(1).unwrap());
+```
+
+Use instead:
+```rust
+(0_i32..10).filter_map(|n| n.checked_add(1));
+```
 clippy::manual_find
 ### What it does
 Checks for manual implementations of `Iterator::find`
@@ -3816,6 +3976,25 @@ Use instead:
 fn example(arr: Vec<i32>) -> Option<i32> {
     arr.into_iter().find(|&el| el == 1)
 }
+```
+clippy::manual_find_map
+### What it does
+Checks for usage of `_.find(_).map(_)` that can be written more simply
+as `find_map(_)`.
+
+### Why is this bad?
+Redundant code in the `find` and `map` operations is poor style and
+less performant.
+
+```rust
+(0_i32..10)
+    .find(|n| n.checked_add(1).is_some())
+    .map(|n| n.checked_add(1).unwrap());
+```
+
+Use instead:
+```rust
+(0_i32..10).find_map(|n| n.checked_add(1));
 ```
 clippy::manual_flatten
 ### What it does
@@ -3862,6 +4041,21 @@ Use instead:
 fn compare(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b) || a.eq_ignore_ascii_case("abc")
 }
+```
+clippy::manual_inspect
+### What it does
+Checks for uses of `map` which return the original item.
+
+### Why is this bad?
+`inspect` is both clearer in intent and shorter.
+
+### Example
+```rust
+let x = Some(0).map(|x| { println!("{x}"); x });
+```
+Use instead:
+```rust
+let x = Some(0).inspect(|x| println!("{x}"));
 ```
 clippy::manual_is_ascii_check
 ### What it does
@@ -4094,6 +4288,40 @@ Use instead:
 let x: i32 = 24;
 let rem = x.rem_euclid(4);
 ```
+clippy::manual_repeat_n
+### What it does
+
+Checks for `repeat().take()` that can be replaced with `repeat_n()`.
+
+### Why is this bad?
+
+Using `repeat_n()` is more concise and clearer. Also, `repeat_n()` is sometimes faster than `repeat().take()` when the type of the element is non-trivial to clone because the original value can be reused for the last `.next()` call rather than always cloning.
+
+### Example
+```rust
+let _ = std::iter::repeat(10).take(3);
+```
+Use instead:
+```rust
+let _ = std::iter::repeat_n(10, 3);
+```
+clippy::manual_retain
+### What it does
+Checks for code to be replaced by `.retain()`.
+### Why is this bad?
+`.retain()` is simpler and avoids needless allocation.
+### Example
+```rust
+let mut vec = vec![0, 1, 2];
+vec = vec.iter().filter(|&x| x % 2 == 0).copied().collect();
+vec = vec.into_iter().filter(|x| x % 2 == 0).collect();
+```
+Use instead:
+```rust
+let mut vec = vec![0, 1, 2];
+vec.retain(|x| x % 2 == 0);
+vec.retain(|x| x % 2 == 0);
+```
 clippy::manual_slice_fill
 ### What it does
 Checks for manually filling a slice with a value.
@@ -4183,6 +4411,29 @@ let x: String = std::iter::repeat('x').take(10).collect();
 Use instead:
 ```rust
 let x: String = "x".repeat(10);
+```
+clippy::manual_try_fold
+### What it does
+Checks for usage of `Iterator::fold` with a type that implements `Try`.
+
+### Why is this bad?
+The code should use `try_fold` instead, which short-circuits on failure, thus opening the
+door for additional optimizations not possible with `fold` as rustc can guarantee the
+function is never called on `None`, `Err`, etc., alleviating otherwise necessary checks. It's
+also slightly more idiomatic.
+
+### Known issues
+This lint doesn't take into account whether a function does something on the failure case,
+i.e., whether short-circuiting will affect behavior. Refactoring to `try_fold` is not
+desirable in those cases.
+
+### Example
+```rust
+vec![1, 2, 3].iter().fold(Some(0i32), |sum, i| sum?.checked_add(*i));
+```
+Use instead:
+```rust
+vec![1, 2, 3].iter().try_fold(0i32, |sum, i| sum.checked_add(*i));
 ```
 clippy::manual_unwrap_or
 ### What it does
@@ -4711,6 +4962,23 @@ match x {
     Ok(_) => println!("ok"),
     Err(_) => panic!("err"),
 }
+```
+clippy::maybe_infinite_iter
+### What it does
+Checks for iteration that may be infinite.
+
+### Why is this bad?
+While there may be places where this is acceptable
+(e.g., in event streams), in most cases this is simply an error.
+
+### Known problems
+The code may have a condition to stop iteration, but
+this lint is not clever enough to analyze it.
+
+### Example
+```rust
+let infinite_iter = 0..;
+[0..].iter().zip(infinite_iter.take_while(|x| *x > 5));
 ```
 clippy::mem_replace_option_with_none
 ### What it does
@@ -6107,6 +6375,23 @@ Can be written as
 ```rust
 opt.as_deref()
 ```
+clippy::option_filter_map
+### What it does
+Checks for iterators of `Option`s using `.filter(Option::is_some).map(Option::unwrap)` that may
+be replaced with a `.flatten()` call.
+
+### Why is this bad?
+`Option` is like a collection of 0-1 things, so `flatten`
+automatically does this without suspicious-looking `unwrap` calls.
+
+### Example
+```rust
+let _ = std::iter::empty::<Option<i32>>().filter(Option::is_some).map(Option::unwrap);
+```
+Use instead:
+```rust
+let _ = std::iter::empty::<Option<i32>>().flatten();
+```
 clippy::option_if_let_else
 ### What it does
 Lints usage of `if let Some(v) = ... { y } else { x }` and
@@ -7205,6 +7490,23 @@ let s = S { a: 1, b: 2, c: 3 };
 
 let S { a, b, c: _ } = s;
 ```
+clippy::result_filter_map
+### What it does
+Checks for iterators of `Result`s using `.filter(Result::is_ok).map(Result::unwrap)` that may
+be replaced with a `.flatten()` call.
+
+### Why is this bad?
+`Result` implements `IntoIterator<Item = T>`. This means that `Result` can be flattened
+automatically without suspicious-looking `unwrap` calls.
+
+### Example
+```rust
+let _ = std::iter::empty::<Result<i32, ()>>().filter(Result::is_ok).map(Result::unwrap);
+```
+Use instead:
+```rust
+let _ = std::iter::empty::<Result<i32, ()>>().flatten();
+```
 clippy::result_large_err
 ### What it does
 Checks for functions that return `Result` with an unusually large
@@ -7332,6 +7634,29 @@ pub fn read_u8() -> Result<u8, EndOfStream> { Err(EndOfStream) }
 
 Note that there are crates that simplify creating the error type, e.g.
 [`thiserror`](https://docs.rs/thiserror).
+clippy::reversed_empty_ranges
+### What it does
+Checks for range expressions `x..y` where both `x` and `y`
+are constant and `x` is greater to `y`. Also triggers if `x` is equal to `y` when they are conditions to a `for` loop.
+
+### Why is this bad?
+Empty ranges yield no values so iterating them is a no-op.
+Moreover, trying to use a reversed range to index a slice will panic at run-time.
+
+### Example
+```rust
+(10..=0).for_each(|x| println!("{}", x));
+
+let arr = [1, 2, 3, 4, 5];
+let sub = &arr[3..1];
+```
+Use instead:
+```rust
+(0..=10).rev().for_each(|x| println!("{}", x));
+
+let arr = [1, 2, 3, 4, 5];
+let sub = &arr[1..3];
+```
 clippy::same_functions_in_if_condition
 ### What it does
 Checks for consecutive `if`s with the same function call.
@@ -8796,6 +9121,30 @@ let _ = (0..4).filter_map(|x| Some(x + 1));
 
 // As there is no conditional check on the argument this could be written as:
 let _ = (0..4).map(|x| x + 1);
+```
+clippy::unnecessary_find_map
+### What it does
+Checks for `find_map` calls that could be replaced by `find` or `map`. More
+specifically it checks if the closure provided is only performing one of the
+find or map operations and suggests the appropriate option.
+
+### Why is this bad?
+Complexity. The intent is also clearer if only a single
+operation is being performed.
+
+### Example
+```rust
+let _ = (0..3).find_map(|x| if x > 2 { Some(x) } else { None });
+
+// As there is no transformation of the argument this could be written as:
+let _ = (0..3).find(|&x| x > 2);
+```
+
+```rust
+let _ = (0..4).find_map(|x| Some(x + 1));
+
+// As there is no conditional check on the argument this could be written as:
+let _ = (0..4).map(|x| x + 1).next();
 ```
 clippy::unnecessary_fold
 ### What it does
