@@ -4,7 +4,7 @@ use crate::Inputs;
 use crate::diag::{Applicability, Finding, Report};
 use crate::lint::LintId;
 use crate::lint::levels::{Levels, Msrv, SetId};
-use crate::tree::{self, Links, Role};
+use crate::tree::{self, Links, Role, SpanExt};
 use std::cell::RefCell;
 use std::sync::Arc;
 use urc_hir::*;
@@ -669,6 +669,13 @@ impl<'a> BodyCx<'a> {
     }
 
     /// From the name of a method to the end of the call.
+    /// What a method call adds to its receiver: `.name(…)`.
+    pub fn tail_span(&self, e: ExprId, method: &Method<'_>) -> Span {
+        let start = self.span(method.receiver).hi;
+        let gap = self.snippet(self.span(e).with_lo(start).with_hi(method.name_span.lo));
+        self.span(e).with_lo(start + gap.rfind('.').unwrap_or_default() as u32)
+    }
+
     pub fn call_span(&self, e: ExprId, method: &Method<'_>) -> Span {
         Span {
             lo: method.name_span.lo,

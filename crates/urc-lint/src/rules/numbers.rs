@@ -74,6 +74,17 @@ fn is_bits(text: &str) -> bool {
 
 /// What an operand is known to be, by itself or by the `let` it comes from.
 fn known(cx: &BodyCx<'_>, e: ExprId) -> Option<Value> {
+    // What's tested before may never be run.
+    if let Some(local) = cx.local(e) {
+        let is_tested = cx.around(e).any(|up| match cx.kind(up) {
+            ExprKind::If { cond, .. } => cx.uses(*cond, local),
+            ExprKind::Match { scrutinee, .. } => cx.uses(*scrutinee, local),
+            _ => false,
+        });
+        if is_tested {
+            return None;
+        }
+    }
     cx.constant(cx.initializer(e))
 }
 

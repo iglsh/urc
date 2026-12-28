@@ -1,5 +1,6 @@
 //! The rules, a module per family. These functions say what is looked at by which.
 
+mod arithmetic;
 mod attributes;
 mod borrows;
 mod casts;
@@ -235,6 +236,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             pointers::compared(cx, e, *op, *a, *b);
             units::compared(cx, e, *op, *a);
             text::compared(cx, e, *op, *a, *b);
+            arithmetic::binary(cx, e, *op, *a, *b);
             if !cx.span(e).from_expansion() {
                 ifs::bool_comparison(cx, e, *op, *a, *b);
                 len::compared(cx, e, *op, *a, *b);
@@ -251,6 +253,8 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             matches::if_let(cx, e, *cond, *then, *els);
             text::strip(cx, e, *cond, *then);
             options::unwraps(cx, e, *cond, *then, *els);
+            arithmetic::if_(cx, e, *cond, *then, *els);
+            arithmetic::assertion(cx, e, *cond);
             if let Some(els) = els {
                 question::if_let_else(cx, e, *cond, *then, *els);
             }
@@ -275,7 +279,10 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             pointers::assign(cx, e, *a);
         }
         ExprKind::FormatArgs(_) => formatting::check(cx, e),
-        ExprKind::Lit(lit) => numbers::literal(cx, e, lit),
+        ExprKind::Lit(lit) => {
+            numbers::literal(cx, e, lit);
+            arithmetic::literal(cx, e, lit);
+        }
         ExprKind::Index(base, at, _) => numbers::index(cx, e, *base, *at),
         ExprKind::MethodCall { .. } => {
             methods::check(cx, e);
@@ -284,6 +291,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             io::method(cx, e);
             chains::method(cx, e);
             options::method(cx, e);
+            arithmetic::method(cx, e);
             text::method(cx, e);
             closures::arguments(cx, e);
             units::arguments(cx, e);
@@ -305,6 +313,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             io::call(cx, e, args);
             chains::call(cx, e, *f);
             options::call(cx, e);
+            arithmetic::call(cx, e, args);
             chains::range(cx, e);
             text::call(cx, e, args);
             useless::call(cx, e, *f, args);

@@ -89,6 +89,46 @@ Use instead:
 ```rust
 let _ = 'a'..='z';
 ```
+clippy::approx_constant
+### What it does
+Checks for floating point literals that approximate
+constants which are defined in
+[`std::f32::consts`](https://doc.rust-lang.org/stable/std/f32/consts/#constants)
+or
+[`std::f64::consts`](https://doc.rust-lang.org/stable/std/f64/consts/#constants),
+respectively, suggesting to use the predefined constant.
+
+### Why is this bad?
+Usually, the definition in the standard library is more
+precise than what people come up with. If you find that your definition is
+actually more precise, please [file a Rust
+issue](https://github.com/rust-lang/rust/issues).
+
+### Example
+```rust
+let x = 3.14;
+let y = 1_f64 / x;
+```
+Use instead:
+```rust
+let x = std::f32::consts::PI;
+let y = std::f64::consts::FRAC_1_PI;
+```
+clippy::assertions_on_constants
+### What it does
+Checks for `assert!(true)` and `assert!(false)` calls.
+
+### Why is this bad?
+Will be optimized out by the compiler or should probably be replaced by a
+`panic!()` or `unreachable!()`
+
+### Example
+```rust
+assert!(false)
+assert!(true)
+const B: bool = false;
+assert!(B)
+```
 clippy::assign_op_pattern
 ### What it does
 Checks for `a = a op b` or `a = b commutative_op a`
@@ -295,6 +335,23 @@ These lints should only be enabled on a lint-by-lint basis and with careful cons
 Use instead:
 ```rust
 #![deny(clippy::as_conversions)]
+```
+clippy::bool_assert_comparison
+### What it does
+This lint warns about boolean comparisons in assert-like macros.
+
+### Why is this bad?
+It is shorter to use the equivalent.
+
+### Example
+```rust
+assert_eq!("a".is_empty(), false);
+assert_ne!("a".is_empty(), true);
+```
+
+Use instead:
+```rust
+assert!(!"a".is_empty());
 ```
 clippy::bool_comparison
 ### What it does
@@ -1718,6 +1775,26 @@ Use instead:
 ```rust
 fn bar(a: i32, _b: i32) {}
 ```
+clippy::duration_subsec
+### What it does
+Checks for calculation of subsecond microseconds or milliseconds
+from other `Duration` methods.
+
+### Why is this bad?
+It's more concise to call `Duration::subsec_micros()` or
+`Duration::subsec_millis()` than to calculate them.
+
+### Example
+```rust
+let micros = duration.subsec_nanos() / 1_000;
+let millis = duration.subsec_nanos() / 1_000_000;
+```
+
+Use instead:
+```rust
+let micros = duration.subsec_micros();
+let millis = duration.subsec_millis();
+```
 clippy::eager_transmute
 ### What it does
 Checks for integer validity checks, followed by a transmute that is (incorrectly) evaluated
@@ -1985,6 +2062,27 @@ Use instead:
 ```rust
 let x: Result<u32, &str> = Ok(10);
 x.expect_err("Testing expect_err");
+```
+clippy::excessive_precision
+### What it does
+Checks for float literals with a precision greater
+than that supported by the underlying type.
+
+The lint is suppressed for literals with over `const_literal_digits_threshold` digits.
+
+### Why is this bad?
+Rust will truncate the literal silently.
+
+### Example
+```rust
+let v: f32 = 0.123_456_789_9;
+println!("{}", v); //  0.123_456_789
+```
+
+Use instead:
+```rust
+let v: f64 = 0.123_456_789_9;
+println!("{}", v); //  0.123_456_789_9
 ```
 clippy::expect_fun_call
 ### What it does
@@ -2428,6 +2526,33 @@ For the scenario where no meaningful absolute error can be defined, refer to
 [the floating point guide](https://www.floating-point-gui.de/errors/comparison)
 for a reference implementation of relative error based comparison of floating point values.
 `MIN_NORMAL` in the reference implementation is equivalent to `MIN_POSITIVE` in Rust.
+clippy::float_equality_without_abs
+### What it does
+Checks for statements of the form `(a - b) < f32::EPSILON` or
+`(a - b) < f64::EPSILON`. Note the missing `.abs()`.
+
+### Why is this bad?
+The code without `.abs()` is more likely to have a bug.
+
+### Known problems
+If the user can ensure that b is larger than a, the `.abs()` is
+technically unnecessary. However, it will make the code more robust and doesn't have any
+large performance implications. If the abs call was deliberately left out for performance
+reasons, it is probably better to state this explicitly in the code, which then can be done
+with an allow.
+
+### Example
+```rust
+pub fn is_roughly_equal(a: f32, b: f32) -> bool {
+    (a - b) < f32::EPSILON
+}
+```
+Use instead:
+```rust
+pub fn is_roughly_equal(a: f32, b: f32) -> bool {
+    (a - b).abs() < f32::EPSILON
+}
+```
 clippy::fn_to_numeric_cast
 ### What it does
 Checks for casts of function pointers to something other than `usize`.
@@ -2910,6 +3035,27 @@ let a = vec![1, 2, 3];
 let b = a.clone();
 let c = a.clone();
 ```
+clippy::implicit_saturating_add
+### What it does
+Checks for implicit saturating addition.
+
+### Why is this bad?
+The built-in function is more readable and may be faster.
+
+### Example
+```rust
+let mut u:u32 = 7000;
+
+if u != u32::MAX {
+    u += 1;
+}
+```
+Use instead:
+```rust
+let mut u:u32 = 7000;
+
+u = u.saturating_add(1);
+```
 clippy::implicit_saturating_sub
 ### What it does
 Checks for implicit saturating subtraction.
@@ -2931,6 +3077,18 @@ Use instead:
 let mut i: u32 = end - start;
 
 i = i.saturating_sub(1);
+```
+clippy::impossible_comparisons
+### What it does
+Checks for double comparisons that can never succeed
+
+### Why is this bad?
+The whole expression can be replaced by `false`,
+which is probably not the programmer's intention
+
+### Example
+```rust
+if status_code <= 400 && status_code > 500 {}
 ```
 clippy::inconsistent_digit_grouping
 ### What it does
@@ -3827,6 +3985,115 @@ False positives – the instances where using a
 ```rust
 let x: LinkedList<usize> = LinkedList::new();
 ```
+clippy::lossy_float_literal
+### What it does
+Checks for whole number float literals that
+cannot be represented as the underlying type without loss.
+
+### Why restrict this?
+If the value was intended to be exact, it will not be.
+This may be especially surprising when the lost precision is to the left of the decimal point.
+
+### Example
+```rust
+let _: f32 = 16_777_217.0; // 16_777_216.0
+```
+
+Use instead:
+```rust
+let _: f32 = 16_777_216.0;
+let _: f64 = 16_777_217.0;
+```
+clippy::manual_abs_diff
+### What it does
+Detects patterns like `if a > b { a - b } else { b - a }` and suggests using `a.abs_diff(b)`.
+
+### Why is this bad?
+Using `abs_diff` is shorter, more readable, and avoids control flow.
+
+### Examples
+```rust
+if a > b {
+    a - b
+} else {
+    b - a
+}
+```
+Use instead:
+```rust
+a.abs_diff(b)
+```
+clippy::manual_bits
+### What it does
+Checks for usage of `size_of::<T>() * 8` when
+`T::BITS` is available.
+
+### Why is this bad?
+Can be written as the shorter `T::BITS`.
+
+### Example
+```rust
+size_of::<usize>() * 8;
+```
+Use instead:
+```rust
+usize::BITS as usize;
+```
+clippy::manual_clamp
+### What it does
+Identifies good opportunities for a clamp function from std or core, and suggests using it.
+
+### Why is this bad?
+clamp is much shorter, easier to read, and doesn't use any control flow.
+
+### Limitations
+
+This lint will only trigger if max and min are known at compile time, and max is
+greater than min.
+
+### Known issue(s)
+If the clamped variable is NaN this suggestion will cause the code to propagate NaN
+rather than returning either `max` or `min`.
+
+`clamp` functions will panic if `max < min`, `max.is_nan()`, or `min.is_nan()`.
+Some may consider panicking in these situations to be desirable, but it also may
+introduce panicking where there wasn't any before.
+
+See also [the discussion in the
+PR](https://github.com/rust-lang/rust-clippy/pull/9484#issuecomment-1278922613).
+
+### Examples
+```rust
+if input > max {
+    max
+} else if input < min {
+    min
+} else {
+    input
+}
+```
+
+```rust
+input.max(min).min(max)
+```
+
+```rust
+match input {
+    x if x > max => max,
+    x if x < min => min,
+    x => x,
+}
+```
+
+```rust
+let mut x = input;
+if x < min { x = min; }
+if x > max { x = max; }
+```
+Use instead:
+```rust
+input.clamp(min, max)
+```
 clippy::manual_contains
 ### What it does
 Checks for usage of `iter().any()` on slices when it can be replaced with `contains()` and suggests doing so.
@@ -4090,6 +4357,40 @@ assert!('C'.is_ascii_hexdigit());
 '0'.is_ascii_digit();
 'a'.is_ascii_lowercase();
 'A'.is_ascii_uppercase();
+```
+clippy::manual_is_finite
+### What it does
+Checks for manual `is_finite` reimplementations
+(i.e., `x != <float>::INFINITY && x != <float>::NEG_INFINITY`).
+
+### Why is this bad?
+The method `is_finite` is shorter and more readable.
+
+### Example
+```rust
+if x != f32::INFINITY && x != f32::NEG_INFINITY {}
+if x.abs() < f32::INFINITY {}
+```
+Use instead:
+```rust
+if x.is_finite() {}
+if x.is_finite() {}
+```
+clippy::manual_is_infinite
+### What it does
+Checks for manual `is_infinite` reimplementations
+(i.e., `x == <float>::INFINITY || x == <float>::NEG_INFINITY`).
+
+### Why is this bad?
+The method `is_infinite` is shorter and more readable.
+
+### Example
+```rust
+if x == f32::INFINITY || x == f32::NEG_INFINITY {}
+```
+Use instead:
+```rust
+if x.is_infinite() {}
 ```
 clippy::manual_is_multiple_of
 ### What it does
@@ -4364,6 +4665,49 @@ let mut vec = vec![0, 1, 2];
 vec.retain(|x| x % 2 == 0);
 vec.retain(|x| x % 2 == 0);
 ```
+clippy::manual_rotate
+### What it does
+
+It detects manual bit rotations that could be rewritten using standard
+functions `rotate_left` or `rotate_right`.
+
+### Why is this bad?
+
+Calling the function better conveys the intent.
+
+### Known issues
+
+Currently, the lint only catches shifts by constant amount.
+
+### Example
+```rust
+let x = 12345678_u32;
+let _ = (x >> 8) | (x << 24);
+```
+Use instead:
+```rust
+let x = 12345678_u32;
+let _ = x.rotate_right(8);
+```
+clippy::manual_saturating_arithmetic
+### What it does
+Checks for `.checked_add/sub(x).unwrap_or(MAX/MIN)`.
+
+### Why is this bad?
+These can be written simply with `saturating_add/sub` methods.
+
+### Example
+```rust
+let add = x.checked_add(y).unwrap_or(u32::MAX);
+let sub = x.checked_sub(y).unwrap_or(u32::MIN);
+```
+
+can be written using dedicated methods for saturating addition/subtraction as:
+
+```rust
+let add = x.saturating_add(y);
+let sub = x.saturating_sub(y);
+```
 clippy::manual_slice_fill
 ### What it does
 Checks for manually filling a slice with a value.
@@ -4382,6 +4726,27 @@ Use instead:
 ```rust
 let mut some_slice = [1, 2, 3, 4, 5];
 some_slice.fill(0);
+```
+clippy::manual_slice_size_calculation
+### What it does
+When `a` is `&[T]`, detect `a.len() * size_of::<T>()` and suggest `size_of_val(a)`
+instead.
+
+### Why is this better?
+* Shorter to write
+* Removes the need for the human and the compiler to worry about overflow in the
+  multiplication
+* Potentially faster at runtime as rust emits special no-wrapping flags when it
+  calculates the byte length
+* Less turbofishing
+
+### Example
+```rust
+let newlen = data.len() * size_of::<i32>();
+```
+Use instead:
+```rust
+let newlen = size_of_val(data);
 ```
 clippy::manual_split_once
 ### What it does
@@ -5152,6 +5517,43 @@ fn myfunc (v: &mut Vec<i32>) {
 The [take_mut](https://docs.rs/take_mut) crate offers a sound solution,
 at the cost of either lazily creating a replacement value or aborting
 on panic, to ensure that the uninitialized value cannot be observed.
+clippy::min_max
+### What it does
+Checks for expressions where `std::cmp::min` and `max` are
+used to clamp values, but switched so that the result is constant.
+
+### Why is this bad?
+This is in all probability not the intended outcome. At
+the least it hurts readability of the code.
+
+### Example
+```rust
+min(0, max(100, x))
+
+// or
+
+x.max(100).min(0)
+```
+It will always be equal to `0`. Probably the author meant to clamp the value
+between 0 and 100, but has erroneously swapped `min` and `max`.
+clippy::mismatched_bit_width_type
+### What it does
+Checks for usage of `T::BITS - x.leading_zeros()` where T and x are of different types.
+
+### Why is this bad?
+Substracting `leading_zeros` from the number of bits of another type might be
+a buggy implementation of the `bit_width` method.
+
+### Example
+```rust
+let x: u64 = 5;
+let bit_width = u32::BITS - x.leading_zeros();
+```
+Use instead:
+```rust
+let x: u64 = 5;
+let bit_width = x.bit_width();
+```
 clippy::misnamed_getters
 ### What it does
 Checks for getter methods that return a field that doesn't correspond
@@ -5967,6 +6369,32 @@ fn foo() -> Result<(), i32> {
 fn bar() -> Option<i32> {
     option
 }
+```
+clippy::needless_nonzero_get
+### What it does
+Checks for `NonZero::get` calls that are immediately followed by a method or operator
+which `NonZero` provides itself, with the same return type.
+
+### Why is this bad?
+The `get` call adds nothing but noise, as the method could be called on the
+`NonZero` value directly.
+
+### Example
+```rust
+let _ = nz.get().leading_zeros();
+```
+Use instead:
+```rust
+let _ = nz.leading_zeros();
+```
+
+The lint also handles division and remainder operators:
+```rust
+let _ = 4 / nz.get();
+```
+Use instead:
+```rust
+let _ = 4 / nz;
 ```
 clippy::needless_option_as_deref
 ### What it does
@@ -6804,6 +7232,34 @@ Use instead:
 ```rust
 let right: std::borrow::Cow<'_, [u8]>;
 ```
+clippy::panicking_overflow_checks
+### What it does
+Detects C-style underflow/overflow checks.
+
+### Why is this bad?
+These checks will, by default, panic in debug builds rather than check
+whether the operation caused an overflow.
+
+### Example
+```rust
+if a + b < a {
+    // handle overflow
+}
+```
+
+Use instead:
+```rust
+if a.checked_add(b).is_none() {
+    // handle overflow
+}
+```
+
+Or:
+```rust
+if a.overflowing_add(b).1 {
+    // handle overflow
+}
+```
 clippy::panicking_unwrap
 ### What it does
 Checks for calls of `unwrap[_err]()` that will always fail.
@@ -7146,6 +7602,29 @@ let ptr2 = std::ptr::null::<u32>();
 let ptr3 = std::ptr::null_mut::<u32>();
 let ptr4 = std::ptr::null::<u32>();
 ```
+clippy::ptr_eq
+### What it does
+Use `std::ptr::eq` when applicable
+
+### Why is this bad?
+`ptr::eq` can be used to compare `&T` references
+(which coerce to `*const T` implicitly) by their address rather than
+comparing the values they point to.
+
+### Example
+```rust
+let a = &[1, 2, 3];
+let b = &[1, 2, 3];
+
+assert!(a as *const _ as usize == b as *const _ as usize);
+```
+Use instead:
+```rust
+let a = &[1, 2, 3];
+let b = &[1, 2, 3];
+
+assert!(std::ptr::eq(a, b));
+```
 clippy::question_mark
 ### What it does
 Checks for expressions that could be replaced by the `?` operator.
@@ -7452,6 +7931,19 @@ Some('a').map(|s| s.to_uppercase());
 may be rewritten as
 ```rust
 Some('a').map(char::to_uppercase);
+```
+clippy::redundant_comparisons
+### What it does
+Checks for ineffective double comparisons against constants.
+
+### Why is this bad?
+Only one of the comparisons has any effect on the result, the programmer
+probably intended to flip one of the comparison operators, or compare a
+different value entirely.
+
+### Example
+```rust
+if status_code <= 400 && status_code < 500 {}
 ```
 clippy::redundant_field_names
 ### What it does
@@ -9564,6 +10056,25 @@ pub fn a(x: Option<i32>, result: Result<i32, i32>) -> (bool, bool, bool) {
     )
 }
 ```
+clippy::unnecessary_min_or_max
+### What it does
+Checks for unnecessary calls to `min()` or `max()` in the following cases
+- Either both side is constant
+- One side is clearly larger than the other, like `i32::MIN` and an `i32` variable
+
+### Why is this bad?
+
+In the aforementioned cases it is not necessary to call `min()` or `max()`
+to compare values, it may even cause confusion.
+
+### Example
+```rust
+let _ = 0.min(7_u32);
+```
+Use instead:
+```rust
+let _ = 0;
+```
 clippy::unnecessary_operation
 ### What it does
 Checks for expression statements that can be reduced to a
@@ -10204,6 +10715,27 @@ Use instead:
 ```rust
 let foo = "foo";
 foo.to_owned();
+```
+clippy::useless_nonzero_new_unchecked
+### What it does
+
+Checks for `NonZero*::new_unchecked()` being used in a `const` context.
+
+### Why is this bad?
+
+Using `NonZero*::new_unchecked()` is an `unsafe` function and requires an `unsafe` context. When used in a
+context evaluated at compilation time, `NonZero*::new().unwrap()` will provide the same result with identical
+runtime performances while not requiring `unsafe`.
+
+### Example
+```rust
+use std::num::NonZeroUsize;
+const PLAYERS: NonZeroUsize = unsafe { NonZeroUsize::new_unchecked(3) };
+```
+Use instead:
+```rust
+use std::num::NonZeroUsize;
+const PLAYERS: NonZeroUsize = NonZeroUsize::new(3).unwrap();
 ```
 clippy::useless_transmute
 ### What it does
