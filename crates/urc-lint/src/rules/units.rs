@@ -35,7 +35,7 @@ fn needless_return(cx: &mut EarlyCx<'_>, start: Span, ty: Span) {
 
 pub fn function(cx: &mut EarlyCx<'_>, f: &ast::Fn) {
     let ast::FnRetTy::Ty(output) = &f.sig.decl.output else { return };
-    if !is_unit_ty(output) || !cx.is_on(UNUSED_UNIT) {
+    if !is_unit_ty(output) || f.sig.header.coroutine_kind.is_some() || !cx.is_on(UNUSED_UNIT) {
         return;
     }
     // What falls back to `()` is another type since 2024.

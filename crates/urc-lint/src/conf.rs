@@ -53,6 +53,7 @@ conf! {
     allow_unwrap_in_consts: bool = true,
     allow_unwrap_in_tests: bool = false,
     allow_useless_vec_in_tests: bool = false,
+    allowed_dotfiles: Vec<String> = Vec::new(),
     allowed_idents_below_min_chars: Vec<String> = strings(&["i", "j", "x", "y", "z", "w", "n"]),
     allowed_wildcard_imports: Vec<String> = Vec::new(),
     array_size_threshold: u64 = 16 * 1024,

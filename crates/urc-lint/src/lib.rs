@@ -10,6 +10,7 @@ mod consts;
 mod cx;
 pub mod diag;
 mod early;
+mod format;
 mod late;
 pub mod lint;
 mod markdown;

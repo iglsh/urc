@@ -9,9 +9,11 @@ mod dead;
 mod delimiters;
 mod deprecated;
 mod docs;
+mod formatting;
 mod functions;
 mod ifs;
 mod imports;
+mod io;
 mod len;
 mod literals;
 mod liveness;
@@ -30,6 +32,7 @@ mod reachability;
 mod returns;
 mod signatures;
 mod style;
+mod text;
 mod transmutes;
 mod types;
 mod units;
@@ -198,6 +201,7 @@ pub fn late_body(cx: &BodyCx<'_>) {
     naming::variables(cx);
     functions::body(cx);
     useless::idle_unsafe(cx);
+    formatting::implementation(cx);
     useless::unreachable_patterns(cx);
 }
 
@@ -209,6 +213,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
     match cx.kind(e) {
         ExprKind::Block(block, _) => {
             returns::block(cx, e, block);
+            io::amounts(cx, block);
             ifs::needless_bool_end(cx, e, block);
             closures::called_once(cx, e, &block.stmts);
             units::late(cx, &block.stmts, block.tail);
@@ -216,6 +221,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         }
         ExprKind::Loop { body, .. } => {
             units::late(cx, &body.stmts, body.tail);
+            io::amounts(cx, body);
             body.stmts.iter().for_each(|stmt| statement(cx, stmt, e));
             loops::check(cx, e);
         }
@@ -225,6 +231,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             numbers::nan(cx, e, *op, *a, *b);
             pointers::compared(cx, e, *op, *a, *b);
             units::compared(cx, e, *op, *a);
+            text::compared(cx, e, *op, *a, *b);
             if !cx.span(e).from_expansion() {
                 ifs::bool_comparison(cx, e, *op, *a, *b);
                 len::compared(cx, e, *op, *a, *b);
@@ -238,6 +245,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         ExprKind::If { cond, then, els } => {
             ifs::check(cx, e, *cond, *then, *els);
             matches::if_let(cx, e, *cond, *then, *els);
+            text::strip(cx, e, *cond, *then);
             if let Some(els) = els {
                 question::if_let_else(cx, e, *cond, *then, *els);
             }
@@ -260,10 +268,15 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             numbers::fails(cx, e, *op, *a, *b);
             pointers::assign(cx, e, *a);
         }
+        ExprKind::FormatArgs(_) => formatting::check(cx, e),
         ExprKind::Lit(lit) => numbers::literal(cx, e, lit),
         ExprKind::Index(base, at, _) => numbers::index(cx, e, *base, *at),
         ExprKind::MethodCall { .. } => {
             methods::check(cx, e);
+            formatting::expect(cx, e);
+            formatting::explicit_write(cx, e);
+            io::method(cx, e);
+            text::method(cx, e);
             closures::arguments(cx, e);
             units::arguments(cx, e);
             conversions::method(cx, e);
@@ -281,11 +294,15 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             closures::called(cx, e, *f);
             conversions::call(cx, e, *f, args);
             pointers::call(cx, e, args);
+            io::call(cx, e, args);
+            text::call(cx, e, args);
             useless::call(cx, e, *f, args);
             useless::invalid_value(cx, e);
         }
         ExprKind::AddrOf(BorrowKind::Ref, mutability, place) => {
             pointers::borrow(cx, e, *mutability, *place);
+            io::separator(cx, e, *place);
+            text::borrow(cx, e, *mutability, *place);
             casts::borrow(cx, e, *place);
             borrows::generic_arg(cx, e, *place);
             borrows::borrow_of_deref(cx, e, *place);
@@ -305,6 +322,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             if *source == hir::MatchSource::Normal {
                 question::match_(cx, e, *scrutinee, arms);
                 matches::check(cx, e, *scrutinee, arms);
+                text::matched(cx, e, *scrutinee, arms);
             }
         }
         ExprKind::Closure(id) => returns::closure(cx, &cx.body.closures[id.index()]),

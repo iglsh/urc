@@ -493,6 +493,23 @@ Use instead:
 ```rust
 "Hello".as_bytes().get(3);
 ```
+clippy::byte_char_slices
+### What it does
+Checks for hard to read slices of byte characters, that could be more easily expressed as a
+byte string.
+
+### Why is this bad?
+
+Potentially makes the string harder to read.
+
+### Example
+```rust
+&[b'H', b'e', b'l', b'l', b'o'];
+```
+Use instead:
+```rust
+b"Hello"
+```
 clippy::case_sensitive_file_extension_comparisons
 ### What it does
 Checks for calls to `ends_with` with possible file extensions
@@ -1074,6 +1091,26 @@ fn func(opt: Option<Result<u64, String>>) {
     };
 }
 ```
+clippy::collapsible_str_replace
+### What it does
+Checks for consecutive calls to `str::replace` (2 or more)
+that can be collapsed into a single call.
+
+### Why is this bad?
+Consecutive `str::replace` calls scan the string multiple times
+with repetitive code.
+
+### Example
+```rust
+let hello = "hesuo worpd"
+    .replace('s', "l")
+    .replace("u", "l")
+    .replace('p', "l");
+```
+Use instead:
+```rust
+let hello = "hesuo worpd".replace(['s', 'u', 'p'], "l");
+```
 clippy::comparison_to_empty
 ### What it does
 Checks for comparing to an empty slice such as `""` or `[]`,
@@ -1125,6 +1162,26 @@ let _ = u16::max as usize;
 Use instead:
 ```rust
 let _ = u16::MAX as usize;
+```
+clippy::const_is_empty
+### What it does
+It identifies calls to `.is_empty()` on constant values.
+
+### Why is this bad?
+String literals and constant values are known at compile time. Checking if they
+are empty will always return the same value. This might not be the intention of
+the expression.
+
+### Example
+```rust
+let value = "";
+if value.is_empty() {
+    println!("the string is empty");
+}
+```
+Use instead:
+```rust
+println!("the string is empty");
 ```
 clippy::crosspointer_transmute
 ### What it does
@@ -1866,6 +1923,31 @@ Use instead:
 let x: Result<u32, &str> = Ok(10);
 x.expect_err("Testing expect_err");
 ```
+clippy::expect_fun_call
+### What it does
+Checks for calls to `.expect(&format!(...))`, `.expect(foo(..))`,
+etc., and suggests to use `unwrap_or_else` instead
+
+### Why is this bad?
+The function will always be called.
+
+### Known problems
+If the function has side-effects, not calling it will
+change the semantics of the program, but you shouldn't rely on that anyway.
+
+### Example
+```rust
+foo.expect(&format!("Err {}: {}", err_code, err_msg));
+
+// or
+
+foo.expect(format!("Err {}: {}", err_code, err_msg).as_str());
+```
+
+Use instead:
+```rust
+foo.unwrap_or_else(|| panic!("Err {}: {}", err_code, err_msg));
+```
 clippy::expect_used
 ### What it does
 Checks for `.expect()` or `.expect_err()` calls on `Result`s and `.expect()` call on `Option`s.
@@ -2007,6 +2089,25 @@ Use instead:
 for x in &y {
     // ..
 }
+```
+clippy::explicit_write
+### What it does
+Checks for usage of `write!()` / `writeln()!` which can be
+replaced with `(e)print!()` / `(e)println!()`
+
+### Why is this bad?
+Using `(e)println!` is clearer and more concise
+
+### Example
+```rust
+writeln!(&mut std::io::stderr(), "foo: {:?}", bar).unwrap();
+writeln!(&mut std::io::stdout(), "foo: {:?}", bar).unwrap();
+```
+
+Use instead:
+```rust
+eprintln!("foo: {:?}", bar);
+println!("foo: {:?}", bar);
 ```
 clippy::extend_with_drain
 ### What it does
@@ -2350,6 +2451,23 @@ fn fn1() -> i16 {
 let fn_ptr = fn1 as usize;
 let fn_ptr_truncated = fn_ptr as i32;
 ```
+clippy::format_in_format_args
+### What it does
+Detects `format!` within the arguments of another macro that does
+formatting such as `format!` itself, `write!` or `println!`. Suggests
+inlining the `format!` call.
+
+### Why is this bad?
+The recommended code is both shorter and avoids a temporary allocation.
+
+### Example
+```rust
+println!("error: {}", format!("something failed at {}", Location::caller()));
+```
+Use instead:
+```rust
+println!("error: something failed at {}", Location::caller());
+```
 clippy::format_push_string
 ### What it does
 Detects cases where the result of a `format!` call is
@@ -2449,6 +2567,34 @@ impl From<String> for StringWrapper {
         StringWrapper(s)
     }
 }
+```
+clippy::from_str_radix_10
+### What it does
+
+Checks for function invocations of the form `integer::from_str_radix(s, 10)`
+
+This also applies to `NonZero` integer types on Rust 1.98 and later.
+
+### Why is this bad?
+
+This specific common use case can be rewritten as `s.parse::<integer>()`
+(and in most cases, the turbofish can be removed), which reduces code length
+and complexity.
+
+### Known problems
+
+This lint may suggest using `(&<expression>).parse()` instead of `<expression>.parse()`
+directly in some cases, which is correct but adds unnecessary complexity to the code.
+
+### Example
+```rust
+let input: &str = get_input();
+let num = u16::from_str_radix(input, 10)?;
+```
+Use instead:
+```rust
+let input: &str = get_input();
+let num: u16 = input.parse()?;
 ```
 clippy::get_first
 ### What it does
@@ -2750,6 +2896,30 @@ Use instead:
 ```rust
 if (x >= 2) {  }
 ```
+clippy::ineffective_open_options
+### What it does
+Checks if both `.write(true)` and `.append(true)` methods are called
+on a same `OpenOptions`.
+
+### Why is this bad?
+`.append(true)` already enables `write(true)`, making this one
+superfluous.
+
+### Example
+```rust
+let _ = OpenOptions::new()
+           .write(true)
+           .append(true)
+           .create(true)
+           .open("file.json");
+```
+Use instead:
+```rust
+let _ = OpenOptions::new()
+           .append(true)
+           .create(true)
+           .open("file.json");
+```
 clippy::inefficient_to_string
 ### What it does
 Checks for usage of `.to_string()` on an `&&T` where
@@ -3025,6 +3195,22 @@ let b = 13u32;
 
 let result = a.saturating_sub(b);
 ```
+clippy::io_other_error
+This lint warns on calling `io::Error::new(..)` with a kind of
+`io::ErrorKind::Other`.
+
+### Why is this bad?
+Since Rust 1.74, there's the `io::Error::other(_)` shortcut.
+
+### Example
+```rust
+use std::io;
+let _ = io::Error::new(io::ErrorKind::Other, "bad".to_string());
+```
+Use instead:
+```rust
+let _ = std::io::Error::other("bad".to_string());
+```
 clippy::is_digit_ascii_radix
 ### What it does
 Finds usages of [`char::is_digit`](https://doc.rust-lang.org/stable/std/primitive.char.html#method.is_digit) that
@@ -3277,6 +3463,38 @@ Use instead:
 let foo = vec![0, 1, 2, 3];
 let bar: HashSet<usize> = foo.into_iter().collect();
 ```
+clippy::join_absolute_paths
+### What it does
+Checks for calls to `Path::join` that start with a path separator (`\\` or `/`).
+
+### Why is this bad?
+If the argument to `Path::join` starts with a separator, it will overwrite
+the original path. If this is intentional, prefer using `Path::new` instead.
+
+Note the behavior is platform dependent. A leading `\\` will be accepted
+on unix systems as part of the file name
+
+See [`Path::join`](https://doc.rust-lang.org/std/path/struct.Path.html#method.join)
+
+### Example
+```rust
+let path = Path::new("/bin");
+let joined_path = path.join("/sh");
+assert_eq!(joined_path, PathBuf::from("/sh"));
+```
+
+Use instead;
+```rust
+let path = Path::new("/bin");
+
+// If this was unintentional, remove the leading separator
+let joined_path = path.join("sh");
+assert_eq!(joined_path, PathBuf::from("/bin/sh"));
+
+// If this was intentional, create a new path instead
+let new = Path::new("/sh");
+assert_eq!(new, PathBuf::from("/sh"));
+```
 clippy::large_digit_groups
 ### What it does
 Warns if the digits of an integral or floating-point
@@ -3487,6 +3705,30 @@ fn foo(values: &[u8]) -> bool {
     values.contains(&10)
 }
 ```
+clippy::manual_c_str_literals
+### What it does
+Checks for the manual creation of C strings (a string with a `NUL` byte at the end), either
+through one of the `CStr` constructor functions, or more plainly by calling `.as_ptr()`
+on a (byte) string literal with a hardcoded `\0` byte at the end.
+
+### Why is this bad?
+This can be written more concisely using `c"str"` literals and is also less error-prone,
+because the compiler checks for interior `NUL` bytes and the terminating `NUL` byte is inserted automatically.
+
+### Example
+```rust
+fn needs_cstr(_: &CStr) {}
+
+needs_cstr(CStr::from_bytes_with_nul(b"Hello\0").unwrap());
+unsafe { libc::puts("World\0".as_ptr().cast()) }
+```
+Use instead:
+```rust
+fn needs_cstr(_: &CStr) {}
+
+needs_cstr(c"Hello");
+unsafe { libc::puts(c"World".as_ptr()) }
+```
 clippy::manual_dangling_ptr
 ### What it does
 Checks for casts of small constant literals or `mem::align_of` results to raw pointers.
@@ -3601,6 +3843,60 @@ for n in x.into_iter().flatten() {
     println!("{}", n);
 }
 ```
+clippy::manual_ignore_case_cmp
+### What it does
+Checks for manual case-insensitive ASCII comparison.
+
+### Why is this bad?
+The `eq_ignore_ascii_case` method is faster because it does not allocate
+memory for the new strings, and it is more readable.
+
+### Example
+```rust
+fn compare(a: &str, b: &str) -> bool {
+    a.to_ascii_lowercase() == b.to_ascii_lowercase() || a.to_ascii_lowercase() == "abc"
+}
+```
+Use instead:
+```rust
+fn compare(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b) || a.eq_ignore_ascii_case("abc")
+}
+```
+clippy::manual_is_ascii_check
+### What it does
+Suggests to use dedicated built-in methods,
+`is_ascii_(lowercase|uppercase|digit|hexdigit)` for checking on corresponding
+ascii range
+
+### Why is this bad?
+Using the built-in functions is more readable and makes it
+clear that it's not a specific subset of characters, but all
+ASCII (lowercase|uppercase|digit|hexdigit) characters.
+### Example
+```rust
+assert!(matches!('x', 'a'..='z'));
+assert!(matches!(b'X', b'A'..=b'Z'));
+assert!(matches!('2', '0'..='9'));
+assert!(matches!('x', 'A'..='Z' | 'a'..='z'));
+assert!(matches!('C', '0'..='9' | 'a'..='f' | 'A'..='F'));
+
+('0'..='9').contains(&'0');
+('a'..='z').contains(&'a');
+('A'..='Z').contains(&'A');
+```
+Use instead:
+```rust
+assert!('x'.is_ascii_lowercase());
+assert!(b'X'.is_ascii_uppercase());
+assert!('2'.is_ascii_digit());
+assert!('x'.is_ascii_alphabetic());
+assert!('C'.is_ascii_hexdigit());
+
+'0'.is_ascii_digit();
+'a'.is_ascii_lowercase();
+'A'.is_ascii_uppercase();
+```
 clippy::manual_is_multiple_of
 ### What it does
 Checks for manual implementation of `.is_multiple_of()` on
@@ -3642,6 +3938,23 @@ Could be written:
 
 ```rust
 let Some(v) = w else { return };
+```
+clippy::manual_main_separator_str
+### What it does
+Checks for references on `std::path::MAIN_SEPARATOR.to_string()` used
+to build a `&str`.
+
+### Why is this bad?
+There exists a `std::path::MAIN_SEPARATOR_STR` which does not require
+an extra memory allocation.
+
+### Example
+```rust
+let s: &str = &std::path::MAIN_SEPARATOR.to_string();
+```
+Use instead:
+```rust
+let s: &str = std::path::MAIN_SEPARATOR_STR;
 ```
 clippy::manual_map
 ### What it does
@@ -3799,6 +4112,61 @@ Use instead:
 ```rust
 let mut some_slice = [1, 2, 3, 4, 5];
 some_slice.fill(0);
+```
+clippy::manual_split_once
+### What it does
+Checks for usage of `str::splitn(2, _)`
+
+### Why is this bad?
+`split_once` is both clearer in intent and slightly more efficient.
+
+### Example
+```rust
+let s = "key=value=add";
+let (key, value) = s.splitn(2, '=').next_tuple()?;
+let value = s.splitn(2, '=').nth(1)?;
+
+let mut parts = s.splitn(2, '=');
+let key = parts.next()?;
+let value = parts.next()?;
+```
+
+Use instead:
+```rust
+let s = "key=value=add";
+let (key, value) = s.split_once('=')?;
+let value = s.split_once('=')?.1;
+
+let (key, value) = s.split_once('=')?;
+```
+
+### Limitations
+The multiple statement variant currently only detects `iter.next()?`/`iter.next().unwrap()`
+in two separate `let` statements that immediately follow the `splitn()`
+clippy::manual_strip
+### What it does
+Suggests using `strip_{prefix,suffix}` over `str::{starts,ends}_with` and slicing using
+the pattern's length.
+
+### Why is this bad?
+Using `str:strip_{prefix,suffix}` is safer and may have better performance as there is no
+slicing which may panic and the compiler does not need to insert this panic code. It is
+also sometimes more readable as it removes the need for duplicating or storing the pattern
+used by `str::{starts,ends}_with` and in the slicing.
+
+### Example
+```rust
+let s = "hello, world!";
+if s.starts_with("hello, ") {
+    assert_eq!(s["hello, ".len()..].to_uppercase(), "WORLD!");
+}
+```
+Use instead:
+```rust
+let s = "hello, world!";
+if let Some(end) = s.strip_prefix("hello, ") {
+    assert_eq!(end.to_uppercase(), "WORLD!");
+}
 ```
 clippy::manual_str_repeat
 ### What it does
@@ -4834,6 +5202,36 @@ be safe.
 ```rust
 fn foo(&Foo) -> &mut Bar { .. }
 ```
+clippy::mut_mutex_lock
+### What it does
+Checks for `&mut Mutex::lock` calls
+
+### Why is this bad?
+`Mutex::lock` is less efficient than
+calling `Mutex::get_mut`. In addition you also have a statically
+guarantee that the mutex isn't locked, instead of just a runtime
+guarantee.
+
+### Example
+```rust
+use std::sync::{Arc, Mutex};
+
+let mut value_rc = Arc::new(Mutex::new(42_u8));
+let value_mutex = Arc::get_mut(&mut value_rc).unwrap();
+
+let mut value = value_mutex.lock().unwrap();
+*value += 1;
+```
+Use instead:
+```rust
+use std::sync::{Arc, Mutex};
+
+let mut value_rc = Arc::new(Mutex::new(42_u8));
+let value_mutex = Arc::get_mut(&mut value_rc).unwrap();
+
+let value = value_mutex.get_mut().unwrap();
+*value += 1;
+```
 clippy::mut_range_bound
 ### What it does
 Checks for loops with a range bound that is a mutable variable.
@@ -5076,6 +5474,21 @@ fn f(_: impl AsRef<str>) {}
 
 let x = "foo";
 f(x);
+```
+clippy::needless_character_iteration
+### What it does
+Checks if an iterator is used to check if a string is ascii.
+
+### Why is this bad?
+The `str` type already implements the `is_ascii` method.
+
+### Example
+```rust
+"foo".chars().all(|c| c.is_ascii());
+```
+Use instead:
+```rust
+"foo".is_ascii();
 ```
 clippy::needless_doctest_main
 ### What it does
@@ -5475,6 +5888,21 @@ impl Default for Foo {
     }
 }
 ```
+clippy::nonsensical_open_options
+### What it does
+Checks for duplicate open options as well as combinations
+that make no sense.
+
+### Why is this bad?
+In the best case, the code will be harder to read than
+necessary. I don't know the worst case.
+
+### Example
+```rust
+use std::fs::OpenOptions;
+
+OpenOptions::new().read(true).truncate(true);
+```
 clippy::non_minimal_cfg
 ### What it does
 Checks for `any` and `all` combinators in `cfg` with only one condition.
@@ -5492,6 +5920,30 @@ Use instead:
 ```rust
 #[cfg(unix)]
 pub struct Bar;
+```
+clippy::non_octal_unix_permissions
+### What it does
+Checks for non-octal values used to set Unix file permissions.
+
+### Why is this bad?
+They will be converted into octal, creating potentially
+unintended file permissions.
+
+### Example
+```rust
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
+
+let mut options = OpenOptions::new();
+options.mode(644);
+```
+Use instead:
+```rust
+use std::fs::OpenOptions;
+use std::os::unix::fs::OpenOptionsExt;
+
+let mut options = OpenOptions::new();
+options.mode(0o644);
 ```
 clippy::not_unsafe_ptr_arg_deref
 ### What it does
@@ -5882,6 +6334,74 @@ fn foo(f: Option<u32>) -> &'static str {
     if f.is_some() { "yay" } else { "nay" }
 }
 ```
+clippy::path_ends_with_ext
+### What it does
+Looks for calls to `Path::ends_with` calls where the argument looks like a file extension.
+
+By default, Clippy has a short list of known filenames that start with a dot
+but aren't necessarily file extensions (e.g. the `.git` folder), which are allowed by default.
+The `allowed-dotfiles` configuration can be used to allow additional
+file extensions that Clippy should not lint.
+
+### Why is this bad?
+This doesn't actually compare file extensions. Rather, `ends_with` compares the given argument
+to the last **component** of the path and checks if it matches exactly.
+
+### Known issues
+File extensions are often at most three characters long, so this only lints in those cases
+in an attempt to avoid false positives.
+Any extension names longer than that are assumed to likely be real path components and are
+therefore ignored.
+
+### Example
+```rust
+fn is_markdown(path: &Path) -> bool {
+    path.ends_with(".md")
+}
+```
+Use instead:
+```rust
+fn is_markdown(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "md")
+}
+```
+clippy::permissions_set_readonly_false
+### What it does
+Checks for calls to `std::fs::Permissions.set_readonly` with argument `false`.
+
+### Why is this bad?
+On Unix platforms this results in the file being world writable,
+equivalent to `chmod a+w <file>`.
+### Example
+```rust
+use std::fs::File;
+let f = File::create("foo.txt").unwrap();
+let metadata = f.metadata().unwrap();
+let mut permissions = metadata.permissions();
+permissions.set_readonly(false);
+```
+clippy::pointer_format
+### What it does
+Detects [pointer format] as well as `Debug` formatting of raw pointers or function pointers
+or any types that have a derived `Debug` impl that recursively contains them.
+
+### Why restrict this?
+The addresses are only useful in very specific contexts, and certain projects may want to keep addresses of
+certain data structures or functions from prying hacker eyes as an additional line of security.
+
+### Known problems
+The lint currently only looks through derived `Debug` implementations. Checking whether a manual
+implementation prints an address is left as an exercise to the next lint implementer.
+
+### Example
+```rust
+let foo = &0_u32;
+fn bar() {}
+println!("{:p}", foo);
+let _ = format!("{:?}", &(bar as fn()));
+```
+
+[pointer format]: https://doc.rust-lang.org/std/fmt/index.html#formatting-traits
 clippy::possible_missing_comma
 ### What it does
 Checks for possible missing comma in an array. It lints if
@@ -5941,6 +6461,93 @@ code.
 
 ### Example
 `0x2345 & 0xF000 >> 12` equals 5, while `(0x2345 & 0xF000) >> 12` equals 2
+clippy::println_empty_string
+### What it does
+This lint warns when you use `println!("")` to
+print a newline.
+
+### Why is this bad?
+You should use `println!()`, which is simpler.
+
+### Example
+```rust
+println!("");
+```
+
+Use instead:
+```rust
+println!();
+```
+clippy::print_in_format_impl
+### What it does
+Checks for usage of `println`, `print`, `eprintln` or `eprint` in an
+implementation of a formatting trait.
+
+### Why is this bad?
+Using a print macro is likely unintentional since formatting traits
+should write to the `Formatter`, not stdout/stderr.
+
+### Example
+```rust
+use std::fmt::{Display, Error, Formatter};
+
+struct S;
+impl Display for S {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), Error> {
+        println!("S");
+
+        Ok(())
+    }
+}
+```
+Use instead:
+```rust
+use std::fmt::{Display, Error, Formatter};
+
+struct S;
+impl Display for S {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), Error> {
+        writeln!(f, "S");
+
+        Ok(())
+    }
+}
+```
+clippy::print_literal
+### What it does
+This lint warns about the use of literals as `print!`/`println!` args.
+
+### Why is this bad?
+Using literals as `println!` args is [inefficient] and unnecessary
+(i.e., just put the literal in the format string)
+
+### Example
+```rust
+println!("{}", "foo");
+```
+use the literal without formatting:
+```rust
+println!("foo");
+```
+
+[inefficient]: https://github.com/matthiaskrgr/rust-str-bench
+clippy::print_with_newline
+### What it does
+This lint warns when you use `print!()` with a format
+string that ends in a newline.
+
+### Why is this bad?
+You should use `println!()` instead, which appends the
+newline.
+
+### Example
+```rust
+print!("Hello {}!\n", name);
+```
+use println!() instead
+```rust
+println!("Hello {}!", name);
+```
 clippy::ptr_arg
 ### What it does
 This lint checks for function arguments of type `&String`, `&Vec`,
@@ -6135,6 +6742,89 @@ use std::rc::Rc;
 use std::cell::RefCell
 fn foo(interned: Rc<RefCell<i32>>) { ... }
 ```
+clippy::readonly_write_lock
+### What it does
+Looks for calls to `RwLock::write` where the lock is only used for reading.
+
+### Why is this bad?
+The write portion of `RwLock` is exclusive, meaning that no other thread
+can access the lock while this writer is active.
+
+### Example
+```rust
+use std::sync::RwLock;
+fn assert_is_zero(lock: &RwLock<i32>) {
+    let num = lock.write().unwrap();
+    assert_eq!(*num, 0);
+}
+```
+
+Use instead:
+```rust
+use std::sync::RwLock;
+fn assert_is_zero(lock: &RwLock<i32>) {
+    let num = lock.read().unwrap();
+    assert_eq!(*num, 0);
+}
+```
+clippy::read_line_without_trim
+### What it does
+Looks for calls to [`Stdin::read_line`] to read a line from the standard input
+into a string, then later attempting to use that string for an operation that will never
+work for strings with a trailing newline character in it (e.g. parsing into a `i32`).
+
+### Why is this bad?
+The operation will always fail at runtime no matter what the user enters, thus
+making it a useless operation.
+
+### Example
+```rust
+let mut input = String::new();
+std::io::stdin().read_line(&mut input).expect("Failed to read a line");
+let num: i32 = input.parse().expect("Not a number!");
+assert_eq!(num, 42); // we never even get here!
+```
+Use instead:
+```rust
+let mut input = String::new();
+std::io::stdin().read_line(&mut input).expect("Failed to read a line");
+let num: i32 = input.trim_end().parse().expect("Not a number!");
+//                  ^^^^^^^^^^^ remove the trailing newline
+assert_eq!(num, 42);
+```
+clippy::recursive_format_impl
+### What it does
+Checks for format trait implementations (e.g. `Display`) with a recursive call to itself
+which uses `self` as a parameter.
+This is typically done indirectly with the `write!` macro or with `to_string()`.
+
+### Why is this bad?
+This will lead to infinite recursion and a stack overflow.
+
+### Example
+
+```rust
+use std::fmt;
+
+struct Structure(i32);
+impl fmt::Display for Structure {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.to_string())
+    }
+}
+
+```
+Use instead:
+```rust
+use std::fmt;
+
+struct Structure(i32);
+impl fmt::Display for Structure {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+```
 clippy::redundant_allocation
 ### What it does
 Checks for usage of redundant allocations anywhere in the code.
@@ -6152,6 +6842,24 @@ Better:
 
 ```rust
 fn foo(bar: &usize) {}
+```
+clippy::redundant_as_str
+### What it does
+Checks for usage of `as_str()` on a `String` chained with a method available on the `String` itself.
+
+### Why is this bad?
+The `as_str()` conversion is pointless and can be removed for simplicity and cleanliness.
+
+### Example
+```rust
+let owned_string = "This is a string".to_owned();
+owned_string.as_str().as_bytes()
+```
+
+Use instead:
+```rust
+let owned_string = "This is a string".to_owned();
+owned_string.as_bytes()
 ```
 clippy::redundant_at_rest_pattern
 ### What it does
@@ -6721,6 +7429,66 @@ vec.iter().any(|x| *x == 0);
 
 !"hello world".contains("world");
 ```
+clippy::seek_from_current
+### What it does
+
+Checks if the `seek` method of the `Seek` trait is called with `SeekFrom::Current(0)`,
+and if it is, suggests using `stream_position` instead.
+
+### Why is this bad?
+
+Readability. Use dedicated method.
+
+### Example
+
+```rust
+use std::fs::File;
+use std::io::{self, Write, Seek, SeekFrom};
+
+fn main() -> io::Result<()> {
+    let mut f = File::create("foo.txt")?;
+    f.write_all(b"Hello")?;
+    eprintln!("Written {} bytes", f.seek(SeekFrom::Current(0))?);
+
+    Ok(())
+}
+```
+Use instead:
+```rust
+use std::fs::File;
+use std::io::{self, Write, Seek, SeekFrom};
+
+fn main() -> io::Result<()> {
+    let mut f = File::create("foo.txt")?;
+    f.write_all(b"Hello")?;
+    eprintln!("Written {} bytes", f.stream_position()?);
+
+    Ok(())
+}
+```
+clippy::seek_to_start_instead_of_rewind
+### What it does
+
+Checks for jumps to the start of a stream that implements `Seek`
+and uses the `seek` method providing `Start` as parameter.
+
+### Why is this bad?
+
+Readability. There is a specific method that was implemented for
+this exact scenario.
+
+### Example
+```rust
+fn foo<T: io::Seek>(t: &mut T) {
+    t.seek(io::SeekFrom::Start(0));
+}
+```
+Use instead:
+```rust
+fn foo<T: io::Seek>(t: &mut T) {
+    t.rewind();
+}
+```
 clippy::self_assignment
 ### What it does
 Checks for explicit self-assignments.
@@ -7014,6 +7782,28 @@ Use instead:
 ```rust
 vec.iter().find(|x| **x != 0);
 ```
+clippy::sliced_string_as_bytes
+### What it does
+Checks for string slices immediately followed by `as_bytes`.
+
+### Why is this bad?
+It involves doing an unnecessary UTF-8 alignment check which is less efficient, and can cause a panic.
+
+### Known problems
+In some cases, the UTF-8 validation and potential panic from string slicing may be required for
+the code's correctness. If you need to ensure the slice boundaries fall on valid UTF-8 character
+boundaries, the original form (`s[1..5].as_bytes()`) should be preferred.
+
+### Example
+```rust
+let s = "Lorem ipsum";
+s[1..5].as_bytes();
+```
+Use instead:
+```rust
+let s = "Lorem ipsum";
+&s.as_bytes()[1..5];
+```
 clippy::some_filter
 ### What it does
 Checks for usage of `Some(x).filter(|_| predicate)`.
@@ -7087,6 +7877,22 @@ let mut s = String::new();
 s.push_str(abc);
 s.push_str(&def);
 ```
+clippy::string_from_utf8_as_bytes
+### What it does
+Check if the string is transformed to byte array and casted back to string.
+
+### Why is this bad?
+It's unnecessary, the string can be used directly.
+
+### Example
+```rust
+std::str::from_utf8(&"Hello World!".as_bytes()[6..11]).unwrap();
+```
+
+Use instead:
+```rust
+&"Hello World!"[6..11];
+```
 clippy::string_lit_chars_any
 ### What it does
 Checks for `<string_lit>.chars().any(|i| i == c)`.
@@ -7106,6 +7912,27 @@ for situations where that additional performance is absolutely necessary.
 Use instead:
 ```rust
 matches!(c, '\\' | '.' | '+' | '*' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' | '#' | '&' | '-' | '~');
+```
+clippy::strlen_on_c_strings
+### What it does
+Checks for usage of `libc::strlen` on a `CString` or `CStr` value,
+and suggest calling `count_bytes()` instead.
+
+### Why is this bad?
+`libc::strlen` is an unsafe function, which we don't need to call
+if all we want to know is the length of the c-string.
+
+### Example
+```rust
+use std::ffi::CString;
+let cstring = CString::new("foo").expect("CString::new failed");
+let len = unsafe { libc::strlen(cstring.as_ptr()) };
+```
+Use instead:
+```rust
+use std::ffi::CString;
+let cstring = CString::new("foo").expect("CString::new failed");
+let len = cstring.count_bytes();
 ```
 clippy::str_split_at_newline
 ### What it does
@@ -7142,6 +7969,26 @@ confusing.
 ### Example
 ```rust
 a =- 42; // confusing, should it be `a -= 42` or `a = -42`?
+```
+clippy::suspicious_command_arg_space
+### What it does
+
+Checks for `Command::arg()` invocations that look like they
+should be multiple arguments instead, such as `arg("-t ext2")`.
+
+### Why is this bad?
+
+`Command::arg()` does not split arguments by space. An argument like `arg("-t ext2")`
+will be passed as a single argument to the command,
+which is likely not what was intended.
+
+### Example
+```rust
+std::process::Command::new("echo").arg("-n hello").spawn().unwrap();
+```
+Use instead:
+```rust
+std::process::Command::new("echo").args(["-n", "hello"]).spawn().unwrap();
 ```
 clippy::suspicious_doc_comments
 ### What it does
@@ -7228,6 +8075,38 @@ completion, you can just use `for_each` instead.
 ### Example
 ```rust
 let _ = (0..3).map(|x| x + 2).count();
+```
+clippy::suspicious_open_options
+### What it does
+Checks for the suspicious use of `OpenOptions::create()`
+without an explicit `OpenOptions::truncate()`.
+
+### Why is this bad?
+`create()` alone will either create a new file or open an
+existing file. If the file already exists, it will be
+overwritten when written to, but the file will not be
+truncated by default.
+If less data is written to the file
+than it already contains, the remainder of the file will
+remain unchanged, and the end of the file will contain old
+data.
+In most cases, one should either use `create_new` to ensure
+the file is created from scratch, or ensure `truncate` is
+called so that the truncation behaviour is explicit. `truncate(true)`
+will ensure the file is entirely overwritten with new data, whereas
+`truncate(false)` will explicitly keep the default behavior.
+
+### Example
+```rust
+use std::fs::OpenOptions;
+
+OpenOptions::new().create(true);
+```
+Use instead:
+```rust
+use std::fs::OpenOptions;
+
+OpenOptions::new().create(true).truncate(true);
 ```
 clippy::suspicious_splitn
 ### What it does
@@ -7413,6 +8292,40 @@ fn im_too_long() {
     // ... 100 more LoC
     println!("");
 }
+```
+clippy::to_digit_is_some
+### What it does
+Checks for `.to_digit(..).is_some()` on `char`s.
+
+### Why is this bad?
+This is a convoluted way of checking if a `char` is a digit. It's
+more straight forward to use the dedicated `is_digit` method.
+
+### Example
+```rust
+let is_digit = c.to_digit(radix).is_some();
+```
+can be written as:
+```rust
+let is_digit = c.is_digit(radix);
+```
+clippy::to_string_in_format_args
+### What it does
+Checks for [`ToString::to_string`](https://doc.rust-lang.org/std/string/trait.ToString.html#tymethod.to_string)
+applied to a type that implements [`Display`](https://doc.rust-lang.org/std/fmt/trait.Display.html)
+in a macro that does formatting.
+
+### Why is this bad?
+Since the type implements `Display`, the use of `to_string` is
+unnecessary.
+
+### Example
+```rust
+println!("error: something failed at {}", Location::caller().to_string());
+```
+Use instead:
+```rust
+println!("error: something failed at {}", Location::caller());
 ```
 clippy::transmutes_expressible_as_ptr_casts
 ### What it does
@@ -7655,6 +8568,70 @@ fn main() {
     // ...
 }
 ```
+clippy::unbuffered_bytes
+### What it does
+Checks for calls to `Read::bytes` on types which don't implement `BufRead`.
+
+### Why is this bad?
+The default implementation calls `read` for each byte, which can be very inefficient for data that's not in memory, such as `File`.
+
+### Example
+```rust
+use std::io::Read;
+use std::fs::File;
+let file = File::open("./bytes.txt").unwrap();
+file.bytes();
+```
+Use instead:
+```rust
+use std::io::{BufReader, Read};
+use std::fs::File;
+let file = BufReader::new(File::open("./bytes.txt").unwrap());
+file.bytes();
+```
+clippy::uninlined_format_args
+### What it does
+Detect when a variable is not inlined in a format string,
+and suggests to inline it.
+
+### Why is this bad?
+Non-inlined code is slightly more difficult to read and understand,
+as it requires arguments to be matched against the format string.
+The inlined syntax, where allowed, is simpler.
+
+### Example
+```rust
+format!("{}", var);
+format!("{:?}", var);
+format!("{v:?}", v = var);
+format!("{0} {0}", var);
+format!("{0:1$}", var, width);
+format!("{:.*}", prec, var);
+```
+Use instead:
+```rust
+format!("{var}");
+format!("{var:?}");
+format!("{var:?}");
+format!("{var} {var}");
+format!("{var:width$}");
+format!("{var:.prec$}");
+```
+
+If `allow-mixed-uninlined-format-args` is set to `false` in clippy.toml,
+the following code will also trigger the lint:
+```rust
+format!("{} {}", var, 1+2);
+```
+Use instead:
+```rust
+format!("{var} {}", 1+2);
+```
+
+### Known Problems
+
+If a format string contains a numbered argument that cannot be inlined
+nothing will be suggested, e.g. `println!("{0}={1}", var, 1+2)`.
 clippy::unit_arg
 ### What it does
 Checks for passing a unit value as an argument to a function without using a
@@ -7704,6 +8681,23 @@ For asserts:
 assert_eq!({ foo(); }, { bar(); });
 ```
 will always succeed
+clippy::unnecessary_as_slice
+### What it does
+Looks for unnecessary calls to `as_slice()` on `Vec`.
+
+### Why is this bad?
+Calling `as_slice()` on a `Vec` before calling a method on it may be unnecessary because `Vec`s auto-dereference as slices.
+
+### Example
+```rust
+let v = vec![1, 2, 3];
+let v_len = v.as_slice().len();
+```
+Use instead:
+```rust
+let v = vec![1, 2, 3];
+let v_len = v.len();
+```
 clippy::unnecessary_cast
 ### What it does
 Checks for casts to the same type, casts of int literals to integer
@@ -7751,6 +8745,33 @@ run by anything else than clippy.
 Use instead:
 ```rust
 #![allow(clippy::deprecated_cfg_attr)]
+```
+clippy::unnecessary_debug_formatting
+### What it does
+Checks for `Debug` formatting (`{:?}`) applied to an `OsStr` or `Path`.
+
+This includes:
+- Format specifiers on `format_args!()` (width, precision have no effect)
+- Format width too small for the format trait (e.g. `{:#02x}` outputs "0x1"
+  so width 2 has no effect; minimum is 4 for alternate hex/octal/binary)
+
+### Why is this bad?
+Rust doesn't guarantee what `Debug` formatting looks like, and it could
+change in the future. `OsStr`s and `Path`s can be `Display` formatted
+using their `display` methods.
+
+Furthermore, with `Debug` formatting, certain characters are escaped.
+Thus, a `Debug` formatted `Path` is less likely to be clickable.
+
+### Example
+```rust
+let path = Path::new("...");
+println!("The path is {:?}", path);
+```
+Use instead:
+```rust
+let path = Path::new("…");
+println!("The path is {}", path.display());
 ```
 clippy::unnecessary_filter_map
 ### What it does
@@ -7897,6 +8918,23 @@ Having such expressions reduces readability.
 ```rust
 compute_array()[0];
 ```
+clippy::unnecessary_owned_empty_strings
+### What it does
+
+Detects cases of owned empty strings being passed as an argument to a function expecting `&str`
+
+### Why is this bad?
+
+This results in longer and less readable code
+
+### Example
+```rust
+vec!["1", "2", "3"].join(&String::new());
+```
+Use instead:
+```rust
+vec!["1", "2", "3"].join("");
+```
 clippy::unnecessary_result_map_or_else
 ### What it does
 Checks for usage of `.map_or_else()` "map closure" for `Result` type.
@@ -7963,6 +9001,29 @@ vec.sort_by(|a, b| a.foo().cmp(&b.foo()));
 Use instead:
 ```rust
 vec.sort_by_key(|a| a.foo());
+```
+clippy::unnecessary_trailing_comma
+### What it does
+Suggests removing an unnecessary trailing comma before the closing parenthesis in
+single-line macro invocations.
+
+### Why is this bad?
+The trailing comma is redundant and removing it is more consistent with how
+`rustfmt` formats regular function calls.
+
+### Known limitations
+This lint currently only runs on format-like macros (e.g. `format!`, `println!`,
+`write!`) because it relies on format-argument parsing; applying it to arbitrary
+user macros could cause incorrect suggestions. It may be extended to other
+macros in the future. Only single-line macro invocations are linted.
+
+### Example
+```rust
+println!("Foo={}", 1,);
+```
+Use instead:
+```rust
+println!("Foo={}", 1);
 ```
 clippy::unneeded_field_pattern
 ### What it does
@@ -8145,6 +9206,80 @@ for x in v.iter() {
     println!("{x}");
 }
 ```
+clippy::unused_format_specs
+### What it does
+Detects [formatting parameters] that have no effect on the output of
+`format!()`, `println!()` or similar macros.
+
+This includes:
+- Format specifiers on `format_args!()` (width, precision have no effect)
+- Format width too small for the format trait (e.g. `{:#02x}` outputs "0x1"
+  so width 2 has no effect; minimum is 4 for alternate hex/octal/binary)
+
+### Why is this bad?
+Shorter format specifiers are easier to read, it may also indicate that
+an expected formatting operation such as adding padding isn't happening.
+
+### Example
+```rust
+println!("{:.}", 1.0);
+
+println!("not padded: {:5}", format_args!("..."));
+
+// width 2 has no effect for alternate hex (outputs "0x1")
+format!("{:#02x}", 1_u8);
+```
+Use instead:
+```rust
+println!("{}", 1.0);
+
+println!("not padded: {}", format_args!("..."));
+// OR
+println!("padded: {:5}", format!("..."));
+
+format!("{:#04x}", 1_u8);  // width 4 for two-digit zero-padded hex
+```
+
+[formatting parameters]: https://doc.rust-lang.org/std/fmt/index.html#formatting-parameters
+clippy::unused_io_amount
+### What it does
+Checks for unused written/read amount.
+
+### Why is this bad?
+`io::Write::write(_vectored)` and
+`io::Read::read(_vectored)` are not guaranteed to
+process the entire buffer. They return how many bytes were processed, which
+might be smaller
+than a given buffer's length. If you don't need to deal with
+partial-write/read, use
+`write_all`/`read_exact` instead.
+
+When working with asynchronous code (either with the `futures`
+crate or with `tokio`), a similar issue exists for
+`AsyncWriteExt::write()` and `AsyncReadExt::read()` : these
+functions are also not guaranteed to process the entire
+buffer.  Your code should either handle partial-writes/reads, or
+call the `write_all`/`read_exact` methods on those traits instead.
+
+### Known problems
+Detects only common patterns.
+
+### Examples
+```rust
+use std::io;
+fn foo<W: io::Write>(w: &mut W) -> io::Result<()> {
+    w.write(b"foo")?;
+    Ok(())
+}
+```
+Use instead:
+```rust
+use std::io;
+fn foo<W: io::Write>(w: &mut W) -> io::Result<()> {
+    w.write_all(b"foo")?;
+    Ok(())
+}
+```
 clippy::unused_unit
 ### What it does
 Checks for unit (`()`) expressions that can be removed.
@@ -8308,6 +9443,28 @@ use foo::baz;
 #[macro_use]
 extern crate baz;
 ```
+clippy::useless_borrows_in_formatting
+### What it does
+Detects format!-style macros (e.g. `format!`, `println!`, `write!`) where an argument
+is passed with an explicit `&` but the value is already a reference, resulting in a
+double reference (e.g. `&&T`).
+
+### Why is this bad?
+The extra `&` is redundant and can make the code less clear. Format macros take
+references to the arguments internally, so passing `&x` when `x` is already a
+reference produces a double reference. The compiler is currently unable to
+optimize double references, which results in about 6% degradation per call.
+
+### Example
+```rust
+let s: &str = "hello";
+println!("{}", &s);
+```
+Use instead:
+```rust
+let s: &str = "hello";
+println!("{}", s);
+```
 clippy::useless_conversion
 ### What it does
 Checks for `Into`, `TryInto`, `From`, `TryFrom`, or `IntoIterator` calls
@@ -8326,6 +9483,29 @@ Use instead:
 ```rust
 let s: String = format!("hello");
 ```
+clippy::useless_format
+### What it does
+Checks for the use of `format!("string literal with no
+argument")` and `format!("{}", foo)` where `foo` is a string.
+
+### Why is this bad?
+There is no point of doing that. `format!("foo")` can
+be replaced by `"foo".to_owned()` if you really need a `String`. The even
+worse `&format!("foo")` is often encountered in the wild. `format!("{}",
+foo)` can be replaced by `foo.clone()` if `foo: String` or `foo.to_owned()`
+if `foo: &str`.
+
+### Examples
+```rust
+let foo = "foo";
+format!("{}", foo);
+```
+
+Use instead:
+```rust
+let foo = "foo";
+foo.to_owned();
+```
 clippy::useless_transmute
 ### What it does
 Checks for transmutes to the original type of the object
@@ -8339,6 +9519,22 @@ something complex is going on.
 ```rust
 core::intrinsics::transmute(t); // where the result type is the same as `t`'s
 ```
+clippy::use_debug
+### What it does
+Checks for usage of `Debug` formatting. The purpose of this
+lint is to catch debugging remnants.
+
+### Why restrict this?
+The purpose of the `Debug` trait is to facilitate debugging Rust code,
+and [no guarantees are made about its output][stability].
+It should not be used in user-facing output.
+
+### Example
+```rust
+println!("{:?}", foo);
+```
+
+[stability]: https://doc.rust-lang.org/stable/std/fmt/trait.Debug.html#stability
 clippy::vec_box
 ### What it does
 Checks for usage of `Vec<Box<T>>` where T: Sized anywhere in the code.
@@ -8515,6 +9711,61 @@ match s {
     "a" => {},
     _ => {},
 }
+```
+clippy::writeln_empty_string
+### What it does
+This lint warns when you use `writeln!(buf, "")` to
+print a newline.
+
+### Why is this bad?
+You should use `writeln!(buf)`, which is simpler.
+
+### Example
+```rust
+writeln!(buf, "");
+```
+
+Use instead:
+```rust
+writeln!(buf);
+```
+clippy::write_literal
+### What it does
+This lint warns about the use of literals as `write!`/`writeln!` args.
+
+### Why is this bad?
+Using literals as `writeln!` args is [inefficient] and unnecessary
+(i.e., just put the literal in the format string)
+
+### Example
+```rust
+writeln!(buf, "{}", "foo");
+```
+
+Use instead:
+```rust
+writeln!(buf, "foo");
+```
+
+[inefficient]: https://github.com/matthiaskrgr/rust-str-bench
+clippy::write_with_newline
+### What it does
+This lint warns when you use `write!()` with a format
+string that
+ends in a newline.
+
+### Why is this bad?
+You should use `writeln!()` instead, which appends the
+newline.
+
+### Example
+```rust
+write!(buf, "Hello {}!\n", name);
+```
+
+Use instead:
+```rust
+writeln!(buf, "Hello {}!", name);
 ```
 clippy::wrong_self_convention
 ### What it does
