@@ -215,6 +215,10 @@ impl Levels {
         self.nodes.get(&node(span)).copied()
     }
 
+    pub fn nodes(&self) -> impl Iterator<Item = (Span, SetId)> {
+        self.nodes.iter().map(|(&(lo, hi, _), &set)| (Span::new(lo, hi), set))
+    }
+
     pub fn has_nodes(&self) -> bool {
         !self.nodes.is_empty()
     }

@@ -95,7 +95,7 @@ fn unused(cx: &Cx<'_>) {
     }
 }
 
-fn set_of(cx: &Cx<'_>, module: DefId) -> Option<levels::SetId> {
+pub fn set_of(cx: &Cx<'_>, module: DefId) -> Option<levels::SetId> {
     std::iter::successors(Some(module), |&def| cx.hir.parent(def)).find_map(|def| cx.levels.of_def(def))
 }
 

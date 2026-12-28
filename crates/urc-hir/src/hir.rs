@@ -416,6 +416,7 @@ pub struct ItemAttrs {
     /// Whether an impl is one that a `derive` wrote.
     pub automatically_derived: bool,
     pub must_use: bool,
+    pub deprecated: Option<Deprecated>,
     pub non_exhaustive: bool,
     /// `#[rustc_*]` attributes that change semantics (`rustc_box`, `rustc_nounwind`, …).
     pub rustc: Vec<Symbol>,
@@ -427,6 +428,13 @@ pub struct ItemAttrs {
     pub stable: bool,
     pub doc_hidden: bool,
     pub legacy_const_generics: Option<Vec<usize>>,
+}
+
+/// `#[deprecated(since = "…", note = "…")]`
+#[derive(Clone, Copy, Debug)]
+pub struct Deprecated {
+    pub since: Option<Symbol>,
+    pub note: Option<Symbol>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

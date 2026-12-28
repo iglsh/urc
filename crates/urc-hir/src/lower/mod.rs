@@ -1117,6 +1117,13 @@ impl<'a, 's> LowerCtx<'a, 's> {
                 }
                 _ => Vec::new(),
             };
+            let value = |name: &str| {
+                list.iter().find_map(|arg| {
+                    let value = arg.strip_prefix(name)?.trim_start().strip_prefix('=')?;
+                    let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
+                    Some(Symbol::intern(value))
+                })
+            };
             match name {
                 "define_opaque" => {
                     if let ast::AttrArgs::Delimited(args) = &item.args {
@@ -1146,13 +1153,6 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     }
                 }
                 "unstable" => {
-                    let value = |name: &str| {
-                        list.iter().find_map(|arg| {
-                            let value = arg.strip_prefix(name)?.trim_start().strip_prefix('=')?;
-                            let value = value.trim().strip_prefix('"')?.strip_suffix('"')?;
-                            Some(Symbol::intern(value))
-                        })
-                    };
                     out.unstable_feature = value("feature");
                     out.unstable_implied_by = value("implied_by");
                 }
@@ -1189,6 +1189,12 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     }
                 }
                 "must_use" => out.must_use = true,
+                "deprecated" => {
+                    out.deprecated = Some(Deprecated {
+                        since: value("since"),
+                        note: value("note").or_else(|| attr_str_value(a)),
+                    });
+                }
                 "non_exhaustive" => out.non_exhaustive = true,
                 "target_feature" => {
                     for l in &list {

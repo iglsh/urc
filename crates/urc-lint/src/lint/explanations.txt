@@ -8642,40 +8642,122 @@ Use instead:
 ```rust
 let a = std::ptr::null::<u32>();
 ```
+ambiguous_wide_pointer_comparisons
+detects ambiguous wide pointer comparisons.
 anonymous_parameters
 detects anonymous parameters.
+arithmetic_overflow
+arithmetic operation overflows.
+async_fn_in_trait
+use of `async fn` in definition of a publicly-reachable trait.
 bare_trait_objects
 suggest using `dyn Trait` for trait objects.
+const_item_interior_mutations
+checks for calls which mutates a interior mutable const-item.
+const_item_mutation
+detects attempts to mutate a `const` item.
+dangling_pointers_from_temporaries
+detects getting a pointer from a temporary.
 dead_code
 detect unused, unexported items.
+deprecated
+detects use of deprecated items.
+deref_nullptr
+detects when an null pointer is dereferenced.
 double_negations
 detects expressions of the form `--x`.
+dropping_copy_types
+calls to `std::mem::drop` with a value that implements Copy.
+dropping_references
+calls to `std::mem::drop` with a reference instead of an owned value.
+drop_bounds
+bounds of the form `T: Drop` are most likely incorrect.
+dyn_drop
+trait objects of the form `dyn Drop` are useless.
 ellipsis_inclusive_range_patterns
 `...` range patterns are deprecated.
+enum_intrinsics_non_enums
+detects calls to `core::mem::discriminant` and `core::mem::variant_count` with non-enum types.
+forgetting_copy_types
+calls to `std::mem::forget` with a value that implements Copy.
+forgetting_references
+calls to `std::mem::forget` with a reference instead of an owned value.
+for_loops_over_fallibles
+for-looping over an `Option` or a `Result`, which is more clearly expressed as an `if let`.
+function_casts_as_integer
+casting a function into an integer.
+integer_to_ptr_transmutes
+detects integer to pointer transmutes.
+invalid_atomic_ordering
+usage of invalid atomic ordering in atomic operations and memory fences.
+invalid_nan_comparisons
+detects invalid floating point NaN comparisons.
+invalid_null_arguments
+invalid null pointer in arguments.
+invalid_reference_casting
+casts of `&T` to `&mut T` without interior mutability.
+invalid_value
+an invalid value is being created (such as a null reference).
+irrefutable_let_patterns
+detects irrefutable patterns in `if let` and `while let` statements.
+let_underscore_lock
+non-binding let on a synchronization lock.
+map_unit_fn
+`Iterator::map` call that discard the iterator's values.
+mutable_transmutes
+transmuting &T to &mut T is undefined behavior, even if the reference is unused.
 non_camel_case_types
 types, variants, traits and type parameters should have camel case names.
 non_exhaustive_omitted_patterns
 detect when patterns of types marked `non_exhaustive` are missed.
+non_shorthand_field_patterns
+using `Struct { x: x }` instead of `Struct { x }` in a pattern.
 non_snake_case
 variables, methods, functions, lifetime parameters and modules should have snake case names.
 non_upper_case_globals
 static constants should have uppercase identifiers.
+noop_method_call
+detects the use of well-known noop methods.
+overflowing_literals
+literal out of range for its type.
 path_statements
 path statements with no effect.
+private_bounds
+private type in secondary interface of an item.
+private_interfaces
+private type in primary interface of an item.
 redundant_semicolons
 detects unnecessary trailing semicolons.
+static_mut_refs
+creating a shared reference to mutable static.
+suspicious_double_ref_op
+suspicious call of trait method on `&&T`.
+type_alias_bounds
+bounds in type aliases are not enforced.
+unconditional_panic
+operation will cause a panic at runtime.
+undropped_manually_drops
+calls to `std::mem::drop` with `std::mem::ManuallyDrop` instead of it's inner value.
 unfulfilled_lint_expectations
 unfulfilled lint expectation.
 unknown_lints
 unrecognized lint attribute.
+unnecessary_transmutes
+detects transmutes that can also be achieved by other operations.
+unpredictable_function_pointer_comparisons
+detects unpredictable function pointer comparisons.
 unreachable_code
 detects unreachable code paths.
+unreachable_patterns
+detects unreachable patterns.
 unsafe_code
 usage of `unsafe` code and other potentially unsound constructs.
 unused_assignments
 detect assignments that will never be read.
 unused_braces
 unnecessary braces around an expression.
+unused_comparisons
+comparisons made useless by limits of the types involved.
 unused_doc_comments
 detects doc comments that aren't used by rustdoc.
 unused_imports
@@ -8692,7 +8774,11 @@ unused result of a type flagged as `#[must_use]`.
 detect mut variables which don't need to be mutable.
 unused_parens
 `if`, `match`, `while` and `return` do not need parentheses.
+unused_unsafe
+unnecessary use of an `unsafe` block.
 unused_variables
 detect variables which are not used in any way.
+useless_ptr_null_checks
+useless checking of non-null-typed pointer.
 while_true
 suggest using `loop { }` instead of `while true { }`.

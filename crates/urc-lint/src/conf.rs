@@ -2,7 +2,7 @@
 
 use crate::lint::levels::Msrv;
 use serde_json::{Map, Value};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The names that `disallowed_names`, `doc_valid_idents` and the like go by are added to with
 /// `".."`.
@@ -187,14 +187,7 @@ impl Conf {
     /// Reads the file for a package in `directory`: there, or in the nearest directory above
     /// that has one.
     pub fn load(directory: &Path) -> Result<Conf, String> {
-        let directory = match std::env::var_os("CLIPPY_CONF_DIR") {
-            Some(directory) => directory.into(),
-            None => directory.to_owned(),
-        };
-        let directory = directory.canonicalize().unwrap_or(directory);
-        let mut files = (directory.ancestors())
-            .flat_map(|directory| [".clippy.toml", "clippy.toml"].map(|name| directory.join(name)));
-        let Some(file) = files.find(|file| file.is_file()) else {
+        let Some(file) = file(directory) else {
             return Ok(Conf::default());
         };
         let failed = |error: String| format!("error reading `{}`: {error}", file.display());
@@ -211,6 +204,18 @@ impl Conf {
 
 /// As much of TOML as such files have: top-level keys with strings, numbers, booleans, arrays
 /// and tables, and `[[name]]`.
+/// The settings that hold for a package: in its directory or in one above.
+pub fn file(directory: &Path) -> Option<PathBuf> {
+    let directory = match std::env::var_os("CLIPPY_CONF_DIR") {
+        Some(directory) => directory.into(),
+        None => directory.to_owned(),
+    };
+    let directory = directory.canonicalize().unwrap_or(directory);
+    (directory.ancestors())
+        .flat_map(|directory| [".clippy.toml", "clippy.toml"].map(|name| directory.join(name)))
+        .find(|file| file.is_file())
+}
+
 fn toml(text: &str) -> Result<Map<String, Value>, String> {
     let mut parser = Toml { text, at: 0 };
     let mut root = Map::new();

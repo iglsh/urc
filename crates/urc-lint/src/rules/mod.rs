@@ -7,6 +7,7 @@ mod closures;
 mod conversions;
 mod dead;
 mod delimiters;
+mod deprecated;
 mod docs;
 mod functions;
 mod ifs;
@@ -20,15 +21,19 @@ mod methods;
 mod must_use;
 mod mutability;
 mod naming;
+mod numbers;
 pub mod operators;
 mod plain;
+mod pointers;
 mod question;
 mod reachability;
 mod returns;
+mod signatures;
 mod style;
 mod transmutes;
 mod types;
 mod units;
+mod useless;
 
 pub use plain::{Scope, enter, jump, leave};
 
@@ -169,12 +174,15 @@ pub fn early_expr(cx: &mut EarlyCx<'_>, e: &Expr) {
 pub fn late_crate(cx: &Cx<'_>) {
     dead::check(cx);
     imports::check(cx);
+    deprecated::imports(cx);
 }
 
 pub fn late_item(cx: &Cx<'_>, item: &hir::Item) {
     len::item(cx, item);
     docs::sections(cx, item);
     types::item(cx, item);
+    signatures::item(cx, item);
+    deprecated::item(cx, item);
     match &item.kind {
         hir::ItemKind::Fn(f) => functions::item(cx, item, f),
         hir::ItemKind::Impl(i) => functions::implementation(cx, item, i),
@@ -189,11 +197,15 @@ pub fn late_body(cx: &BodyCx<'_>) {
     mutability::check(cx);
     naming::variables(cx);
     functions::body(cx);
+    useless::idle_unsafe(cx);
+    useless::unreachable_patterns(cx);
 }
 
 pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
     use hir::{BorrowKind, ExprKind};
     borrows::check(cx, e);
+    deprecated::expression(cx, e);
+    pointers::adjusted(cx, e);
     match cx.kind(e) {
         ExprKind::Block(block, _) => {
             returns::block(cx, e, block);
@@ -209,6 +221,9 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         }
         ExprKind::Binary(op, a, b) => {
             operators::binary(cx, e, *op, *a, *b);
+            numbers::binary(cx, e, *op, *a, *b);
+            numbers::nan(cx, e, *op, *a, *b);
+            pointers::compared(cx, e, *op, *a, *b);
             units::compared(cx, e, *op, *a);
             if !cx.span(e).from_expansion() {
                 ifs::bool_comparison(cx, e, *op, *a, *b);
@@ -217,6 +232,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         }
         ExprKind::Let { pat, init } => {
             len::let_empty(cx, e, *pat, *init);
+            useless::irrefutable(cx, e, *pat);
             matches::let_(cx, e, *pat, *init);
         }
         ExprKind::If { cond, then, els } => {
@@ -230,15 +246,30 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             operators::unary(cx, e, *op, *inner);
             if *op == hir::UnOp::Deref {
                 borrows::deref_of_borrow(cx, e, *inner);
+                pointers::deref(cx, e, *inner);
+            } else if *op == hir::UnOp::Neg {
+                numbers::negated(cx, e, *inner);
             }
         }
-        ExprKind::Assign(a, b) => operators::assign(cx, e, *a, *b),
-        ExprKind::AssignOp(op, a, b) => operators::assign_op(cx, e, *op, *a, *b),
+        ExprKind::Assign(a, b) => {
+            operators::assign(cx, e, *a, *b);
+            pointers::assign(cx, e, *a);
+        }
+        ExprKind::AssignOp(op, a, b) => {
+            operators::assign_op(cx, e, *op, *a, *b);
+            numbers::fails(cx, e, *op, *a, *b);
+            pointers::assign(cx, e, *a);
+        }
+        ExprKind::Lit(lit) => numbers::literal(cx, e, lit),
+        ExprKind::Index(base, at, _) => numbers::index(cx, e, *base, *at),
         ExprKind::MethodCall { .. } => {
             methods::check(cx, e);
             closures::arguments(cx, e);
             units::arguments(cx, e);
             conversions::method(cx, e);
+            pointers::method(cx, e);
+            useless::method(cx, e);
+            useless::invalid_value(cx, e);
             casts::call(cx, e);
         }
         ExprKind::Call(f, args) => {
@@ -249,8 +280,12 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             units::arguments(cx, e);
             closures::called(cx, e, *f);
             conversions::call(cx, e, *f, args);
+            pointers::call(cx, e, args);
+            useless::call(cx, e, *f, args);
+            useless::invalid_value(cx, e);
         }
-        ExprKind::AddrOf(BorrowKind::Ref, _, place) => {
+        ExprKind::AddrOf(BorrowKind::Ref, mutability, place) => {
+            pointers::borrow(cx, e, *mutability, *place);
             casts::borrow(cx, e, *place);
             borrows::generic_arg(cx, e, *place);
             borrows::borrow_of_deref(cx, e, *place);
@@ -258,12 +293,14 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         ExprKind::Path(_) => casts::legacy_constant(cx, e),
         ExprKind::Cast(inner, ty) => {
             casts::check(cx, e, *inner, ty);
+            pointers::cast(cx, e, *inner);
             casts::slices(cx, e);
         }
         ExprKind::Match { scrutinee, arms, source } => {
             operators::assertion(cx, e, *scrutinee);
             if *source == hir::MatchSource::ForLoop {
                 loops::check(cx, e);
+                useless::for_loop(cx, e);
             }
             if *source == hir::MatchSource::Normal {
                 question::match_(cx, e, *scrutinee, arms);
@@ -278,6 +315,10 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
 fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt, block: hir::ExprId) {
     must_use::statement(cx, stmt);
     units::binding(cx, stmt);
+    useless::ignored(cx, stmt);
+    useless::irrefutable_else(cx, stmt);
+    pointers::let_ref(cx, stmt);
+    deprecated::local(cx, stmt);
     units::statement(cx, stmt, block);
     units::unused(cx, stmt);
     question::let_else(cx, stmt);
@@ -290,4 +331,6 @@ pub fn late_pat(cx: &BodyCx<'_>, p: hir::PatId) {
     borrows::pattern(cx, p);
     units::pattern(cx, p);
     naming::constant_pattern(cx, p);
+    useless::shorthand(cx, p);
+    deprecated::pattern(cx, p);
 }

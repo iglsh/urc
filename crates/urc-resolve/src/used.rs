@@ -2,7 +2,7 @@
 
 use crate::imports::ImportKind;
 use crate::paths::{Lookup, PathResult};
-use crate::{ALL_NS, Binding, BindingKind, DefId, Ns, Res, Resolver, Vis};
+use crate::{ALL_NS, Binding, BindingKind, DefId, ItemNode, Ns, Res, Resolver, Vis};
 use std::sync::Mutex;
 use urc_span::{FxHashSet, Ident, Span, Symbol};
 
@@ -10,6 +10,8 @@ use urc_span::{FxHashSet, Ident, Span, Symbol};
 pub(crate) struct Used {
     imports: Mutex<FxHashSet<usize>>,
     macros: FxHashSet<DefId>,
+    /// The calls of deprecated macros.
+    deprecated: Vec<(DefId, Span)>,
 }
 
 /// A `use` that nothing goes through.
@@ -55,6 +57,19 @@ impl Resolver<'_> {
         if self.sess.opts.lint {
             self.used.macros.insert(def);
         }
+    }
+
+    pub(crate) fn note_expansion(&mut self, def: DefId, call: Span) {
+        if self.sess.opts.lint
+            && let ItemNode::Item(item) = &self.nodes[def.0 as usize]
+            && crate::cfg::has_attr(&item.attrs, "deprecated")
+        {
+            self.used.deprecated.push((def, call));
+        }
+    }
+
+    pub fn deprecated_macros(&self) -> &[(DefId, Span)] {
+        &self.used.deprecated
     }
 
     pub fn is_macro_used(&self, def: DefId) -> bool {
@@ -114,5 +129,27 @@ impl Resolver<'_> {
             }
         }
         unused
+    }
+}
+
+/// What a `use` brings into scope, for lints about the things themselves.
+pub struct Imported {
+    pub module: DefId,
+    pub span: Span,
+    pub defs: Vec<DefId>,
+}
+
+impl Resolver<'_> {
+    pub fn imported(&self) -> Vec<Imported> {
+        let imports = self.imports.iter().skip(self.base.imports);
+        let imported = imports.filter_map(|import| match &import.kind {
+            ImportKind::Single { results, .. } => Some(Imported {
+                module: import.module,
+                span: import.span,
+                defs: results.iter().flatten().filter_map(|res| res.def_id()).collect(),
+            }),
+            ImportKind::Glob { .. } => None,
+        });
+        imported.collect()
     }
 }

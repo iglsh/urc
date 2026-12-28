@@ -75,6 +75,16 @@ impl<'a> Cx<'a> {
     }
 
     /// Whether the crate wants to compile with nothing older than this version, or doesn't say.
+    /// The levels at some place in the source.
+    pub fn set_around(&self, span: Span) -> SetId {
+        let is_around = |around: &Span| around.lo <= span.lo && span.hi <= around.hi;
+        let items = (self.hir.items.iter().flatten())
+            .filter(|item| self.is_local(item.def) && is_around(&item.span))
+            .filter_map(|item| Some((item.span, self.levels.of_def(item.def)?)));
+        let nodes = self.levels.nodes().filter(|(span, _)| is_around(span));
+        items.chain(nodes).min_by_key(|(span, _)| span.hi - span.lo).map_or(Levels::ROOT, |(_, set)| set)
+    }
+
     pub fn msrv(&self, major: u32, minor: u32) -> bool {
         self.levels.msrv(self.set).is_none_or(|msrv| msrv >= Msrv(major, minor))
     }

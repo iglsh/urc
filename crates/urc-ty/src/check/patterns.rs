@@ -8,6 +8,8 @@
 //! What can't be known here (a constant that can't be evaluated, a type that isn't known) counts
 //! as covered.
 
+pub mod reach;
+
 use crate::TyCtxt;
 use crate::collect::{AdtDef, VariantDef};
 use crate::traits::ParamEnv;
@@ -60,6 +62,7 @@ impl Slice {
     }
 }
 
+#[derive(Clone)]
 struct Pattern {
     ctor: Ctor,
     fields: Vec<Pattern>,
@@ -244,6 +247,8 @@ struct Checker<'a, 'h> {
     /// Something isn't known, so nothing is reported.
     unknown: Cell<bool>,
     found: RefCell<Vec<Diag>>,
+    /// Alternatives to leave out the others of, for [`reach`].
+    only: RefCell<FxHashMap<PatId, std::ops::Range<usize>>>,
 }
 
 /// Reports the matches in a body that don't cover every value.
@@ -252,17 +257,7 @@ pub(crate) fn check_body(tcx: &TyCtxt<'_>, id: BodyId, results: &TypeckResults) 
         return;
     }
     let body = tcx.hir.body(id);
-    let checker = Checker {
-        tcx,
-        body,
-        results,
-        env: OnceCell::new(),
-        exhaustive_patterns: tcx.hir.has_feature_for(body.owner, "exhaustive_patterns"),
-        empty: RefCell::default(),
-        fuel: Cell::new(FUEL),
-        unknown: Cell::new(false),
-        found: RefCell::default(),
-    };
+    let checker = Checker::new(tcx, body, results);
     for &param in &body.params {
         checker.irrefutable(param, "function argument", None);
     }
@@ -292,6 +287,21 @@ pub(crate) fn check_body(tcx: &TyCtxt<'_>, id: BodyId, results: &TypeckResults) 
 }
 
 impl<'a, 'h> Checker<'a, 'h> {
+    fn new(tcx: &'a TyCtxt<'h>, body: &'h hir::Body, results: &'a TypeckResults) -> Self {
+        Checker {
+            tcx,
+            body,
+            results,
+            env: OnceCell::new(),
+            exhaustive_patterns: tcx.hir.has_feature_for(body.owner, "exhaustive_patterns"),
+            empty: RefCell::default(),
+            fuel: Cell::new(FUEL),
+            unknown: Cell::new(false),
+            found: RefCell::default(),
+            only: RefCell::default(),
+        }
+    }
+
     fn check_block(&self, block: &hir::Block) {
         for stmt in &block.stmts {
             if let hir::StmtKind::Let { pat, init, els, .. } = &stmt.kind {
@@ -469,7 +479,7 @@ impl<'a, 'h> Checker<'a, 'h> {
             PatKind::Wild | PatKind::Err | PatKind::Never => Pattern::wild(),
             PatKind::Binding { sub, .. } => sub.map_or_else(Pattern::wild, |sub| self.lower(sub)),
             PatKind::Or(alts) => {
-                let alts = alts.iter().map(|&alt| self.lower(alt)).collect();
+                let alts = self.kept(id, alts).iter().map(|&alt| self.lower(alt)).collect();
                 Pattern::new(Ctor::Or, alts, ty)
             }
             PatKind::Tuple { pats, rest } => {

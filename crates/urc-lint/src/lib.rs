@@ -5,7 +5,7 @@
 //! written; `late` runs those that need names and types, on all bodies in parallel.
 
 mod attrs;
-mod conf;
+pub mod conf;
 mod consts;
 mod cx;
 pub mod diag;

@@ -78,7 +78,9 @@ impl BodyCx<'_> {
             ExprKind::Block(block, None) if block.stmts.is_empty() => self.eval(block.tail?, paths),
             ExprKind::Unary(op, inner) if !self.types.overloaded.contains_key(&e) => {
                 match (op, self.eval(*inner, paths)?) {
-                    (UnOp::Neg, Value::Int(value)) => value.checked_neg().map(Value::Int),
+                    (UnOp::Neg, Value::Int(value)) => {
+                        value.checked_neg().filter(|&value| self.fits(value, ty)).map(Value::Int)
+                    }
                     (UnOp::Neg, Value::Float(value)) => Some(Value::Float(-value)),
                     (UnOp::Not, Value::Bool(value)) => Some(Value::Bool(!value)),
                     (UnOp::Not, Value::Int(value)) if ty.is_signed() => Some(Value::Int(!value)),
