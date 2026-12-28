@@ -26,6 +26,7 @@ mod mutability;
 mod naming;
 mod numbers;
 pub mod operators;
+mod options;
 mod plain;
 mod pointers;
 mod question;
@@ -203,6 +204,7 @@ pub fn late_body(cx: &BodyCx<'_>) {
     functions::body(cx);
     useless::idle_unsafe(cx);
     formatting::implementation(cx);
+    options::body(cx);
     useless::unreachable_patterns(cx);
 }
 
@@ -242,11 +244,13 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             len::let_empty(cx, e, *pat, *init);
             useless::irrefutable(cx, e, *pat);
             matches::let_(cx, e, *pat, *init);
+            options::let_ok(cx, e, *pat, *init);
         }
         ExprKind::If { cond, then, els } => {
             ifs::check(cx, e, *cond, *then, *els);
             matches::if_let(cx, e, *cond, *then, *els);
             text::strip(cx, e, *cond, *then);
+            options::unwraps(cx, e, *cond, *then, *els);
             if let Some(els) = els {
                 question::if_let_else(cx, e, *cond, *then, *els);
             }
@@ -279,6 +283,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             formatting::explicit_write(cx, e);
             io::method(cx, e);
             chains::method(cx, e);
+            options::method(cx, e);
             text::method(cx, e);
             closures::arguments(cx, e);
             units::arguments(cx, e);
@@ -299,6 +304,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             pointers::call(cx, e, args);
             io::call(cx, e, args);
             chains::call(cx, e, *f);
+            options::call(cx, e);
             chains::range(cx, e);
             text::call(cx, e, args);
             useless::call(cx, e, *f, args);
@@ -331,6 +337,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
                 text::matched(cx, e, *scrutinee, arms);
             }
         }
+        ExprKind::Return(Some(value)) => options::returned(cx, *value),
         ExprKind::Struct { .. } => chains::range(cx, e),
         ExprKind::Closure(id) => returns::closure(cx, &cx.body.closures[id.index()]),
         _ => {}
@@ -347,6 +354,7 @@ fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt, block: hir::ExprId) {
     units::statement(cx, stmt, block);
     units::unused(cx, stmt);
     question::let_else(cx, stmt);
+    options::statement(cx, stmt);
     if let hir::StmtKind::Let { ty: Some(ty), .. } = &stmt.kind {
         types::local(cx, ty, cx.levels.of_node(stmt.span).unwrap_or(cx.set));
     }

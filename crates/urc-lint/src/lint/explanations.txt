@@ -4228,6 +4228,48 @@ Use instead:
 let a = func().ok();
 let b = func().err();
 ```
+clippy::manual_ok_or
+### What it does
+
+Finds patterns that reimplement `Option::ok_or`.
+
+### Why is this bad?
+
+Concise code helps focusing on behavior instead of boilerplate.
+
+### Examples
+```rust
+let foo: Option<i32> = None;
+foo.map_or(Err("error"), |v| Ok(v));
+```
+
+Use instead:
+```rust
+let foo: Option<i32> = None;
+foo.ok_or("error");
+```
+clippy::manual_option_zip
+### What it does
+Checks for usage of `a.and_then(|a| b.map(|b| (a, b)))` which can be
+more concisely expressed as `a.zip(b)`.
+
+### Why is this bad?
+`Option::zip` is more concise and directly expresses the intent of
+combining two `Option` values into a tuple.
+
+### Example
+```rust
+let a: Option<i32> = Some(1);
+let b: Option<i32> = Some(2);
+let _ = a.and_then(|x| b.map(|y| (x, y)));
+```
+
+Use instead:
+```rust
+let a: Option<i32> = Some(1);
+let b: Option<i32> = Some(2);
+let _ = a.zip(b);
+```
 clippy::manual_pattern_char_comparison
 ### What it does
 Checks for manual `char` comparison in string patterns
@@ -4709,6 +4751,23 @@ Use instead:
 let x = [1, 2, 3];
 let y: Vec<_> = x.iter().map(|x| 2*x).collect();
 ```
+clippy::map_or_identity
+### What it does
+Checks the usage of `.map_or(...)` with an identity function for `Option` and `Result` types.
+
+### Why is this bad?
+This can be written more concisely by using `unwrap_or()`.
+
+### Example
+```rust
+let opt = Some(1);
+opt.map_or(42, |v| v);
+```
+Use instead:
+```rust
+let opt = Some(1);
+opt.unwrap_or(42);
+```
 clippy::map_unwrap_or
 ### What it does
 Checks the usage of `map(_).unwrap_or(_)`, `map(_).unwrap_or_default()`
@@ -4860,6 +4919,34 @@ match *x {
     A(ref y) => foo(y),
     B => bar(),
     _ => frob(x),
+}
+```
+clippy::match_result_ok
+### What it does
+Checks for unnecessary `ok()` in `while let`.
+
+### Why is this bad?
+Calling `ok()` in `while let` is unnecessary, instead match
+on `Ok(pat)`
+
+### Example
+```rust
+while let Some(value) = iter.next().ok() {
+    vec.push(value)
+}
+
+if let Some(value) = iter.next().ok() {
+    vec.push(value)
+}
+```
+Use instead:
+```rust
+while let Ok(value) = iter.next() {
+    vec.push(value)
+}
+
+if let Ok(value) = iter.next() {
+       vec.push(value)
 }
 ```
 clippy::match_same_arms
@@ -5920,6 +6007,34 @@ x.as_ref();
 ```
 clippy::needless_parens_on_range_literals
 
+clippy::needless_question_mark
+### What it does
+Suggests replacing `Ok(x?)` or `Some(x?)` with `x` in return positions where the `?` operator
+is not needed to convert the type of `x`.
+
+### Why is this bad?
+There's no reason to use `?` to short-circuit when execution of the body will end there anyway.
+
+### Example
+```rust
+fn f(s: &str) -> Option<usize> {
+    Some(s.find('x')?)
+}
+
+fn g(s: &str) -> Result<usize, ParseIntError> {
+    Ok(s.parse()?)
+}
+```
+Use instead:
+```rust
+fn f(s: &str) -> Option<usize> {
+    s.find('x')
+}
+
+fn g(s: &str) -> Result<usize, ParseIntError> {
+    s.parse()
+}
+```
 clippy::needless_range_loop
 ### What it does
 Checks for looping over the range of `0..len` of some
@@ -5997,6 +6112,43 @@ simplify to
 ```rust
 fn foo(x: usize) -> usize {
     x
+}
+```
+clippy::needless_return_with_question_mark
+### What it does
+Checks for return statements on `Err` paired with the `?` operator.
+
+### Why is this bad?
+The `return` is unnecessary.
+
+Returns may be used to add attributes to the return expression. Return
+statements with attributes are therefore be accepted by this lint.
+
+### Example
+```rust
+fn foo(x: usize) -> Result<(), Box<dyn Error>> {
+    if x == 0 {
+        return Err(...)?;
+    }
+    Ok(())
+}
+```
+simplify to
+```rust
+fn foo(x: usize) -> Result<(), Box<dyn Error>> {
+    if x == 0 {
+        Err(...)?;
+    }
+    Ok(())
+}
+```
+if paired with `try_err`, use instead:
+```rust
+fn foo(x: usize) -> Result<(), Box<dyn Error>> {
+    if x == 0 {
+        return Err(...);
+    }
+    Ok(())
 }
 ```
 clippy::needless_splitn
@@ -6305,6 +6457,28 @@ do is make the code less readable.
 ```rust
 let _i_serve_no_purpose = 1;
 ```
+clippy::obfuscated_if_else
+### What it does
+Checks for unnecessary method chains that can be simplified into `if .. else ..`.
+
+### Why is this bad?
+This can be written more clearly with `if .. else ..`
+
+### Limitations
+This lint currently only looks for usages of
+`.{then, then_some}(..).{unwrap_or, unwrap_or_else, unwrap_or_default}(..)`, but will be expanded
+to account for similar patterns.
+
+### Example
+```rust
+let x = true;
+x.then_some("a").unwrap_or("b");
+```
+Use instead:
+```rust
+let x = true;
+if x { "a" } else { "b" };
+```
 clippy::octal_escapes
 ### What it does
 Checks for `\0` escapes in string and byte literals that look like octal
@@ -6374,6 +6548,26 @@ opt.as_ref().map(String::as_str)
 Can be written as
 ```rust
 opt.as_deref()
+```
+clippy::option_env_unwrap
+### What it does
+Checks for usage of `option_env!(...).unwrap()` and
+suggests usage of the `env!` macro.
+
+### Why is this bad?
+Unwrapping the result of `option_env!` will panic
+at run-time if the environment variable doesn't exist, whereas `env!`
+catches it at compile-time.
+
+### Example
+```rust
+let _ = option_env!("CARGO").unwrap();
+```
+
+Is better expressed as:
+
+```rust
+let _ = env!("CARGO");
 ```
 clippy::option_filter_map
 ### What it does
@@ -6520,6 +6714,22 @@ fn get_data() -> Contents {
     Contents::None
 }
 ```
+clippy::option_zip_none
+### What it does
+Checks for calls of the form `Option::zip(_, None)` or `Option::zip(None, _)`.
+
+### Why is this bad?
+`Option::zip` with `None` always returns `None`.
+
+### Example
+```rust
+let foo = Some(5);
+foo.zip(None);
+```
+Use instead:
+```rust
+None
+```
 clippy::op_ref
 ### What it does
 Checks for arguments to `==` which have their address
@@ -6594,6 +6804,25 @@ Use instead:
 ```rust
 let right: std::borrow::Cow<'_, [u8]>;
 ```
+clippy::panicking_unwrap
+### What it does
+Checks for calls of `unwrap[_err]()` that will always fail.
+
+### Why is this bad?
+If panicking is desired, an explicit `panic!()` should be used.
+
+### Known problems
+This lint only checks `if` conditions not assignments.
+So something like `let x: Option<()> = None; x.unwrap();` will not be recognized.
+
+### Example
+```rust
+if option.is_none() {
+    do_something_with(option.unwrap())
+}
+```
+
+This code will always panic. The if condition should probably be inverted.
 clippy::partialeq_to_none
 ### What it does
 
@@ -9098,6 +9327,27 @@ Use instead:
 let path = Path::new("…");
 println!("The path is {}", path.display());
 ```
+clippy::unnecessary_fallible_conversions
+### What it does
+Checks for calls to `TryInto::try_into` and `TryFrom::try_from` when their infallible counterparts
+could be used.
+
+### Why is this bad?
+In those cases, the `TryInto` and `TryFrom` trait implementation is a blanket impl that forwards
+to `Into` or `From`, which always succeeds.
+The returned `Result<_, !>` requires error handling to get the contained value
+even though the conversion can never fail.
+
+### Example
+```rust
+let _: Result<i64, _> = 1i32.try_into();
+let _: Result<i64, _> = <_>::try_from(1i32);
+```
+Use `from`/`into` instead:
+```rust
+let _: i64 = 1i32.into();
+let _: i64 = <_>::from(1i32);
+```
 clippy::unnecessary_filter_map
 ### What it does
 Checks for `filter_map` calls that could be replaced by `filter` or `map`.
@@ -9146,6 +9396,28 @@ let _ = (0..4).find_map(|x| Some(x + 1));
 // As there is no conditional check on the argument this could be written as:
 let _ = (0..4).map(|x| x + 1).next();
 ```
+clippy::unnecessary_first_then_check
+### What it does
+Checks the usage of `.first().is_some()` or `.first().is_none()` to check if a slice is
+empty.
+
+### Why is this bad?
+Using `.is_empty()` is shorter and better communicates the intention.
+
+### Example
+```rust
+let v = vec![1, 2, 3];
+if v.first().is_none() {
+    // The vector is empty...
+}
+```
+Use instead:
+```rust
+let v = vec![1, 2, 3];
+if v.is_empty() {
+    // The vector is empty...
+}
+```
 clippy::unnecessary_fold
 ### What it does
 Checks for usage of `fold` when a more succinct alternative exists.
@@ -9166,6 +9438,27 @@ Use instead:
 ```rust
 (0..3).any(|x| x > 2);
 opt.as_ref().map_or(0, |x| 0 | x);
+```
+clippy::unnecessary_get_then_check
+### What it does
+Checks the usage of `.get().is_some()` or `.get().is_none()` on std map types.
+
+### Why is this bad?
+It can be done in one call with `.contains()`/`.contains_key()`.
+
+### Example
+```rust
+let s: HashSet<String> = HashSet::new();
+if s.get("a").is_some() {
+    // code
+}
+```
+Use instead:
+```rust
+let s: HashSet<String> = HashSet::new();
+if s.contains("a") {
+    // code
+}
 ```
 clippy::unnecessary_lazy_evaluations
 ### What it does
@@ -9221,6 +9514,23 @@ let val1 = 1;
 let val2 = 1;
 let val3 = 1;
 ```
+clippy::unnecessary_map_on_constructor
+### What it does
+Suggests removing the use of a `map()` (or `map_err()`) method when an `Option` or `Result`
+is being constructed.
+
+### Why is this bad?
+It introduces unnecessary complexity. Instead, the function can be called before
+constructing the `Option` or `Result` from its return value.
+
+### Example
+```rust
+Some(4).map(i32::swap_bytes)
+```
+Use instead:
+```rust
+Some(i32::swap_bytes(4))
+```
 clippy::unnecessary_map_or
 ### What it does
 Converts some constructs mapping an enum value for equality or variant checks.
@@ -9266,6 +9576,25 @@ Having such expressions reduces readability.
 ### Example
 ```rust
 compute_array()[0];
+```
+clippy::unnecessary_option_map_or_else
+### What it does
+Checks for usage of `.map_or_else()` "map closure" for `Option` type.
+
+### Why is this bad?
+This can be written more concisely by using `unwrap_or_else()`.
+
+### Example
+```rust
+let k = 10;
+let x: Option<u32> = Some(4);
+let y = x.map_or_else(|| 2 * k, |n| n);
+```
+Use instead:
+```rust
+let k = 10;
+let x: Option<u32> = Some(4);
+let y = x.unwrap_or_else(|| 2 * k);
 ```
 clippy::unnecessary_owned_empty_strings
 ### What it does
@@ -9373,6 +9702,27 @@ println!("Foo={}", 1,);
 Use instead:
 ```rust
 println!("Foo={}", 1);
+```
+clippy::unnecessary_unwrap
+### What it does
+Checks for calls of `unwrap[_err]()` that cannot fail.
+
+### Why is this bad?
+Using `if let` or `match` is more idiomatic.
+
+### Example
+```rust
+if option.is_some() {
+    do_something_with(option.unwrap())
+}
+```
+
+Could be written:
+
+```rust
+if let Some(value) = option {
+    do_something_with(value)
+}
 ```
 clippy::unneeded_field_pattern
 ### What it does
