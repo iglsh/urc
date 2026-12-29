@@ -34,7 +34,7 @@ too; `IGEL_URC_HOST=rustc` has rustc compile them. Wrapped/sandboxed jobs, mixed
 `no_core` roots use the per-crate path.
 
 ### Key Differences from `rustc`:
-- **Borrow checking**: `urc` does not yet perform full borrow checking. Use `igl check --compiler rustc` for Rust's borrow and lifetime checks; `igl check --compiler urc` exercises urc's own front end.
+- **Borrow checking**: `urc` checks borrows and lifetimes, but still accepts some programs that rustc refuses (see the [roadmap](../ROADMAP.md)). `igl check --compiler rustc` has the last word.
 - **Backend**: `urc` emits AArch64 and x86-64 instructions directly from MIR. macOS uses Mach-O objects; x86-64 Linux uses ELF. It does not pass Rust code to LLVM or rustc for native generation.
 - **Linking**: A C driver supplies the SDK and C runtime. When Igel selects embedded hyprlnk, the driver invokes it with the appropriate linker command line. Source-backed `lib`/`rlib` artifacts retain source metadata; final binaries monomorphize dependency bodies.
 
@@ -62,7 +62,7 @@ urc \
 
 Without `--sysroot`, `urc` uses the toolchain that `rustc` in the path is of, and compiles
 the standard library from its `rust-src`. The first compilation prepares that under
-`~/.cache/urc` (`URC_CACHE_DIR` is another place); on macOS it's then kept as a memory
+`~/.cache/urc`, on Windows `%LOCALAPPDATA%\urc` (`URC_CACHE_DIR` is another place); on macOS it's then kept as a memory
 image, which makes the following ones start with the library already compiled:
 
 | Variable | Effect |
