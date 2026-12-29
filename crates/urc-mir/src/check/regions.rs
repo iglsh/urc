@@ -8,10 +8,10 @@ use super::{At, Checker, is_within};
 use crate::mir::*;
 use std::cell::RefCell;
 use std::sync::Arc;
-use urc_hir::{DefId, Mutability};
-use urc_span::{FxHashMap, FxHashSet, Symbol};
+use urc_hir::{self as hir, DefId, ExprKind, Lifetime, Mutability, StmtKind};
+use urc_span::{FxHashMap, FxHashSet, Span, Symbol};
 use urc_ty::regions::{
-    Flows, Known, Region, Regions, STATIC, Signature, Sink, Spot, Typed, Written,
+    Flows, Known, Region, Regions, STATIC, Signature, Sink, Spot, Typed, Variance, Written,
 };
 use urc_ty::traits::{NoClosures, ParamEnv, Solver};
 use urc_ty::{Args, ClosureRef, Ty, TyKind};
@@ -25,6 +25,10 @@ pub(super) struct BodyRegions {
     of_local: Vec<Option<Local>>,
     /// Whether a region still has to be there when its local is dropped.
     dropped: Vec<bool>,
+    /// Where closures keep what they have only while they are called.
+    pub(super) escapes: Vec<Span>,
+    /// Whether what a region has to outlive goes for the places before as well.
+    backward: Vec<bool>,
     /// Those that go on after the body, and what they are for the function: its lifetimes.
     /// `'static` is the first.
     pub(super) universal: Vec<(u32, Region)>,
@@ -124,12 +128,14 @@ impl BodyRegions {
             first,
             of_local,
             dropped: Vec::new(),
+            backward: Vec::new(),
             universal: Vec::new(),
             signature: None,
             known: Vec::new(),
             loans: Vec::new(),
             hidden: Vec::new(),
             params: graph.params,
+            escapes: graph.escapes,
             known_params: Vec::new(),
             unclear_params: Vec::new(),
         }
@@ -178,13 +184,14 @@ impl BodyRegions {
     }
 
     /// Where a borrow is that's made at `at`, going by what relates regions there and not
-    /// anywhere: `next` has what comes after a place, `is_live` whether a local is read later,
-    /// or dropped.
+    /// anywhere: `next` has what comes after a place and `before` what comes before it, `is_live`
+    /// whether a local is read later, or dropped.
     pub(super) fn places(
         &self,
         at: At,
         region: u32,
         next: &dyn Fn(At) -> Vec<At>,
+        before: &dyn Fn(At) -> Vec<At>,
         is_live: &dyn Fn(Local, bool, At) -> bool,
     ) -> FxHashSet<(usize, usize)> {
         let mut places = FxHashSet::default();
@@ -207,14 +214,22 @@ impl BodyRegions {
                 }
             }
             let universal = self.universal.iter().any(|&(other, _)| other == region);
-            for after in next(at) {
-                let live = universal
+            let live_at = |at: At| {
+                universal
                     || self.of_local[region as usize]
-                        .is_some_and(|local| is_live(local, self.dropped[region as usize], after));
-                if live {
+                        .is_some_and(|local| is_live(local, self.dropped[region as usize], at))
+            };
+            for after in next(at) {
+                if live_at(after) {
                     places.insert((after.block, after.index));
                     add(after, region);
                 }
+            }
+            // What gets into something through a mutable reference to it was going to from where
+            // the reference was made.
+            if self.backward[region as usize] && live_at(at) {
+                places.insert((at.block, at.index));
+                before(at).into_iter().for_each(|at| add(at, region));
             }
         }
         places
@@ -266,6 +281,8 @@ struct Graph {
     /// What's behind `impl Trait`s, by their region.
     hidden: Vec<(u32, u32)>,
     params: Vec<ParamOutlives>,
+    /// Where closures keep what they have only while they are called.
+    escapes: Vec<Span>,
     /// The type parameters in a type.
     params_in: fn(Ty) -> Vec<(u32, Symbol)>,
 }
@@ -283,6 +300,12 @@ impl Sink for Graph {
                 shorter,
                 cause: self.cause,
             });
+        }
+    }
+
+    fn escapes(&mut self, span: Span) {
+        if !self.escapes.contains(&span) {
+            self.escapes.push(span);
         }
     }
 
@@ -351,6 +374,7 @@ impl Checker<'_, '_> {
                 },
                 hidden: Vec::new(),
                 params: Vec::new(),
+                escapes: Vec::new(),
                 params_in: urc_ty::regions::params_in,
             },
             locals: Vec::new(),
@@ -362,13 +386,14 @@ impl Checker<'_, '_> {
     }
 }
 
-impl Relater<'_, '_, '_> {
+impl<'h> Relater<'_, '_, 'h> {
     fn relate(&mut self) -> BodyRegions {
         assert_eq!(self.graph.fresh(), STATIC);
         let checker = self.checker;
         let body = &checker.c.body;
         let mut of_local = vec![None];
         let mut dropped = vec![false];
+        let mut backward = vec![false];
         for (index, local) in body.locals.iter().enumerate() {
             let typed = self
                 .regions
@@ -382,6 +407,13 @@ impl Relater<'_, '_, '_> {
             }
             if !typed.regions.is_empty() {
                 dropped.extend(self.regions.dropped(typed.ty).iter());
+            }
+            // Only looked at by `places`.
+            if !typed.regions.is_empty() && (checker.tcx.is_nightly)() {
+                let variances = self.regions.variances(typed.ty).into_iter();
+                backward.extend(
+                    variances.map(|v| matches!(v, Variance::Invariant | Variance::Contravariant)),
+                );
             }
             self.locals.push(typed);
         }
@@ -426,12 +458,14 @@ impl Relater<'_, '_, '_> {
         }
         of_local.resize(self.graph.count as usize, None);
         dropped.resize(self.graph.count as usize, false);
+        backward.resize(self.graph.count as usize, false);
         let graph = Graph {
             count: self.graph.count,
             edges: std::mem::take(&mut self.graph.edges),
             cause: self.graph.cause,
             hidden: Vec::new(),
             params: std::mem::take(&mut self.graph.params),
+            escapes: std::mem::take(&mut self.graph.escapes),
             params_in: self.graph.params_in,
         };
         BodyRegions {
@@ -441,6 +475,7 @@ impl Relater<'_, '_, '_> {
             loans: std::mem::take(&mut self.loans),
             hidden,
             dropped,
+            backward,
             known_params: params.outlive,
             unclear_params: params.unclear,
             ..BodyRegions::new(graph, of_local)
@@ -469,7 +504,7 @@ impl Relater<'_, '_, '_> {
         let opaques: RefCell<Vec<(u32, DefId, u32)>> = RefCell::default();
         let mut given = |region, graph: &mut dyn Sink| match region {
             Region::Static => STATIC,
-            Region::Unknown => graph.fresh(),
+            Region::Unknown | Region::Bound => graph.fresh(),
             Region::Opaque(def, index) => {
                 let number = graph.fresh();
                 opaques.borrow_mut().push((number, def, index));
@@ -766,6 +801,9 @@ impl Relater<'_, '_, '_> {
     }
 
     fn relate_aggregate(&mut self, kind: &AggregateKind, operands: &[Operand], to: &Typed) {
+        if let AggregateKind::Closure(closure, _) = kind {
+            self.check_kept(*closure);
+        }
         for (index, operand) in operands.iter().enumerate() {
             if matches!(operand, Operand::Constant(_)) {
                 continue;
@@ -803,6 +841,50 @@ impl Relater<'_, '_, '_> {
         }
     }
 
+    /// Looks at what a closure does with the references it says it's called with, if nothing
+    /// but its parameters says what they are: `let f = |x: &T| …;`
+    fn check_kept(&mut self, closure: ClosureRef) {
+        let checker = self.checker;
+        if closure.body != checker.id.0 {
+            return;
+        }
+        let data = &checker.hir.closures[closure.index as usize];
+        let is_bound = |index: u32| {
+            let written = data
+                .params
+                .get(index as usize)
+                .and_then(|(_, ty)| ty.as_ref());
+            written.is_some_and(|ty| {
+                matches!(
+                    ty.kind,
+                    hir::TyKind::Ref(Lifetime::Inferred | Lifetime::Bound, ..)
+                )
+            })
+        };
+        if !(0..data.params.len() as u32).any(is_bound) {
+            return;
+        }
+        let is_kept = |e: &hir::Expr| match &e.kind {
+            ExprKind::Block(block, _) => block.stmts.iter().any(|statement| {
+                matches!(statement.kind, StmtKind::Let { init: Some(init), .. }
+                    if matches!(checker.hir.expr(init).kind, ExprKind::Closure(id)
+                        if id.0 == closure.index))
+            }),
+            _ => false,
+        };
+        if !checker.hir.exprs.iter().any(is_kept) {
+            return;
+        }
+        let Some(flows) = super::flows(checker.tcx, self.known, closure) else {
+            return;
+        };
+        for (&(from, _), &span) in &flows.kept {
+            if matches!(from, Spot::Input(index, 0) if is_bound(index)) {
+                self.graph.escapes(span);
+            }
+        }
+    }
+
     fn relate_call(&mut self, at: At, func: &Operand, args: &[Operand], destination: &Place) {
         let Operand::Constant(func) = func else {
             return;
@@ -833,6 +915,12 @@ impl Relater<'_, '_, '_> {
         for (input, given) in signature.inputs.iter().zip(&given) {
             let graph = &mut self.graph;
             let input = (self.regions).instantiate(input, fn_args, &types, &mut regions, graph);
+            // That there is such a type says something as well.
+            if input.regions.len() > 1 {
+                for (longer, shorter) in self.regions.implied(&input) {
+                    graph.outlives(longer, shorter);
+                }
+            }
             self.regions.relate(given, &input, graph);
         }
         let graph = &mut self.graph;
@@ -859,6 +947,7 @@ impl Relater<'_, '_, '_> {
             }
         }
         (self.regions).relate_bounds(def, fn_args, &types, graph);
+        (self.regions).relate_fn_bounds(def, fn_args, &types, &mut regions, graph);
         let output = &signature.output;
         let output = (self.regions).instantiate(output, fn_args, &types, &mut regions, graph);
         drop(regions);
@@ -867,6 +956,41 @@ impl Relater<'_, '_, '_> {
             self.graph.cause.kind = self.cause_of(destination);
             self.regions.relate(&output, &to, &mut self.graph);
         }
+        self.graph.cause.kind = CauseKind::Bound;
+        for (written, callee) in self.closures_as_objects(def, args) {
+            let callee = self.operand(&callee);
+            let Some((callee, _)) = self.regions.pointee(&callee) else {
+                continue;
+            };
+            let called = (def, fn_args, &types[..]);
+            (self.regions).relate_fn_object(called, written, &callee, &mut self.graph);
+        }
+    }
+
+    /// The closures that are given to `def` as trait objects, with the types it has for them.
+    fn closures_as_objects(&self, def: DefId, args: &[Operand]) -> Vec<(&'h hir::Ty, Operand)> {
+        let checker = self.checker;
+        let has_objects = args.iter().any(|arg| {
+            let place = arg.place().filter(|place| place.is_local());
+            place.is_some_and(|place| is_object(checker.c.body.local_ty(place.local)))
+        });
+        let Some(hir::ItemKind::Fn(item)) =
+            (checker.tcx.hir.get_item(def).map(|item| &item.kind)).filter(|_| has_objects)
+        else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for (written, arg) in item.sig.inputs.iter().zip(args) {
+            let Some(local) = arg.place().filter(|p| p.is_local()).map(|p| p.local) else {
+                continue;
+            };
+            if is_object(checker.c.body.local_ty(local))
+                && let Some(closure) = checker.closure_behind(local, 0)
+            {
+                found.push((written, closure));
+            }
+        }
+        found
     }
 
     /// The first of `given` is the closure, or a reference to it.
@@ -942,26 +1066,31 @@ impl Relater<'_, '_, '_> {
                 to.entry(region).or_default().push(spot);
             }
         }
-        let mut next: FxHashMap<u32, Vec<(u32, bool)>> = FxHashMap::default();
+        let mut next: FxHashMap<u32, Vec<(u32, bool, At)>> = FxHashMap::default();
         for edge in &self.graph.edges {
             let is_sure = edge.cause.kind != CauseKind::Captured;
-            (next.entry(edge.longer).or_default()).push((edge.shorter, is_sure));
+            (next.entry(edge.longer).or_default()).push((edge.shorter, is_sure, edge.cause.at));
         }
         for (region, spot) in from {
             // What's sure first.
             let mut found = FxHashSet::default();
             for only_sure in [true, false] {
                 let mut seen = FxHashSet::from_iter([region]);
-                let mut stack = vec![region];
-                while let Some(at) = stack.pop() {
+                let mut stack = vec![(region, None)];
+                while let Some((at, by)) = stack.pop() {
                     for &other in to.get(&at).into_iter().flatten() {
                         if other != spot && found.insert(other) {
                             flows.all.push((spot, other, only_sure));
+                            if let (Spot::Input(..), Spot::Captured(_) | Spot::Static, Some(by)) =
+                                (spot, other, by)
+                            {
+                                (flows.kept).insert((spot, other), self.checker.whole_span(by));
+                            }
                         }
                     }
-                    for &(shorter, is_sure) in next.get(&at).into_iter().flatten() {
+                    for &(shorter, is_sure, by) in next.get(&at).into_iter().flatten() {
                         if (is_sure || !only_sure) && seen.insert(shorter) {
-                            stack.push(shorter);
+                            stack.push((shorter, Some(by)));
                         }
                     }
                 }
@@ -976,6 +1105,59 @@ impl Relater<'_, '_, '_> {
             other => *other,
         });
         Args::new(&args.collect::<Vec<_>>())
+    }
+}
+
+/// Whether a type is a pointer to a trait object.
+fn is_object(ty: Ty) -> bool {
+    match *ty.kind() {
+        TyKind::Ref(inner, _) => matches!(inner.kind(), TyKind::Dynamic(_)),
+        TyKind::Adt(_, args) => args.as_slice().first().is_some_and(|arg| {
+            (arg.as_ty()).is_some_and(|ty| matches!(ty.kind(), TyKind::Dynamic(_)))
+        }),
+        _ => false,
+    }
+}
+
+impl Checker<'_, '_> {
+    /// What a temporary was converted from, if that's a pointer to a closure.
+    fn closure_behind(&self, local: Local, depth: u32) -> Option<Operand> {
+        if self.variable(local).is_some() || depth > 4 {
+            return None;
+        }
+        let values = self.order.iter().flat_map(|&block| {
+            let statements = &self.c.body.blocks[block].stmts;
+            statements
+                .iter()
+                .filter_map(|statement| match &statement.kind {
+                    StatementKind::Assign(place, value) if *place == Place::local(local) => {
+                        Some(value)
+                    }
+                    _ => None,
+                })
+        });
+        for value in values {
+            match value {
+                Rvalue::Cast(CastKind::Unsize, from, _) => {
+                    let inner = match *self.place_ty(from.place()?).kind() {
+                        TyKind::Ref(inner, _) => inner,
+                        TyKind::Adt(_, args) => args.as_slice().first()?.as_ty()?,
+                        _ => return None,
+                    };
+                    let is_closure = matches!(inner.kind(), TyKind::Closure(..));
+                    return is_closure.then(|| from.clone());
+                }
+                Rvalue::Use(from) => {
+                    let place = from.place().filter(|place| place.is_local())?;
+                    return self.closure_behind(place.local, depth + 1);
+                }
+                Rvalue::Ref(_, place) if place.projection[..] == [PlaceElem::Deref] => {
+                    return self.closure_behind(place.local, depth + 1);
+                }
+                _ => return None,
+            }
+        }
+        None
     }
 }
 

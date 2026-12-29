@@ -20,10 +20,10 @@ use crate::{Predicate, TraitRef, TyCtxt};
 use std::cell::{Cell, RefCell};
 use std::sync::{Arc, RwLock};
 use urc_hir::{self as hir, DefId, DefKind, ItemKind, Lifetime, Mutability, Res};
-use urc_span::{FxHashMap, FxHashSet, Symbol};
+use urc_span::{FxHashMap, FxHashSet, Span, Symbol};
 
 mod written;
-pub use written::{Callee, Written};
+pub use written::{Callee, Given, Written};
 
 /// A region as a definition has it.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -34,17 +34,24 @@ pub enum Region {
     Fresh(DefId, u32),
     /// Of the `impl Trait` a function returns, by its index: all that it captures.
     Opaque(DefId, u32),
+    /// Of the `for<'a>` of a bound, or left out in its `Fn(&T)`: whatever the caller has.
+    Bound,
     Unknown,
 }
 
 impl Region {
+    pub fn is_unknown(self) -> bool {
+        matches!(self, Region::Unknown | Region::Bound)
+    }
+
     /// What a lifetime is that's written in `owner`.
     fn of(owner: DefId, lifetime: Lifetime) -> Region {
         match lifetime {
             Lifetime::Static => Region::Static,
             Lifetime::Param(owner, name) => Region::Param(owner, name),
             Lifetime::Fresh(number) => Region::Fresh(owner, number),
-            Lifetime::Inferred | Lifetime::Bound => Region::Unknown,
+            Lifetime::Bound => Region::Bound,
+            Lifetime::Inferred => Region::Unknown,
         }
     }
 }
@@ -72,6 +79,8 @@ pub trait Sink {
     fn hidden(&mut self, _of: u32, _part: u32) {}
     /// Everything in a type has to outlive `shorter`. Its regions were related already.
     fn type_outlives(&mut self, _ty: Ty, _shorter: u32) {}
+    /// A closure keeps something, there, that it only has while it's called.
+    fn escapes(&mut self, _span: Span) {}
 }
 
 /// How a part of a type may vary for the whole to be a subtype.
@@ -175,6 +184,8 @@ pub struct Flows {
     pub output: usize,
     /// `longer: shorter`, and whether it's sure.
     pub all: Vec<(Spot, Spot, bool)>,
+    /// Where what it's called with gets to something it captured, or that is `'static`.
+    pub kept: FxHashMap<(Spot, Spot), Span>,
 }
 
 /// Counts regions of which nothing has to be known.
@@ -206,7 +217,7 @@ impl Matched {
     fn region(&mut self, region: Region, is: u32) {
         match region {
             Region::Static => self.equal.push((STATIC, is)),
-            Region::Unknown => {}
+            Region::Unknown | Region::Bound => {}
             _ => match self.given.insert(region, is) {
                 Some(known) => self.equal.push((known, is)),
                 None => {}
@@ -1509,7 +1520,7 @@ impl<'a, 'h> Regions<'a, 'h> {
         let template = Template { ty, regions };
         let mut lookup = |region, sink: &mut dyn Sink| match region {
             Region::Static => STATIC,
-            Region::Unknown => sink.fresh(),
+            Region::Unknown | Region::Bound => sink.fresh(),
             _ => *given.entry(region).or_insert_with(|| sink.fresh()),
         };
         let all = Args::new(&all);
@@ -1555,6 +1566,219 @@ impl<'a, 'h> Regions<'a, 'h> {
         sink: &mut dyn Sink,
     ) {
         self.relate_bounds_in(def, args, types, sink, 0);
+    }
+
+    /// Has the closures among the arguments of `def` be what its bounds say of them: one for
+    /// an `F: Fn(&T)` is called with references that live no longer than the call.
+    pub fn relate_fn_bounds(
+        &self,
+        def: DefId,
+        args: Args,
+        types: &[Option<Typed>],
+        called: &mut Given<'_>,
+        sink: &mut dyn Sink,
+    ) {
+        let is_closure = |typed: &Typed| {
+            let mut ty = typed.ty;
+            while let TyKind::Ref(inner, _) = *ty.kind() {
+                ty = inner;
+            }
+            matches!(ty.kind(), TyKind::Closure(..))
+        };
+        if !types.iter().flatten().any(is_closure) {
+            return;
+        }
+        for def in std::iter::successors(Some(def), |&def| self.tcx.generics_of(def).parent) {
+            let generics = match self.tcx.hir.get_item(def).map(|item| &item.kind) {
+                Some(ItemKind::Fn(item)) => &item.generics,
+                Some(ItemKind::Impl(item)) => &item.generics,
+                Some(ItemKind::Trait(item)) => &item.generics,
+                _ => return,
+            };
+            for (index, bounds) in bounds_of_params(generics) {
+                let Some(Some(callee)) = types.get(index as usize) else {
+                    continue;
+                };
+                if !is_closure(callee) {
+                    continue;
+                }
+                self.relate_fn_bounds_of(def, bounds, args, callee, types, called, sink);
+            }
+        }
+    }
+
+    /// The same for a closure that's converted to the `dyn Fn(&T)` behind a pointer that the
+    /// type `written`, of an input of `def`, has.
+    pub fn relate_fn_object(
+        &self,
+        (def, args, types): (DefId, Args, &[Option<Typed>]),
+        written: &hir::Ty,
+        callee: &Typed,
+        sink: &mut dyn Sink,
+    ) {
+        match &written.kind {
+            hir::TyKind::Ref(_, _, inner) => {
+                self.relate_fn_object((def, args, types), inner, callee, sink);
+            }
+            hir::TyKind::Path(hir::QPath::Resolved(None, path)) => {
+                let last = path.segments.last().and_then(|last| last.args.as_deref());
+                if let Some([hir::GenericArg::Type(inner)]) = last.map(|args| &args.args[..]) {
+                    self.relate_fn_object((def, args, types), inner, callee, sink);
+                }
+            }
+            hir::TyKind::TraitObject(bounds) => {
+                let mut called = |_, sink: &mut dyn Sink| sink.fresh();
+                self.relate_fn_bounds_of(def, bounds, args, callee, types, &mut called, sink);
+            }
+            _ => {}
+        }
+    }
+
+    fn relate_fn_bounds_of(
+        &self,
+        def: DefId,
+        bounds: &[hir::GenericBound],
+        args: Args,
+        callee: &Typed,
+        types: &[Option<Typed>],
+        called: &mut Given<'_>,
+        sink: &mut dyn Sink,
+    ) {
+        for bound in bounds {
+            if let hir::GenericBound::Trait { trait_ref, .. } = bound
+                && let Res::Def(_, of) = trait_ref.path.res
+                && self.tcx.fn_trait_kind(of).is_some()
+                && let Some(last) = trait_ref.path.segments.last()
+                && let Some(written) = last.args.as_deref().filter(|w| w.parenthesized)
+            {
+                self.relate_fn_bound((def, written), args, callee, types, called, sink);
+            }
+        }
+    }
+
+    /// The same for `F: Fn(A) -> B`, by the arguments of the trait.
+    fn relate_fn_bound(
+        &self,
+        (owner, written): (DefId, &hir::GenericArgs),
+        args: Args,
+        callee: &Typed,
+        types: &[Option<Typed>],
+        called: &mut Given<'_>,
+        sink: &mut dyn Sink,
+    ) {
+        let (mut ty, mut captured) = (callee.ty, &callee.regions[..]);
+        while let TyKind::Ref(inner, _) = *ty.kind() {
+            (ty, captured) = (inner, &captured[1..]);
+        }
+        let TyKind::Closure(closure, _) = *ty.kind() else {
+            return;
+        };
+        let Some(hir::GenericArg::Type(inputs)) = written.args.first() else {
+            return;
+        };
+        let output = written.constraints.iter().find_map(|c| match &c.kind {
+            hir::AssocConstraintKind::Equality(ty) => Some(ty),
+            _ => None,
+        });
+        let lowerer = TyLowerer::in_body(self.tcx, owner);
+        let mut bound = FxHashSet::default();
+        // What there being such types says of their regions.
+        let mut implied = Vec::new();
+        let mut regions_of = |written: &hir::Ty, sink: &mut dyn Sink| {
+            let ty = lowerer.lower(written);
+            let mut regions = Vec::new();
+            self.read(owner, written, ty, Region::Unknown, &mut regions);
+            let mut given = |region, sink: &mut dyn Sink| match region {
+                Region::Bound => {
+                    let new = sink.fresh();
+                    bound.insert(new);
+                    new
+                }
+                _ => called(region, sink),
+            };
+            let template = Template { ty, regions };
+            let typed = self.instantiate(&template, args, types, &mut given, sink);
+            implied.extend(self.implied(&typed));
+            typed.regions
+        };
+        let hir::TyKind::Tup(parts) = &inputs.kind else {
+            return;
+        };
+        let inputs: Vec<Vec<u32>> = parts.iter().map(|part| regions_of(part, sink)).collect();
+        let output = output.map_or(Vec::new(), |output| regions_of(output, sink));
+        if bound.is_empty() {
+            return;
+        }
+        let Some(flows) = (self.flows)(closure) else {
+            return;
+        };
+        if flows.captured != captured.len() || flows.inputs.len() != inputs.len() {
+            return;
+        }
+        let bound_at = |spot: Spot| {
+            let region = match spot {
+                Spot::Input(input, index) => {
+                    let regions = &inputs[input as usize];
+                    let same = regions.len() == flows.inputs[input as usize];
+                    regions.get(index as usize).filter(|_| same)
+                }
+                Spot::Output(index) => {
+                    let same = output.len() == flows.output;
+                    output.get(index as usize).filter(|_| same)
+                }
+                _ => None,
+            };
+            region.copied().filter(|region| bound.contains(region))
+        };
+        // Those of the caller that a bound one is known to live no longer than.
+        let longer_than = |region: u32| {
+            let (mut found, mut seen) = (Vec::new(), vec![region]);
+            let mut next = 0;
+            while let Some(&at) = seen.get(next) {
+                next += 1;
+                for &(longer, _) in implied.iter().filter(|&&(_, shorter)| shorter == at) {
+                    match bound.contains(&longer) {
+                        true if !seen.contains(&longer) => seen.push(longer),
+                        true => {}
+                        false => found.push(longer),
+                    }
+                }
+            }
+            found
+        };
+        let is_known = |region: u32| {
+            (implied.iter()).any(|&(longer, shorter)| longer == region && !bound.contains(&shorter))
+        };
+        for &(longer, shorter, is_sure) in &flows.all {
+            if !is_sure {
+                continue;
+            }
+            match (longer, shorter) {
+                (Spot::Input(..), Spot::Static | Spot::Captured(_)) => {
+                    if let Some(&span) = flows.kept.get(&(longer, shorter))
+                        && bound_at(longer).is_some_and(|region| !is_known(region))
+                    {
+                        sink.escapes(span);
+                    }
+                }
+                (Spot::Captured(index), _) => {
+                    let Some(region) = bound_at(shorter) else {
+                        continue;
+                    };
+                    let mut limits = longer_than(region);
+                    if limits.is_empty() && matches!(shorter, Spot::Output(_)) {
+                        // It can be the same as one of the inputs, which isn't known here.
+                        let of_inputs = inputs.iter().flatten().filter(|r| bound.contains(*r));
+                        limits = of_inputs.flat_map(|&region| longer_than(region)).collect();
+                    }
+                    // Whoever calls it can want it to live as long as anything if nothing is
+                    // said.
+                    let limit = limits.first().copied().unwrap_or(STATIC);
+                    sink.outlives(captured[index as usize], limit);
+                }
+                _ => {}
+            }
+        }
     }
 
     fn relate_bounds_in(
@@ -2041,7 +2265,7 @@ impl<'a, 'h> Regions<'a, 'h> {
                 let mut regions = Vec::new();
                 self.read(def, written, ty, Region::Unknown, &mut regions);
                 // `for<'a> T::Of<'a>: 'static`
-                if regions.iter().all(|region| *region == Region::Unknown) {
+                if regions.iter().all(|region| region.is_unknown()) {
                     return Some(None);
                 }
             }
@@ -2160,10 +2384,15 @@ impl<'a, 'h> Regions<'a, 'h> {
 
     /// The same for a conversion that forgets what a pointer leads to: a length, or a type.
     pub fn unsize(&self, from: &Typed, to: &Typed, sink: &mut dyn Sink) {
+        self.convert(from, to, false, sink);
+    }
+
+    fn convert(&self, from: &Typed, to: &Typed, invariant: bool, sink: &mut dyn Sink) {
         if from.ty == to.ty {
             return self.relate(from, to, sink);
         }
-        match (*from.ty.kind(), *to.ty.kind()) {
+        let to_ty = to.ty.kind();
+        match (*from.ty.kind(), *to_ty) {
             (_, TyKind::Dynamic(_)) => {
                 // All in it lives as long as the object.
                 for &part in &from.regions {
@@ -2177,6 +2406,9 @@ impl<'a, 'h> Regions<'a, 'h> {
                     regions: typed.regions.clone(),
                 };
                 self.relate(&elements(from), &elements(to), sink);
+                if invariant {
+                    self.relate(&elements(to), &elements(from), sink);
+                }
             }
             (TyKind::Adt(a, a_args), TyKind::Adt(b, b_args)) if a == b => {
                 let count = self.lifetimes_of(a).len();
@@ -2189,7 +2421,7 @@ impl<'a, 'h> Regions<'a, 'h> {
                 let to = self.split_args(b_args, to_rest);
                 for pair in from.iter().zip(&to) {
                     if let (Some(from), Some(to)) = pair {
-                        self.unsize(from, to, sink);
+                        self.convert(from, to, invariant, sink);
                     }
                 }
             }
@@ -2198,7 +2430,8 @@ impl<'a, 'h> Regions<'a, 'h> {
                     if let (Some(from), Some(to)) = (from, to) {
                         sink.outlives(from, to);
                     }
-                    self.unsize(&a, &b, sink);
+                    let mutable = matches!(to_ty, TyKind::Ref(_, Mutability::Mut));
+                    self.convert(&a, &b, invariant || mutable, sink);
                 }
             }
             _ => {}
@@ -2213,7 +2446,7 @@ impl<'a, 'h> Regions<'a, 'h> {
         let mut given: FxHashMap<Region, u32> = FxHashMap::default();
         move |region, sink| match region {
             Region::Static => STATIC,
-            Region::Unknown => sink.fresh(),
+            Region::Unknown | Region::Bound => sink.fresh(),
             _ => {
                 if let Some(&known) = given.get(&region) {
                     return known;
@@ -2230,7 +2463,10 @@ impl<'a, 'h> Regions<'a, 'h> {
                     });
                     for region in captured {
                         match region {
-                            Region::Static | Region::Unknown | Region::Opaque(..) => {}
+                            Region::Static
+                            | Region::Unknown
+                            | Region::Bound
+                            | Region::Opaque(..) => {}
                             _ => {
                                 let of = *given.entry(region).or_insert_with(|| sink.fresh());
                                 sink.outlives(of, new);
@@ -2301,9 +2537,11 @@ fn written_outlive(generics: &hir::Generics) -> Vec<(&hir::Ty, Lifetime)> {
     out
 }
 
-/// `T: 'a`, by the parameter's index.
-fn types_outlive(generics: &hir::Generics) -> impl Iterator<Item = (u32, Lifetime)> {
-    let bounds = generics.predicates.iter().filter_map(|predicate| {
+/// What is said of type parameters, by their index.
+fn bounds_of_params(
+    generics: &hir::Generics,
+) -> impl Iterator<Item = (u32, &Vec<hir::GenericBound>)> {
+    generics.predicates.iter().filter_map(|predicate| {
         let hir::WherePredicate::Bound { ty, bounds } = predicate else {
             return None;
         };
@@ -2315,8 +2553,12 @@ fn types_outlive(generics: &hir::Generics) -> impl Iterator<Item = (u32, Lifetim
             Res::SelfTyParam { .. } => Some((0, bounds)),
             _ => None,
         }
-    });
-    bounds.flat_map(|(index, bounds)| {
+    })
+}
+
+/// `T: 'a`, by the parameter's index.
+fn types_outlive(generics: &hir::Generics) -> impl Iterator<Item = (u32, Lifetime)> {
+    bounds_of_params(generics).flat_map(|(index, bounds)| {
         bounds.iter().filter_map(move |bound| match bound {
             hir::GenericBound::Outlives(shorter) => Some((index, *shorter)),
             _ => None,

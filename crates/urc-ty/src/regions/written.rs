@@ -33,7 +33,7 @@ impl Regions<'_, '_> {
             Written::Path(path) => self.read_constructor(owner, path, ty, &mut regions),
         }
         self.in_body.set(outside);
-        let says = regions.iter().any(|&region| region != Region::Unknown);
+        let says = regions.iter().any(|region| !region.is_unknown());
         (says && regions.len() == self.count(ty)).then_some(Template { ty, regions })
     }
 
@@ -104,7 +104,7 @@ impl Regions<'_, '_> {
         let mut is = |written: Written<'_>, typed: &Typed, sink: &mut dyn Sink| {
             if let Some(template) = self.written(owner, written, typed.ty) {
                 let regions = template.regions.into_iter().zip(&typed.regions);
-                for (region, &of) in regions.filter(|(region, _)| *region != Region::Unknown) {
+                for (region, &of) in regions.filter(|(region, _)| !region.is_unknown()) {
                     let region = own(region, sink);
                     sink.outlives(region, of);
                     sink.outlives(of, region);
@@ -126,7 +126,7 @@ impl Regions<'_, '_> {
             let lifetimes = names.iter().zip(&written.lifetimes);
             let lifetimes = lifetimes
                 .map(|(&name, &is)| (Region::Param(of, name), Region::of(owner, is)))
-                .filter(|(_, is)| *is != Region::Unknown);
+                .filter(|(_, is)| !is.is_unknown());
             lifetimes.collect::<Vec<_>>()
         };
         let parent = self.tcx.generics_of(def).parent;

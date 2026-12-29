@@ -31,6 +31,8 @@ struct Parts {
     parts: Vec<Part>,
     /// The part each local is as a whole.
     roots: Vec<Option<usize>>,
+    /// Those that are unions: what goes for one field goes for all.
+    unions: FxHashSet<usize>,
     /// The bit of each immutable variable that is assigned to.
     assigned: Vec<Option<usize>>,
     bits: usize,
@@ -97,10 +99,13 @@ impl Parts {
     /// The innermost part a place is in, and whether it's that part itself.
     fn find(&self, place: &Place) -> Option<(usize, bool)> {
         let mut at = self.roots[place.local.index()]?;
-        for element in &place.projection {
+        for (i, element) in place.projection.iter().enumerate() {
             let Some(step) = step(element) else {
                 return Some((at, false));
             };
+            if self.unions.contains(&at) {
+                return Some((at, i + 1 == place.projection.len()));
+            }
             let children = &self.parts[at].children;
             match children.iter().find(|&&c| self.parts[c].step == Some(step)) {
                 Some(&child) => at = child,
@@ -110,7 +115,8 @@ impl Parts {
         Some((at, true))
     }
 
-    fn add(&mut self, place: &Place) {
+    /// Returns the part.
+    fn add(&mut self, place: &Place) -> usize {
         let root = *self.roots[place.local.index()].get_or_insert(self.parts.len());
         if root == self.parts.len() {
             self.parts.push(Part {
@@ -123,7 +129,7 @@ impl Parts {
         let mut at = root;
         for (i, element) in place.projection.iter().enumerate() {
             let Some(step) = step(element) else {
-                return;
+                return at;
             };
             let known = self.parts[at].children.iter().copied();
             let known = known
@@ -144,6 +150,7 @@ impl Parts {
                 new
             });
         }
+        at
     }
 
     /// Sets the bits of a part and everything in it.
@@ -228,9 +235,15 @@ impl Checker<'_, '_> {
             if let Operand::Move(place) = operand
                 && self.variable(place.local).is_some()
                 && !self.c.facts.captured_enums.contains(&place.local)
-                && self.is_own(place)
             {
-                parts.add(place);
+                if self.is_own(place) {
+                    parts.add(place);
+                } else if let Some(union) = self.union_with(place)
+                    && self.is_own(&union)
+                {
+                    let part = parts.add(&union);
+                    parts.unions.insert(part);
+                }
             }
         };
         let mut declared = Vec::new();
@@ -275,6 +288,18 @@ impl Checker<'_, '_> {
             }
         }
         parts
+    }
+
+    /// The union that a place is a field of.
+    fn union_with(&self, place: &Place) -> Option<Place> {
+        let (_, before) = place.projection.split_last()?;
+        let count = before.len();
+        let is_union = matches!(*self.part_ty(place, count).kind(),
+            TyKind::Adt(def, _) if self.tcx.adt_def(def).is_union());
+        is_union.then(|| Place {
+            local: place.local,
+            projection: before.to_vec(),
+        })
     }
 
     /// Whether moving out of a place leaves its variable without a part of its value.

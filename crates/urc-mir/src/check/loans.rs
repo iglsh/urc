@@ -20,6 +20,8 @@ struct Loan {
     place: Place,
     /// Whether it's of the local itself, not of what a mutable reference in it leads to.
     own: bool,
+    /// Whether a destructor gets at it, although it isn't of the local itself.
+    destroyed: bool,
     /// Where it begins to count as mutable: when the method is called that it's the receiver
     /// for.
     activation: Option<At>,
@@ -105,6 +107,15 @@ impl Checker<'_, '_> {
         }
         let regions = self.relate_regions(known);
         self.check_lifetimes(&regions);
+        self.diags.extend(regions.escapes.iter().map(|&span| {
+            Diag::error("borrowed data escapes outside of closure")
+                .code("E0521")
+                .span(
+                    span,
+                    "what the closure is called with escapes its body here",
+                )
+                .note("the reference is only valid in the closure body")
+        }));
         let loans = self.find_loans(&regions, &disturbed);
         if loans.is_empty() {
             return;
@@ -189,7 +200,7 @@ impl Checker<'_, '_> {
         let of = loan.place.local;
         // A mutable borrow is itself one of what is counted.
         let least = if loan.mutable { 1 } else { 2 };
-        loan.own || self.variable(of).is_some() && disturbed[of.index()] >= least
+        loan.own || loan.destroyed || self.variable(of).is_some() && disturbed[of.index()] >= least
     }
 
     fn has_loans(&self, disturbed: &[u8]) -> bool {
@@ -241,8 +252,13 @@ impl Checker<'_, '_> {
         let mut own = !self.c.outside.contains(&place.local) && !empty;
         // What's borrowed for the value of a constant is there for good if it can be.
         own &= self.variable(place.local).is_some() || self.returns() || self.c.is_coroutine;
+        let mut destroyed = false;
         for (i, element) in place.projection.iter().enumerate() {
             if *element != PlaceElem::Deref {
+                destroyed |= own
+                    && matches!(element, PlaceElem::Field(..))
+                    && matches!(*self.part_ty(place, i).kind(),
+                        TyKind::Adt(def, _) if self.tcx.has_drop_impl(def));
                 continue;
             }
             match *self.part_ty(place, i).kind() {
@@ -256,6 +272,7 @@ impl Checker<'_, '_> {
             mutable: *mutability == Mutability::Mut,
             place: place.clone(),
             own,
+            destroyed: destroyed && !own,
             activation: None,
         })
     }
@@ -445,6 +462,10 @@ impl Checker<'_, '_> {
 
     /// The locals whose value is read at `at`.
     fn reads(&self, at: At, f: &mut dyn FnMut(Local)) {
+        let place = (BasicBlock(at.block as u32), at.index);
+        if let Some(&local) = self.c.facts.declared.get(&place) {
+            f(local);
+        }
         let mut read = |place: &Place, how: crate::visit::PlaceUse| {
             use crate::visit::PlaceUse;
             let through = place.projection.contains(&PlaceElem::Deref);
@@ -465,7 +486,7 @@ impl Checker<'_, '_> {
                     kind: TerminatorKind::Return,
                     ..
                 }),
-            ) if self.returns() => {
+            ) if !self.c.is_coroutine => {
                 f(RETURNED);
             }
             // Dropping isn't reading.
@@ -639,6 +660,22 @@ impl Checker<'_, '_> {
             })
             .collect()
         };
+        let before = |at: At| -> Vec<At> {
+            if at.index > 0 {
+                let index = at.index - 1;
+                return vec![At { index, ..at }];
+            }
+            let leads_here = |block: &usize| {
+                let next = &self.flow[*block].as_ref().unwrap().next;
+                next.iter().any(|next| next.index() == at.block)
+            };
+            let from = self.order.iter().copied().filter(leads_here);
+            from.map(|block| At {
+                block,
+                index: self.end(block),
+            })
+            .collect()
+        };
         let is_live = |local: Local, dropped: bool, at: At| {
             let live = self.live_before(holders, at);
             let has = |holder: Option<usize>| {
@@ -646,7 +683,7 @@ impl Checker<'_, '_> {
             };
             has(holders.number[local.index()]) || dropped && has(holders.dropped[local.index()])
         };
-        regions.places(at, region, &next, &is_live)
+        regions.places(at, region, &next, &before, &is_live)
     }
 
     /// Looks at all that happens while a borrow is in use.
@@ -672,6 +709,8 @@ impl Checker<'_, '_> {
         let mut seen = vec![[false; 2]; self.flow.len()];
         let mut stack = vec![(loan.at.block, loan.at.index + 1, starts)];
         let mut ended = false;
+        // Where the function can be left by a panic, or doesn't get any further.
+        let mut left = None;
         while let Some((block, start, active)) = stack.pop() {
             let active = Cell::new(active);
             let mut goes_on = true;
@@ -705,6 +744,14 @@ impl Checker<'_, '_> {
                     }
                     let later = self.next_read(at, reach, &holders.drops);
                     if let Some(diag) = self.conflict(loan, made, access, place, later) {
+                        // Each pattern looks at what's matched, which is wrong only once.
+                        let span = diag.primary_span();
+                        let mut others = found.conflicts.iter();
+                        if self.looks_at_variant(made)
+                            && others.any(|(_, _, other)| other.primary_span() == span)
+                        {
+                            return;
+                        }
                         match known {
                             Some(known) => found.conflicts[known] = (key, index, diag),
                             None => found.conflicts.push((key, index, diag)),
@@ -746,6 +793,14 @@ impl Checker<'_, '_> {
                     ended = diag.is_some();
                     found.ends.extend(diag);
                 }
+                if dead && loan.destroyed && !ended {
+                    ended = true;
+                    let later = self.next_read(at, reach, &holders.drops);
+                    found.ends.push(self.destroyed(loan, at, later));
+                }
+                if self.terminator(at).is_some_and(|t| t.kind.may_unwind()) {
+                    left = left.or(Some(at));
+                }
                 let replaced = self
                     .written(at)
                     .is_some_and(|to| is_within(&loan.place, to));
@@ -768,8 +823,20 @@ impl Checker<'_, '_> {
             for next in &self.flow[block].as_ref().unwrap().next {
                 if !std::mem::replace(&mut seen[next.index()][usize::from(active.get())], true) {
                     stack.push((next.index(), 0, active.get()));
+                } else {
+                    let index = self.end(block);
+                    left = left.or(Some(At { block, index }));
                 }
             }
+        }
+        if let Some(at) = left
+            && reach.universal
+            && loan.own
+            && !ended
+        {
+            found
+                .ends
+                .extend(self.outlived(loan, reach, at, &holders.drops));
         }
     }
 
@@ -794,8 +861,18 @@ impl Checker<'_, '_> {
                     return;
                 };
                 crate::mono::for_each_operand(value, &mut |o| operand(o, &mut f));
-                if let Rvalue::Ref(mutability, place) = value {
-                    f(Access::Borrow(*mutability), place);
+                match value {
+                    Rvalue::Ref(mutability, place) | Rvalue::RawPtr(mutability, place) => {
+                        f(Access::Borrow(*mutability), place);
+                    }
+                    // There's nothing to look at if there's a single variant.
+                    Rvalue::Discriminant(place)
+                        if matches!(*self.place_ty(place).kind(),
+                            TyKind::Adt(def, _) if self.tcx.adt_def(def).variants.len() > 1) =>
+                    {
+                        f(Access::Copy, place);
+                    }
+                    _ => {}
                 }
                 if self.is_assignment(at) {
                     f(Access::Assign, place);
@@ -983,6 +1060,20 @@ impl Checker<'_, '_> {
         Some(self.label_later(diag, later))
     }
 
+    /// The error for a borrow of what a destructor that runs at `at` gets at.
+    fn destroyed(&self, loan: &Loan, at: At, later: Option<Later>) -> Diag {
+        let name = self.describe(&Place::local(loan.place.local));
+        let what = name.map_or("a temporary value".to_string(), |name| format!("`{name}`"));
+        let diag = Diag::error("borrow may still be in use when destructor runs")
+            .code("E0713")
+            .span(self.span_at(loan.at), "borrowed here")
+            .label(
+                self.end_span(at),
+                format!("here, drop of {what} needs exclusive access to what is borrowed"),
+            );
+        self.label_later(diag, later)
+    }
+
     fn label_later(&self, diag: Diag, later: Option<Later>) -> Diag {
         match later {
             Some(Later::Read(later)) => diag.label(later, "borrow later used here"),
@@ -1037,10 +1128,18 @@ impl Checker<'_, '_> {
         }
         let same = (loan.place.projection.iter())
             .zip(&place.projection)
-            .all(|(a, b)| match (a, b) {
+            .enumerate()
+            .all(|(i, (a, b))| match (a, b) {
                 (PlaceElem::Field(a, _), PlaceElem::Field(b, _)) => a == b,
-                (PlaceElem::Index(_), PlaceElem::Index(_)) => true,
-                (a, b) => a == b,
+                (PlaceElem::Deref, _) | (_, PlaceElem::Deref) => a == b,
+                (PlaceElem::Downcast(_), _) | (_, PlaceElem::Downcast(_)) => a == b,
+                (a, b) => {
+                    let length = match *self.part_ty(place, i).kind() {
+                        TyKind::Array(_, length) => length.try_to_usize(),
+                        _ => None,
+                    };
+                    may_be_same(a, b, length)
+                }
             });
         if !same {
             return false;
@@ -1145,5 +1244,62 @@ impl Checker<'_, '_> {
             }
         }
         None
+    }
+}
+
+/// Whether two elements or parts of an array, of this length, or a slice may have something in
+/// common.
+fn may_be_same(a: &PlaceElem, b: &PlaceElem, length: Option<u64>) -> bool {
+    use PlaceElem::{ConstantIndex, Subslice};
+    let (a, b) = match (a, b) {
+        (ConstantIndex { .. }, Subslice { .. }) => (b, a),
+        _ => (a, b),
+    };
+    match (a.clone(), b.clone()) {
+        (
+            ConstantIndex {
+                offset: a,
+                min_length: a_length,
+                from_end: a_end,
+            },
+            ConstantIndex {
+                offset: b,
+                min_length: b_length,
+                from_end: b_end,
+            },
+        ) => {
+            if a_end == b_end {
+                return a == b;
+            }
+            // `a` of them come before the one, `length - b` before the other.
+            let (from_end, from_start) = if a_end { (a, b) } else { (b, a) };
+            from_start >= a_length.max(b_length) - from_end
+        }
+        (
+            Subslice {
+                from,
+                to,
+                from_end: true,
+            },
+            ConstantIndex {
+                offset, from_end, ..
+            },
+        ) => match from_end {
+            true => offset > to,
+            false => offset >= from,
+        },
+        (
+            Subslice {
+                from,
+                to,
+                from_end: false,
+            },
+            ConstantIndex {
+                offset,
+                from_end: false,
+                ..
+            },
+        ) => offset >= from && length.is_none_or(|length| offset < length - to),
+        _ => true,
     }
 }

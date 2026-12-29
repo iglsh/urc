@@ -357,7 +357,6 @@ impl<'a, 'h> Builder<'a, 'h> {
                         self.promoted_bases.extend(whole);
                     }
                     let (b, p) = self.as_place(block, *base, mutable);
-                    let (b, i) = self.as_operand(b, *idx);
                     let (method, m) = if mutable && self.has_mutable("index_mut", callee.args) {
                         let im = self
                             .tcx
@@ -369,7 +368,10 @@ impl<'a, 'h> Builder<'a, 'h> {
                     };
                     let base_ty = callee.args.ty(0);
                     let r = self.temp(Ty::reference(base_ty, m), span);
+                    // The index is computed while what it's for is borrowed already.
                     self.assign(b, Place::local(r), Rvalue::Ref(m, p), span);
+                    self.note_borrow(b);
+                    let (b, i) = self.as_operand(b, *idx);
                     let out = self.temp(Ty::reference(ty, m), span);
                     let next = self.new_block();
                     let func =
@@ -1831,6 +1833,7 @@ impl<'a, 'h> Builder<'a, 'h> {
                 let outer = self.enter_scope(false);
                 let Some(els) = els else {
                     let end = self.let_into(block, *pat, written, *init);
+                    self.note_declared(end, *pat);
                     self.leave_scope(end, outer, s.span);
                     return end;
                 };

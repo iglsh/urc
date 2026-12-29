@@ -9,6 +9,7 @@ mod describe;
 mod lifetimes;
 mod loans;
 mod moves;
+mod patterns;
 mod regions;
 
 use crate::build::{Checkable, checkable};
@@ -77,10 +78,13 @@ fn check(tcx: &TyCtxt<'_>, known: &Known, id: BodyId, closure: Option<ClosureId>
     let Some(checkable) = checkable(tcx, id, closure) else {
         return Vec::new();
     };
-    let mut checker = Checker::new(tcx, tcx.hir.body(id), checkable);
+    let mut checker = Checker::new(tcx, id, checkable);
     checker.find_flow();
     checker.check_moves();
     checker.check_accesses();
+    if closure.is_none() {
+        checker.check_patterns();
+    }
     if checker.diags.is_empty() {
         checker.check_loans(known);
     }
@@ -101,7 +105,7 @@ fn flows(tcx: &TyCtxt<'_>, known: &Known, closure: ClosureRef) -> Option<Arc<Flo
     }
     let id = BodyId(closure.body);
     let checkable = checkable(tcx, id, Some(ClosureId(closure.index)))?;
-    let mut checker = Checker::new(tcx, tcx.hir.body(id), checkable);
+    let mut checker = Checker::new(tcx, id, checkable);
     FINDING.with_borrow_mut(|finding| finding.push(closure));
     checker.find_flow();
     checker.relate_regions(known);
@@ -136,6 +140,7 @@ impl At {
 
 struct Checker<'a, 'h> {
     tcx: &'a TyCtxt<'h>,
+    id: BodyId,
     hir: &'h hir::Body,
     c: Checkable<'h>,
     /// For each block that can be reached, how much of it can and what follows.
@@ -155,10 +160,11 @@ struct Flow {
 }
 
 impl<'a, 'h> Checker<'a, 'h> {
-    fn new(tcx: &'a TyCtxt<'h>, hir: &'h hir::Body, c: Checkable<'h>) -> Self {
+    fn new(tcx: &'a TyCtxt<'h>, id: BodyId, c: Checkable<'h>) -> Self {
         Checker {
             tcx,
-            hir,
+            id,
+            hir: tcx.hir.body(id),
             flow: c.body.blocks.iter().map(|_| None).collect(),
             c,
             order: Vec::new(),
@@ -364,6 +370,9 @@ impl<'a, 'h> Checker<'a, 'h> {
     /// Where the program names `local` for what happens at `at`.
     fn operand_span(&self, at: At, local: Local) -> Span {
         let whole = self.span_at(at);
+        if self.looks_at_variant(at) {
+            return self.scrutinee_span(whole);
+        }
         if matches!(self.statement(at).map(|s| &s.kind),
             Some(StatementKind::Assign(_, value))
                 if !matches!(value, Rvalue::Aggregate(..) | Rvalue::BinaryOp(..) | Rvalue::CheckedBinaryOp(..)))
@@ -378,6 +387,29 @@ impl<'a, 'h> Checker<'a, 'h> {
             (outside, span.lo.abs_diff(whole.lo))
         };
         named.min_by_key(|&span| distance(span)).unwrap_or(whole)
+    }
+
+    /// Whether it's found out at `at` which variant something is.
+    fn looks_at_variant(&self, at: At) -> bool {
+        matches!(
+            self.statement(at).map(|statement| &statement.kind),
+            Some(StatementKind::Assign(_, Rvalue::Discriminant(_)))
+        )
+    }
+
+    /// What the `match` around the pattern at `span` is about, or that itself.
+    fn scrutinee_span(&self, span: Span) -> Span {
+        let within = |outer: Span| outer.lo <= span.lo && span.hi <= outer.hi;
+        let matches = self.hir.exprs.iter().filter_map(|e| match e.kind {
+            hir::ExprKind::Match { scrutinee, .. } if within(e.span) => {
+                let of = self.hir.expr(scrutinee).span;
+                (!within(of)).then_some((e.span.hi - e.span.lo, of))
+            }
+            _ => None,
+        });
+        matches
+            .min_by_key(|&(size, _)| size)
+            .map_or(span, |(_, of)| of)
     }
 
     /// Whether what happens at `at` is an assignment the program spells out.

@@ -109,6 +109,8 @@ pub(crate) struct Facts<'h> {
     /// The statements that borrow something that is in use from then on, unlike the receiver of
     /// a method, which is from the call on.
     pub at_once: FxHashSet<(BasicBlock, usize)>,
+    /// The variables that a `let` has given a value just before a statement.
+    pub declared: FxHashMap<(BasicBlock, usize), Local>,
     /// The whole expressions of the methods that blocks call.
     pub calls: FxHashMap<BasicBlock, Span>,
     /// How the functions that blocks call are written.
@@ -473,6 +475,18 @@ impl<'a, 'h> Builder<'a, 'h> {
         let last = self.blocks[block.index()].stmts.len();
         if let (Some(facts), Some(last)) = (&mut self.facts, last.checked_sub(1)) {
             facts.at_once.insert((block, last));
+        }
+    }
+
+    /// Notes that a `let` with this pattern is done at the end of `block`.
+    fn note_declared(&mut self, block: BasicBlock, pat: hir::PatId) {
+        let next = self.blocks[block.index()].stmts.len();
+        if self.facts.is_some()
+            && let hir::PatKind::Binding { local, .. } = self.hir.pat(pat).kind
+        {
+            let place = self.var_place(local);
+            let facts = self.facts.as_mut().unwrap();
+            facts.declared.insert((block, next), place.local);
         }
     }
 

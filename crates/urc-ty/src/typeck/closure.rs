@@ -2,6 +2,7 @@
 //! calls through the `Fn*` traits.
 
 use super::{Adjust, Adjustment, Callee, ClosureResult, Expectation, FnCtxt};
+use crate::collect::ClosureKind;
 use crate::traits::{Eval, closure_kind_ty};
 use crate::ty::*;
 use urc_hir as hir;
@@ -44,6 +45,10 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         let pending_before = self.obligations.borrow().len();
         let awaited = self.awaited_output.take();
         let (exp_inputs, exp_output) = self.deduce_closure_sig(expected, data.params.len());
+        let wanted = self.deduce_closure_kind(expected);
+        self.wanted_kinds
+            .borrow_mut()
+            .extend(wanted.map(|kind| (id.index(), kind)));
         // A projected input such as Map<I, F>::Item can introduce a new
         // variable constrained by F's output. Resolve that constraint before
         // the closure body can infer a different type from a coercion.
@@ -162,7 +167,8 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
     /// What the context says about a closure's signature: an expected `fn` pointer type, or
     /// `Fn*` bounds pending on the expected type variable.
     fn deduce_closure_sig(&self, expected: Expectation, n: usize) -> (Option<Vec<Ty>>, Option<Ty>) {
-        let Some(t) = expected.only_has_type() else {
+        // A cast says it, too: `(|v| v.0) as fn(V) -> u8`.
+        let Some(t) = expected.hint() else {
             return (None, None);
         };
         let mut t = self.shallow(t);
@@ -289,6 +295,57 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         // `FnMut(B, I::Item)`: with `I: Iterator<Item = u32>` in scope, the closure takes a `u32`.
         let inputs = inputs.map(|v| v.into_iter().map(|t| self.normalize(t)).collect());
         (inputs, output.map(|t| self.normalize(t)))
+    }
+
+    /// The least that what a closure is for asks of it.
+    fn deduce_closure_kind(&self, expected: Expectation) -> Option<ClosureKind> {
+        let mut t = self.shallow(expected.hint()?);
+        while let TyKind::Ref(inner, _) | TyKind::RawPtr(inner, _) = *t.kind() {
+            t = self.shallow(inner);
+        }
+        if let TyKind::Dynamic(predicates) = *t.kind() {
+            let kinds = predicates.as_slice().iter().filter_map(|p| match *p {
+                ExistentialPredicate::Trait { def, .. } => self.tcx.fn_trait_kind(def),
+                _ => None,
+            });
+            return kinds.min();
+        }
+        if !t.is_ty_var() {
+            return None;
+        }
+        let mut wanted = None;
+        for obligation in self.obligations.borrow().iter() {
+            let Predicate::Trait(bound) = obligation.predicate else {
+                continue;
+            };
+            if self.shallow(bound.self_ty()) != t {
+                // For a `&F` it can be anything.
+                if matches!(*self.shallow(bound.self_ty()).kind(),
+                    TyKind::Ref(inner, _) if self.shallow(inner) == t)
+                {
+                    return None;
+                }
+                continue;
+            }
+            let kind = match self.tcx.fn_trait_kind(bound.def) {
+                Some(kind) => Some(kind),
+                None => {
+                    let implied = self.implied_by(bound);
+                    let kinds = implied.into_iter().filter_map(|p| match p {
+                        Predicate::Trait(of) if of.self_ty() == bound.self_ty() => {
+                            self.tcx.fn_trait_kind(of.def)
+                        }
+                        _ => None,
+                    });
+                    kinds.min()
+                }
+            };
+            wanted = match (wanted, kind) {
+                (Some(a), Some(b)) => Some(std::cmp::min(a, b)),
+                (a, b) => a.or(b),
+            };
+        }
+        wanted
     }
 
     /// `f(args)` where `f` isn't a function: a closure behind references, or a type
@@ -430,9 +487,12 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             return;
         };
         let c = &self.body.closures[i];
-        let Some(captures) = super::captures::Visitor::run(self, c, force) else {
+        let Some(mut captures) = super::captures::Visitor::run(self, c, force) else {
             return;
         };
+        if let Some(&wanted) = self.wanted_kinds.borrow().get(&i) {
+            captures.kind = captures.kind.max(wanted);
+        }
         self.closure_info.borrow_mut()[i] = Some((sig, Some(captures.kind), ty));
         self.r.borrow_mut().closures[i] = Some(ClosureResult {
             kind: captures.kind,

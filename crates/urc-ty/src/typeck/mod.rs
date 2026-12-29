@@ -312,6 +312,9 @@ pub(crate) struct FnCtxt<'a, 'h> {
     obligations: RefCell<Vec<Obligation>>,
     /// Closures analyzed in a probe: their type's arguments were rolled back with it.
     pub(crate) unrecorded_closures: RefCell<Vec<usize>>,
+    /// How closures are going to be called, by what they're for: one for an `F: FnOnce()` is
+    /// no more than that, whatever its body does.
+    pub(crate) wanted_kinds: RefCell<FxHashMap<usize, ClosureKind>>,
     /// Accepted `Fn*` obligations of closures whose kind wasn't known yet.
     assumed_kinds: RefCell<Vec<(Predicate, Span)>>,
     solver_cache: SolverCache,
@@ -404,6 +407,7 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
         r: RefCell::new(TypeckResults::empty(body)),
         obligations: RefCell::new(Vec::new()),
         unrecorded_closures: RefCell::new(Vec::new()),
+        wanted_kinds: RefCell::default(),
         assumed_kinds: RefCell::new(Vec::new()),
         solver_cache: SolverCache::default(),
         ret_tys: RefCell::new(Vec::new()),
