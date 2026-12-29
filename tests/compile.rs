@@ -431,6 +431,16 @@ fn built_in_derives_resolve_core_in_rust_2015() {
 }
 
 #[test]
+fn included_files_follow_the_crates_edition() {
+    let output = compile_with_edition("tests/compile-pass/include_2015.rs", "2015");
+    assert!(
+        output.status.success(),
+        "unexpected diagnostic:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn pending_imports_follow_later_macro_modules_and_glob_exports() {
     let output = compile("tests/compile-pass/import_fixed_point.rs");
     assert!(
@@ -1999,6 +2009,7 @@ fn endless_types_are_errors() {
 #[test]
 fn moves_and_borrows_are_checked() {
     refused_where_marked("tests/compile-fail/moves_and_borrows.rs");
+    refused_where_marked("tests/compile-fail/borrows_of_parts.rs");
 }
 
 #[test]
@@ -2029,6 +2040,7 @@ fn borrows_go_on_through_calls() {
 #[test]
 fn borrows_go_on_through_closures() {
     refused_where_marked("tests/compile-fail/borrows_through_closures.rs");
+    refused_where_marked("tests/compile-fail/escaping_closures.rs");
 }
 
 #[test]

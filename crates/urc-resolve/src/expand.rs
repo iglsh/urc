@@ -1003,9 +1003,11 @@ impl Resolver<'_> {
                             ..crate::loader::ModDir::owned_by_file(&path)
                         };
                         self.include_dirs.insert(expn, (module, dir));
+                        // The file is the crate's own code, whatever edition the macro has.
+                        let edition = self.edition_of(module);
+                        let _ = file.edition.set(edition);
                         let dcx = &self.sess.dcx;
-                        let mut toks =
-                            urc_syntax::tokenize_in(file.src, file.start, self.edition, dcx);
+                        let mut toks = urc_syntax::tokenize_in(file.src, file.start, edition, dcx);
                         toks.pop();
                         Ok(toks)
                     }
