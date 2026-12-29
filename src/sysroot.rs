@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 use urc_span::session::{ExternEntry, Options, Session};
 
 /// Bump when the recipe below changes.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
 
 struct Crate {
     name: &'static str,
@@ -18,6 +18,9 @@ struct Crate {
     /// What it calls a crate, and that crate's name.
     dependencies: &'static [(&'static str, &'static str)],
 }
+
+/// Declares functions of Windows, for std on Windows only.
+const WINDOWS_LINK: &str = "windows_link";
 
 const CRATES: &[Crate] = &[
     Crate {
@@ -92,6 +95,12 @@ const CRATES: &[Crate] = &[
         ],
     },
     Crate {
+        name: WINDOWS_LINK,
+        vendored: false,
+        features: &[],
+        dependencies: &[],
+    },
+    Crate {
         name: "std",
         vendored: false,
         features: &["backtrace"],
@@ -104,6 +113,7 @@ const CRATES: &[Crate] = &[
             ("rustc_demangle", "rustc_demangle"),
             ("std_detect", "std_detect"),
             ("unwind", "unwind"),
+            (WINDOWS_LINK, WINDOWS_LINK),
             ("panic_abort", "panic_abort"),
             ("panic_unwind", "panic_unwind"),
         ],
@@ -321,7 +331,10 @@ pub(crate) fn prepare(toolchain: &Path, opts: &Options) -> Option<PathBuf> {
         } else {
             Some(library.join(krate.name))
         };
-        if directory.is_none() && krate.name != ESCAPER {
+        let directory = directory.filter(|directory| {
+            krate.name != WINDOWS_LINK || opts.target.os == "windows" && directory.exists()
+        });
+        if directory.is_none() && ![ESCAPER, WINDOWS_LINK].contains(&krate.name) {
             return None;
         }
         directories.push(directory);
@@ -341,6 +354,8 @@ pub(crate) fn cache_directory() -> Option<PathBuf> {
         return Some(PathBuf::from(directory));
     }
     let base = set("XDG_CACHE_HOME").map(PathBuf::from);
+    #[cfg(windows)]
+    let base = base.or_else(|| set("LOCALAPPDATA").map(PathBuf::from));
     let base = base.or_else(|| Some(PathBuf::from(set("HOME")?).join(".cache")))?;
     Some(base.join("urc"))
 }
@@ -440,11 +455,10 @@ fn write(
         std::fs::write(out.join(format!("lib{name}.rmeta")), content)?;
     }
     // The other libraries of the toolchain are found next to its sources.
-    let sources = directories[0]
-        .as_ref()
-        .and_then(|core| core.ancestors().nth(2));
     #[cfg(unix)]
-    if let Some(sources) = sources {
+    if let Some(core) = &directories[0]
+        && let Some(sources) = core.ancestors().nth(2)
+    {
         std::os::unix::fs::symlink(sources, at.join("lib/rustlib/src"))?;
     }
     Ok(())
