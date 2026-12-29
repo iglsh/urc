@@ -10,6 +10,9 @@ use urc_mir::visit::edges_mut;
 use urc_span::FxHashMap;
 use urc_ty::TyKind;
 
+mod memory;
+pub mod rotate;
+pub mod select;
 pub mod simplify;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -57,6 +60,13 @@ pub fn optimize_with_drop_flags(body: &mut Body, release: bool, flags: &[Local])
     prune_blocks(body);
     stats.blocks_after = body.blocks.len();
     stats
+}
+
+/// The last changes to an optimized body before it becomes code, if there are any.
+pub fn shape(body: &Body, size: &dyn Fn(urc_ty::Ty) -> Option<u64>) -> Option<Body> {
+    let selected = select::select_values(body, size);
+    let rotated = rotate::rotate_loops(selected.as_ref().unwrap_or(body));
+    rotated.or(selected)
 }
 
 fn fold_drop_flags(body: &mut Body, flags: &[Local], stats: &mut Statistics) {

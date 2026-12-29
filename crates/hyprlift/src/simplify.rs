@@ -5,29 +5,49 @@
 //! Everything rests on locals whose address nothing takes. Only the statements that name them
 //! change those.
 
+use crate::memory::{forward, merge_loads};
 use crate::{prune_blocks, thread_jumps};
 use urc_mir::mir::*;
 use urc_mir::visit::{self, PlaceUse};
+use urc_span::FxHashMap;
 use urc_ty::consteval::{int_bits, sext};
 use urc_ty::{Ty, TyCtxt, TyKind};
 
 pub struct Context<'a, 'h> {
     pub tcx: &'a TyCtxt<'h>,
     pub pointer_width: u32,
+    /// The size of a type.
+    pub size: &'a dyn Fn(Ty) -> Option<u64>,
+    /// The statement that a call can be replaced by, now that more of its operands are known.
+    /// `Some(None)` if it does nothing.
+    pub replace_call: &'a dyn Fn(&TerminatorKind) -> Option<Option<StatementKind>>,
+    /// Whether a call does nothing besides computing its result from its arguments.
+    pub only_computes: &'a dyn Fn(&TerminatorKind) -> bool,
 }
 
 /// Bodies beyond this size keep their shape: the passes are quick, but not free.
 const MAX_BLOCKS: usize = 6000;
 
 pub fn simplify(body: &mut Body, cx: &Context<'_, '_>, release: bool) {
-    let rounds = if release { 8 } else { 4 };
+    let rounds = if release { 24 } else { 4 };
+    // Locals keep their place in the frame all the time.
+    for block in &mut body.blocks {
+        block.stmts.retain(|statement| {
+            !matches!(
+                statement.kind,
+                StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop
+            )
+        });
+    }
     if body.blocks.len() <= MAX_BLOCKS {
         for _ in 0..rounds {
             clean_blocks(body);
-            let mut changed = propagate(body, cx);
-            changed |= fold_blocks(body, cx);
+            let mut changed = propagate(body, cx, release);
+            changed |= fold_blocks(body, cx, release);
             changed |= split_aggregates(body, cx);
             changed |= remove_unused(body);
+            changed |= write_directly(body);
+            changed |= release && (forward(body, cx) | merge_loads(body, cx));
             if !changed {
                 break;
             }
@@ -84,7 +104,7 @@ pub(crate) fn clean_blocks(body: &mut Body) {
     }
 }
 
-fn successors(block: &BasicBlockData) -> Vec<BasicBlock> {
+pub(crate) fn successors(block: &BasicBlockData) -> Vec<BasicBlock> {
     let Some(terminator) = &block.terminator else {
         return Vec::new();
     };
@@ -237,7 +257,7 @@ fn for_each_place(body: &Body, f: &mut dyn FnMut(u32, u32, &Place, PlaceUse)) {
     }
 }
 
-fn through_pointer(place: &Place) -> bool {
+pub(crate) fn through_pointer(place: &Place) -> bool {
     place.projection.contains(&PlaceElem::Deref)
 }
 
@@ -411,7 +431,263 @@ enum Value {
     /// The address of an array, as that of a slice.
     Slice(Local, u64),
     /// A variant of an ADT, or a tuple or closure, and the operands that are still known.
-    Aggregate(Option<u32>, Vec<Option<Operand>>),
+    Aggregate(Option<u32>, AggregateKind, Vec<Option<Operand>>),
+    /// A pointer from an address and its metadata, if they are still known.
+    Wide(Option<Operand>, Option<Operand>),
+    /// Another local, as a different type.
+    Cast(Local),
+    /// The order of two values.
+    Order(Operand, Operand),
+}
+
+/// What makes two computations the same.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Computation {
+    kind: Kind,
+    ty: Ty,
+    operands: [Input; 2],
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Kind {
+    Use,
+    Cast(CastKind),
+    Binary(BinOp),
+    Checked(BinOp),
+    Unary(UnOp),
+    Len,
+    Address,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Input {
+    None,
+    Scalar(Ty, u128),
+    Place(Place),
+}
+
+impl Computation {
+    /// For what gives the same result every time as long as its inputs are the same.
+    fn new(ty: Ty, value: &Rvalue) -> Option<Computation> {
+        let simple = is_discrete(ty)
+            || ty.is_float()
+            || matches!(ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..));
+        let input = |operand: &Operand| match operand {
+            Operand::Copy(place) | Operand::Move(place) => Some(Input::Place(place.clone())),
+            Operand::Constant(constant) => match constant.kind {
+                ConstValue::Scalar(value) => Some(Input::Scalar(constant.ty, value)),
+                _ => None,
+            },
+        };
+        let (kind, a, b) = match value {
+            Rvalue::Use(a @ (Operand::Copy(_) | Operand::Move(_))) if simple => {
+                (Kind::Use, input(a)?, Input::None)
+            }
+            Rvalue::Cast(kind, a, _) => (Kind::Cast(*kind), input(a)?, Input::None),
+            Rvalue::BinaryOp(BinOp::Gt, a, b) => (Kind::Binary(BinOp::Lt), input(b)?, input(a)?),
+            Rvalue::BinaryOp(BinOp::Ge, a, b) => (Kind::Binary(BinOp::Le), input(b)?, input(a)?),
+            Rvalue::BinaryOp(op, a, b) => (Kind::Binary(*op), input(a)?, input(b)?),
+            Rvalue::CheckedBinaryOp(op, a, b) => (Kind::Checked(*op), input(a)?, input(b)?),
+            Rvalue::UnaryOp(op, a) => (Kind::Unary(*op), input(a)?, Input::None),
+            Rvalue::Len(place) => (Kind::Len, Input::Place(place.clone()), Input::None),
+            Rvalue::Ref(_, place) | Rvalue::RawPtr(_, place) => {
+                (Kind::Address, Input::Place(place.clone()), Input::None)
+            }
+            _ => return None,
+        };
+        let operands = [a, b];
+        Some(Computation { kind, ty, operands })
+    }
+
+    /// The locals it reads, and whether it reads memory.
+    fn reads(&self) -> (Vec<Local>, bool) {
+        let mut locals = Vec::new();
+        let mut memory = false;
+        for input in &self.operands {
+            let Input::Place(place) = input else { continue };
+            locals.push(place.local);
+            for (i, element) in place.projection.iter().enumerate() {
+                match element {
+                    PlaceElem::Index(local) => locals.push(*local),
+                    // Neither an address nor a length is behind the last pointer.
+                    PlaceElem::Deref => {
+                        memory |= !matches!(self.kind, Kind::Address | Kind::Len) || i > 0
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (locals, memory)
+    }
+}
+
+/// The computations that come before others.
+#[derive(Default)]
+struct Computed {
+    of: FxHashMap<Computation, Vec<(Point, Local)>>,
+    /// The only block that leads to a block, if there is one.
+    before: Vec<Option<u32>>,
+}
+
+impl Computed {
+    fn new(body: &Body) -> Computed {
+        let mut count = vec![0u32; body.blocks.len()];
+        let mut before = vec![None; body.blocks.len()];
+        count[0] = 1;
+        for (index, block) in body.blocks.iter().enumerate() {
+            for next in successors(block) {
+                count[next.index()] += 1;
+                before[next.index()] = Some(index as u32);
+            }
+        }
+        for (before, count) in before.iter_mut().zip(count) {
+            if count != 1 {
+                *before = None;
+            }
+        }
+        let of = FxHashMap::default();
+        Computed { of, before }
+    }
+
+    /// An earlier local with the same value.
+    fn find(
+        &self,
+        body: &Body,
+        facts: &Facts<'_>,
+        computation: &Computation,
+        at: Point,
+    ) -> Option<Local> {
+        let earlier = self.of.get(computation)?;
+        let (locals, memory) = computation.reads();
+        let addressed = |local: &Local| facts.info[local.index()].addressed;
+        if locals.iter().any(addressed) {
+            return None;
+        }
+        let same = |&&(from, _): &&(Point, Local)| {
+            facts.dominators.before(from, at)
+                && (!memory && locals.iter().all(|&local| facts.stable(local, from))
+                    || self.undisturbed(body, facts, &locals, memory, from, at))
+        };
+        earlier.iter().rev().take(4).find(same).map(|found| found.1)
+    }
+
+    /// Whether nothing on the way changes these locals, or memory.
+    fn undisturbed(
+        &self,
+        body: &Body,
+        facts: &Facts<'_>,
+        locals: &[Local],
+        memory: bool,
+        from: Point,
+        to: Point,
+    ) -> bool {
+        let mut block = to.block;
+        let mut end = to.at as usize;
+        for _ in 0..16 {
+            let data = &body.blocks[block as usize];
+            let last = block == from.block && (from.at as usize) < end;
+            let start = if last { from.at as usize } else { 0 };
+            // Statement `i` is at point `i + 1`: these are those after `start` and before `end`.
+            let between = &data.stmts[start.min(data.stmts.len())..(end - 1).min(data.stmts.len())];
+            if between.len() > 200 {
+                return false;
+            }
+            for statement in between {
+                let (StatementKind::Assign(place, _) | StatementKind::SetDiscriminant(place, _)) =
+                    &statement.kind
+                else {
+                    continue;
+                };
+                if through_pointer(place) {
+                    if memory {
+                        return false;
+                    }
+                } else if locals.contains(&place.local)
+                    || memory && facts.info[place.local.index()].addressed
+                {
+                    return false;
+                }
+            }
+            if last {
+                return true;
+            }
+            let Some(before) = self.before[block as usize] else {
+                return false;
+            };
+            let data = &body.blocks[before as usize];
+            let Some(terminator) = &data.terminator else {
+                return false;
+            };
+            match &terminator.kind {
+                TerminatorKind::Goto(_)
+                | TerminatorKind::SwitchInt { .. }
+                | TerminatorKind::Assert { .. } => {}
+                TerminatorKind::Call { destination, .. }
+                    if !memory
+                        && (through_pointer(destination)
+                            || !locals.contains(&destination.local)) => {}
+                _ => return false,
+            }
+            block = before;
+            end = data.stmts.len() + 1;
+        }
+        false
+    }
+}
+
+/// What a branch says about the local it depends on, from a block on.
+fn conditions(
+    cx: &Context<'_, '_>,
+    body: &Body,
+    computed: &Computed,
+) -> FxHashMap<Local, Vec<(u32, u128)>> {
+    let mut out: FxHashMap<Local, Vec<(u32, u128)>> = FxHashMap::default();
+    for (index, before) in computed.before.iter().enumerate() {
+        let Some(before) = *before else { continue };
+        let Some(terminator) = &body.blocks[before as usize].terminator else {
+            continue;
+        };
+        let at = BasicBlock(index as u32);
+        let (operand, value) = match &terminator.kind {
+            TerminatorKind::SwitchInt {
+                discr,
+                targets,
+                otherwise,
+            } => {
+                let found = targets.iter().find(|(_, target)| *target == at);
+                let value = match (found, targets.as_slice()) {
+                    (Some((value, _)), _) => *value,
+                    (None, [(value, _)])
+                        if *otherwise == at
+                            && *value <= 1
+                            && discr.place().is_some_and(|place| {
+                                place.is_local() && body.local_ty(place.local) == Ty::BOOL
+                            }) =>
+                    {
+                        1 - *value
+                    }
+                    _ => continue,
+                };
+                (discr, value)
+            }
+            TerminatorKind::Assert {
+                cond,
+                expected,
+                target,
+                ..
+            } if *target == at => (cond, *expected as u128),
+            _ => continue,
+        };
+        if let Some(place) = operand.place()
+            && place.is_local()
+            && is_discrete(body.local_ty(place.local))
+        {
+            let bits = int_bits(body.local_ty(place.local), cx.pointer_width);
+            let known = (index as u32, value & mask(bits));
+            out.entry(place.local).or_default().push(known);
+        }
+    }
+    out
 }
 
 struct Facts<'a> {
@@ -452,13 +728,35 @@ impl Facts<'_> {
     }
 }
 
-fn propagate(body: &mut Body, cx: &Context<'_, '_>) -> bool {
+fn propagate(body: &mut Body, cx: &Context<'_, '_>, release: bool) -> bool {
     let dominators = Dominators::new(body);
     let info = locals_info(body, &dominators);
     let facts = Facts {
         info: &info,
         dominators: &dominators,
     };
+    let mut computed = Computed::default();
+    if release {
+        computed = Computed::new(body);
+        for (index, block) in body.blocks.iter().enumerate() {
+            for (i, statement) in block.stmts.iter().enumerate() {
+                if let StatementKind::Assign(to, value) = &statement.kind
+                    && to.is_local()
+                    && info[to.local.index()].single
+                    && let Some(computation) = Computation::new(body.local_ty(to.local), value)
+                {
+                    let point = Point {
+                        block: index as u32,
+                        at: i as u32 + 1,
+                    };
+                    let earlier = computed.of.entry(computation).or_default();
+                    earlier.push((point, to.local));
+                }
+            }
+        }
+        computed.of.retain(|_, found| found.len() > 1);
+    }
+    let conditions = conditions(cx, body, &computed);
     let mut values: Vec<Option<Value>> = Vec::with_capacity(body.locals.len());
     for (index, info) in info.iter().enumerate() {
         let value = (info.single && index > body.arg_count)
@@ -469,7 +767,16 @@ fn propagate(body: &mut Body, cx: &Context<'_, '_>) -> bool {
                 let StatementKind::Assign(_, value) = &statement.kind else {
                     return None;
                 };
-                known_value(body, cx, &facts, Local(index as u32), value, point)
+                let local = Local(index as u32);
+                let known = known_value(body, cx, &facts, local, value, point);
+                if computed.of.is_empty()
+                    || matches!(known, Some(Value::Local(_) | Value::Constant(_)))
+                {
+                    return known;
+                }
+                let same = Computation::new(body.local_ty(local), value)
+                    .and_then(|computation| computed.find(body, &facts, &computation, point));
+                same.map(Value::Local).or(known)
             });
         values.push(value);
     }
@@ -480,7 +787,28 @@ fn propagate(body: &mut Body, cx: &Context<'_, '_>) -> bool {
         changed: &mut changed,
     };
     let mut blocks = std::mem::take(&mut body.blocks);
-    for block in &mut blocks {
+    for (index, block) in blocks.iter_mut().enumerate() {
+        if let Some(
+            TerminatorKind::SwitchInt { discr: operand, .. }
+            | TerminatorKind::Assert { cond: operand, .. },
+        ) = block.terminator.as_mut().map(|block| &mut block.kind)
+            && let Some(place) = operand.place()
+            && place.is_local()
+            && let Some(known) = conditions.get(&place.local)
+            && info[place.local.index()].single
+        {
+            let here = Point {
+                block: index as u32,
+                at: 1,
+            };
+            let holds = |&&(block, _): &&(u32, u128)| {
+                block == here.block || dominators.before(Point { block, at: 0 }, here)
+            };
+            if let Some(&(_, value)) = known.iter().find(holds) {
+                *operand = scalar(body.local_ty(place.local), value);
+                *rewriter.changed = true;
+            }
+        }
         for statement in &mut block.stmts {
             match &mut statement.kind {
                 StatementKind::Assign(place, value) => {
@@ -513,11 +841,171 @@ fn propagate(body: &mut Body, cx: &Context<'_, '_>) -> bool {
         }
     }
     body.blocks = blocks;
+    changed |= release && check_ranges(body, cx, &info);
+    changed |= compare_directly(body, &values);
     changed
 }
 
+/// Decides comparisons with a constant that the other value can't reach, like that of a byte
+/// with the length of a table of 256.
+fn check_ranges(body: &mut Body, cx: &Context<'_, '_>, info: &[Info]) -> bool {
+    let limit = |ty: Ty| match ty.kind() {
+        TyKind::Bool => Some(1),
+        TyKind::Uint(_) => Some(mask(int_bits(ty, cx.pointer_width))),
+        _ => None,
+    };
+    let definition = |local: Local| {
+        let info = &info.get(local.index()).filter(|info| info.single)?;
+        let write = info.writes[0];
+        let block = &body.blocks[write.block as usize];
+        match &block.stmts.get((write.at as usize).checked_sub(1)?)?.kind {
+            StatementKind::Assign(to, value) if to.is_local() && to.local == local => Some(value),
+            _ => None,
+        }
+    };
+    let whole = |operand: &Operand| {
+        let place = operand.place().filter(|place| place.is_local())?;
+        Some(place.local)
+    };
+    // The largest value, looking through a few casts.
+    let largest = |mut local: Local| {
+        let mut most = limit(body.local_ty(local))?;
+        for _ in 0..4 {
+            match definition(local) {
+                Some(Rvalue::BinaryOp(BinOp::BitAnd, a, b)) => {
+                    let known = known_scalar(a).or_else(|| known_scalar(b));
+                    return Some(known.map_or(most, |(_, value)| most.min(value)));
+                }
+                Some(Rvalue::BinaryOp(BinOp::Rem, _, by)) => {
+                    let by = known_scalar(by).filter(|(_, by)| *by != 0);
+                    return Some(by.map_or(most, |(_, by)| most.min(by - 1)));
+                }
+                Some(Rvalue::Cast(CastKind::IntToInt, from, _)) => {
+                    let Some(from) = whole(from) else { break };
+                    let Some(limit) = limit(body.local_ty(from)) else {
+                        break;
+                    };
+                    // One that cuts something off says nothing about the rest.
+                    if limit > most {
+                        break;
+                    }
+                    most = limit;
+                    local = from;
+                }
+                _ => break,
+            }
+        }
+        Some(most)
+    };
+    let mut found = Vec::new();
+    for (index, block) in body.blocks.iter().enumerate() {
+        for (at, statement) in block.stmts.iter().enumerate() {
+            let StatementKind::Assign(_, Rvalue::BinaryOp(op, a, b)) = &statement.kind else {
+                continue;
+            };
+            let (Some(local), Some((_, with))) = (whole(a), known_scalar(b)) else {
+                continue;
+            };
+            if !matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge) || with == 0 {
+                continue;
+            }
+            let Some(most) = largest(local) else { continue };
+            let holds = match op {
+                BinOp::Lt if most < with => true,
+                BinOp::Le if most <= with => true,
+                BinOp::Ge if most < with => false,
+                BinOp::Gt if most <= with => false,
+                _ => continue,
+            };
+            found.push((index, at, holds));
+        }
+    }
+    for &(index, at, holds) in &found {
+        if let StatementKind::Assign(_, value) = &mut body.blocks[index].stmts[at].kind {
+            *value = Rvalue::Use(scalar(Ty::BOOL, holds as u128));
+        }
+    }
+    !found.is_empty()
+}
+
+/// What a comparison of the order of two values with a number says about the values.
+fn order_test(op: BinOp, number: i8) -> Option<BinOp> {
+    let holds = |order: i8| match op {
+        BinOp::Eq => Some(order == number),
+        BinOp::Ne => Some(order != number),
+        BinOp::Lt => Some(order < number),
+        BinOp::Le => Some(order <= number),
+        BinOp::Gt => Some(order > number),
+        BinOp::Ge => Some(order >= number),
+        _ => None,
+    };
+    match (holds(-1)?, holds(0)?, holds(1)?) {
+        (true, false, false) => Some(BinOp::Lt),
+        (true, true, false) => Some(BinOp::Le),
+        (false, true, false) => Some(BinOp::Eq),
+        (true, false, true) => Some(BinOp::Ne),
+        (false, true, true) => Some(BinOp::Ge),
+        (false, false, true) => Some(BinOp::Gt),
+        _ => None,
+    }
+}
+
+/// Has branches on the order of two values that go two ways depend on one comparison.
+fn compare_directly(body: &mut Body, values: &[Option<Value>]) -> bool {
+    let mut changed = false;
+    for index in 0..body.blocks.len() {
+        let Some(Terminator {
+            kind:
+                TerminatorKind::SwitchInt {
+                    discr: Operand::Copy(place) | Operand::Move(place),
+                    targets,
+                    otherwise,
+                },
+            span,
+        }) = &body.blocks[index].terminator
+        else {
+            continue;
+        };
+        let (Some(Some(Value::Order(first, second))), [(number, target)]) =
+            (values.get(place.local.index()), targets.as_slice())
+        else {
+            continue;
+        };
+        if !place.is_local() {
+            continue;
+        }
+        let Some(op) = order_test(BinOp::Eq, *number as u8 as i8) else {
+            continue;
+        };
+        let value = Rvalue::BinaryOp(op, first.clone(), second.clone());
+        let (target, otherwise, span) = (*target, *otherwise, *span);
+        let holds = Local(body.locals.len() as u32);
+        body.locals.push(LocalDecl {
+            ty: Ty::BOOL,
+            mutable: false,
+            name: None,
+            span,
+        });
+        let block = &mut body.blocks[index];
+        let kind = StatementKind::Assign(Place::local(holds), value);
+        block.stmts.push(Statement { kind, span });
+        let kind = TerminatorKind::SwitchInt {
+            discr: Operand::Copy(Place::local(holds)),
+            targets: vec![(0, otherwise)],
+            otherwise: target,
+        };
+        block.terminator = Some(Terminator { kind, span });
+        changed = true;
+    }
+    changed
+}
+
+pub(crate) fn is_pointer(ty: Ty) -> bool {
+    matches!(ty.kind(), TyKind::Ref(..) | TyKind::RawPtr(..))
+}
+
 /// Whether values of the types are the same bits with the same meaning.
-fn same_value(a: Ty, b: Ty) -> bool {
+pub(crate) fn same_value(a: Ty, b: Ty) -> bool {
     let pointee = |ty: Ty| match *ty.kind() {
         TyKind::Ref(inner, _) | TyKind::RawPtr(inner, _) => Some(inner),
         _ => None,
@@ -544,7 +1032,29 @@ fn known_value(
     point: Point,
 ) -> Option<Value> {
     let ty = body.local_ty(local);
+    let known = |operand: &Operand| match operand {
+        Operand::Constant(constant) => is_plain(constant),
+        Operand::Copy(place) | Operand::Move(place) => {
+            place.is_local() && facts.stable(place.local, point)
+        }
+    };
     match value {
+        // The discriminants of `Ordering` are what it is made of.
+        Rvalue::Discriminant(place)
+        | Rvalue::Cast(CastKind::IntToInt, Operand::Copy(place) | Operand::Move(place), Ty::I8)
+            if place.is_local() && matches!(body.local_ty(place.local).kind(), TyKind::Adt(..)) =>
+        {
+            let info = &facts.info[place.local.index()];
+            let write = info.single.then(|| info.writes[0])?;
+            let block = &body.blocks[write.block as usize];
+            let statement = block.stmts.get((write.at as usize).checked_sub(1)?)?;
+            match &statement.kind {
+                StatementKind::Assign(_, value @ Rvalue::BinaryOp(BinOp::Cmp, ..)) => {
+                    known_value(body, cx, facts, place.local, value, write)
+                }
+                _ => None,
+            }
+        }
         Rvalue::Use(Operand::Constant(constant)) => {
             (is_plain(constant) && constant.ty == ty).then(|| Value::Constant((**constant).clone()))
         }
@@ -579,6 +1089,25 @@ fn known_value(
                 _ => None,
             }
         }
+        Rvalue::Cast(CastKind::PtrToPtr | CastKind::Transmute, from, _)
+            if from.place().is_some_and(|from| {
+                from.is_local() && from.local != local && facts.stable(from.local, point)
+            }) =>
+        {
+            let from = from.place()?.local;
+            Some(if same_value(body.local_ty(from), ty) {
+                Value::Local(from)
+            } else {
+                Value::Cast(from)
+            })
+        }
+        Rvalue::BinaryOp(BinOp::Cmp, a, b) => {
+            (known(a) && known(b)).then(|| Value::Order(a.clone(), b.clone()))
+        }
+        Rvalue::Aggregate(AggregateKind::RawPtr(..), operands) => {
+            let part = |i: usize| operands.get(i).filter(|part| known(part)).cloned();
+            Some(Value::Wide(part(0), part(1)))
+        }
         Rvalue::Aggregate(kind, operands) => {
             let variant = match kind {
                 AggregateKind::Tuple | AggregateKind::Closure(..) => None,
@@ -597,7 +1126,7 @@ fn known_value(
                     && facts.stable(place.local, point))
                 .then(|| Operand::Copy(place.clone())),
             });
-            Some(Value::Aggregate(variant, operands.collect()))
+            Some(Value::Aggregate(variant, kind.clone(), operands.collect()))
         }
         _ => None,
     }
@@ -640,7 +1169,7 @@ impl Rewriter<'_, '_, '_, '_> {
                 {
                     (Place::local(*array), 0)
                 }
-                Value::Aggregate(variant, operands) if read || through_pointer(place) => {
+                Value::Aggregate(variant, _, operands) if read || through_pointer(place) => {
                     let (field, skip) = match (variant, projection.as_slice()) {
                         (None, [PlaceElem::Field(field, _), ..]) => (*field, 1),
                         (
@@ -705,11 +1234,11 @@ impl Rewriter<'_, '_, '_, '_> {
                 *self.changed = true;
                 return self.operand(operand);
             }
-            (Some(Value::Aggregate(None, operands)), [PlaceElem::Field(field, _)]) => {
+            (Some(Value::Aggregate(None, _, operands)), [PlaceElem::Field(field, _)]) => {
                 known_constant(operands, *field)
             }
             (
-                Some(Value::Aggregate(Some(variant), operands)),
+                Some(Value::Aggregate(Some(variant), _, operands)),
                 [PlaceElem::Downcast(downcast), PlaceElem::Field(field, _)],
             ) if variant == downcast => known_constant(operands, *field),
             _ => None,
@@ -717,6 +1246,71 @@ impl Rewriter<'_, '_, '_, '_> {
         if let Some(constant) = constant {
             *operand = Operand::Constant(Box::new(constant.clone()));
             *self.changed = true;
+        }
+    }
+
+    fn size(&self, ty: Ty) -> Option<u64> {
+        (self.cx.size)(ty)
+    }
+
+    /// The aggregate that a local is a copy of.
+    fn whole(&self, local: Local) -> Option<Rvalue> {
+        let Some(Value::Aggregate(_, kind, operands)) = &self.values[local.index()] else {
+            return None;
+        };
+        let operands = operands.iter().cloned().collect::<Option<Vec<_>>>()?;
+        (operands.len() <= MAX_FIELDS).then(|| Rvalue::Aggregate(kind.clone(), operands))
+    }
+
+    /// Does two casts, or what comes before a cast, in one step.
+    fn cast(&self, body: &Body, kind: CastKind, operand: &Operand, to: Ty) -> Option<Rvalue> {
+        let place = operand.place().filter(|place| place.is_local())?;
+        let ty = body.local_ty(place.local);
+        let (size, new_size) = (self.size(ty)?, self.size(to)?);
+        match &self.values[place.local.index()] {
+            Some(Value::Cast(from)) => {
+                let from_ty = body.local_ty(*from);
+                let from_size = self.size(from_ty)?;
+                let from = Operand::Copy(Place::local(*from));
+                if from_size == size && size == new_size {
+                    return Some(if from_ty == to {
+                        Rvalue::Use(from)
+                    } else if is_pointer(from_ty) && is_pointer(to) {
+                        Rvalue::Cast(CastKind::PtrToPtr, from, to)
+                    } else {
+                        Rvalue::Cast(CastKind::Transmute, from, to)
+                    });
+                }
+                // One of them drops the metadata.
+                (is_pointer(from_ty) && is_pointer(to) && new_size == 8)
+                    .then(|| Rvalue::Cast(CastKind::PtrToPtr, from, to))
+            }
+            Some(Value::Slice(array, _))
+                if kind == CastKind::PtrToPtr && size == 16 && new_size == 8 =>
+            {
+                let from = Operand::Copy(Place::local(*array));
+                Some(Rvalue::Cast(CastKind::PtrToPtr, from, to))
+            }
+            Some(Value::Wide(Some(address), _))
+                if kind == CastKind::PtrToPtr && size == 16 && new_size == 8 =>
+            {
+                Some(Rvalue::Cast(CastKind::PtrToPtr, address.clone(), to))
+            }
+            Some(Value::Aggregate(None, _, operands)) if kind == CastKind::Transmute => {
+                let [Some(only)] = operands.as_slice() else {
+                    return None;
+                };
+                let from = only.place()?;
+                let from_ty = body.local_ty(from.local);
+                (self.size(from_ty)? == new_size).then(|| {
+                    if from_ty == to {
+                        Rvalue::Use(only.clone())
+                    } else {
+                        Rvalue::Cast(CastKind::Transmute, only.clone(), to)
+                    }
+                })
+            }
+            _ => None,
         }
     }
 
@@ -732,8 +1326,23 @@ impl Rewriter<'_, '_, '_, '_> {
             self.place(place, true);
         }
         let new = match value {
+            Rvalue::Use(Operand::Copy(place) | Operand::Move(place)) if place.is_local() => {
+                self.whole(place.local)
+            }
+            Rvalue::Cast(kind @ (CastKind::PtrToPtr | CastKind::Transmute), operand, to) => self
+                .cast(body, *kind, operand, *to)
+                .or_else(|| fold(self.cx, body, value)),
+            Rvalue::BinaryOp(op, Operand::Copy(place) | Operand::Move(place), b)
+                if place.is_local()
+                    && let Some(Value::Order(first, second)) =
+                        &self.values[place.local.index()]
+                    && let Some((Ty::I8, value)) = known_scalar(b) =>
+            {
+                order_test(*op, value as u8 as i8)
+                    .map(|op| Rvalue::BinaryOp(op, first.clone(), second.clone()))
+            }
             Rvalue::Discriminant(place) if place.is_local() => {
-                let Some(Value::Aggregate(Some(variant), _)) = &self.values[place.local.index()]
+                let Some(Value::Aggregate(Some(variant), ..)) = &self.values[place.local.index()]
                 else {
                     return;
                 };
@@ -745,6 +1354,9 @@ impl Rewriter<'_, '_, '_, '_> {
             ) {
                 (Some(Value::Slice(_, count)), [PlaceElem::Deref]) => {
                     Some(Rvalue::Use(scalar(Ty::USIZE, *count as u128)))
+                }
+                (Some(Value::Wide(_, Some(count))), [PlaceElem::Deref]) => {
+                    Some(Rvalue::Use(count.clone()))
                 }
                 _ => match *urc_mir::mono::place_ty(self.cx.tcx, body, place).kind() {
                     TyKind::Array(_, count) => count
@@ -759,6 +1371,15 @@ impl Rewriter<'_, '_, '_, '_> {
                 match &self.values[place.local.index()] {
                     Some(Value::Slice(_, count)) => {
                         Some(Rvalue::Use(scalar(Ty::USIZE, *count as u128)))
+                    }
+                    Some(Value::Wide(_, Some(metadata))) => Some(Rvalue::Use(metadata.clone())),
+                    // Another type of pointer with the same metadata.
+                    Some(Value::Cast(from))
+                        if is_pointer(body.local_ty(*from))
+                            && self.size(body.local_ty(*from)) == Some(16) =>
+                    {
+                        let from = Operand::Copy(Place::local(*from));
+                        Some(Rvalue::UnaryOp(UnOp::PtrMetadata, from))
                     }
                     Some(Value::Address(target, _))
                         if matches!(
@@ -841,6 +1462,39 @@ fn fold(cx: &Context<'_, '_>, body: &Body, value: &Rvalue) -> Option<Rvalue> {
         Rvalue::BinaryOp(BinOp::Offset, pointer, count) => {
             (known_scalar(count)?.1 == 0).then(|| Rvalue::Use(pointer.clone()))
         }
+        // Constants go second.
+        Rvalue::BinaryOp(op, a, b)
+            if known_scalar(a).is_some() && matches!(b, Operand::Copy(_) | Operand::Move(_)) =>
+        {
+            let op = match op {
+                BinOp::Lt => BinOp::Gt,
+                BinOp::Le => BinOp::Ge,
+                BinOp::Gt => BinOp::Lt,
+                BinOp::Ge => BinOp::Le,
+                BinOp::Eq | BinOp::Ne => *op,
+                BinOp::Add | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => *op,
+                _ => return None,
+            };
+            Some(Rvalue::BinaryOp(op, b.clone(), a.clone()))
+        }
+        Rvalue::BinaryOp(op, value @ (Operand::Copy(_) | Operand::Move(_)), b)
+            if known_scalar(b).is_some() =>
+        {
+            let (ty, b) = known_scalar(b)?;
+            let same = match op {
+                BinOp::Add | BinOp::Sub | BinOp::BitOr | BinOp::BitXor => b == 0,
+                BinOp::Shl | BinOp::Shr => b == 0,
+                BinOp::Mul | BinOp::Div => b == 1,
+                BinOp::BitAnd => {
+                    ty.is_integral() && {
+                        let all = mask(int_bits(ty, cx.pointer_width));
+                        b & all == all
+                    }
+                }
+                _ => false,
+            };
+            same.then(|| Rvalue::Use(value.clone()))
+        }
         Rvalue::BinaryOp(op, a, b) => {
             let ((ty, a), (other, b)) = (known_scalar(a)?, known_scalar(b)?);
             let (ty, value, _) = fold_binary(cx, *op, ty, a, other, b)?;
@@ -851,6 +1505,13 @@ fn fold(cx: &Context<'_, '_>, body: &Body, value: &Rvalue) -> Option<Rvalue> {
             let (ty, value, overflow) = fold_binary(cx, *op, ty, a, other, b)?;
             let parts = vec![scalar(ty, value), scalar(Ty::BOOL, overflow as u128)];
             Some(Rvalue::Aggregate(AggregateKind::Tuple, parts))
+        }
+        Rvalue::UnaryOp(UnOp::PtrMetadata, Operand::Constant(constant)) => {
+            let ConstValue::Bytes(bytes) = &constant.kind else {
+                return None;
+            };
+            (is_pointer(constant.ty) && (cx.size)(constant.ty) == Some(16))
+                .then(|| Rvalue::Use(scalar(Ty::USIZE, bytes.len() as u128)))
         }
         Rvalue::UnaryOp(op, a) => {
             let (ty, value) = known_scalar(a)?;
@@ -953,7 +1614,7 @@ fn fold_binary(
 }
 
 /// Decides branches on constants, also on those only known on the way from one block.
-fn fold_blocks(body: &mut Body, cx: &Context<'_, '_>) -> bool {
+fn fold_blocks(body: &mut Body, cx: &Context<'_, '_>, release: bool) -> bool {
     let mut addressed = vec![false; body.locals.len()];
     for_each_place(body, &mut |_, _, place, usage| {
         if usage == PlaceUse::Address && !through_pointer(place) {
@@ -978,6 +1639,37 @@ fn fold_blocks(body: &mut Body, cx: &Context<'_, '_>) -> bool {
             visit::terminator_operands_mut(&mut terminator.kind, &mut |operand| {
                 changed |= known.replace(operand);
             });
+            visit::terminator_places_mut(&mut terminator.kind, &mut |place, usage| {
+                changed |= known.follow(place, usage);
+            });
+            if release {
+                changed |= avoid_unreachable(body, &mut terminator.kind);
+            }
+            // Nothing follows a call that doesn't return.
+            if let TerminatorKind::Call {
+                destination,
+                target: target @ Some(_),
+                ..
+            } = &mut terminator.kind
+                && destination.is_local()
+                && body.local_ty(destination.local) == Ty::NEVER
+            {
+                *target = None;
+                changed = true;
+            }
+            if let TerminatorKind::Call {
+                target: Some(target),
+                ..
+            } = terminator.kind
+                && let Some(statement) = (cx.replace_call)(&terminator.kind)
+            {
+                block.stmts.extend(statement.map(|kind| Statement {
+                    kind,
+                    span: terminator.span,
+                }));
+                terminator.kind = TerminatorKind::Goto(target);
+                changed = true;
+            }
             if let Some(target) = decided(cx, &terminator.kind) {
                 terminator.kind = TerminatorKind::Goto(target);
                 changed = true;
@@ -1025,9 +1717,62 @@ fn fold_blocks(body: &mut Body, cx: &Context<'_, '_>) -> bool {
             known = ahead;
             changed = true;
         }
+        // A decision on what this block has just found out needs no block of its own.
+        if release
+            && let Some(Terminator {
+                kind: TerminatorKind::Goto(next),
+                ..
+            }) = block.terminator
+            && next.index() != index
+            && let follow = &body.blocks[next.index()]
+            && follow.stmts.is_empty()
+            && let Some(terminator) = &follow.terminator
+            && let TerminatorKind::SwitchInt {
+                discr: Operand::Copy(place) | Operand::Move(place),
+                ..
+            } = &terminator.kind
+            && place.is_local()
+            && matches!(
+                block.stmts.last().map(|statement| &statement.kind),
+                Some(StatementKind::Assign(to, _)) if to == place
+            )
+        {
+            block.terminator = Some(terminator.clone());
+            changed = true;
+        }
         body.blocks[index] = block;
     }
     changed
+}
+
+/// Forgets about the ways of a branch that the program promises not to take.
+fn avoid_unreachable(body: &Body, terminator: &mut TerminatorKind) -> bool {
+    let TerminatorKind::SwitchInt {
+        targets, otherwise, ..
+    } = terminator
+    else {
+        return false;
+    };
+    let never = |target: &BasicBlock| {
+        let block = &body.blocks[target.index()];
+        block.stmts.is_empty()
+            && matches!(
+                block.terminator.as_ref().map(|terminator| &terminator.kind),
+                Some(TerminatorKind::Unreachable)
+            )
+    };
+    if !never(otherwise) {
+        let before = targets.len();
+        targets.retain(|(_, target)| !never(target));
+        return targets.len() != before;
+    }
+    match targets.pop() {
+        Some((_, target)) => {
+            *otherwise = target;
+            true
+        }
+        None => false,
+    }
 }
 
 /// Where a terminator goes if it depends on a constant.
@@ -1057,26 +1802,57 @@ fn decided(cx: &Context<'_, '_>, terminator: &TerminatorKind) -> Option<BasicBlo
     }
 }
 
-/// The constants that locals have at some point of a block.
+/// The constants that locals have at some point of a block, or the locals they are the same as.
 #[derive(Clone, Default)]
 struct Known {
-    values: Vec<(Local, Constant)>,
+    values: Vec<(Local, Operand)>,
 }
+
+const MAX_KNOWN: usize = 32;
 
 impl Known {
     fn forget(&mut self, local: Local) {
-        self.values.retain(|(known, _)| *known != local);
+        self.values.retain(|(known, value)| {
+            *known != local && value.place().is_none_or(|place| place.local != local)
+        });
+    }
+
+    fn find(&self, local: Local) -> Option<&Operand> {
+        let mut values = self.values.iter();
+        values
+            .find(|(known, _)| *known == local)
+            .map(|(_, value)| value)
     }
 
     fn replace(&self, operand: &mut Operand) -> bool {
         if let Operand::Copy(place) | Operand::Move(place) = operand
             && place.is_local()
-            && let Some((_, constant)) = self.values.iter().find(|(l, _)| *l == place.local)
+            && let Some(value @ Operand::Constant(_)) = self.find(place.local)
         {
-            *operand = Operand::Constant(Box::new(constant.clone()));
+            *operand = value.clone();
             return true;
         }
         false
+    }
+
+    /// Uses what a local is a copy of in its place.
+    fn follow(&self, place: &mut Place, usage: PlaceUse) -> bool {
+        let mut changed = false;
+        if (usage == PlaceUse::Read || through_pointer(place))
+            && let Some(Operand::Copy(from)) = self.find(place.local)
+        {
+            place.local = from.local;
+            changed = true;
+        }
+        for element in &mut place.projection {
+            if let PlaceElem::Index(local) = element
+                && let Some(Operand::Copy(from)) = self.find(*local)
+            {
+                *local = from.local;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Fills in what is known, and learns from the statement.
@@ -1088,6 +1864,11 @@ impl Known {
         addressed: &[bool],
     ) -> bool {
         let mut changed = false;
+        if !self.values.is_empty() {
+            visit::statement_places_mut(statement, &mut |place, usage| {
+                changed |= self.follow(place, usage);
+            });
+        }
         match &mut statement.kind {
             StatementKind::Assign(place, value) => {
                 visit::rvalue_operands_mut(value, &mut |operand| changed |= self.replace(operand));
@@ -1099,15 +1880,32 @@ impl Known {
                     return changed;
                 }
                 self.forget(place.local);
-                if place.is_local()
-                    && !addressed[place.local.index()]
-                    && let Rvalue::Use(Operand::Constant(constant)) = value
-                    && matches!(constant.kind, ConstValue::Scalar(_))
-                    && is_discrete(constant.ty)
-                    && constant.ty == body.local_ty(place.local)
-                    && self.values.len() < 32
+                if !place.is_local()
+                    || addressed[place.local.index()]
+                    || self.values.len() >= MAX_KNOWN
                 {
-                    self.values.push((place.local, (**constant).clone()));
+                    return changed;
+                }
+                let ty = body.local_ty(place.local);
+                match value {
+                    Rvalue::Use(operand @ Operand::Constant(_)) => {
+                        if known_scalar(operand).is_some_and(|(known, _)| known == ty) {
+                            self.values.push((place.local, operand.clone()));
+                        }
+                    }
+                    Rvalue::Use(Operand::Copy(from) | Operand::Move(from)) => {
+                        let small = is_discrete(ty) || ty.is_float() || is_pointer(ty);
+                        if small
+                            && from.is_local()
+                            && from.local != place.local
+                            && !addressed[from.local.index()]
+                            && same_value(body.local_ty(from.local), ty)
+                        {
+                            let from = Operand::Copy(from.clone());
+                            self.values.push((place.local, from));
+                        }
+                    }
+                    _ => {}
                 }
             }
             StatementKind::SetDiscriminant(place, _) => self.forget(place.local),
@@ -1118,6 +1916,76 @@ impl Known {
         }
         changed
     }
+}
+
+/// Has values go right to the local that they are copied to next.
+fn write_directly(body: &mut Body) -> bool {
+    let count = body.locals.len();
+    let mut addressed = vec![false; count];
+    let (mut reads, mut writes) = (vec![0u32; count], vec![0u32; count]);
+    writes[..=body.arg_count].fill(2);
+    for_each_place(body, &mut |_, _, place, usage| {
+        let index = place.local.index();
+        let written = matches!(usage, PlaceUse::Write | PlaceUse::WriteTag);
+        if through_pointer(place) || !written {
+            reads[index] += 1;
+        } else {
+            writes[index] += 1;
+        }
+        addressed[index] |= usage == PlaceUse::Address && !through_pointer(place);
+        for element in &place.projection {
+            if let PlaceElem::Index(local) = element {
+                reads[local.index()] += 1;
+            }
+        }
+    });
+    let mut changed = false;
+    for block in &mut body.blocks {
+        for at in 1..block.stmts.len() {
+            let (before, rest) = block.stmts.split_at_mut(at);
+            let StatementKind::Assign(to, Rvalue::Use(Operand::Copy(from) | Operand::Move(from))) =
+                &rest[0].kind
+            else {
+                continue;
+            };
+            let (to, from) = (to.local, from.local);
+            let StatementKind::Assign(whole, Rvalue::Use(operand)) = &rest[0].kind else {
+                continue;
+            };
+            if !whole.is_local()
+                || !operand.place().is_some_and(Place::is_local)
+                || to == from
+                || (reads[from.index()], writes[from.index()]) != (1, 1)
+                || addressed[from.index()]
+                || addressed[to.index()]
+                || body.locals[to.index()].ty != body.locals[from.index()].ty
+            {
+                continue;
+            }
+            for statement in before.iter_mut().rev().take(32) {
+                if let StatementKind::Assign(place, value) = &mut statement.kind
+                    && place.is_local()
+                    && place.local == from
+                {
+                    let mut same = false;
+                    visit::rvalue_places(value, &mut |place, _| same |= place.mentions(to));
+                    // These can write a part before they have read everything.
+                    if !same || matches!(value, Rvalue::Use(_) | Rvalue::BinaryOp(..)) {
+                        place.local = to;
+                        rest[0].kind = StatementKind::Nop;
+                        changed = true;
+                    }
+                    break;
+                }
+                let mut used = false;
+                visit::statement_places(statement, &mut |place, _| used |= place.mentions(to));
+                if used {
+                    break;
+                }
+            }
+        }
+    }
+    changed
 }
 
 // -----------------------------------------------------------------------------------------------
@@ -1212,7 +2080,7 @@ fn split_aggregates(body: &mut Body, cx: &Context<'_, '_>) -> bool {
                     match value {
                         Rvalue::Use(Operand::Copy(from) | Operand::Move(from)) => {
                             // Its parts would change while they are still needed.
-                            uses[to.local.index()].whole |= mentions(from, to.local);
+                            uses[to.local.index()].whole |= from.mentions(to.local);
                             for place in [from, to] {
                                 if place.is_local() {
                                     uses[place.local.index()].copies += 1;
@@ -1242,7 +2110,7 @@ fn split_aggregates(body: &mut Body, cx: &Context<'_, '_>) -> bool {
                             let own = operands.iter().filter_map(Operand::place);
                             if to.is_local()
                                 && plain
-                                && !{ own }.any(|place| mentions(place, to.local))
+                                && !{ own }.any(|place| place.mentions(to.local))
                             {
                                 let uses = &mut uses[to.local.index()];
                                 let count = *uses.operands.get_or_insert(operands.len());
@@ -1365,10 +2233,6 @@ fn split_aggregates(body: &mut Body, cx: &Context<'_, '_>) -> bool {
     }
     body.blocks = blocks;
     true
-}
-
-fn mentions(place: &Place, local: Local) -> bool {
-    place.local == local || place.projection.contains(&PlaceElem::Index(local))
 }
 
 /// Has a statement on all of a local that is taken apart work on its parts.

@@ -742,6 +742,7 @@ pub fn for_each_operand(rv: &Rvalue, f: &mut dyn FnMut(&Operand)) {
             f(b);
         }
         Rvalue::Aggregate(_, ops) => ops.iter().for_each(f),
+        Rvalue::Select(ops) => ops.iter().for_each(f),
         _ => {}
     }
 }

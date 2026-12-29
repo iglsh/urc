@@ -35,6 +35,11 @@ macro_rules! walks {
                     $operand(a, f);
                     $operand(b, f);
                 }
+                Rvalue::Select(operands) => {
+                    for operand in & $($mut)? **operands {
+                        $operand(operand, f);
+                    }
+                }
                 Rvalue::Ref(_, place) | Rvalue::RawPtr(_, place) => f(place, PlaceUse::Address),
                 Rvalue::Len(place) | Rvalue::Discriminant(place) => f(place, PlaceUse::Inspect),
                 Rvalue::CopyForDeref(place) => f(place, PlaceUse::Read),
@@ -138,6 +143,7 @@ pub fn rvalue_operands_mut(value: &mut Rvalue, f: &mut dyn FnMut(&mut Operand)) 
             f(a);
             f(b);
         }
+        Rvalue::Select(operands) => operands.iter_mut().for_each(f),
         Rvalue::Aggregate(_, operands) => operands.iter_mut().for_each(f),
         _ => {}
     }

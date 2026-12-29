@@ -203,6 +203,11 @@ impl Place {
     pub fn is_local(&self) -> bool {
         self.projection.is_empty()
     }
+
+    /// Whether it takes this local to find it.
+    pub fn mentions(&self, local: Local) -> bool {
+        self.local == local || self.projection.contains(&PlaceElem::Index(local))
+    }
 }
 
 impl fmt::Debug for Place {
@@ -363,6 +368,8 @@ pub enum Rvalue {
     BinaryOp(BinOp, Operand, Operand),
     /// Content equality of string/byte references, including their lengths.
     BytesEq(Operand, Operand),
+    /// The second one if the first is true, else the third. The optimizer makes these.
+    Select(Box<[Operand; 3]>),
     /// `(result, overflowed)`
     CheckedBinaryOp(BinOp, Operand, Operand),
     UnaryOp(UnOp, Operand),

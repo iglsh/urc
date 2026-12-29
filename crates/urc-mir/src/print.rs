@@ -43,6 +43,11 @@ fn rvalue(r: &Rvalue) -> String {
         Rvalue::Len(p) => format!("Len({p:?})"),
         Rvalue::Cast(k, o, t) => format!("{} as {t} ({k:?})", operand(o)),
         Rvalue::BinaryOp(op, a, b) => format!("{op:?}({}, {})", operand(a), operand(b)),
+        Rvalue::Select(operands) => {
+            let [condition, a, b] = &**operands;
+            let (a, b) = (operand(a), operand(b));
+            format!("Select({}, {a}, {b})", operand(condition))
+        }
         Rvalue::BytesEq(a, b) => format!("BytesEq({}, {})", operand(a), operand(b)),
         Rvalue::CheckedBinaryOp(op, a, b) => {
             format!("Checked{op:?}({}, {})", operand(a), operand(b))
