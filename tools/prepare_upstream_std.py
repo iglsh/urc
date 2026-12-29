@@ -117,7 +117,8 @@ def main():
             for alias, dependency in dependencies.items():
                 command += ["--extern", f"{alias}={interface_dir}/lib{dependency}.rmeta"]
             producer_env = dict(env, CARGO_MANIFEST_DIR=str(directory),
-                                CARGO_PKG_NAME=name, STD_ENV_ARCH=arch)
+                                CARGO_PKG_NAME=name, STD_ENV_ARCH=arch,
+                                RUSTC_BOOTSTRAP="1")
             execute(f"check {name}", command, directory, producer_env)
         report.update(prepared=True, host=host, rust_library=str(library),
                       interfaces={name: hashlib.sha256((interface_dir / f"lib{name}.rmeta").read_bytes()).hexdigest()
