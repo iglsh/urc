@@ -30,7 +30,7 @@ pub fn check(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty) {
         // A procedural macro put it together.
         return;
     }
-    if cx.wants(AS_CONVERSIONS) {
+    if cx.wants(AS_CONVERSIONS) && !(span.from_expansion() && cx.snippet(span).contains('$')) {
         let finding = Finding::new(AS_CONVERSIONS, span, "using a potentially dangerous silent `as` conversion");
         cx.lint(e, finding.help("consider using a safe wrapper for this conversion"));
     }
