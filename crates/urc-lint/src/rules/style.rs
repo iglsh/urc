@@ -150,6 +150,8 @@ fn items_after_tests(cx: &mut EarlyCx<'_>) {
     let parent = cx.r.def(cx.def).parent.unwrap_or(cx.inputs.root);
     let around: Vec<&Item> = (cx.r.children(parent).iter())
         .filter_map(|&def| cx.item_of(def))
+        // What procedural macros make is in files of its own.
+        .filter(|item| item.span.from_expansion() || crate::is_reportable(cx.inputs, item.span))
         .collect();
     if around.iter().any(|item| is_tests(item) && item.span.lo < module.span.lo) {
         return;

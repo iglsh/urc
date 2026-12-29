@@ -102,3 +102,15 @@ fn only_empty_left(parsed: Result<u32, std::convert::Infallible>) -> u32 {
         Err(_) => 3,
     }
 }
+
+fn arm_between(query: Query, wanted: bool) {
+    match query {
+        Query::Many(_) => {
+            if wanted {
+                println!("many");
+            }
+        }
+        Query::One => println!("one"),
+        _ => {}
+    }
+}

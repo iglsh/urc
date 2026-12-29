@@ -599,9 +599,6 @@ fn gives_back(cx: &BodyCx<'_>, pat: PatId, e: ExprId) -> bool {
                 && pats.len() == args.len()
                 && pats.iter().zip(args).all(|(&p, &e)| gives_back(cx, p, e))
         }
-        (PatKind::Tuple { pats, rest: None }, ExprKind::Tuple(es)) => {
-            pats.len() == es.len() && pats.iter().zip(es).all(|(&p, &e)| gives_back(cx, p, e))
-        }
         _ => false,
     }
 }
@@ -1012,20 +1009,18 @@ fn into_guard(
     let Some(at) = arms.iter().position(|arm| arm.pat == pat) else { return };
     let is_wild = |arm: &&Arm| arm.guard.is_none() && matches!(cx.pat(arm.pat), PatKind::Wild);
     let Some(last) = arms.last().filter(is_wild) else { return };
-    let is_last = at + 1 == arms.len();
     let is_same = match els {
         Some(els) => cx.same(els, last.body) || is_nothing(cx, els) && is_nothing(cx, last.body),
         None => is_nothing(cx, last.body),
     };
-    // The arms between them must not take what the guard refuses.
-    let is_free = |arm: &Arm| are_apart(cx, arm.pat, pat);
     // A guard only looks at what's bound.
     let moves = tree::any(cx.body, cond, &mut |e| {
         cx.local(e).is_some() && !cx.is_copy(cx.ty(e)) && !matches!(cx.role(e), Role::Operand | Role::Receiver)
             // Nor should it change anything.
             || matches!(cx.ty_adjusted(e).kind(), Kind::Ref(_, Mutability::Mut))
     });
-    if is_last || cx.is_none(cx.peel_blocks(last.body)) || !is_same || moves || !arms[at + 1..arms.len() - 1].iter().all(is_free) {
+    // An arm between them could take what the guard refuses.
+    if at + 2 != arms.len() || cx.is_none(cx.peel_blocks(last.body)) || !is_same || moves {
         return;
     }
     if cx.bindings(pat).iter().any(|&local| cx.uses_mutably(cond, local)) || cx.span(cond).from_expansion() {

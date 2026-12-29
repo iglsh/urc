@@ -272,11 +272,13 @@ pub fn compared(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId)
 
 /// Whether it's a pointer with a vtable, or may be.
 fn is_wide(cx: &BodyCx<'_>, ty: Type) -> bool {
-    ty.builtin_deref(true).is_some_and(|(to, _)| match to.kind() {
+    // References compare what's behind them.
+    let Kind::RawPtr(to, _) = *cx.peel_refs(ty).kind() else { return false };
+    match to.kind() {
         Kind::Dynamic(_) => true,
         Kind::Param(..) => !cx.is_sized(to),
         _ => false,
-    })
+    }
 }
 
 fn wide(cx: &BodyCx<'_>, e: ExprId) {

@@ -146,3 +146,26 @@ fn borrowed_vec() -> usize {
 fn takes_slice(all: &[u32]) -> usize {
     all.len()
 }
+
+fn same_value<Q: Eq + ?Sized>(a: &Q, b: &Q) -> bool {
+    a == b
+}
+
+fn same_place(a: *const dyn std::fmt::Debug, b: *const dyn std::fmt::Debug) -> bool {
+    a == b //~ ambiguous_wide_pointer_comparisons
+}
+
+struct List([u32; 2]);
+
+impl std::ops::Deref for List {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] {
+        &self.0
+    }
+}
+
+fn copied(list: &List, vec: Vec<u32>) -> usize {
+    let a: Vec<u32> = list.iter().copied().collect();
+    let b: Vec<u32> = vec.iter().copied().collect(); //~ iter_cloned_collect
+    a.len() + b.len()
+}

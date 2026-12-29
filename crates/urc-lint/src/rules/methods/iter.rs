@@ -572,11 +572,13 @@ fn collect(cx: &BodyCx<'_>, e: ExprId, called: &str, before: Option<Method<'_>>)
             let Some(iter) = cx.method(first.receiver) else { return };
             let Some(item) = cx.item_ty(cx.ty(m_receiver(cx, e))) else { return };
             let is_same = matches!(*ty.kind(), Kind::Adt(_, args) if args.ty(0) == item);
-            let is_unsized_array = match cx.peel_refs(cx.ty(iter.receiver)).kind() {
-                Kind::Array(_, len) => len.try_to_usize().is_none(),
-                _ => false,
+            let from = cx.peel_refs(cx.ty(iter.receiver));
+            let is_slice = match from.kind() {
+                Kind::Array(_, len) => len.try_to_usize().is_some(),
+                Kind::Slice(_) => true,
+                _ => cx.is(from, "Vec") || cx.is(from, "Box"),
             };
-            if !is_same || is_unsized_array {
+            if !is_same || !is_slice {
                 return;
             }
             let span = cx.span(e).with_lo(cx.span(iter.receiver).hi);
