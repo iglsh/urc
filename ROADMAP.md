@@ -1,6 +1,6 @@
 # URC (Ultra Rust Compiler) release readiness
 
-Updated 2026-12-27. **Status: experimental; not a rustc replacement for release
+Updated 2026-12-29. **Status: experimental; not a rustc replacement for release
 builds or safety checking.** The goal is broad Rust compatibility with fast
 compilation. A supported program must execute correctly, not merely compile.
 
@@ -289,7 +289,7 @@ the published packages; that of `roaring` takes too long with both compilers.
 | P1 | Diagnostics and failure containment | Unsupported features produce actionable errors with spans; malformed/adversarial input cannot silently miscompile, hang indefinitely or emit a successful artifact after failure. |
 | P1 | Distribution and reproducibility | Installed compiler works outside this checkout with a versioned bundled sysroot/runtime, deterministic artifacts, tested upgrades and explicit compatibility policy. |
 | P2 | Compilation performance | Single files, small libraries and a clean build of a medium application (48 crates: clap, serde, regex, tokio) compile faster than with rustc; `check` and a rebuild after an edit are about even with it. Compilers in a build take over cores that others leave free. Open: what's left of imports and macro expansion with dependencies in an image, programs that emit their dependencies' code again although a dynamic library has it (`rustc-main`), memory of very large programs (9 GB for rustc), the first compilation before there is an image. Use paired clean/edit/no-op measurements. Keep correctness gates enabled and report regressions. |
-| P2 | Generated-code performance and tooling | Whole vectors use NEON on arm64. Unoptimized programs run at 0.5 to 0.9 times rustc's time in their own loops, and 1.5 to 2.7 times where the standard library does the work. Optimized ones are far behind LLVM's: 2 to 8 times the time in small kernels, 33 times where it vectorizes a loop over slices. Benchmark runtime performance, debug information/debuggers, profiling, coverage and developer tooling against stated release targets. |
+| P2 | Generated-code performance and tooling | On arm64, vectors live in registers and the 3,680 stable functions of `std::arch::aarch64` give what they give with rustc. Unoptimized programs run at 0.1 to 1.1 times rustc's time in small kernels (`rt.py`). Optimized ones take 1 to 3.5 times as long as LLVM's, and 10 times where it vectorizes a loop. Benchmark runtime performance, debug information/debuggers, profiling, coverage and developer tooling against stated release targets. |
 
 ## Milestones
 

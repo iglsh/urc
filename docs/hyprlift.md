@@ -1,56 +1,84 @@
-# Independent Rust compilation with hyprlift
+# hyprlift: from checked MIR to machine code
 
-The design target is milliseconds for small crates and small edits, and seconds
-for representative workspace builds. These are targets, not achieved guarantees.
-A crate containing expensive procedural macros, trait proofs or const programs
-cannot have an unconditional millisecond bound. A successful check, an interface
-publication and a working linked executable must be measured separately.
+`hyprlift` is URC's optimizer; `urc-codegen` decides what gets compiled, places
+values in registers and writes the instructions. There is no LLVM, no JIT and no
+whole-program IR: every step works on one body, in time close to linear in its size.
 
-## Architecture decision
+Ownership, borrows, lifetimes, matches and constants are checked before any of this
+(see [architecture.md](architecture.md)), on MIR that nothing has changed yet.
 
-Use direct ahead-of-time native emission for build artifacts. It already exists
-in this repository and produces executables without a VM, JIT startup or runtime
-compiler. A JIT could reuse function fragments for a future interactive runner,
-but does not remove parsing, macro expansion, type checking or safety checking.
-There is no evidence here that adding a JIT makes executable builds faster.
+## Steps
 
-URC owns Rust semantics and crate interfaces. Hyprlift owns bounded optimization
-and the demand-driven native emission path, currently implemented by the new
-`hyprlift` pass crate plus the existing `urc-codegen` instruction encoders.
-Do not duplicate those encoders just to change the backend's name.
+1. Compilation starts from the entry point and what is exported. Emitting a function
+   asks for the functions, statics, vtables and drop glue it names, until nothing is
+   left to do.
+2. A body gets its concrete types and explicit drops. Its constants are evaluated
+   before anything is removed, so an error in dead code is still one.
+3. `urc-codegen/src/inline.rs` replaces calls of small functions by their bodies.
+   Callees are finished first (Tarjan's algorithm), and functions that call each other
+   in a circle stay calls, so the result doesn't depend on which function came first.
+4. `hyprlift/src/simplify.rs` cleans up, before inlining and after it.
+5. `hyprlift/src/rotate.rs` (optimized builds) puts the condition of a loop at its end,
+   and `select.rs` turns a branch between two values into a conditional select.
+6. `urc-codegen/src/homes.rs` gives registers to locals (AArch64).
+7. The emitter writes instructions, and the driver Mach-O or ELF.
 
-The current body representation can be reused: having places and control flow is
-useful for ownership analysis, not a requirement to copy rustc's architecture.
-The change is the scheduling unit and persistence boundary: a checked generic
-body, a concrete function fragment and a crate interface, rather than repeated
-whole-program collection and reconstruction of dependency source.
+## The optimizer
 
-## What runs now
+Almost everything rests on locals whose address nothing takes: only the statements that
+name them change them. There is no alias analysis beyond "two fields of the same pointer
+are apart", and nothing is concluded from a reference being `&mut`. Rounds of these passes run until nothing changes, 4 at most
+without optimization and 24 with it:
 
-1. Parse, expand, resolve and type check using the existing frontend.
-2. Seed the native queue with entry and explicitly exported functions.
-3. Build one requested body's IR. Evaluate inline constants on its original IR
-   before dead control flow can hide a compile-time failure.
-4. Hyprlift threads empty jump chains, preserves jump cycles and compacts reachable
-   blocks. At nonzero optimization levels it also propagates scalar copies within
-   a block and folds known switches. The passes make a fixed number of linear
-   traversals; there is no optimization fixed point or inlining explosion.
-5. Emit native bytes. Calls, reified functions, closure adapters, const function
-   pointers, static references, vtables and drops enqueue further requests.
-6. Deduplicate instances across all frontiers. Evaluate requested static images
-   and generate drop glue until all queues are empty, then write Mach-O/ELF.
-7. Link an executable/cdylib, or index native object members in a static archive.
+- **Propagation.** Copies, constants, casts, references and parts of aggregates are
+  followed to where they come from, along the dominator tree. Optimized builds also
+  reuse a computation that a dominating block has made, and what a branch has decided.
+- **Blocks.** Known branches are folded, jumps to a decision that is known already go
+  past it, and ways that the program promises not to take are dropped.
+- **Aggregates.** Small structs, tuples and enums that are only used by their fields
+  become one local per field.
+- **Memory** (`memory.rs`, optimized builds). Within a block, what was last written to or
+  read from behind a pointer is remembered until something else could have changed it.
+  Integers put together from adjacent bytes are loaded at once.
+- **Ranges.** Comparisons that a mask, a remainder or a widening cast decides, such as the
+  bounds check of `table[x & 3]`, are folded.
+- **Unused** computations and locals go away, and values are written right to where
+  the next statement would copy them.
+- `match a.cmp(&b)` becomes one comparison.
 
-Generic cached IR remains unchanged during optimization. Scalar facts never cross
-a block boundary and exclude any local whose address is taken anywhere in the
-body. Moves remain explicit. Pointer arithmetic, memory accesses, arithmetic
-overflow behavior, bounds assertions, destruction and assembly are not subject
-to speculative rewrites. An optimization level currently selects the local tier;
-`-O3` does not promise an LLVM-like optimizing pipeline.
+Never removed: calls that can do something, volatile and atomic accesses, drops, and
+checks of bounds or overflow whose outcome isn't known.
 
-`--urc-time` reports combined demanded IR/optimization/emission time, function
-counts and block reductions. `--urc-dump=mir` uses the legacy eager traversal
-for debugging and should not be used in timing comparisons.
+## Registers
+
+A local can live in a register, or two for a pair such as a slice, if its address is
+never taken. Its *ranges* are the parts of the body where its value still matters.
+Those used most, by loop depth, choose first; two locals share a register if their
+ranges don't touch. A range with a call inside needs a register that calls preserve.
+Values related by a copy prefer the same one, which makes the copy free.
+
+Vectors of 8 and 16 bytes live in the floating-point registers. Calls only preserve the
+lower half of those they do, so a vector of 16 bytes that outlives a call stays in the
+frame. `urc-codegen/src/vector.rs` has the instructions for Rust's `simd_*` intrinsics and
+`neon.rs` those for the functions of LLVM behind `core::arch::aarch64`. What neither of
+them covers goes through the frame lane by lane.
+
+Each block has a position of its own before its first statement: a value that arrives
+there has to survive a call that comes first.
+
+## Working on it
+
+- `URC_DEBUG_LIFT=<part of a symbol>` prints the final body of a function and the
+  registers of its locals. Add `URC_IMAGE=off` for functions of the standard library.
+- `--urc-time` reports times, functions and blocks. `--urc-dump=mir` shows bodies as
+  they are before any of this.
+- A change is checked by the suite at O0 and O2, and by rustc's UI tests that have to
+  pass, at both `-O0` and `-Copt-level=3`.
+
+## What's missing
+
+Moving computations out of loops, unrolling, vectorizing, and register allocation on
+x86-64. The state against LLVM is in the [roadmap](../ROADMAP.md).
 
 ## Shared native workspace builds
 
@@ -88,103 +116,3 @@ ordinary source contexts bypass hygiene locks. Attribute-macro names are indexed
 instead of scanning the complete macro table for every item attribute. Expanded
 syntax is reclaimed alongside later stages when workers are available; a
 single-worker compilation reclaims it immediately.
-
-## Safety must precede optimization
-
-An independent compiler must enforce ownership, initialization, move paths,
-borrow conflicts, region outlives constraints, drop checking, pinning requirements,
-trait coherence and unsafe-operation boundaries. Compilation speed cannot come
-from accepting programs Rust rejects for memory safety. Rust documents why these
-checks use control-flow analysis in its
-[borrow checker guide](https://rustc-dev-guide.rust-lang.org/borrow_check.html).
-
-The required future boundary is:
-
-```text
-resolved generic body + predicates + region constraints
-       -> type / move / loan / drop checking
-       -> CheckedBody + semantic dependency fingerprints
-       -> instantiate / validate layout / hyprlift / native fragment
-```
-
-`CheckedBody` is a proposed capability, not an existing type or implemented safety
-certificate. The current frontend erases lifetime information too early for this
-boundary. Preserve it in semantic types and body operations first; then implement
-the checker and explicit conditional cleanup. Only successful complete checks may
-be cached as checked bodies. A source interface published for scheduling must
-remain provisional until every required body has passed validation.
-
-Optimizer proofs must preserve pointer provenance, alignment, initialization,
-atomic ordering, externally visible panics and destruction. Layout and const
-evaluation must agree with runtime code. Do not infer unrestricted `noalias` merely
-from a reference type, remove checks without proofs, or equate an IR verifier with
-borrow checking. Rust's [drop checking description](https://rustc-dev-guide.rust-lang.org/borrow-check/drop-check.html)
-also makes clear that lifetime checking and drop elaboration are separate work.
-
-## The next persistence boundaries
-
-These are planned, not implemented by the initial native queue:
-
-| Boundary | Persisted data | Invalidation inputs |
-|---|---|---|
-| Crate interface | Stable definition IDs, visibility, signatures, predicates, impl/coherence summaries, macros, checked generic templates, native-link requirements | Source/module set, edition, cfg, target, compiler/schema, generated inputs and macro expansion dependencies |
-| Checked generic body | Typed control flow, move/loan/region facts, explicit cleanup and successful checking result | Body, referenced interfaces, trait environment, lint/safety policy and compiler/schema |
-| Native function fragment | Instructions, symbolic relocations, unwind/debug sidecars, ABI/layout dependencies | Checked body, concrete arguments, resolved callees, target/features, layout/ABI version, panic/overflow/instrumentation flags and optimization tier |
-
-Use stable IDs and content fingerprints; process-local interned type pointers or
-definition indices are not persistent identities. A trait implementation change
-can invalidate resolution even when a function signature stays unchanged. Inlined
-callee bodies add body dependencies; a plain symbolic call adds ABI dependencies.
-Macro environment access, generated files and build-script outputs belong in the
-input manifest. Unknown dependencies disable reuse rather than producing stale
-code. Publish cache entries atomically after success, and treat corruption as a
-cache miss.
-
-A persistent workspace session should retain immutable dependency interfaces,
-interners and checked generic templates, backed by those artifacts. Explicit job
-contexts carry each producer's cfg, edition, environment and dependency aliases;
-mutating the process environment between parallel jobs is not valid isolation.
-This session is the primary route to eliminating repeated std/dependency parsing.
-It does not justify calling today's source-backed `.rmeta` a compiled interface.
-
-## Compatibility and artifact contract
-
-Keep Cargo-compatible command-line translation at the driver boundary. Internal
-Rust libraries may use an independent, versioned capsule format once compiled
-interfaces exist. Extensions alone do not provide compatibility. Current `.rlib`
-and `.rmeta` outputs remain legacy urc interfaces; do not feed them to rustc.
-
-Preserve documented Rust behavior and `repr` guarantees while choosing our own
-internal ABI/layout where permitted. Native C interfaces, exported symbols,
-relocations, TLS, archive indexes, shared-library rules, unwind tables and debug
-information still have platform contracts. Each architecture/OS/object format is
-an explicit implementation target. Rust dylibs, proc-macro targets, general TLS,
-unwinding and other target combinations remain incomplete.
-
-The existing host toolchain still builds procedural macros and build scripts.
-Removing that dependency is separate compiler/bootstrap work. Stable Rust and
-crate compatibility need a recorded conformance corpus, including compile-fail
-tests; parsing the grammar or accepting std source is insufficient. Nightly
-compiler-private APIs require a separately versioned compatibility policy.
-
-## Delivery and measurement gates
-
-1. **Implemented:** demand-driven native queue, initial local optimization tier,
-   diagnostics before object publication, native static archive output and
-   debug/release native regression coverage, and shared native workspace builds.
-2. **Required for safety parity:** preserve regions; implement move/loan/drop
-   checking and lexical cleanup; differential compile-fail and run-pass coverage.
-3. **Required for millisecond dependency reuse:** serialized checked interfaces
-   and bodies, stable IDs, persistent workspace sessions and native fragment cache.
-4. **Required for competitive release runtime:** measured local register allocation,
-   scalar folding with correct integer semantics, budgeted inlining and loop work.
-   Increase optimization only with measured build and runtime benefits.
-5. **Required for broad adoption:** standard library and real crate corpus,
-   cross-target ABI/runtime checks, diagnostics, unwind/debug support, self-builds.
-
-Measure cold source compilation, warm interface loading, edited-body compilation,
-no-op reuse, object emission, linking and execution separately. Report hardware,
-compiler build profile, source size and raw samples. Always run the produced
-program; never count metadata publication or a cached artifact as a cold native
-build. `bench/hyprlift.py` supplies a small reproducible baseline comparison, not
-evidence of whole-workspace or all-crate speedups.
