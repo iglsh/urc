@@ -109,7 +109,7 @@ pub(crate) struct Facts<'h> {
     /// The statements that borrow something that is in use from then on, unlike the receiver of
     /// a method, which is from the call on.
     pub at_once: FxHashSet<(BasicBlock, usize)>,
-    /// The variables that a `let` has given a value just before a statement.
+    /// The statements that stand for a `let` being done, and the variable it gave a value.
     pub declared: FxHashMap<(BasicBlock, usize), Local>,
     /// The whole expressions of the methods that blocks call.
     pub calls: FxHashMap<BasicBlock, Span>,
@@ -485,6 +485,9 @@ impl<'a, 'h> Builder<'a, 'h> {
             && let hir::PatKind::Binding { local, .. } = self.hir.pat(pat).kind
         {
             let place = self.var_place(local);
+            // A statement of its own: temporaries go away after it.
+            let span = self.hir.pat(pat).span;
+            self.push(block, StatementKind::Nop, span);
             let facts = self.facts.as_mut().unwrap();
             facts.declared.insert((block, next), place.local);
         }

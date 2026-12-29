@@ -82,9 +82,7 @@ fn check(tcx: &TyCtxt<'_>, known: &Known, id: BodyId, closure: Option<ClosureId>
     checker.find_flow();
     checker.check_moves();
     checker.check_accesses();
-    if closure.is_none() {
-        checker.check_patterns();
-    }
+    checker.check_patterns();
     if checker.diags.is_empty() {
         checker.check_loans(known);
     }

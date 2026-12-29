@@ -103,3 +103,21 @@ const DANGLING: &u32 = {
 };
 
 fn main() {}
+
+fn ranges_of_an_array(values: &mut [u32; 4]) {
+    let [_, _, ref last @ ..] = *values;
+    let [ref mut first @ .., _, _] = *values;
+    first[0] = last[0];
+}
+
+fn temporaries_of_a_let() {
+    // What `peek` borrows is gone after this, and `_first` isn't used.
+    let _first = [1, 2, 3].into_iter().by_ref().peekable().peek();
+}
+
+fn never_run() {
+    return;
+
+    struct S;
+    let _a @ (_b, _c) = (S, S);
+}

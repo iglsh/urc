@@ -1300,6 +1300,19 @@ fn may_be_same(a: &PlaceElem, b: &PlaceElem, length: Option<u64>) -> bool {
                 ..
             },
         ) => offset >= from && length.is_none_or(|length| offset < length - to),
+        // Ranges of an array.
+        (
+            Subslice {
+                from: a,
+                to: a_end,
+                from_end: false,
+            },
+            Subslice {
+                from: b,
+                to: b_end,
+                from_end: false,
+            },
+        ) => length.is_none_or(|length| a.max(b) + a_end.max(b_end) < length),
         _ => true,
     }
 }

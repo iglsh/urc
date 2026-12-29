@@ -2,8 +2,9 @@
 //! borrows what the other takes or changes.
 
 use super::Checker;
-use urc_hir::{BindingMode, PatId, PatKind};
-use urc_span::{Diag, Span};
+use crate::mir::StatementKind;
+use urc_hir::{BindingMode, LocalId, PatId, PatKind};
+use urc_span::{Diag, FxHashSet, Span};
 
 /// How a variable gets at a value.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -16,11 +17,24 @@ enum Taken {
 impl Checker<'_, '_> {
     pub(super) fn check_patterns(&mut self) {
         let tr = self.tcx.typeck(self.id);
+        let mut assigned = None;
         for index in 0..self.hir.pats.len() {
             let pat = PatId(index as u32);
-            let PatKind::Binding { sub: Some(sub), .. } = self.hir.pat(pat).kind else {
+            let PatKind::Binding {
+                sub: Some(sub),
+                local,
+                ..
+            } = self.hir.pat(pat).kind
+            else {
                 continue;
             };
+            // Those of closures, and in code that can't be reached, aren't.
+            if !assigned
+                .get_or_insert_with(|| self.assigned())
+                .contains(&local)
+            {
+                continue;
+            }
             let taken = |pat: PatId| match tr.binding_modes.get(&pat) {
                 Some(&BindingMode::Ref { mutable }) => Taken::Borrowed { mutable },
                 _ if self.moves(tr.pat_ty(pat)) => Taken::Moved,
@@ -51,6 +65,21 @@ impl Checker<'_, '_> {
                 self.diags.push(diag);
             }
         }
+    }
+
+    /// The variables that get a value somewhere in what can be reached of this body.
+    fn assigned(&self) -> FxHashSet<LocalId> {
+        let mut assigned = FxHashSet::default();
+        for &block in &self.order {
+            let count = self.flow[block].as_ref().map_or(0, |flow| flow.statements);
+            for statement in &self.c.body.blocks[block].stmts[..count] {
+                if let StatementKind::Assign(place, _) = &statement.kind {
+                    let variable = self.c.variables.get(place.local.index());
+                    assigned.extend(variable.copied().flatten());
+                }
+            }
+        }
+        assigned
     }
 
     fn name_span(&self, pat: PatId) -> Span {
