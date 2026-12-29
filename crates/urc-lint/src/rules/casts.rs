@@ -937,6 +937,14 @@ pub fn call(cx: &BodyCx<'_>, e: ExprId) {
     }
 }
 
+/// What a block evaluates to.
+fn result(cx: &BodyCx<'_>, mut e: ExprId) -> ExprId {
+    while let ExprKind::Block(Block { tail: Some(tail), .. }, None) = cx.kind(e) {
+        e = *tail;
+    }
+    e
+}
+
 /// `p as *const [u8] as *const [u32]`, seen from the outermost cast.
 pub fn slices(cx: &BodyCx<'_>, e: ExprId) {
     if !cx.wants(CAST_SLICE_DIFFERENT_SIZES) || !cx.msrv(1, 42) {
@@ -967,7 +975,7 @@ pub fn slices(cx: &BodyCx<'_>, e: ExprId) {
         return;
     }
     let (mut left, mut start) = (e, None);
-    while let ExprKind::Cast(inner, _) = cx.kind(cx.peel_blocks(left)) {
+    while let ExprKind::Cast(inner, _) = cx.kind(result(cx, left)) {
         let Some(found) = element(cx.ty(*inner)) else {
             if start.is_none() {
                 return;

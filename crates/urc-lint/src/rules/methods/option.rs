@@ -988,7 +988,8 @@ fn needless_take(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     // Of a temporary that nothing else can see.
     // A field or a dereferenced value is a place, any other value here isn't.
     let is_new = matches!(cx.kind(m.receiver), ExprKind::Call(..) | ExprKind::MethodCall { .. });
-    if !is_new || matches!(cx.ty(m.receiver).kind(), urc_ty::TyKind::Ref(..)) {
+    // What a guard leads to stays.
+    if !is_new || !cx.is(cx.ty(m.receiver), "Option") {
         return;
     }
     let Some(def) = cx.callee(m.receiver) else { return };

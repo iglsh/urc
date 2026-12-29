@@ -128,3 +128,21 @@ fn function(f: fn(), g: fn(), a: *const dyn Fn(), b: *const dyn Fn()) {
 }
 
 fn main() {}
+
+fn summed() -> u32 {
+    let all = vec![1, 2, 3];
+    let mut sum = 0;
+    for n in &all {
+        sum += n;
+    }
+    sum
+}
+
+fn borrowed_vec() -> usize {
+    let all = vec![1, 2, 3];
+    takes_slice(&all)
+}
+
+fn takes_slice(all: &[u32]) -> usize {
+    all.len()
+}

@@ -36,6 +36,17 @@ fn is_double_ended(cx: &BodyCx<'_>, ty: Type) -> bool {
     cx.implements(ty, "DoubleEndedIterator")
 }
 
+/// Whether the iterator doesn't leave a method to the trait.
+fn has_own(cx: &BodyCx<'_>, ty: Type, method: &str) -> bool {
+    let (Kind::Adt(adt, _), Some(iterator)) = (*ty.kind(), cx.std_trait("Iterator")) else { return false };
+    cx.tcx.trait_impls(iterator).iter().any(|&imp| {
+        let of = cx.tcx.impl_trait_ref(imp);
+        of.is_some_and(|of| matches!(*of.self_ty().kind(), Kind::Adt(def, _) if def == adt))
+            && matches!(&cx.tcx.hir.item(imp).kind, ItemKind::Impl(i)
+                if i.items.iter().any(|&item| cx.tcx.hir.name(item).as_str() == method))
+    })
+}
+
 fn iterator(cx: &BodyCx<'_>, e: ExprId, name: &str, m: Method<'_>) {
     let before = cx.method(m.receiver);
     let called = cx.std_call(m.receiver).unwrap_or_default();
@@ -286,6 +297,7 @@ fn last(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         || cx.std_ty(ty).is_none()
         || !is_double_ended(cx, ty)
         || has_closure(ty)
+        || has_own(cx, ty, "last")
     {
         return;
     }

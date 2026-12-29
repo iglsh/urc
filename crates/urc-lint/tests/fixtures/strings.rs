@@ -66,3 +66,11 @@ fn timed(d: std::time::Duration) {
 }
 
 fn main() {}
+
+fn trimmed(text: &str) -> &str {
+    text.trim_matches(|c| c == 'a' || c == 'b')
+}
+
+fn last_line(text: &str) -> Option<&str> {
+    text.lines().last()
+}

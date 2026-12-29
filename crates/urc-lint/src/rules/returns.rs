@@ -29,8 +29,10 @@ fn last(cx: &BodyCx<'_>, e: ExprId, semi: Option<Span>) {
         ExprKind::Block(block, None) => match (block.tail, block.stmts.last()) {
             (Some(tail), _) => last(cx, tail, None),
             (None, Some(stmt)) => {
-                let end = block.span.shrink_to_hi();
-                if cx.snippet(stmt.span.shrink_to_hi().to(end)).contains("#[cfg") {
+                // Items or what `cfg` left out.
+                let after = cx.snippet(stmt.span.shrink_to_hi().to(block.span.shrink_to_hi()));
+                let mut after = after.lines().map(str::trim).filter(|line| !line.starts_with("//"));
+                if after.any(|line| line.starts_with(|c: char| c.is_alphabetic() || c == '#')) {
                     return;
                 }
                 if let StmtKind::Expr(e) = stmt.kind {
@@ -111,6 +113,7 @@ pub fn block(cx: &BodyCx<'_>, e: ExprId, block: &Block) {
         || [cx.span(tail).ctxt, span.ctxt, cx.span(*init).ctxt] != [ctxt; 3]
         || cx.has_comment(span.to(cx.span(tail)))
         || cx.inputs.attributes_in(*span)
+        || cx.snippet(block.span).contains("cfg(")
         || cx.leaves_temporary(*init)
     {
         return;

@@ -287,17 +287,13 @@ fn useless(cx: &BodyCx<'_>, e: ExprId, items: Items<'_>, span: Span) {
         }
         let Some(parent) = cx.parent(u) else { return false };
         match cx.kind(parent) {
-            ExprKind::AddrOf(BorrowKind::Ref, ..) => {
-                is_slice(cx.ty_adjusted(parent)).is_some()
-                    || cx.around(parent).skip(1).take(2).any(|up| cx.for_loop(up).is_some_and(|l| l.iter == parent))
-            }
             ExprKind::MethodCall { receiver, segment, .. } if *receiver == u => {
                 // The same methods of an array are other ones.
                 is_slice(cx.ty_adjusted(u)).is_some()
                     || matches!(segment.ident.as_str(), "len" | "as_ptr" | "is_empty") && cx.std_call(parent).is_some_and(|name| name.starts_with("Vec::"))
             }
             ExprKind::Index(base, ..) => *base == u,
-            _ => cx.around(u).skip(1).take(2).any(|up| cx.for_loop(up).is_some_and(|l| l.iter == u)) && cx.msrv(1, 53),
+            _ => false,
         }
     });
     if is_fine && uses > 0 && !(is_empty && cx.ty(e).has_infer()) {

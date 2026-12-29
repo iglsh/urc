@@ -322,7 +322,7 @@ fn char_pattern(cx: &BodyCx<'_>, e: ExprId, name: &str, m: Method<'_>) {
     let at = match method {
         "contains" | "starts_with" | "ends_with" | "find" | "rfind" | "split" | "rsplit"
         | "split_terminator" | "rsplit_terminator" | "matches" | "rmatches" | "match_indices"
-        | "rmatch_indices" | "trim_start_matches" | "trim_end_matches" | "split_inclusive" | "split_once" | "rsplit_once" | "trim_matches"
+        | "rmatch_indices" | "trim_start_matches" | "trim_end_matches" | "split_inclusive" | "split_once" | "rsplit_once"
         | "replace" => 0,
         "splitn" | "rsplitn" => 1,
         _ => return,

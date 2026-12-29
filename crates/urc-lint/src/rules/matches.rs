@@ -1022,6 +1022,8 @@ fn into_guard(
     // A guard only looks at what's bound.
     let moves = tree::any(cx.body, cond, &mut |e| {
         cx.local(e).is_some() && !cx.is_copy(cx.ty(e)) && !matches!(cx.role(e), Role::Operand | Role::Receiver)
+            // Nor should it change anything.
+            || matches!(cx.ty_adjusted(e).kind(), Kind::Ref(_, Mutability::Mut))
     });
     if is_last || cx.is_none(cx.peel_blocks(last.body)) || !is_same || moves || !arms[at + 1..arms.len() - 1].iter().all(is_free) {
         return;

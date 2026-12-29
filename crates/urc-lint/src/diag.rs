@@ -283,7 +283,8 @@ impl Report {
 /// Where a span is shown: where the macro was called, for text that isn't in a file.
 fn shown(mut span: Span) -> Span {
     while let Some(file) = source_map().file_of(span.lo) {
-        if file.path.is_some() {
+        // Macros can put together what's from several files.
+        if file.path.is_some() && (span.lo..=file.end()).contains(&span.hi) {
             break;
         }
         let origin = span.ctxt.outer_expn().data().call_site;
@@ -297,7 +298,7 @@ fn shown(mut span: Span) -> Span {
 
 /// The offset in the file as it is on disk, which can have a byte order mark and `\r\n`.
 fn offset_on_disk(file: &SourceFile, position: u32) -> usize {
-    let offset = ((position - file.start) as usize).min(file.src.len());
+    let offset = (position.saturating_sub(file.start) as usize).min(file.src.len());
     let Some(raw) = file.path.as_ref().and_then(|path| std::fs::metadata(path).ok()) else {
         return offset;
     };

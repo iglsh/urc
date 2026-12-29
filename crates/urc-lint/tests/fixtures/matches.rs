@@ -75,3 +75,30 @@ fn fine(x: u32, o: Option<u32>, r: Result<u32, u32>, s: &str) {
 }
 
 fn main() {}
+
+enum Query {
+    Many(Vec<u32>),
+    One,
+    Two,
+}
+
+fn changes_in_guard(query: Query) -> u32 {
+    match query {
+        Query::Many(mut all) => {
+            if all.pop().is_none() {
+                return 1;
+            }
+        }
+        Query::One => return 3,
+        _ => {}
+    }
+    2
+}
+
+fn only_empty_left(parsed: Result<u32, std::convert::Infallible>) -> u32 {
+    match parsed {
+        Ok(0) => 1,
+        Ok(n) => n,
+        Err(_) => 3,
+    }
+}

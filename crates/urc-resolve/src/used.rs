@@ -2,7 +2,7 @@
 
 use crate::imports::ImportKind;
 use crate::paths::{Lookup, PathResult};
-use crate::{ALL_NS, Binding, BindingKind, DefId, ItemNode, Ns, Res, Resolver, Vis};
+use crate::{ALL_NS, Binding, BindingKind, CrateNum, DefId, ItemNode, Ns, Res, Resolver, Vis};
 use std::sync::Mutex;
 use urc_span::{FxHashSet, Ident, Span, Symbol};
 
@@ -11,7 +11,7 @@ pub(crate) struct Used {
     imports: Mutex<FxHashSet<usize>>,
     macros: FxHashSet<DefId>,
     /// The calls of deprecated macros.
-    deprecated: Vec<(DefId, Span)>,
+    deprecated: Vec<(CrateNum, DefId, Span)>,
 }
 
 /// A `use` that nothing goes through.
@@ -64,12 +64,12 @@ impl Resolver<'_> {
             && let ItemNode::Item(item) = &self.nodes[def.0 as usize]
             && crate::cfg::has_attr(&item.attrs, "deprecated")
         {
-            self.used.deprecated.push((def, call));
+            self.used.deprecated.push((self.current_krate, def, call));
         }
     }
 
-    pub fn deprecated_macros(&self) -> &[(DefId, Span)] {
-        &self.used.deprecated
+    pub fn deprecated_macros(&self, krate: CrateNum) -> impl Iterator<Item = (DefId, Span)> {
+        self.used.deprecated.iter().filter(move |used| used.0 == krate).map(|&(_, def, call)| (def, call))
     }
 
     pub fn is_macro_used(&self, def: DefId) -> bool {

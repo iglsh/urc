@@ -264,7 +264,7 @@ pub fn imports(cx: &Cx<'_>) {
             report(cx, set, def, import.span);
         }
     }
-    for &(def, call) in r.deprecated_macros() {
+    for (def, call) in r.deprecated_macros(cx.inputs.krate) {
         let ItemNode::Item(item) = &r.nodes[def.0 as usize] else { continue };
         if let Some(Deprecation { note }) = written(&item.attrs) {
             let name = item.ident;

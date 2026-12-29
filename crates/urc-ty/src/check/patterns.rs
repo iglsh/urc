@@ -830,6 +830,7 @@ impl<'a, 'h> Checker<'a, 'h> {
             present,
             missing,
             unlisted,
+            ..
         } = split;
         let mut witnesses = Vec::new();
         if unlisted {
@@ -1068,6 +1069,8 @@ impl<'a, 'h> Checker<'a, 'h> {
             _ => hidden = true,
         }
         let omits_empty = column.valid || self.exhaustive_patterns || column.top && no_constructors;
+        let has_empty = (no_constructors || !missing_empty.is_empty())
+            && !(column.valid && (self.exhaustive_patterns || column.top && no_constructors));
         let mut missing: Vec<Witness> = (missing.into_iter())
             .chain(missing_empty.into_iter().filter(|_| !omits_empty))
             .map(|ctor| {
@@ -1085,6 +1088,7 @@ impl<'a, 'h> Checker<'a, 'h> {
         Split {
             present,
             unlisted: !missing.is_empty(),
+            has_empty,
             missing,
         }
     }
@@ -1212,6 +1216,8 @@ struct Split {
     missing: Vec<Witness>,
     /// Whether there are others.
     unlisted: bool,
+    /// Whether there are others of no value that rustc doesn't call unreachable.
+    has_empty: bool,
 }
 
 /// Cuts a range where one of `ranges` starts or ends, and says of each part whether one

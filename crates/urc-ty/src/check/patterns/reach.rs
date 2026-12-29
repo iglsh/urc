@@ -167,7 +167,7 @@ impl<'a> Checker<'a, '_> {
                 break;
             }
         }
-        if !is_useful && (split.unlisted && head(&wanted).ctor == Ctor::Wild || head(&wanted).ctor == Ctor::Opaque) {
+        if !is_useful && ((split.unlisted || split.has_empty) && head(&wanted).ctor == Ctor::Wild || head(&wanted).ctor == Ctor::Opaque) {
             let rest = |row: &Patterns<'p>| row[..row.len() - 1].to_vec();
             let rows = rows.iter().filter(|row| head(row).ctor == Ctor::Wild).map(rest).collect();
             is_useful = self.is_useful(rows, rest(&wanted), columns);

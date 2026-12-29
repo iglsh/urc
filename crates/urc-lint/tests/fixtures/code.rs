@@ -69,3 +69,20 @@ fn main() {
     unknown();
     fine(1, 2);
 }
+
+pub fn on_windows() -> u32 {
+    let found = std::process::id();
+    #[cfg(windows)]
+    {
+        println!("{found}");
+    }
+    found
+}
+
+pub fn item_last() -> bool {
+    return inner();
+
+    fn inner() -> bool {
+        true
+    }
+}

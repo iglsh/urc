@@ -57,3 +57,7 @@ fn fine(o: Option<u32>, r: Result<u32, String>) -> Option<u32> {
 }
 
 fn main() {}
+
+fn shown<'a>(lock: impl Fn() -> std::sync::MutexGuard<'a, Option<u32>>) -> Option<u32> {
+    lock().take()
+}
