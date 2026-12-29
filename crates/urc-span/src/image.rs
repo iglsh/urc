@@ -176,14 +176,14 @@ mod arena {
 
     /// Whether as many blocks were needed as the first time. If not, what the first recording
     /// says of a block is about another one, and the image is full of what doesn't last.
-    pub fn is_repeated() -> bool {
+    pub fn check_repeated() -> Result<(), String> {
         let count = std::array::from_fn(|index| block(PLAN - 8 + index).load(Relaxed));
         let (first, second) = (u64::from_le_bytes(count), NEXT.load(Relaxed) as u64);
         let left = LIVE_SCRATCH.load(Relaxed);
-        if (first != second || left != 0) && std::env::var_os("URC_DEBUG_IMAGE").is_some() {
-            eprintln!("urc: {first} blocks, then {second}, {left} left");
+        match first == second && left == 0 {
+            true => Ok(()),
+            false => Err(format!("{first} blocks, then {second}, {left} left")),
         }
-        first == second && left == 0
     }
 
     fn block(number: usize) -> &'static AtomicU8 {
@@ -379,9 +379,8 @@ mod files {
         }
         RECORDING.store(false, Ordering::Relaxed);
         let value = value.ok_or_else(|| io::Error::other("there is nothing to record"))?;
-        if !arena::is_repeated() {
-            return Err(io::Error::from(io::ErrorKind::Interrupted));
-        }
+        arena::check_repeated()
+            .map_err(|difference| io::Error::new(io::ErrorKind::Interrupted, difference))?;
         let header = Header {
             magic: MAGIC,
             length: arena::used().next_multiple_of(PAGE) as u64,

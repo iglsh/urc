@@ -401,6 +401,7 @@ fn record(opts: &Options, place: &Place) -> std::io::Result<()> {
         false => None,
     };
     let start = SystemTime::now();
+    urc_span::session::list_directories(opts);
     let make = || {
         Base::build(opts, uses.as_deref(), |resolver| {
             if !place.dependencies {
@@ -414,15 +415,15 @@ fn record(opts: &Options, place: &Place) -> std::io::Result<()> {
         .install(|| image::record(&unfinished, &roots(), make))
         .and_then(|()| std::fs::rename(&unfinished, &output));
     // A claim that stays keeps others from trying what doesn't work, for a while.
-    if result.is_ok() {
-        let _ = std::fs::remove_file(place.claim());
-    } else {
-        let _ = std::fs::write(place.claim(), "failed");
+    if let Err(error) = &result {
+        let _ = std::fs::write(place.claim(), format!("failed: {error}"));
         let _ = std::fs::remove_file(&unfinished);
         let interrupted = |error: &std::io::Error| error.kind() == std::io::ErrorKind::Interrupted;
-        if place.dependencies && !result.as_ref().is_err_and(interrupted) {
-            let _ = std::fs::write(place.failure(), "");
+        if place.dependencies && !interrupted(error) {
+            let _ = std::fs::write(place.failure(), error.to_string());
         }
+    } else {
+        let _ = std::fs::remove_file(place.claim());
     }
     remove_old(place);
     if let Some(cache) = crate::sysroot::cache_directory() {

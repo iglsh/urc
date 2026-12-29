@@ -730,9 +730,10 @@ pub(crate) fn compile_jobs(
     if code == 0 && !has_image {
         image::make_in_background(&sess.opts);
     }
-    // Packages that are only depended on get compiled once.
-    let checked = !compiles_code(&sess.opts) && !dependencies::is_immutable(&input);
-    if code == 0 && extends && !has_dependencies && (checked || !uses.is_empty()) {
+    // Published packages get compiled once.
+    let again = !dependencies::is_immutable(&input);
+    let useful = again && (!compiles_code(&sess.opts) || !uses.is_empty());
+    if code == 0 && extends && !has_dependencies && useful {
         image::make_of_dependencies(&sess.opts, &uses);
     }
     code

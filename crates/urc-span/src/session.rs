@@ -4,7 +4,7 @@
 use crate::target::Target;
 use crate::{DiagCtxt, Edition, FxHashMap, FxHashSet, Symbol};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -196,6 +196,21 @@ impl Default for Options {
     }
 }
 
+/// What was in directories when [`list_directories`] looked.
+static LISTED: OnceLock<FxHashMap<PathBuf, Arc<[PathBuf]>>> = OnceLock::new();
+
+/// Lists the directories with dependencies for good. A compilation that has to go the same way
+/// twice can't have other compilers put files there meanwhile.
+pub fn list_directories(opts: &Options) {
+    let paths = opts.search_paths.iter().map(|(_, path)| path);
+    let _ = LISTED.set(paths.map(|path| (path.clone(), list(path))).collect());
+}
+
+fn list(path: &Path) -> Arc<[PathBuf]> {
+    let entries = std::fs::read_dir(path).into_iter().flatten().flatten();
+    entries.map(|entry| entry.path()).collect()
+}
+
 impl Options {
     /// Whether to look for mistakes that later stages don't need to know about. Published
     /// packages, which Cargo caps the lints of, have none; `URC_CHECK_ALL=1` checks them too.
@@ -261,6 +276,9 @@ impl Session {
     /// Retain their entries while unchanged, but notice artifacts published by
     /// other compiler processes during a pipelined build.
     pub fn directory_entries(&self, path: &Path) -> Arc<[PathBuf]> {
+        if let Some(entries) = LISTED.get().and_then(|listed| listed.get(path)) {
+            return entries.clone();
+        }
         let modified = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         let mut cache = self.directory_entries.lock().unwrap();
         if let Some((previous, entries)) = cache.get(path) {
@@ -268,15 +286,7 @@ impl Session {
                 return entries.clone();
             }
         }
-        let entries: Arc<[PathBuf]> = std::fs::read_dir(path)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| entry.path())
-                    .collect::<Vec<_>>()
-                    .into()
-            })
-            .unwrap_or_default();
+        let entries = list(path);
         if modified.is_some() {
             cache.insert(path.to_owned(), (modified, entries.clone()));
         }
