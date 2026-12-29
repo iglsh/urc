@@ -11,6 +11,8 @@
 //! An image only fits the executable that recorded it. Whatever stands in its way, the
 //! compiler can always do without one.
 
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use crate::sync::Root;
 use std::alloc::{GlobalAlloc, Layout};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};

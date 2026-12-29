@@ -22,6 +22,7 @@ use urc_span::target::Target;
 /// The argument of the processes that make an image.
 const RECORD: &str = "--urc-record-image";
 /// Set for a process that makes an image after that failed once.
+#[cfg(unix)]
 const AGAIN: &str = "URC_RECORD_AGAIN";
 
 /// How long an image may take. After that, whoever was making it is thought to be gone.
