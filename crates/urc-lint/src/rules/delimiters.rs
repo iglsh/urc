@@ -55,7 +55,17 @@ impl Place {
 /// Whether a statement that starts with it ends with it.
 fn is_blocklike(e: &Expr) -> bool {
     use ExprKind::*;
-    matches!(e.kind, If(..) | Match(..) | Block(..) | While(..) | Loop(..) | ForLoop { .. } | TryBlock(_) | ConstBlock(_))
+    matches!(
+        e.kind,
+        If(..)
+            | Match(..)
+            | Block(..)
+            | While(..)
+            | Loop(..)
+            | ForLoop { .. }
+            | TryBlock(_)
+            | ConstBlock(_)
+    )
 }
 
 /// Whether there's a struct expression in it that isn't inside of other delimiters.
@@ -64,7 +74,14 @@ fn has_struct(e: &Expr) -> bool {
     match &e.kind {
         Struct(_) => true,
         Assign(a, b, _) | AssignOp(_, a, b) | Binary(_, a, b) => has_struct(a) || has_struct(b),
-        Await(a, _) | Use(a, _) | Field(a, _) | Unary(_, a) | Cast(a, _) | Type(a, _) | Index(a, ..) | Try(a) => has_struct(a),
+        Await(a, _)
+        | Use(a, _)
+        | Field(a, _)
+        | Unary(_, a)
+        | Cast(a, _)
+        | Type(a, _)
+        | Index(a, ..)
+        | Try(a) => has_struct(a),
         MethodCall(call) => has_struct(&call.receiver),
         Range(a, b, _) => a.iter().chain(b).any(|e| has_struct(e)),
         _ => false,
@@ -79,11 +96,16 @@ fn is_needed(cx: &EarlyCx<'_>, inner: &Expr, place: Place, before_block: bool) -
     use ExprKind::*;
     if place == Place::AssignedOrElse {
         let is_lazy = matches!(&inner.kind, Binary(op, ..) if is_lazy(op));
-        if is_lazy || cx.text(inner.span).trim_end().ends_with(['}', ')', ']']) && cx.text(inner.span).contains('{') {
+        if is_lazy
+            || cx.text(inner.span).trim_end().ends_with(['}', ')', ']'])
+                && cx.text(inner.span).contains('{')
+        {
             return true;
         }
     }
-    if matches!(inner.kind, Range(..)) && place == Place::Let || matches!(inner.kind, AddrOf(BorrowKind::Raw, ..)) {
+    if matches!(inner.kind, Range(..)) && place == Place::Let
+        || matches!(inner.kind, AddrOf(BorrowKind::Raw, ..))
+    {
         return true;
     }
     let mut first = inner;
@@ -116,8 +138,17 @@ fn is_needed(cx: &EarlyCx<'_>, inner: &Expr, place: Place, before_block: bool) -
     }
 }
 
-fn check(cx: &mut EarlyCx<'_>, value: &Expr, around: Option<Span>, place: Place, before_block: bool) {
-    if value.span.from_expansion() || !value.attrs.is_empty() || around.is_some_and(|span| span.ctxt != value.span.ctxt) {
+fn check(
+    cx: &mut EarlyCx<'_>,
+    value: &Expr,
+    around: Option<Span>,
+    place: Place,
+    before_block: bool,
+) {
+    if value.span.from_expansion()
+        || !value.attrs.is_empty()
+        || around.is_some_and(|span| span.ctxt != value.span.ctxt)
+    {
         return;
     }
     match &value.kind {
@@ -128,21 +159,47 @@ fn check(cx: &mut EarlyCx<'_>, value: &Expr, around: Option<Span>, place: Place,
                 _ => false,
             };
             if !is_kept && place != Place::AnonConst && !is_needed(cx, inner, place, before_block) {
-                report(cx, UNUSED_PARENS, value.span, with_attributes(inner.span, &inner.attrs), "parentheses", place.name());
+                report(
+                    cx,
+                    UNUSED_PARENS,
+                    value.span,
+                    with_attributes(inner.span, &inner.attrs),
+                    "parentheses",
+                    place.name(),
+                );
             }
         }
         ExprKind::Block(block, None) if !matches!(block.rules, BlockCheckMode::Unsafe) => {
-            let [Stmt { kind: StmtKind::Expr(inner), .. }] = block.stmts.as_slice() else {
+            let [
+                Stmt {
+                    kind: StmtKind::Expr(inner),
+                    ..
+                },
+            ] = block.stmts.as_slice()
+            else {
                 return;
             };
             let edition = cx.edition();
             let is_kept = match place {
-                Place::Closure | Place::Scrutinee | Place::Let | Place::Arm | Place::AssignedOrElse | Place::Local => true,
+                Place::Closure
+                | Place::Scrutinee
+                | Place::Let
+                | Place::Arm
+                | Place::AssignedOrElse
+                | Place::Local => true,
                 Place::For => edition >= Edition::E2024,
-                Place::AnonConst => !matches!(inner.kind, ExprKind::Lit(_)) || inner.span.from_expansion(),
+                Place::AnonConst => {
+                    !matches!(inner.kind, ExprKind::Lit(_)) || inner.span.from_expansion()
+                }
                 Place::FunctionArg | Place::MethodArg => {
                     edition >= Edition::E2024
-                        && !matches!(inner.kind, ExprKind::Lit(_) | ExprKind::Path(..) | ExprKind::Binary(..) | ExprKind::Unary(..))
+                        && !matches!(
+                            inner.kind,
+                            ExprKind::Lit(_)
+                                | ExprKind::Path(..)
+                                | ExprKind::Binary(..)
+                                | ExprKind::Unary(..)
+                        )
                 }
                 _ => false,
             };
@@ -151,7 +208,14 @@ fn check(cx: &mut EarlyCx<'_>, value: &Expr, around: Option<Span>, place: Place,
                 && !cx.text(value.span).contains('\n')
                 && !is_needed(cx, inner, place, before_block)
             {
-                report(cx, UNUSED_BRACES, value.span, with_attributes(inner.span, &inner.attrs), "braces", place.name());
+                report(
+                    cx,
+                    UNUSED_BRACES,
+                    value.span,
+                    with_attributes(inner.span, &inner.attrs),
+                    "braces",
+                    place.name(),
+                );
             }
         }
         ExprKind::Let(_, value, _) => check(cx, value, around, Place::Let, before_block),
@@ -164,7 +228,14 @@ fn with_attributes(span: Span, attributes: &[Attribute]) -> Span {
     first.map_or(span, |lo| span.with_lo(lo.min(span.lo)))
 }
 
-fn report(cx: &mut EarlyCx<'_>, lint: LintId, outer: Span, inner: Span, delimiters: &str, what: &str) {
+fn report(
+    cx: &mut EarlyCx<'_>,
+    lint: LintId,
+    outer: Span,
+    inner: Span,
+    delimiters: &str,
+    what: &str,
+) {
     // Where the macro is used that made it.
     let mut inner = inner;
     while inner.ctxt != outer.ctxt && inner.from_expansion() {
@@ -179,8 +250,16 @@ fn report(cx: &mut EarlyCx<'_>, lint: LintId, outer: Span, inner: Span, delimite
         return;
     }
     // Only the delimiters, if there's a comment.
-    let left = if text(left)[1..].trim().is_empty() { left } else { left.with_hi(left.lo + 1) };
-    let right = if text(right)[..text(right).len() - 1].trim().is_empty() { right } else { right.with_lo(right.hi - 1) };
+    let left = if text(left)[1..].trim().is_empty() {
+        left
+    } else {
+        left.with_hi(left.lo + 1)
+    };
+    let right = if text(right)[..text(right).len() - 1].trim().is_empty() {
+        right
+    } else {
+        right.with_lo(right.hi - 1)
+    };
     let before = text(outer.with_lo(outer.lo.saturating_sub(1)).with_hi(outer.lo));
     let after = text(outer.with_lo(outer.hi).with_hi(outer.hi + 1));
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
@@ -189,9 +268,17 @@ fn report(cx: &mut EarlyCx<'_>, lint: LintId, outer: Span, inner: Span, delimite
         (left, space(before.ends_with(is_word))),
         (right, space(after.starts_with(|c| is_word(c) || c == '{'))),
     ];
-    let finding = Finding::new(lint, left, format!("unnecessary {delimiters} around {what}"))
-        .also(right, "")
-        .suggest_all(format!("remove these {delimiters}"), edits, Applicability::Exact);
+    let finding = Finding::new(
+        lint,
+        left,
+        format!("unnecessary {delimiters} around {what}"),
+    )
+    .also(right, "")
+    .suggest_all(
+        format!("remove these {delimiters}"),
+        edits,
+        Applicability::Exact,
+    );
     cx.emit(finding);
 }
 
@@ -222,15 +309,24 @@ pub fn expression(cx: &mut EarlyCx<'_>, e: &Expr) {
             }
         }
         ExprKind::Index(_, index, _) => check(cx, index, around, Place::Index, false),
-        ExprKind::Assign(_, value, _) | ExprKind::AssignOp(_, _, value) => check(cx, value, around, Place::Assigned, false),
+        ExprKind::Assign(_, value, _) | ExprKind::AssignOp(_, _, value) => {
+            check(cx, value, around, Place::Assigned, false)
+        }
         ExprKind::Call(f, args) if !f.span.from_expansion() => {
-            args.iter().for_each(|arg| check(cx, arg, around, Place::FunctionArg, false));
+            args.iter()
+                .for_each(|arg| check(cx, arg, around, Place::FunctionArg, false));
         }
         ExprKind::MethodCall(call) if !call.seg.ident.span.from_expansion() => {
-            call.args.iter().for_each(|arg| check(cx, arg, around, Place::MethodArg, false));
+            call.args
+                .iter()
+                .for_each(|arg| check(cx, arg, around, Place::MethodArg, false));
         }
         ExprKind::Closure(closure) => {
-            closure.fn_decl.inputs.iter().for_each(|param| pattern_in(cx, &param.pat, param.span, true, false));
+            closure
+                .fn_decl
+                .inputs
+                .iter()
+                .for_each(|param| pattern_in(cx, &param.pat, param.span, true, false));
             if matches!(closure.fn_decl.output, FnRetTy::Default(_)) {
                 check(cx, &closure.body, around, Place::Closure, false);
             }
@@ -253,7 +349,9 @@ pub fn local(cx: &mut EarlyCx<'_>, local: &Local) {
     match &local.kind {
         LocalKind::Decl => {}
         LocalKind::Init(value) => check(cx, value, Some(local.span), Place::Local, false),
-        LocalKind::InitElse(value, _) => check(cx, value, Some(local.span), Place::AssignedOrElse, false),
+        LocalKind::InitElse(value, _) => {
+            check(cx, value, Some(local.span), Place::AssignedOrElse, false)
+        }
     }
 }
 
@@ -264,7 +362,13 @@ pub fn item(cx: &mut EarlyCx<'_>, item: &Item) {
         ItemKind::Enum(def, _) => {
             for variant in &def.variants {
                 if let Some(value) = &variant.disr_expr {
-                    check(cx, &value.value, Some(variant.span), Place::AnonConst, false);
+                    check(
+                        cx,
+                        &value.value,
+                        Some(variant.span),
+                        Place::AnonConst,
+                        false,
+                    );
                 }
             }
             return;
@@ -277,29 +381,54 @@ pub fn item(cx: &mut EarlyCx<'_>, item: &Item) {
 }
 
 pub fn function(cx: &mut EarlyCx<'_>, f: &Fn) {
-    f.sig.decl.inputs.iter().for_each(|param| pattern_in(cx, &param.pat, param.span, true, false));
+    f.sig
+        .decl
+        .inputs
+        .iter()
+        .for_each(|param| pattern_in(cx, &param.pat, param.span, true, false));
 }
 
 fn pattern_in(cx: &mut EarlyCx<'_>, pat: &Pat, around: Span, keeps_or: bool, keeps_mut: bool) {
-    let PatKind::Paren(inner) = &pat.kind else { return };
+    let PatKind::Paren(inner) = &pat.kind else {
+        return;
+    };
     let is_kept = match &inner.kind {
         PatKind::Range(..) | PatKind::Guard(..) => true,
         PatKind::Or(_) => keeps_or,
-        PatKind::Ident(BindingMode { mutbl: Mutability::Mut, .. }, ..) => keeps_mut,
+        PatKind::Ident(
+            BindingMode {
+                mutbl: Mutability::Mut,
+                ..
+            },
+            ..,
+        ) => keeps_mut,
         _ => false,
     };
     if !is_kept && !pat.span.from_expansion() && around.ctxt == pat.span.ctxt {
-        report(cx, UNUSED_PARENS, pat.span, inner.span, "parentheses", "pattern");
+        report(
+            cx,
+            UNUSED_PARENS,
+            pat.span,
+            inner.span,
+            "parentheses",
+            "pattern",
+        );
     }
 }
 
 pub fn pattern(cx: &mut EarlyCx<'_>, pat: &Pat) {
     match &pat.kind {
-        PatKind::TupleStruct(_, _, pats) | PatKind::Tuple(pats) | PatKind::Slice(pats) | PatKind::Or(pats) => {
-            pats.iter().for_each(|sub| pattern_in(cx, sub, pat.span, false, false));
+        PatKind::TupleStruct(_, _, pats)
+        | PatKind::Tuple(pats)
+        | PatKind::Slice(pats)
+        | PatKind::Or(pats) => {
+            pats.iter()
+                .for_each(|sub| pattern_in(cx, sub, pat.span, false, false));
         }
         PatKind::Struct(_, _, fields, _) => {
-            fields.iter().for_each(|field| pattern_in(cx, &field.pat, pat.span, false, false));
+            fields
+                .iter()
+                .for_each(|field| pattern_in(cx, &field.pat, pat.span, false, false));
         }
         PatKind::Ident(_, _, Some(sub)) | PatKind::Deref(sub) | PatKind::Guard(sub, _) => {
             pattern_in(cx, sub, pat.span, true, false);
@@ -331,17 +460,39 @@ pub fn ty(cx: &mut EarlyCx<'_>, ty: &Ty) {
             });
             // `Fn() -> (dyn A) + B`
             let after = ty.span.with_lo(ty.span.hi).with_hi(ty.span.hi + 3);
-            let is_added = matches!(inner.kind, TyKind::ImplTrait(..) | TyKind::TraitObject(..)) && cx.text(after).trim_start().starts_with('+');
+            let is_added = matches!(inner.kind, TyKind::ImplTrait(..) | TyKind::TraitObject(..))
+                && cx.text(after).trim_start().starts_with('+');
             if !is_kept && !is_compared && !is_added {
-                report(cx, UNUSED_PARENS, ty.span, inner.span, "parentheses", "type");
+                report(
+                    cx,
+                    UNUSED_PARENS,
+                    ty.span,
+                    inner.span,
+                    "parentheses",
+                    "type",
+                );
             }
         }
         TyKind::TraitObject(bounds, _) | TyKind::ImplTrait(_, bounds) => {
             for bound in bounds {
-                let GenericBound::Trait(bound) = bound else { continue };
-                let is_plain = bound.trait_ref.path.segments.last().is_some_and(|segment| segment.args.is_none());
-                if bound.parens && is_plain && cx.edition() > Edition::E2015 && !bound.span.from_expansion() {
-                    let inner = bound.span.with_lo(bound.span.lo + 1).with_hi(bound.span.hi - 1);
+                let GenericBound::Trait(bound) = bound else {
+                    continue;
+                };
+                let is_plain = bound
+                    .trait_ref
+                    .path
+                    .segments
+                    .last()
+                    .is_some_and(|segment| segment.args.is_none());
+                if bound.parens
+                    && is_plain
+                    && cx.edition() > Edition::E2015
+                    && !bound.span.from_expansion()
+                {
+                    let inner = bound
+                        .span
+                        .with_lo(bound.span.lo + 1)
+                        .with_hi(bound.span.hi - 1);
                     report(cx, UNUSED_PARENS, bound.span, inner, "parentheses", "type");
                 }
             }

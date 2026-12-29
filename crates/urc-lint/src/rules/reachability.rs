@@ -16,7 +16,9 @@ pub fn check(cx: &BodyCx<'_>) -> FxHashSet<ExprId> {
         is_dead: false,
         dead: FxHashSet::default(),
     };
-    let is_wanted = [UNREACHABLE_CODE, UNUSED_VARIABLES, UNUSED_ASSIGNMENTS].into_iter().any(|lint| cx.wants(lint));
+    let is_wanted = [UNREACHABLE_CODE, UNUSED_VARIABLES, UNUSED_ASSIGNMENTS]
+        .into_iter()
+        .any(|lint| cx.wants(lint));
     if is_wanted && cx.types.expr_tys.iter().any(|ty| ty.is_never()) {
         walk.expr(cx.body.value);
     }
@@ -52,7 +54,10 @@ impl Walk<'_> {
         let span = self.outside(span);
         let finding = Finding::new(UNREACHABLE_CODE, span, format!("unreachable {what}"))
             .label(format!("unreachable {what}"))
-            .also(self.cx.span(by), "any code following this expression is unreachable");
+            .also(
+                self.cx.span(by),
+                "any code following this expression is unreachable",
+            );
         self.cx.lint(e, finding);
     }
 
@@ -111,7 +116,14 @@ impl Walk<'_> {
     fn expr(&mut self, e: ExprId) {
         let cx = self.cx;
         let kind = cx.kind(e);
-        let is_control = matches!(kind, ExprKind::Block(..) | ExprKind::If { .. } | ExprKind::Let { .. } | ExprKind::Loop { .. } | ExprKind::Match { .. });
+        let is_control = matches!(
+            kind,
+            ExprKind::Block(..)
+                | ExprKind::If { .. }
+                | ExprKind::Let { .. }
+                | ExprKind::Loop { .. }
+                | ExprKind::Match { .. }
+        );
         // A cast can be there to give `!` a type.
         if !is_control {
             self.warn(e, cx.span(e), "expression");
@@ -146,14 +158,21 @@ impl Walk<'_> {
                     false => State::Left(e),
                 };
             }
-            ExprKind::Match { scrutinee, arms, .. } => {
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => {
                 self.expr(*scrutinee);
                 if !cx.is_made_up(e) {
-                    arms.iter().for_each(|arm| self.warn(arm.body, cx.span(arm.body), "arm"));
+                    arms.iter()
+                        .for_each(|arm| self.warn(arm.body, cx.span(arm.body), "arm"));
                 }
                 let after = self.state;
                 self.is_dead |= after != State::Reached;
-                let mut all = if arms.is_empty() { State::Left(e) } else { State::Told };
+                let mut all = if arms.is_empty() {
+                    State::Left(e)
+                } else {
+                    State::Told
+                };
                 for arm in arms {
                     self.state = State::Reached;
                     if let Some(guard) = arm.guard {
@@ -199,7 +218,10 @@ impl Walk<'_> {
             _ => self.warn(e, cx.span(e), "expression"),
         }
         self.is_dead = was_dead;
-        let is_place = matches!(kind, ExprKind::Path(_) | ExprKind::Field(..) | ExprKind::Index(..));
+        let is_place = matches!(
+            kind,
+            ExprKind::Path(_) | ExprKind::Field(..) | ExprKind::Index(..)
+        );
         if self.state == State::Reached && cx.ty(e).is_never() && !is_place {
             self.state = State::Left(e);
         }

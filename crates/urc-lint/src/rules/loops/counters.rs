@@ -15,7 +15,9 @@ pub struct Counter {
 }
 
 pub fn counters(cx: &BodyCx<'_>, e: ExprId, found: &ForLoop) -> Vec<Counter> {
-    let ExprKind::Block(block, _) = cx.kind(found.body) else { return Vec::new() };
+    let ExprKind::Block(block, _) = cx.kind(found.body) else {
+        return Vec::new();
+    };
     let mut counters = Vec::new();
     let ends = block.stmts.iter().map(|stmt| match stmt.kind {
         StmtKind::Expr(step) => Some(step),
@@ -23,7 +25,9 @@ pub fn counters(cx: &BodyCx<'_>, e: ExprId, found: &ForLoop) -> Vec<Counter> {
     });
     for (at, step) in ends.chain([block.tail]).enumerate() {
         let Some(step) = step else { continue };
-        let ExprKind::AssignOp(BinOpKind::Add, to, by) = cx.kind(step) else { continue };
+        let ExprKind::AssignOp(BinOpKind::Add, to, by) = cx.kind(step) else {
+            continue;
+        };
         let Some(local) = cx.local(*to) else { continue };
         if !cx.is_lit(*by, 1) || !matches!(cx.ty(*to).kind(), Kind::Int(_) | Kind::Uint(_)) {
             continue;
@@ -32,18 +36,37 @@ pub fn counters(cx: &BodyCx<'_>, e: ExprId, found: &ForLoop) -> Vec<Counter> {
             match &stmt.kind {
                 StmtKind::Expr(e) => vec![*e],
                 StmtKind::Let { init, els, .. } => {
-                    let els = els.iter().flat_map(|els| els.stmts.iter().filter_map(|stmt| match stmt.kind {
-                        StmtKind::Expr(e) => Some(e),
-                        _ => None,
-                    }).chain(els.tail));
+                    let els = els.iter().flat_map(|els| {
+                        els.stmts
+                            .iter()
+                            .filter_map(|stmt| match stmt.kind {
+                                StmtKind::Expr(e) => Some(e),
+                                _ => None,
+                            })
+                            .chain(els.tail)
+                    });
                     init.iter().copied().chain(els).collect()
                 }
             }
         };
         let before: Vec<ExprId> = block.stmts[..at].iter().flat_map(part).collect();
-        let after: Vec<ExprId> = block.stmts.iter().skip(at + 1).flat_map(part).chain(block.tail.filter(|&tail| tail != step)).collect();
-        let skips = |e: ExprId| tree::any_here(cx.body, e, &mut |e| matches!(cx.kind(e), ExprKind::Continue { .. }));
-        if after.iter().any(|&e| cx.uses(e, local)) || before.iter().any(|&e| mutation(cx, e, local).is_some() || skips(e)) {
+        let after: Vec<ExprId> = block
+            .stmts
+            .iter()
+            .skip(at + 1)
+            .flat_map(part)
+            .chain(block.tail.filter(|&tail| tail != step))
+            .collect();
+        let skips = |e: ExprId| {
+            tree::any_here(cx.body, e, &mut |e| {
+                matches!(cx.kind(e), ExprKind::Continue { .. })
+            })
+        };
+        if after.iter().any(|&e| cx.uses(e, local))
+            || before
+                .iter()
+                .any(|&e| mutation(cx, e, local).is_some() || skips(e))
+        {
             continue;
         }
         if let Some(start) = start(cx, e, local) {
@@ -64,7 +87,9 @@ fn start(cx: &BodyCx<'_>, e: ExprId, local: LocalId) -> Option<ExprId> {
     let mut set = None;
     for stmt in &block.stmts {
         match &stmt.kind {
-            StmtKind::Let { pat: made, init, .. } if *made == pat => start = *init,
+            StmtKind::Let {
+                pat: made, init, ..
+            } if *made == pat => start = *init,
             StmtKind::Expr(found) if *found == e => break,
             StmtKind::Expr(found) => {
                 if let ExprKind::Assign(to, value) = cx.kind(*found)
@@ -83,7 +108,8 @@ fn start(cx: &BodyCx<'_>, e: ExprId, local: LocalId) -> Option<ExprId> {
         Some(set) => before.last() == Some(&set),
         None => before.is_empty(),
     };
-    (is_last && after.is_empty() && (!is_again || set.is_some() && before.len() == 1)).then_some(start)
+    (is_last && after.is_empty() && (!is_again || set.is_some() && before.len() == 1))
+        .then_some(start)
 }
 
 pub fn check(cx: &BodyCx<'_>, e: ExprId, found: &ForLoop) {
@@ -108,17 +134,37 @@ pub fn check(cx: &BodyCx<'_>, e: ExprId, found: &ForLoop) {
             false => cx.text_at(start, Prec::Or, outer),
         };
         let finding = match cx.range(found.iter) {
-            _ if is_zero && is_usize => {
-                finding.suggest("consider using", span, format!("{label}for ({name}, {pat}) in {iter}.enumerate()"), Applicability::Maybe)
-            }
-            Some(range) if pat == "_" && !range.closed && range.start.is_some_and(|start| cx.is_lit(start, 0)) && range.end.is_some() => {
+            _ if is_zero && is_usize => finding.suggest(
+                "consider using",
+                span,
+                format!("{label}for ({name}, {pat}) in {iter}.enumerate()"),
+                Applicability::Maybe,
+            ),
+            Some(range)
+                if pat == "_"
+                    && !range.closed
+                    && range.start.is_some_and(|start| cx.is_lit(start, 0))
+                    && range.end.is_some() =>
+            {
                 let end = cx.text_in(range.end.unwrap(), outer);
-                finding.suggest("consider using", span, format!("{label}for {name} in ({from}..).take({end})"), Applicability::Maybe)
+                finding.suggest(
+                    "consider using",
+                    span,
+                    format!("{label}for {name} in ({from}..).take({end})"),
+                    Applicability::Maybe,
+                )
             }
-            _ => finding.suggest("consider using", span, format!("{label}for ({name}, {pat}) in ({from}..).zip({iter})"), Applicability::Maybe),
+            _ => finding.suggest(
+                "consider using",
+                span,
+                format!("{label}for ({name}, {pat}) in ({from}..).zip({iter})"),
+                Applicability::Maybe,
+            ),
         };
         let finding = match is_zero && !is_usize {
-            true => finding.note(format!("`{name}` is of type `{ty}`, making it ineligible for `Iterator::enumerate`")),
+            true => finding.note(format!(
+                "`{name}` is of type `{ty}`, making it ineligible for `Iterator::enumerate`"
+            )),
             false => finding,
         };
         cx.lint(e, finding);

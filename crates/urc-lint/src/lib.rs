@@ -69,7 +69,9 @@ impl<'a> Inputs<'a> {
 
     /// Whether the text of a statement starts with an attribute.
     pub fn attributes_in(&self, span: Span) -> bool {
-        source_map().snippet(span).is_some_and(|text| text.starts_with('#'))
+        source_map()
+            .snippet(span)
+            .is_some_and(|text| text.starts_with('#'))
     }
 
     pub fn is_no_std(&self) -> bool {
@@ -112,7 +114,11 @@ fn exported(inputs: &Inputs<'_>) -> FxHashSet<DefId> {
             }
             DefKind::Enum | DefKind::Trait => left.extend(r.children(def)),
             DefKind::Struct | DefKind::Union => {
-                left.extend(r.children(def).iter().filter(|child| r.def(**child).vis == Vis::Public));
+                left.extend(
+                    r.children(def)
+                        .iter()
+                        .filter(|child| r.def(**child).vis == Vis::Public),
+                );
             }
             _ => {}
         }
@@ -120,7 +126,10 @@ fn exported(inputs: &Inputs<'_>) -> FxHashSet<DefId> {
     // `pub use … as _;` has no name.
     left.extend(r.nameless_exports());
     while let Some(def) = left.pop() {
-        if r.def(def).krate == inputs.krate && found.insert(def) && matches!(r.def_kind(def), DefKind::Enum | DefKind::Trait) {
+        if r.def(def).krate == inputs.krate
+            && found.insert(def)
+            && matches!(r.def_kind(def), DefKind::Enum | DefKind::Trait)
+        {
             left.extend(r.children(def));
         }
     }
@@ -156,7 +165,9 @@ pub(crate) fn is_reportable(inputs: &Inputs<'_>, span: Span) -> bool {
             return false;
         }
     }
-    source_map().file_of(span.lo).is_some_and(|file| file.path.is_some())
+    source_map()
+        .file_of(span.lo)
+        .is_some_and(|file| file.path.is_some())
 }
 
 /// Finds what there is to say about a crate, in the order of its source.

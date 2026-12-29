@@ -49,7 +49,10 @@ fn expected(cx: &BodyCx<'_>, call: ExprId, at: usize) -> Option<(Calls, Vec<Type
                 return Some((calls, inputs.as_slice().to_vec()));
             }
         }
-        owner = cx.hir.parent(def).filter(|&of| matches!(cx.hir.def_kind(of), DefKind::Impl { .. } | DefKind::Trait));
+        owner = cx
+            .hir
+            .parent(def)
+            .filter(|&of| matches!(cx.hir.def_kind(of), DefKind::Impl { .. } | DefKind::Trait));
     }
     None
 }
@@ -61,9 +64,11 @@ fn has_lifetimes(cx: &BodyCx<'_>, ty: Type) -> bool {
         found |= match *ty.kind() {
             Kind::Ref(..) | Kind::Dynamic(..) => true,
             Kind::Adt(def, _) => match cx.hir.get_item(def).map(|item| &item.kind) {
-                Some(ItemKind::Struct { generics, .. } | ItemKind::Union { generics, .. } | ItemKind::Enum { generics, .. }) => {
-                    !generics.lifetimes.is_empty()
-                }
+                Some(
+                    ItemKind::Struct { generics, .. }
+                    | ItemKind::Union { generics, .. }
+                    | ItemKind::Enum { generics, .. },
+                ) => !generics.lifetimes.is_empty(),
                 _ => true,
             },
             _ => false,
@@ -78,7 +83,9 @@ fn takes_any(cx: &BodyCx<'_>, def: DefId, sig: Sig, wanted: &[Type]) -> bool {
     if !wanted.iter().any(|&ty| has_lifetimes(cx, ty)) {
         return true;
     }
-    let Some(ItemKind::Fn(f)) = cx.hir.get_item(def).map(|item| &item.kind) else { return false };
+    let Some(ItemKind::Fn(f)) = cx.hir.get_item(def).map(|item| &item.kind) else {
+        return false;
+    };
     let fits = |wanted: Type, taken: Type, written: &Ty| {
         if !has_lifetimes(cx, wanted) {
             return true;
@@ -86,7 +93,9 @@ fn takes_any(cx: &BodyCx<'_>, def: DefId, sig: Sig, wanted: &[Type]) -> bool {
         let mut is_general = false;
         taken.walk(&mut |ty| is_general |= matches!(ty.kind(), Kind::Param(..) | Kind::Alias(..)));
         let mut wants_general = false;
-        wanted.walk(&mut |ty| wants_general |= matches!(ty.kind(), Kind::Param(..) | Kind::Alias(..)));
+        wanted.walk(&mut |ty| {
+            wants_general |= matches!(ty.kind(), Kind::Param(..) | Kind::Alias(..))
+        });
         // `&T` asked for and `&U` taken: the lifetime is the reference's.
         let both_refs = matches!((wanted.kind(), taken.kind()), (Kind::Ref(a, _), Kind::Ref(b, _))
             if !has_lifetimes(cx, *a) && !matches!(b.kind(), Kind::Alias(..)));
@@ -98,13 +107,22 @@ fn takes_any(cx: &BodyCx<'_>, def: DefId, sig: Sig, wanted: &[Type]) -> bool {
     };
     let written = &f.sig.inputs;
     written.len() == wanted.len()
-        && wanted.iter().zip(sig.inputs()).zip(written).all(|((&wanted, &taken), written)| fits(wanted, taken, written))
-        && f.sig.output.as_ref().is_none_or(|output| !cx.snippet(output.span).contains("'static"))
+        && wanted
+            .iter()
+            .zip(sig.inputs())
+            .zip(written)
+            .all(|((&wanted, &taken), written)| fits(wanted, taken, written))
+        && f.sig
+            .output
+            .as_ref()
+            .is_none_or(|output| !cx.snippet(output.span).contains("'static"))
 }
 
 fn lifetimes(text: &str) -> impl Iterator<Item = &str> {
     text.match_indices('\'').map(|(at, _)| {
-        let end = text[at + 1..].find(|c: char| !c.is_alphanumeric() && c != '_').map_or(text.len(), |len| at + 1 + len);
+        let end = text[at + 1..]
+            .find(|c: char| !c.is_alphanumeric() && c != '_')
+            .map_or(text.len(), |len| at + 1 + len);
         &text[at..end]
     })
 }
@@ -115,29 +133,54 @@ fn is_late(cx: &BodyCx<'_>, f: &FnItem, name: &str) -> bool {
         GenericBound::Outlives(_) | GenericBound::Captures(_) => true,
         GenericBound::Trait { trait_ref, .. } => cx.snippet(trait_ref.path.span).contains(name),
     };
-    f.generics.lifetimes.iter().any(|lifetime| lifetime.as_str() == name || lifetime.as_str() == &name[1..])
+    f.generics
+        .lifetimes
+        .iter()
+        .any(|lifetime| lifetime.as_str() == name || lifetime.as_str() == &name[1..])
         && f.generics.outlives.is_empty()
-        && !f.generics.predicates.iter().any(|predicate| match predicate {
-            WherePredicate::Bound { ty, bounds } => cx.snippet(ty.span).contains(name) || bounds.iter().any(is_bound),
-            WherePredicate::Eq { .. } => true,
-        })
+        && !f
+            .generics
+            .predicates
+            .iter()
+            .any(|predicate| match predicate {
+                WherePredicate::Bound { ty, bounds } => {
+                    cx.snippet(ty.span).contains(name) || bounds.iter().any(is_bound)
+                }
+                WherePredicate::Eq { .. } => true,
+            })
 }
 
 fn closure(cx: &BodyCx<'_>, call: ExprId, at: usize, e: ExprId, closure: &ClosureData) {
     if closure.ret.is_some() || closure.kind != ClosureKind::Closure || closure.of_closure {
         return;
     }
-    if closure.params.iter().any(|(_, ty)| ty.as_ref().is_some_and(|ty| !matches!(ty.kind, TyKind::Infer))) {
+    if closure.params.iter().any(|(_, ty)| {
+        ty.as_ref()
+            .is_some_and(|ty| !matches!(ty.kind, TyKind::Infer))
+    }) {
         return;
     }
     let (span, body) = (cx.span(e), closure.body);
     if cx.is_macro(body) {
-        let is_vec = closure.params.is_empty() && cx.text(e).split_whitespace().collect::<String>() == "||vec![]";
+        let is_vec = closure.params.is_empty()
+            && cx.text(e).split_whitespace().collect::<String>() == "||vec![]";
         if is_vec && cx.is(cx.ty(body), "Vec") {
-            let krate = if cx.inputs.is_no_std() { "alloc" } else { "std" };
+            let krate = if cx.inputs.is_no_std() {
+                "alloc"
+            } else {
+                "std"
+            };
             let finding = Finding::new(REDUNDANT_CLOSURE, span, "redundant closure");
             let help = "replace the closure with `Vec::new`";
-            cx.lint(e, finding.suggest(help, span, format!("{krate}::vec::Vec::new"), Applicability::Exact));
+            cx.lint(
+                e,
+                finding.suggest(
+                    help,
+                    span,
+                    format!("{krate}::vec::Vec::new"),
+                    Applicability::Exact,
+                ),
+            );
         }
         return;
     }
@@ -150,14 +193,32 @@ fn closure(cx: &BodyCx<'_>, call: ExprId, at: usize, e: ExprId, closure: &Closur
         is_plain && cx.ty(arg) == cx.ty_adjusted(arg)
     };
     match cx.kind(body) {
-        ExprKind::Call(f, args) if matches!(cx.kind(*f), ExprKind::Path(QPath::Resolved(..) | QPath::TypeRelative(..))) => {
-            if closure.params.len() == args.len() && closure.params.iter().zip(args.iter().copied()).all(is_passed) {
+        ExprKind::Call(f, args)
+            if matches!(
+                cx.kind(*f),
+                ExprKind::Path(QPath::Resolved(..) | QPath::TypeRelative(..))
+            ) =>
+        {
+            if closure.params.len() == args.len()
+                && closure
+                    .params
+                    .iter()
+                    .zip(args.iter().copied())
+                    .all(is_passed)
+            {
                 function(cx, call, at, e, body, *f);
             }
         }
-        ExprKind::MethodCall { receiver, args, segment, .. } => {
+        ExprKind::MethodCall {
+            receiver,
+            args,
+            segment,
+            ..
+        } => {
             let given = std::iter::once(*receiver).chain(args.iter().copied());
-            if closure.params.len() == 1 + args.len() && closure.params.iter().zip(given).all(is_passed) {
+            if closure.params.len() == 1 + args.len()
+                && closure.params.iter().zip(given).all(is_passed)
+            {
                 method(cx, call, at, e, body, segment);
             }
         }
@@ -199,7 +260,11 @@ fn function(cx: &BodyCx<'_>, call: ExprId, at: usize, e: ExprId, body: ExprId, f
             }
             match &wanted {
                 Some((_, wanted)) if takes_any(cx, def, sig, wanted) => {}
-                None if !sig.subst(args).inputs().iter().any(|&ty| has_lifetimes(cx, ty)) => {}
+                None if !sig
+                    .subst(args)
+                    .inputs()
+                    .iter()
+                    .any(|&ty| has_lifetimes(cx, ty)) => {}
                 _ => return,
             }
             match cx.hir.def_kind(def) {
@@ -214,17 +279,29 @@ fn function(cx: &BodyCx<'_>, call: ExprId, at: usize, e: ExprId, body: ExprId, f
         }
         Kind::FnPtr(sig) if !sig.unsafe_ => "function",
         Kind::Closure(of, _) => {
-            let Some(Some(made)) = cx.types.closures.get(of.index as usize).filter(|_| of.owner == cx.body.owner) else { return };
+            let Some(Some(made)) = cx
+                .types
+                .closures
+                .get(of.index as usize)
+                .filter(|_| of.owner == cx.body.owner)
+            else {
+                return;
+            };
             kind = made.kind;
             // It has lifetimes of its own.
-            if wanted.as_ref().is_none_or(|(_, wanted)| wanted.iter().any(|&ty| has_lifetimes(cx, ty))) {
+            if wanted
+                .as_ref()
+                .is_none_or(|(_, wanted)| wanted.iter().any(|&ty| has_lifetimes(cx, ty)))
+            {
                 return;
             }
             "function"
         }
         Kind::Param(..) | Kind::Adt(..) | Kind::Dynamic(..) => {
             let Some((_, wanted)) = &wanted else { return };
-            if wanted.iter().any(|&ty| has_lifetimes(cx, ty)) || matches!(ty.kind(), Kind::Adt(..)) && !cx.is(ty, "Box") {
+            if wanted.iter().any(|&ty| has_lifetimes(cx, ty))
+                || matches!(ty.kind(), Kind::Adt(..)) && !cx.is(ty, "Box")
+            {
                 return;
             }
             let inputs: Vec<Type> = match cx.kind(body) {
@@ -232,7 +309,11 @@ fn function(cx: &BodyCx<'_>, call: ExprId, at: usize, e: ExprId, body: ExprId, f
                 _ => return,
             };
             let inputs = Type::tuple(&inputs);
-            let calls = |name: &str| cx.tcx.lang_item(name).is_some_and(|trait_| cx.holds(trait_, ty, &[inputs]));
+            let calls = |name: &str| {
+                cx.tcx
+                    .lang_item(name)
+                    .is_some_and(|trait_| cx.holds(trait_, ty, &[inputs]))
+            };
             kind = match () {
                 _ if calls("fn") => Calls::Fn,
                 _ if calls("fn_mut") => Calls::FnMut,
@@ -254,40 +335,79 @@ fn function(cx: &BodyCx<'_>, call: ExprId, at: usize, e: ExprId, body: ExprId, f
         if !after.is_empty() || is_again {
             match kind {
                 Calls::FnMut => text = format!("&mut {text}"),
-                Calls::Fn if !matches!(raw.kind(), Kind::Ref(..)) && !matches!(ty.kind(), Kind::FnPtr(_)) => text = format!("&{text}"),
+                Calls::Fn
+                    if !matches!(raw.kind(), Kind::Ref(..))
+                        && !matches!(ty.kind(), Kind::FnPtr(_)) =>
+                {
+                    text = format!("&{text}")
+                }
                 _ => {}
             }
         }
     }
     let span = cx.span(e);
     let help = format!("replace the closure with the {what} itself");
-    cx.lint(e, Finding::new(REDUNDANT_CLOSURE, span, "redundant closure").suggest(help, span, text, Applicability::Exact));
+    cx.lint(
+        e,
+        Finding::new(REDUNDANT_CLOSURE, span, "redundant closure").suggest(
+            help,
+            span,
+            text,
+            Applicability::Exact,
+        ),
+    );
 }
 
 /// `|x| x.f()`
-fn method(cx: &BodyCx<'_>, call: ExprId, at: usize, e: ExprId, body: ExprId, segment: &PathSegment) {
+fn method(
+    cx: &BodyCx<'_>,
+    call: ExprId,
+    at: usize,
+    e: ExprId,
+    body: ExprId,
+    segment: &PathSegment,
+) {
     if !cx.wants(REDUNDANT_CLOSURE_FOR_METHOD_CALLS) {
         return;
     }
-    let Some(callee) = cx.types.type_dependent.get(&body) else { return };
+    let Some(callee) = cx.types.type_dependent.get(&body) else {
+        return;
+    };
     let sig = cx.tcx.fn_sig(callee.def);
     if !is_plain_fn(cx, callee.def, sig) {
         return;
     }
     match expected(cx, call, at) {
         Some((_, wanted)) if takes_any(cx, callee.def, sig, &wanted) => {}
-        None if !sig.subst(callee.args).inputs().iter().any(|&ty| has_lifetimes(cx, ty)) => {}
+        None if !sig
+            .subst(callee.args)
+            .inputs()
+            .iter()
+            .any(|&ty| has_lifetimes(cx, ty)) => {}
         _ => return,
     }
-    let Some(of) = cx.hir.parent(callee.def) else { return };
+    let Some(of) = cx.hir.parent(callee.def) else {
+        return;
+    };
     let (path, is_near) = match cx.hir.get_item(of).map(|item| &item.kind) {
         Some(ItemKind::Trait(_)) => (cx.hir.name(of).as_str().to_owned(), true),
         Some(ItemKind::Impl(implementation)) => {
             let ty = cx.tcx.type_of(of).subst(callee.args);
             let _ = implementation;
             match ty.kind() {
-                Kind::Adt(def, _) => (cx.hir.name(*def).as_str().to_owned(), matches!(cx.std_ty(ty), Some("Option" | "Result" | "Vec" | "String" | "Box"))),
-                Kind::Bool | Kind::Char | Kind::Int(_) | Kind::Uint(_) | Kind::Float(_) | Kind::Str => (ty.to_string(), true),
+                Kind::Adt(def, _) => (
+                    cx.hir.name(*def).as_str().to_owned(),
+                    matches!(
+                        cx.std_ty(ty),
+                        Some("Option" | "Result" | "Vec" | "String" | "Box")
+                    ),
+                ),
+                Kind::Bool
+                | Kind::Char
+                | Kind::Int(_)
+                | Kind::Uint(_)
+                | Kind::Float(_)
+                | Kind::Str => (ty.to_string(), true),
                 _ => (format!("<{ty}>"), !has_lifetimes(cx, ty)),
             }
         }
@@ -299,9 +419,25 @@ fn method(cx: &BodyCx<'_>, call: ExprId, at: usize, e: ExprId, body: ExprId, seg
         None => String::new(),
     };
     let text = format!("{path}::{}{args}", segment.ident.name);
-    let how = if is_near { Applicability::Exact } else { Applicability::Maybe };
-    let finding = Finding::new(REDUNDANT_CLOSURE_FOR_METHOD_CALLS, span, "redundant closure");
-    cx.lint(e, finding.suggest("replace the closure with the method itself", span, text, how));
+    let how = if is_near {
+        Applicability::Exact
+    } else {
+        Applicability::Maybe
+    };
+    let finding = Finding::new(
+        REDUNDANT_CLOSURE_FOR_METHOD_CALLS,
+        span,
+        "redundant closure",
+    );
+    cx.lint(
+        e,
+        finding.suggest(
+            "replace the closure with the method itself",
+            span,
+            text,
+            how,
+        ),
+    );
 }
 
 /// `(|| x)()`
@@ -309,12 +445,25 @@ pub fn called(cx: &BodyCx<'_>, e: ExprId, f: ExprId) {
     if !cx.wants(REDUNDANT_CLOSURE_CALL) || cx.span(e).ctxt != cx.span(f).ctxt {
         return;
     }
-    let ExprKind::Closure(id) = cx.kind(f) else { return };
+    let ExprKind::Closure(id) = cx.kind(f) else {
+        return;
+    };
     let closure = &cx.body.closures[id.index()];
     let returns = tree::any(cx.body, closure.body, &mut |e| {
-        matches!(cx.kind(e), ExprKind::Return(_) | ExprKind::Match { source: MatchSource::Try, .. })
+        matches!(
+            cx.kind(e),
+            ExprKind::Return(_)
+                | ExprKind::Match {
+                    source: MatchSource::Try,
+                    ..
+                }
+        )
     });
-    if closure.kind != ClosureKind::Closure || closure.of_closure || returns || cx.is_macro(e) && !closure.params.is_empty() {
+    if closure.kind != ClosureKind::Closure
+        || closure.of_closure
+        || returns
+        || cx.is_macro(e) && !closure.params.is_empty()
+    {
         return;
     }
     let mut whole = e;
@@ -327,16 +476,30 @@ pub fn called(cx: &BodyCx<'_>, e: ExprId, f: ExprId) {
         body = cx.body.closures[id.index()].body;
     }
     let span = cx.span(whole);
-    let finding = Finding::new(REDUNDANT_CLOSURE_CALL, span, "try not to call a closure in the expression where it is declared");
+    let finding = Finding::new(
+        REDUNDANT_CLOSURE_CALL,
+        span,
+        "try not to call a closure in the expression where it is declared",
+    );
     if !closure.params.is_empty() {
         cx.lint(whole, finding);
         return;
     }
     let text = match cx.kind(body) {
-        ExprKind::Block(Block { stmts, tail: Some(tail), .. }, None) if stmts.is_empty() => cx.text_at(*tail, Prec::Postfix, span),
+        ExprKind::Block(
+            Block {
+                stmts,
+                tail: Some(tail),
+                ..
+            },
+            None,
+        ) if stmts.is_empty() => cx.text_at(*tail, Prec::Postfix, span),
         _ => cx.text_at(body, Prec::Prefix, span),
     };
-    cx.lint(whole, finding.suggest("try doing something like", span, text, Applicability::Exact));
+    cx.lint(
+        whole,
+        finding.suggest("try doing something like", span, text, Applicability::Exact),
+    );
 }
 
 /// `let f = |x| …; y = f(1);`
@@ -345,7 +508,11 @@ pub fn called_once(cx: &BodyCx<'_>, block: ExprId, stmts: &[Stmt]) {
         return;
     }
     for pair in stmts.windows(2) {
-        if let StmtKind::Let { pat, init: Some(init), .. } = &pair[0].kind
+        if let StmtKind::Let {
+            pat,
+            init: Some(init),
+            ..
+        } = &pair[0].kind
             && let ExprKind::Closure(_) = cx.kind(*init)
             && let Some(local) = cx.pat_local(*pat)
             && let StmtKind::Expr(second) = pair[1].kind
@@ -355,7 +522,10 @@ pub fn called_once(cx: &BodyCx<'_>, block: ExprId, stmts: &[Stmt]) {
             && cx.count_uses(block, local) == 1
         {
             let message = "closure called just once immediately after it was declared";
-            cx.lint(second, Finding::new(REDUNDANT_CLOSURE_CALL, cx.span(second), message));
+            cx.lint(
+                second,
+                Finding::new(REDUNDANT_CLOSURE_CALL, cx.span(second), message),
+            );
         }
     }
 }

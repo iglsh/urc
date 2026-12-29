@@ -166,7 +166,11 @@ impl Setting for Vec<Disallowed> {
             path: String::new(),
             reason: None,
         };
-        value.as_array()?.iter().map(|value| Disallowed::read(value, &none)).collect()
+        value
+            .as_array()?
+            .iter()
+            .map(|value| Disallowed::read(value, &none))
+            .collect()
     }
 }
 
@@ -233,7 +237,9 @@ fn toml(text: &str) -> Result<Map<String, Value>, String> {
             parser.expect(']')?;
             if is_array {
                 parser.expect(']')?;
-                let list = root.entry(name.clone()).or_insert_with(|| Value::Array(Vec::new()));
+                let list = root
+                    .entry(name.clone())
+                    .or_insert_with(|| Value::Array(Vec::new()));
                 if let Value::Array(list) = list {
                     list.push(Value::Object(Map::new()));
                 }
@@ -267,7 +273,11 @@ impl Toml<'_> {
     fn skip(&mut self, lines: bool) {
         while let Some(c) = self.peek() {
             match c {
-                '#' => self.at += self.text[self.at..].find('\n').unwrap_or(self.text.len() - self.at),
+                '#' => {
+                    self.at += self.text[self.at..]
+                        .find('\n')
+                        .unwrap_or(self.text.len() - self.at)
+                }
                 '\n' if !lines => return,
                 c if c.is_whitespace() => self.at += c.len_utf8(),
                 _ => return,
@@ -373,7 +383,8 @@ impl Toml<'_> {
                 }
             }
             _ => {
-                let is_word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_' | '.');
+                let is_word =
+                    |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '+' | '_' | '.');
                 let end = rest.find(|c| !is_word(c)).unwrap_or(rest.len());
                 self.at += end;
                 let word = rest[..end].replace('_', "");

@@ -43,7 +43,9 @@ fn in_debug(cx: &BodyCx<'_>) -> bool {
     while let Some(def) = around {
         if let Some(ItemKind::Impl(i)) = cx.hir.get_item(def).map(|item| &item.kind)
             && let Some(of) = i.of_trait.as_ref().and_then(|of| of.path.res.def_id())
-            && cx.std_name(of).is_some_and(|name| name.ends_with("::Debug"))
+            && cx
+                .std_name(of)
+                .is_some_and(|name| name.ends_with("::Debug"))
         {
             return true;
         }
@@ -53,7 +55,15 @@ fn in_debug(cx: &BodyCx<'_>) -> bool {
 }
 
 fn has_debug(format: &Format<'_>) -> bool {
-    (format.args.template.iter()).any(|piece| matches!(piece, FormatPiece::Placeholder { trait_: FormatTrait::Debug, .. }))
+    (format.args.template.iter()).any(|piece| {
+        matches!(
+            piece,
+            FormatPiece::Placeholder {
+                trait_: FormatTrait::Debug,
+                ..
+            }
+        )
+    })
 }
 
 fn debug_hole(format: &Format<'_>) -> Span {
@@ -61,7 +71,9 @@ fn debug_hole(format: &Format<'_>) -> Span {
         FormatPiece::Placeholder { trait_, .. } => Some(*trait_),
         FormatPiece::Literal(_) => None,
     });
-    let index = traits.into_iter().position(|trait_| trait_ == FormatTrait::Debug);
+    let index = traits
+        .into_iter()
+        .position(|trait_| trait_ == FormatTrait::Debug);
     match (index, &format.literal) {
         (Some(index), Some(literal)) => literal.holes[index].span,
         _ => format.call,
@@ -75,7 +87,10 @@ fn empty_line(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal
     }
     let (lint, start) = match format.name {
         "println" | "eprintln" => (PRINTLN_EMPTY_STRING, literal.span),
-        "writeln" if literal.index == 1 => (WRITELN_EMPTY_STRING, literal.span.with_lo(literal.parts[0].hi)),
+        "writeln" if literal.index == 1 => (
+            WRITELN_EMPTY_STRING,
+            literal.span.with_lo(literal.parts[0].hi),
+        ),
         _ => return,
     };
     let message = format!("empty string literal in `{}!`", format.name);
@@ -83,7 +98,15 @@ fn empty_line(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal
         "," => start.with_hi(start.hi + 1),
         _ => start,
     };
-    cx.lint(e, Finding::new(lint, format.call, message).suggest("remove the empty string", removed, "", Applicability::Exact));
+    cx.lint(
+        e,
+        Finding::new(lint, format.call, message).suggest(
+            "remove the empty string",
+            removed,
+            "",
+            Applicability::Exact,
+        ),
+    );
 }
 
 /// `print!("…\n")`
@@ -100,7 +123,10 @@ fn newline(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal) {
         })
     };
     let is_last = matches!(format.args.template.last(), Some(FormatPiece::Literal(last)) if last.as_str().ends_with('\n'));
-    let count = texts().flat_map(str::chars).filter(|c| matches!(c, '\r' | '\n')).count();
+    let count = texts()
+        .flat_map(str::chars)
+        .filter(|c| matches!(c, '\r' | '\n'))
+        .count();
     if !is_last || count != 1 {
         return;
     }
@@ -117,10 +143,26 @@ fn newline(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal) {
         let removed = match is_all {
             true if literal.index > 0 => literal.span.with_lo(literal.parts[literal.index - 1].hi),
             true => literal.span,
-            false => literal.span.with_lo(end - line_end.len() as u32).with_hi(end),
+            false => literal
+                .span
+                .with_lo(end - line_end.len() as u32)
+                .with_hi(end),
         };
-        let edits = vec![(format.call.with_lo(format.call.lo + bang).with_hi(format.call.lo + bang), "ln".to_owned()), (removed, String::new())];
-        finding = finding.suggest_all(format!("use `{name}ln!` instead"), edits, Applicability::Exact);
+        let edits = vec![
+            (
+                format
+                    .call
+                    .with_lo(format.call.lo + bang)
+                    .with_hi(format.call.lo + bang),
+                "ln".to_owned(),
+            ),
+            (removed, String::new()),
+        ];
+        finding = finding.suggest_all(
+            format!("use `{name}ln!` instead"),
+            edits,
+            Applicability::Exact,
+        );
     }
     cx.lint(e, finding);
 }
@@ -135,15 +177,23 @@ fn placeholders<'a>(format: &Format<'a>) -> Vec<(usize, FormatTrait, &'a FormatS
 }
 
 fn uses(format: &Format<'_>, index: usize) -> usize {
-    let counted = |count: &Option<FormatCount>| usize::from(matches!(count, Some(FormatCount::Arg(at)) if *at == index));
+    let counted = |count: &Option<FormatCount>| {
+        usize::from(matches!(count, Some(FormatCount::Arg(at)) if *at == index))
+    };
     (placeholders(format).iter())
-        .map(|(arg, _, spec)| usize::from(*arg == index) + counted(&spec.width) + counted(&spec.precision))
+        .map(|(arg, _, spec)| {
+            usize::from(*arg == index) + counted(&spec.width) + counted(&spec.precision)
+        })
         .sum()
 }
 
 /// `println!("{}", "literal")`
 fn written(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal) {
-    let lint = if format.name.starts_with("write") { WRITE_LITERAL } else { PRINT_LITERAL };
+    let lint = if format.name.starts_with("write") {
+        WRITE_LITERAL
+    } else {
+        PRINT_LITERAL
+    };
     if !cx.wants(lint) {
         return;
     }
@@ -152,22 +202,33 @@ fn written(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal) {
     let mut is_simple = literal.holes.iter().all(|hole| hole.argument.is_empty());
     for (hole, (index, trait_, spec)) in literal.holes.iter().zip(placeholders(format)) {
         let arg = format.args.args[index];
-        if trait_ != FormatTrait::Display || *spec != FormatSpec::default() || uses(format, index) != 1 {
+        if trait_ != FormatTrait::Display
+            || *spec != FormatSpec::default()
+            || uses(format, index) != 1
+        {
             continue;
         }
         let span = cx.span(arg);
         if literal.is_raw && cx.snippet(span).contains('\\') {
             continue;
         }
-        let Some(lit) = cx.lit(arg).filter(|_| !span.from_expansion()) else { continue };
+        let Some(lit) = cx.lit(arg).filter(|_| !span.from_expansion()) else {
+            continue;
+        };
         let text = cx.snippet(span);
         let new = match lit.kind {
-            urc_syntax::token::LitKind::Str => text.strip_prefix('"').and_then(|text| text.strip_suffix('"')).map(str::to_owned),
+            urc_syntax::token::LitKind::Str => text
+                .strip_prefix('"')
+                .and_then(|text| text.strip_suffix('"'))
+                .map(str::to_owned),
             urc_syntax::token::LitKind::StrRaw(_) => None,
             urc_syntax::token::LitKind::Char => match text {
                 "'\"'" => Some("\\\"".to_owned()),
                 "'\\''" => Some("'".to_owned()),
-                _ => text.strip_prefix('\'').and_then(|text| text.strip_suffix('\'')).map(str::to_owned),
+                _ => text
+                    .strip_prefix('\'')
+                    .and_then(|text| text.strip_suffix('\''))
+                    .map(str::to_owned),
             },
             urc_syntax::token::LitKind::Bool => Some(text.to_owned()),
             _ => continue,
@@ -177,7 +238,10 @@ fn written(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal) {
         match (new, written) {
             (Some(new), Some(at)) if !literal.is_raw => {
                 edits.push((hole.span, new.replace('{', "{{").replace('}', "}}")));
-                edits.push((span.with_lo(literal.parts[literal.index + at].hi), String::new()));
+                edits.push((
+                    span.with_lo(literal.parts[literal.index + at].hi),
+                    String::new(),
+                ));
             }
             _ => is_simple = false,
         }
@@ -207,21 +271,37 @@ fn whole(cx: &BodyCx<'_>, e: ExprId, call: Span) -> ExprId {
         }
         false
     };
-    cx.around(e).take_while(|&e| is_inside(e)).last().unwrap_or(e)
+    cx.around(e)
+        .take_while(|&e| is_inside(e))
+        .last()
+        .unwrap_or(e)
 }
 
 fn useless(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>) {
     if !cx.wants(USELESS_FORMAT) {
         return;
     }
-    let Some(literal) = &format.literal else { return };
+    let Some(literal) = &format.literal else {
+        return;
+    };
     let outer = whole(cx, e, format.call);
     let borrowed = cx.parent(outer).filter(|&parent| {
-        matches!(cx.kind(parent), ExprKind::AddrOf(BorrowKind::Ref, Mutability::Not, _)) && !cx.span(parent).from_expansion()
+        matches!(
+            cx.kind(parent),
+            ExprKind::AddrOf(BorrowKind::Ref, Mutability::Not, _)
+        ) && !cx.span(parent).from_expansion()
     });
     let report = |span, what: &str, text: String| {
         let finding = Finding::new(USELESS_FORMAT, span, "useless use of `format!`");
-        cx.lint(outer, finding.suggest(format!("consider using {what}"), span, text, Applicability::Exact));
+        cx.lint(
+            outer,
+            finding.suggest(
+                format!("consider using {what}"),
+                span,
+                text,
+                Applicability::Exact,
+            ),
+        );
     };
     match (format.args.args.as_slice(), format.args.template.as_slice()) {
         ([], []) => report(format.call, "`String::new()`", "String::new()".to_owned()),
@@ -236,8 +316,18 @@ fn useless(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>) {
             }
         }
         (&[arg], pieces) => {
-            let mut left = pieces.iter().filter(|piece| !matches!(piece, FormatPiece::Literal(text) if text.as_str().is_empty()));
-            let (Some(FormatPiece::Placeholder { trait_: FormatTrait::Display, spec, .. }), None) = (left.next(), left.next()) else {
+            let mut left = pieces.iter().filter(
+                |piece| !matches!(piece, FormatPiece::Literal(text) if text.as_str().is_empty()),
+            );
+            let (
+                Some(FormatPiece::Placeholder {
+                    trait_: FormatTrait::Display,
+                    spec,
+                    ..
+                }),
+                None,
+            ) = (left.next(), left.next())
+            else {
                 return;
             };
             let ty = cx.peel_refs(cx.ty(arg));
@@ -247,7 +337,9 @@ fn useless(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>) {
             // `{name}`: what's inside of the braces is its place.
             let text = match literal.holes[0].argument {
                 "" => cx.text_in(arg, format.call),
-                name if name.starts_with(|c: char| c.is_ascii_digit()) => cx.text_in(arg, format.call),
+                name if name.starts_with(|c: char| c.is_ascii_digit()) => {
+                    cx.text_in(arg, format.call)
+                }
                 name => match literal.after() {
                     [] => name,
                     _ => cx.text_in(arg, format.call),
@@ -263,7 +355,11 @@ fn useless(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>) {
                     report(cx.span(parent), "the argument directly", text.to_owned())
                 }
                 _ if is_new => report(format.call, "`.to_string()`", text.to_owned()),
-                _ if cx.precedence(arg) < Prec::Postfix => report(format.call, "`.to_string()`", format!("({text}).to_string()")),
+                _ if cx.precedence(arg) < Prec::Postfix => report(
+                    format.call,
+                    "`.to_string()`",
+                    format!("({text}).to_string()"),
+                ),
                 _ => report(format.call, "`.to_string()`", format!("{text}.to_string()")),
             }
         }
@@ -278,23 +374,40 @@ fn arguments(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>) {
         let ty = cx.peel_refs(cx.ty(arg));
         let place = hole(at).map_or(format.call, |hole| hole.span);
         if *spec != FormatSpec::default() && cx.is(ty, "Arguments") {
-            let mut finding = Finding::new(UNUSED_FORMAT_SPECS, place, "format specifiers have no effect on `format_args!()`");
+            let mut finding = Finding::new(
+                UNUSED_FORMAT_SPECS,
+                place,
+                "format specifiers have no effect on `format_args!()`",
+            );
             if let Some(hole) = hole(at).filter(|hole| !hole.spec.is_empty()) {
-                let spec = hole.span.with_lo(hole.span.hi - 1 - hole.spec.len() as u32).with_hi(hole.span.hi - 1);
+                let spec = hole
+                    .span
+                    .with_lo(hole.span.hi - 1 - hole.spec.len() as u32)
+                    .with_hi(hole.span.hi - 1);
                 let help = "if the current behavior is intentional, remove the format specifiers";
                 finding = finding.suggest(help, spec, "", Applicability::Maybe);
             }
             cx.lint(e, finding);
         }
         let least = match trait_ {
-            FormatTrait::LowerHex | FormatTrait::UpperHex | FormatTrait::Octal | FormatTrait::Binary if spec.alternate => 4,
+            FormatTrait::LowerHex
+            | FormatTrait::UpperHex
+            | FormatTrait::Octal
+            | FormatTrait::Binary
+                if spec.alternate =>
+            {
+                4
+            }
             FormatTrait::LowerExp | FormatTrait::UpperExp | FormatTrait::Pointer => 4,
             _ => 0,
         };
         if matches!(spec.width, Some(FormatCount::Literal(width)) if width < least) {
             let message = "format width has no effect on the output for this format trait";
             let help = format!("consider removing the width or increasing it to at least {least}");
-            cx.lint(e, Finding::new(UNUSED_FORMAT_SPECS, place, message).help(help));
+            cx.lint(
+                e,
+                Finding::new(UNUSED_FORMAT_SPECS, place, message).help(help),
+            );
         }
         borrowed(cx, format, trait_, arg);
         for count in [&spec.width, &spec.precision] {
@@ -302,18 +415,34 @@ fn arguments(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>) {
                 borrowed(cx, format, FormatTrait::Display, format.args.args[*index]);
             }
         }
-        if trait_ == FormatTrait::Display && *spec == FormatSpec::default() && uses(format, index) == 1 {
+        if trait_ == FormatTrait::Display
+            && *spec == FormatSpec::default()
+            && uses(format, index) == 1
+        {
             formatted(cx, format, arg);
             to_string(cx, format, arg);
         }
-        if trait_ == FormatTrait::Debug && matches!(cx.std_ty(ty), Some("OsStr" | "OsString" | "Path" | "PathBuf")) && is_written(format, cx.span(arg)) && cx.msrv(1, 87) {
+        if trait_ == FormatTrait::Debug
+            && matches!(
+                cx.std_ty(ty),
+                Some("OsStr" | "OsString" | "Path" | "PathBuf")
+            )
+            && is_written(format, cx.span(arg))
+            && cx.msrv(1, 87)
+        {
             let message = format!("unnecessary `Debug` formatting in `{}!` args", format.name);
             let finding = Finding::new(UNNECESSARY_DEBUG_FORMATTING, cx.span(arg), message);
             let finding = finding.help("use `Display` formatting and change this to `.display()`");
             cx.lint(e, finding.note("switching to `Display` formatting will change how the value is shown; escaped characters will no longer be escaped and surrounding quotes will be removed"));
         }
-        if trait_ == FormatTrait::Pointer || trait_ == FormatTrait::Debug && matches!(ty.kind(), Kind::RawPtr(..) | Kind::FnPtr(_)) {
-            cx.lint(e, Finding::new(POINTER_FORMAT, place, "pointer formatting detected"));
+        if trait_ == FormatTrait::Pointer
+            || trait_ == FormatTrait::Debug
+                && matches!(ty.kind(), Kind::RawPtr(..) | Kind::FnPtr(_))
+        {
+            cx.lint(
+                e,
+                Finding::new(POINTER_FORMAT, place, "pointer formatting detected"),
+            );
         }
     }
 }
@@ -338,7 +467,9 @@ fn borrowed(cx: &BodyCx<'_>, format: &Format<'_>, trait_: FormatTrait, arg: Expr
         }
         peeled = *inner;
     }
-    if peeled == arg || cx.span(peeled).from_expansion() && cx.text_in(peeled, format.call).is_empty() {
+    if peeled == arg
+        || cx.span(peeled).from_expansion() && cx.text_in(peeled, format.call).is_empty()
+    {
         return;
     }
     let help = match (shared, mutable) {
@@ -346,13 +477,27 @@ fn borrowed(cx: &BodyCx<'_>, format: &Format<'_>, trait_: FormatTrait, arg: Expr
         (_, true) => "remove the redundant `&mut`",
         _ => "remove the redundant `&`",
     };
-    let finding = Finding::new(USELESS_BORROWS_IN_FORMATTING, cx.span(arg), format!("redundant reference in `{}!` argument", format.name));
-    cx.lint(arg, finding.suggest(help, cx.span(arg), cx.text_in(peeled, format.call), Applicability::Exact));
+    let finding = Finding::new(
+        USELESS_BORROWS_IN_FORMATTING,
+        cx.span(arg),
+        format!("redundant reference in `{}!` argument", format.name),
+    );
+    cx.lint(
+        arg,
+        finding.suggest(
+            help,
+            cx.span(arg),
+            cx.text_in(peeled, format.call),
+            Applicability::Exact,
+        ),
+    );
 }
 
 fn formatted(cx: &BodyCx<'_>, format: &Format<'_>, arg: ExprId) {
     let span = cx.span(arg);
-    if !cx.wants(FORMAT_IN_FORMAT_ARGS) || super::methods::strings::macro_name(cx, arg) != Some("format") {
+    if !cx.wants(FORMAT_IN_FORMAT_ARGS)
+        || super::methods::strings::macro_name(cx, arg) != Some("format")
+    {
         return;
     }
     let call = span.ctxt.outer_expn().data().call_site;
@@ -360,9 +505,15 @@ fn formatted(cx: &BodyCx<'_>, format: &Format<'_>, arg: ExprId) {
         return;
     }
     let message = format!("`format!` in `{}!` args", format.name);
-    let help = format!("combine the `format!(..)` arguments with the outer `{}!(..)` call", format.name);
+    let help = format!(
+        "combine the `format!(..)` arguments with the outer `{}!(..)` call",
+        format.name
+    );
     let finding = Finding::new(FORMAT_IN_FORMAT_ARGS, format.call, message).help(help);
-    cx.lint(arg, finding.help("or consider changing `format!` to `format_args!`"));
+    cx.lint(
+        arg,
+        finding.help("or consider changing `format!` to `format_args!`"),
+    );
 }
 
 /// `println!("{}", x.to_string())`
@@ -370,7 +521,9 @@ fn to_string(cx: &BodyCx<'_>, format: &Format<'_>, arg: ExprId) {
     if !cx.wants(TO_STRING_IN_FORMAT_ARGS) || !is_written(format, cx.span(arg)) {
         return;
     }
-    let Some(m) = cx.std_method(arg, "ToString::to_string") else { return };
+    let Some(m) = cx.std_method(arg, "ToString::to_string") else {
+        return;
+    };
     // The reference that's dereferenced for the call isn't always there to be shown.
     let ty = cx.ty(m.receiver);
     let peeled = cx.peel_refs(ty);
@@ -378,17 +531,36 @@ fn to_string(cx: &BodyCx<'_>, format: &Format<'_>, arg: ExprId) {
     if !cx.implements(adjusted, "Display") {
         return;
     }
-    let message = format!("`to_string` applied to a type that implements `Display` in `{}!` args", format.name);
+    let message = format!(
+        "`to_string` applied to a type that implements `Display` in `{}!` args",
+        format.name
+    );
     let from = cx.span(arg).with_lo(cx.span(m.receiver).hi);
     let finding = if peeled == adjusted || cx.implements(peeled, "Display") && peeled == adjusted {
-        Finding::new(TO_STRING_IN_FORMAT_ARGS, from, message).suggest("remove this", from, "", Applicability::Exact)
+        Finding::new(TO_STRING_IN_FORMAT_ARGS, from, message).suggest(
+            "remove this",
+            from,
+            "",
+            Applicability::Exact,
+        )
     } else {
         // It's reached through `Deref`.
         let steps = cx.types.adjustments.get(&m.receiver);
-        let is_deref = |step: &&urc_ty::typeck::Adjustment| matches!(step.kind, urc_ty::typeck::Adjust::Deref(_));
+        let is_deref = |step: &&urc_ty::typeck::Adjustment| {
+            matches!(step.kind, urc_ty::typeck::Adjust::Deref(_))
+        };
         let derefs = steps.map_or(0, |steps| steps.iter().filter(is_deref).count());
-        let text = format!("{}{}", "*".repeat(derefs), cx.text_at(m.receiver, Prec::Prefix, format.call));
-        Finding::new(TO_STRING_IN_FORMAT_ARGS, cx.span(arg), message).suggest("use this", cx.span(arg), text, Applicability::Exact)
+        let text = format!(
+            "{}{}",
+            "*".repeat(derefs),
+            cx.text_at(m.receiver, Prec::Prefix, format.call)
+        );
+        Finding::new(TO_STRING_IN_FORMAT_ARGS, cx.span(arg), message).suggest(
+            "use this",
+            cx.span(arg),
+            text,
+            Applicability::Exact,
+        )
     };
     cx.lint(arg, finding);
 }
@@ -396,12 +568,28 @@ fn to_string(cx: &BodyCx<'_>, format: &Format<'_>, arg: ExprId) {
 fn trailing_comma(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>) {
     let text = cx.snippet(format.call);
     let trim = |text: &'static str| text.trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
-    let Some(inside) = text.strip_suffix([')', ']', '}']).map(trim).and_then(|text| text.strip_suffix(',')) else { return };
+    let Some(inside) = text
+        .strip_suffix([')', ']', '}'])
+        .map(trim)
+        .and_then(|text| text.strip_suffix(','))
+    else {
+        return;
+    };
     let inside = trim(inside);
     if !inside.ends_with('\n') {
-        let span = format.call.with_lo(format.call.lo + inside.len() as u32).with_hi(format.call.hi - 1);
-        let finding = Finding::new(UNNECESSARY_TRAILING_COMMA, span, "unnecessary trailing comma");
-        cx.lint(e, finding.suggest("remove the trailing comma", span, "", Applicability::Exact));
+        let span = format
+            .call
+            .with_lo(format.call.lo + inside.len() as u32)
+            .with_hi(format.call.hi - 1);
+        let finding = Finding::new(
+            UNNECESSARY_TRAILING_COMMA,
+            span,
+            "unnecessary trailing comma",
+        );
+        cx.lint(
+            e,
+            finding.suggest("remove the trailing comma", span, "", Applicability::Exact),
+        );
     }
 }
 
@@ -410,7 +598,16 @@ fn uninlined(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal)
     if !cx.wants(UNINLINED_FORMAT_ARGS) || !cx.msrv(1, 58) || literal.span.from_expansion() {
         return;
     }
-    let is_panic = matches!(format.name, "panic" | "assert" | "debug_assert" | "assert_eq" | "assert_ne" | "debug_assert_eq" | "debug_assert_ne");
+    let is_panic = matches!(
+        format.name,
+        "panic"
+            | "assert"
+            | "debug_assert"
+            | "assert_eq"
+            | "assert_ne"
+            | "debug_assert_eq"
+            | "debug_assert_ne"
+    );
     if is_panic && cx.hir.edition_of(cx.def) < urc_span::Edition::E2021 {
         return;
     }
@@ -427,7 +624,10 @@ fn uninlined(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal)
         }
         if is_plain {
             let end = hole.span.lo + 1 + (hole.span.hi - hole.span.lo - 2 - hole.spec.len() as u32);
-            edits.push((hole.span.with_lo(hole.span.lo + 1).with_hi(end), cx.text(arg).to_owned()));
+            edits.push((
+                hole.span.with_lo(hole.span.lo + 1).with_hi(end),
+                cx.text(arg).to_owned(),
+            ));
             inlined[index] = true;
         } else if !is_captured {
             // Some that can't be, some that can: that would be mixed.
@@ -439,15 +639,34 @@ fn uninlined(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal)
     if edits.is_empty() {
         return;
     }
-    for (&arg, _) in format.args.args.iter().zip(inlined).filter(|(_, inlined)| *inlined) {
+    for (&arg, _) in format
+        .args
+        .args
+        .iter()
+        .zip(inlined)
+        .filter(|(_, inlined)| *inlined)
+    {
         let span = cx.span(arg);
-        let part = literal.after().iter().position(|part| part.lo <= span.lo && span.hi <= part.hi);
+        let part = literal
+            .after()
+            .iter()
+            .position(|part| part.lo <= span.lo && span.hi <= part.hi);
         let Some(part) = part else { return };
         let whole = literal.after()[part];
-        edits.push((whole.with_lo(literal.parts[literal.index + part].hi), String::new()));
+        edits.push((
+            whole.with_lo(literal.parts[literal.index + part].hi),
+            String::new(),
+        ));
     }
     let message = "variables can be used directly in the `format!` string";
-    cx.lint(e, Finding::new(UNINLINED_FORMAT_ARGS, format.call, message).suggest_all("change this to", edits, Applicability::Exact));
+    cx.lint(
+        e,
+        Finding::new(UNINLINED_FORMAT_ARGS, format.call, message).suggest_all(
+            "change this to",
+            edits,
+            Applicability::Exact,
+        ),
+    );
 }
 
 /// `println!("{:1$}", x, width)`
@@ -455,19 +674,25 @@ fn counted(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal) {
     let args = &format.args.args;
     let names: Vec<_> = (args.iter())
         .map(|&arg| match cx.kind(arg) {
-            ExprKind::Path(QPath::Resolved(None, path)) if path.segments.len() == 1 && path.segments[0].args.is_none() => {
+            ExprKind::Path(QPath::Resolved(None, path))
+                if path.segments.len() == 1 && path.segments[0].args.is_none() =>
+            {
                 Some(path.segments[0].ident.as_str())
             }
             _ => None,
         })
         .collect();
-    let captured = |arg: ExprId| literal.span.lo <= cx.span(arg).lo && cx.span(arg).hi <= literal.span.hi;
+    let captured =
+        |arg: ExprId| literal.span.lo <= cx.span(arg).lo && cx.span(arg).hi <= literal.span.hi;
     let written = args.iter().filter(|&&arg| !captured(arg)).count();
     // All or none.
     if written == 0 || written != literal.after().len() || names.iter().any(Option::is_none) {
         return;
     }
-    if args.iter().any(|&arg| !captured(arg) && !is_written(format, cx.span(arg))) {
+    if args
+        .iter()
+        .any(|&arg| !captured(arg) && !is_written(format, cx.span(arg)))
+    {
         return;
     }
     let mut edits = Vec::new();
@@ -476,12 +701,16 @@ fn counted(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal) {
         let mut text = hole.spec.to_owned();
         let counts = [(&spec.width, false), (&spec.precision, true)];
         for (count, is_precision) in counts {
-            let Some(FormatCount::Arg(at)) = count else { continue };
+            let Some(FormatCount::Arg(at)) = count else {
+                continue;
+            };
             let start = match is_precision {
                 true => text.rfind('.').map(|dot| dot + 1),
                 false => {
                     let end = text.find('$');
-                    end.and_then(|end| Some(text[..end].rfind(|c: char| !c.is_alphanumeric() && c != '_')? + 1))
+                    end.and_then(|end| {
+                        Some(text[..end].rfind(|c: char| !c.is_alphanumeric() && c != '_')? + 1)
+                    })
                 }
             };
             let Some(start) = start else { return };
@@ -498,20 +727,40 @@ fn counted(cx: &BodyCx<'_>, e: ExprId, format: &Format<'_>, literal: &Literal) {
             edits.push((hole.span, new));
         }
     }
-    let last = literal.after().last().map_or(literal.span.hi, |part| part.hi);
-    edits.push((literal.span.with_lo(literal.span.hi).with_hi(last), String::new()));
+    let last = literal
+        .after()
+        .last()
+        .map_or(literal.span.hi, |part| part.hi);
+    edits.push((
+        literal.span.with_lo(literal.span.hi).with_hi(last),
+        String::new(),
+    ));
     let message = "variables can be used directly in the `format!` string";
-    cx.lint(e, Finding::new(UNINLINED_FORMAT_ARGS, format.call, message).suggest_all("change this to", edits, Applicability::Exact));
+    cx.lint(
+        e,
+        Finding::new(UNINLINED_FORMAT_ARGS, format.call, message).suggest_all(
+            "change this to",
+            edits,
+            Applicability::Exact,
+        ),
+    );
 }
 
 /// `write!(stderr(), …).unwrap()`
 pub fn explicit_write(cx: &BodyCx<'_>, e: ExprId) {
-    let Some(m) = cx.std_method(e, "Result::unwrap") else { return };
+    let Some(m) = cx.std_method(e, "Result::unwrap") else {
+        return;
+    };
     if !cx.wants(EXPLICIT_WRITE) || cx.span(e).from_expansion() {
         return;
     }
     let written = cx.peel_blocks(m.receiver);
-    let Some(w) = cx.method(written).filter(|w| w.name == "write_fmt" && w.args.len() == 1) else { return };
+    let Some(w) = cx
+        .method(written)
+        .filter(|w| w.name == "write_fmt" && w.args.len() == 1)
+    else {
+        return;
+    };
     let to = cx.peel_refs_of(w.receiver);
     let (stream, prefix) = match cx.std_call(to) {
         Some("stdio::stdout" | "io::stdout") => ("stdout", ""),
@@ -521,13 +770,27 @@ pub fn explicit_write(cx: &BodyCx<'_>, e: ExprId) {
     let macro_name = super::methods::strings::macro_name(cx, written);
     let (used, new) = match macro_name {
         Some(name @ ("write" | "writeln")) => {
-            let new = if name == "writeln" { "println" } else { "print" };
-            (format!("{name}!({stream}(), ...)"), format!("{prefix}{new}"))
+            let new = if name == "writeln" {
+                "println"
+            } else {
+                "print"
+            };
+            (
+                format!("{name}!({stream}(), ...)"),
+                format!("{prefix}{new}"),
+            )
         }
-        None => (format!("{stream}().write_fmt(...)"), format!("{prefix}print")),
+        None => (
+            format!("{stream}().write_fmt(...)"),
+            format!("{prefix}print"),
+        ),
         _ => return,
     };
-    let mut finding = Finding::new(EXPLICIT_WRITE, cx.span(e), format!("use of `{used}.unwrap()`"));
+    let mut finding = Finding::new(
+        EXPLICIT_WRITE,
+        cx.span(e),
+        format!("use of `{used}.unwrap()`"),
+    );
     if let Some(format) = cx.format(w.args[0])
         && let Some(literal) = &format.literal
     {
@@ -538,19 +801,33 @@ pub fn explicit_write(cx: &BodyCx<'_>, e: ExprId) {
         let mut inside = cx.snippet(literal.span.with_hi(end)).to_owned();
         if !new.ends_with("ln") && !literal.is_raw && text.ends_with("\\n") {
             new += "ln";
-            inside = format!("{}\"{}", &text[..text.len() - 2], cx.snippet(literal.span.with_lo(literal.span.hi).with_hi(end)));
+            inside = format!(
+                "{}\"{}",
+                &text[..text.len() - 2],
+                cx.snippet(literal.span.with_lo(literal.span.hi).with_hi(end))
+            );
         }
         if inside == "\"\"" {
             inside.clear();
         }
-        finding = finding.suggest("try", cx.span(e), format!("{new}!({inside})"), Applicability::Exact);
+        finding = finding.suggest(
+            "try",
+            cx.span(e),
+            format!("{new}!({inside})"),
+            Applicability::Exact,
+        );
     }
     cx.lint(e, finding);
 }
 
 /// `.expect(&format!(…))`
 pub fn expect(cx: &BodyCx<'_>, e: ExprId) {
-    let Some(m) = cx.method(e).filter(|m| m.name == "expect" && m.args.len() == 1) else { return };
+    let Some(m) = cx
+        .method(e)
+        .filter(|m| m.name == "expect" && m.args.len() == 1)
+    else {
+        return;
+    };
     let closure = match cx.std_call(e) {
         Some("Option::expect") => "||",
         Some("Result::expect") => "|_|",
@@ -563,10 +840,13 @@ pub fn expect(cx: &BodyCx<'_>, e: ExprId) {
     loop {
         arg = match cx.kind(arg) {
             ExprKind::AddrOf(BorrowKind::Ref, _, inner) => *inner,
-            ExprKind::MethodCall { receiver, segment, args }
-                if args.is_empty()
-                    && matches!(segment.ident.as_str(), "as_ref" | "as_str")
-                    && matches!(cx.std_ty(cx.peel_refs(cx.ty(*receiver))), Some("String")) =>
+            ExprKind::MethodCall {
+                receiver,
+                segment,
+                args,
+            } if args.is_empty()
+                && matches!(segment.ident.as_str(), "as_ref" | "as_str")
+                && matches!(cx.std_ty(cx.peel_refs(cx.ty(*receiver))), Some("String")) =>
             {
                 *receiver
             }
@@ -578,19 +858,38 @@ pub fn expect(cx: &BodyCx<'_>, e: ExprId) {
     if super::methods::strings::is_format(cx, arg) {
         let call = cx.span(arg).ctxt.outer_expn().data().call_site;
         let text = cx.snippet(call);
-        let Some(inside) = text.find('!').map(|bang| &text[bang + 1..]) else { return };
+        let Some(inside) = text.find('!').map(|bang| &text[bang + 1..]) else {
+            return;
+        };
         let text = format!("unwrap_or_else({closure} panic!{inside})");
-        return cx.lint(e, Finding::new(EXPECT_FUN_CALL, from, message("expect")).suggest("try", from, text, Applicability::Exact));
+        return cx.lint(
+            e,
+            Finding::new(EXPECT_FUN_CALL, from, message("expect")).suggest(
+                "try",
+                from,
+                text,
+                Applicability::Exact,
+            ),
+        );
     }
     // A call that costs something.
-    if !matches!(cx.kind(arg), ExprKind::Call(..) | ExprKind::MethodCall { .. }) || cx.is_constant(arg) {
+    if !matches!(
+        cx.kind(arg),
+        ExprKind::Call(..) | ExprKind::MethodCall { .. }
+    ) || cx.is_constant(arg)
+    {
         return;
     }
     let calls = crate::tree::any(cx.body, arg, &mut |e| match cx.callee(e) {
         Some(def) => {
             let is_const = matches!(cx.hir.get_item(def).map(|item| &item.kind), Some(ItemKind::Fn(f)) if f.sig.is_const);
-            let is_ctor = matches!(cx.hir.def_kind(def), DefKind::Ctor(..) | DefKind::Struct | DefKind::Variant);
-            !is_const && !is_ctor && !(matches!(cx.kind(e), ExprKind::MethodCall { .. }) && cx.is_copy(cx.ty(e)))
+            let is_ctor = matches!(
+                cx.hir.def_kind(def),
+                DefKind::Ctor(..) | DefKind::Struct | DefKind::Variant
+            );
+            !is_const
+                && !is_ctor
+                && !(matches!(cx.kind(e), ExprKind::MethodCall { .. }) && cx.is_copy(cx.ty(e)))
         }
         None => matches!(cx.kind(e), ExprKind::Call(..)),
     });
@@ -599,10 +898,30 @@ pub fn expect(cx: &BodyCx<'_>, e: ExprId) {
         return;
     }
     let text = cx.text_in(arg, cx.span(e));
-    let is_static = matches!(cx.ty(arg).kind(), Kind::Ref(..)) && matches!(cx.kind(arg), ExprKind::Call(..));
-    let text = if is_static { text.to_owned() } else { format!("{text}{}", if cx.is(ty, "String") { "" } else { ".to_string()" }) };
+    let is_static =
+        matches!(cx.ty(arg).kind(), Kind::Ref(..)) && matches!(cx.kind(arg), ExprKind::Call(..));
+    let text = if is_static {
+        text.to_owned()
+    } else {
+        format!(
+            "{text}{}",
+            if cx.is(ty, "String") {
+                ""
+            } else {
+                ".to_string()"
+            }
+        )
+    };
     let text = format!("unwrap_or_else({closure} panic!(\"{{}}\", {text}))");
-    cx.lint(e, Finding::new(EXPECT_FUN_CALL, from, message("expect")).suggest("try", from, text, Applicability::Maybe));
+    cx.lint(
+        e,
+        Finding::new(EXPECT_FUN_CALL, from, message("expect")).suggest(
+            "try",
+            from,
+            text,
+            Applicability::Maybe,
+        ),
+    );
 }
 
 /// The trait whose `fmt` a body is.
@@ -611,8 +930,14 @@ fn formatting_impl(cx: &BodyCx<'_>) -> Option<&'static str> {
     if item.name.as_str() != "fmt" {
         return None;
     }
-    let ItemKind::Impl(i) = &cx.hir.get_item(cx.hir.parent(item.def)?)?.kind else { return None };
-    match cx.std_name(i.of_trait.as_ref()?.path.res.def_id()?)?.rsplit("::").next()? {
+    let ItemKind::Impl(i) = &cx.hir.get_item(cx.hir.parent(item.def)?)?.kind else {
+        return None;
+    };
+    match cx
+        .std_name(i.of_trait.as_ref()?.path.res.def_id()?)?
+        .rsplit("::")
+        .next()?
+    {
         "Display" => Some("Display"),
         "Debug" => Some("Debug"),
         _ => None,
@@ -620,11 +945,20 @@ fn formatting_impl(cx: &BodyCx<'_>) -> Option<&'static str> {
 }
 
 pub fn implementation(cx: &BodyCx<'_>) {
-    if cx.body.kind != BodyKind::Fn || !(cx.wants(PRINT_IN_FORMAT_IMPL) || cx.wants(RECURSIVE_FORMAT_IMPL)) {
+    if cx.body.kind != BodyKind::Fn
+        || !(cx.wants(PRINT_IN_FORMAT_IMPL) || cx.wants(RECURSIVE_FORMAT_IMPL))
+    {
         return;
     }
-    let Some(trait_) = formatting_impl(cx) else { return };
-    let formatter = cx.body.params.get(1).and_then(|&p| cx.pat_local(p)).map(|local| cx.body.local(local).name);
+    let Some(trait_) = formatting_impl(cx) else {
+        return;
+    };
+    let formatter = cx
+        .body
+        .params
+        .get(1)
+        .and_then(|&p| cx.pat_local(p))
+        .map(|local| cx.body.local(local).name);
     let this = cx.body.params.first().and_then(|&p| cx.pat_local(p));
     let mut printed = Vec::new();
     for e in (0..cx.body.exprs.len() as u32).map(ExprId) {
@@ -639,7 +973,12 @@ pub fn implementation(cx: &BodyCx<'_>) {
                 let message = format!("use of `{}!` in `{trait_}` impl", format.name);
                 let mut finding = Finding::new(PRINT_IN_FORMAT_IMPL, format.call, message);
                 finding = match formatter {
-                    Some(formatter) => finding.suggest("replace with", format.call, format!("{new}!({formatter}, ..)"), Applicability::Placeholders),
+                    Some(formatter) => finding.suggest(
+                        "replace with",
+                        format.call,
+                        format!("{new}!({formatter}, ..)"),
+                        Applicability::Placeholders,
+                    ),
                     None => finding,
                 };
                 cx.lint(e, finding);
@@ -652,7 +991,9 @@ pub fn implementation(cx: &BodyCx<'_>) {
                 };
                 let arg = format.args.args[index];
                 if name == trait_ && this.is_some() && is_self(cx, arg, this) {
-                    let message = format!("using `self` as `{trait_}` in `impl {trait_}` will cause infinite recursion");
+                    let message = format!(
+                        "using `self` as `{trait_}` in `impl {trait_}` will cause infinite recursion"
+                    );
                     cx.lint(e, Finding::new(RECURSIVE_FORMAT_IMPL, format.call, message));
                 }
             }
@@ -673,9 +1014,11 @@ fn is_self(cx: &BodyCx<'_>, e: ExprId, this: Option<LocalId>) -> bool {
     while let ExprKind::AddrOf(_, _, next) | ExprKind::Unary(UnOp::Deref, next) = cx.kind(inner) {
         inner = *next;
     }
-    let Some(this) = this.filter(|&this| cx.local(inner) == Some(this)) else { return false };
+    let Some(this) = this.filter(|&this| cx.local(inner) == Some(this)) else {
+        return false;
+    };
     let of: Type = cx.peel_refs(cx.types.local_tys[this.index()]);
     // `*self` can be what the implementing type refers to.
-    cx.peel_refs(cx.ty(e)) == of && !matches!(cx.types.local_tys[this.index()].kind(), Kind::Ref(to, _) if matches!(to.kind(), Kind::Ref(..)))
+    cx.peel_refs(cx.ty(e)) == of
+        && !matches!(cx.types.local_tys[this.index()].kind(), Kind::Ref(to, _) if matches!(to.kind(), Kind::Ref(..)))
 }
-

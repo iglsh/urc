@@ -207,9 +207,12 @@ pub fn find(name: &str) -> Named {
             None => Named::Unknown,
         },
         None => match RUSTC_GROUPS.iter().find(|(group, _)| *group == name) {
-            Some((_, members)) => {
-                Named::Group(members.iter().filter_map(|m| names.get(*m).copied()).collect())
-            }
+            Some((_, members)) => Named::Group(
+                members
+                    .iter()
+                    .filter_map(|m| names.get(*m).copied())
+                    .collect(),
+            ),
             None => Named::Unknown,
         },
     }

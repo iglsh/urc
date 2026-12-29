@@ -7,12 +7,18 @@ use crate::lint::*;
 use crate::tree::{self, Role, SpanExt};
 use urc_hir::*;
 use urc_span::{FxHashMap, FxHashSet};
-use urc_ty::typeck::{Adjust, CaptureKind};
 use urc_ty::TyKind as Kind;
+use urc_ty::typeck::{Adjust, CaptureKind};
 
 pub fn check(cx: &BodyCx<'_>, dead: &FxHashSet<ExprId>) {
     let is_wanted = cx.wants(UNUSED_VARIABLES) || cx.wants(UNUSED_ASSIGNMENTS);
-    if !is_wanted || cx.body.locals.is_empty() || !matches!(cx.body.kind, BodyKind::Fn | BodyKind::Const | BodyKind::Static | BodyKind::AnonConst) {
+    if !is_wanted
+        || cx.body.locals.is_empty()
+        || !matches!(
+            cx.body.kind,
+            BodyKind::Fn | BodyKind::Const | BodyKind::Static | BodyKind::AnonConst
+        )
+    {
         return;
     }
     let is_strange = |e: &Expr| match &e.kind {
@@ -50,7 +56,8 @@ fn use_of(cx: &BodyCx<'_>, e: ExprId) -> (Use, ExprId) {
             break;
         }
         match (cx.kind(parent), cx.role(at)) {
-            (ExprKind::Field(..), _) if !matches!(cx.ty(at).kind(), Kind::Adt(def, _) if cx.tcx.adt_def(*def).is_union()) => {
+            (ExprKind::Field(..), _) if !matches!(cx.ty(at).kind(), Kind::Adt(def, _) if cx.tcx.adt_def(*def).is_union()) =>
+            {
                 at = parent;
                 is_whole = false;
             }
@@ -83,7 +90,11 @@ impl Uses {
             unclear: FxHashSet::default(),
             places: FxHashMap::default(),
         };
-        let has_pointers = cx.types.expr_tys.iter().any(|ty| matches!(ty.kind(), Kind::RawPtr(..)));
+        let has_pointers = cx
+            .types
+            .expr_tys
+            .iter()
+            .any(|ty| matches!(ty.kind(), Kind::RawPtr(..)));
         for index in 0..cx.body.exprs.len() {
             let e = ExprId(index as u32);
             let Some(local) = cx.local(e) else { continue };
@@ -93,7 +104,9 @@ impl Uses {
                 Use::Read if dead.contains(&e) => {
                     // It's no mistake in the variable that it isn't used yet.
                     uses.unclear.insert(local);
-                    let init = cx.let_with(cx.body.local(local).pat).and_then(|(init, _)| init);
+                    let init = cx
+                        .let_with(cx.body.local(local).pat)
+                        .and_then(|(init, _)| init);
                     if init.is_some_and(|init| cx.ty(init).is_never()) {
                         uses.read.insert(local);
                     }
@@ -103,27 +116,45 @@ impl Uses {
                 _ => uses.written.insert(local),
             };
             let steps = cx.types.adjustments.get(&at).into_iter().flatten();
-            let is_lent = steps.into_iter().any(|step| matches!(step.kind, Adjust::Borrow(_) | Adjust::RawBorrow(_)))
-                || cx.parent(e).is_some_and(|parent| matches!(cx.kind(parent), ExprKind::AddrOf(..) | ExprKind::Field(..)));
+            let is_lent = steps
+                .into_iter()
+                .any(|step| matches!(step.kind, Adjust::Borrow(_) | Adjust::RawBorrow(_)))
+                || cx.parent(e).is_some_and(|parent| {
+                    matches!(cx.kind(parent), ExprKind::AddrOf(..) | ExprKind::Field(..))
+                });
             if has_pointers && is_lent {
                 uses.unclear.insert(local);
             }
         }
         for closure in cx.types.closures.iter().flatten() {
             for upvar in &closure.upvars {
-                if upvar.kind == CaptureKind::ByRef(Mutability::Mut) || uses.written.contains(&upvar.local) || has_pointers {
+                if upvar.kind == CaptureKind::ByRef(Mutability::Mut)
+                    || uses.written.contains(&upvar.local)
+                    || has_pointers
+                {
                     uses.unclear.insert(upvar.local);
                 }
             }
-            uses.unclear.extend(closure.mentioned.iter().filter(|local| uses.written.contains(*local)));
+            uses.unclear.extend(
+                closure
+                    .mentioned
+                    .iter()
+                    .filter(|local| uses.written.contains(*local)),
+            );
         }
         // What unreachable code binds isn't looked at.
         for &e in dead {
             match cx.kind(e) {
-                ExprKind::Match { arms, .. } => arms.iter().for_each(|arm| uses.read.extend(cx.bindings(arm.pat))),
+                ExprKind::Match { arms, .. } => arms
+                    .iter()
+                    .for_each(|arm| uses.read.extend(cx.bindings(arm.pat))),
                 ExprKind::Let { pat, .. } => uses.read.extend(cx.bindings(*pat)),
                 _ if cx.role(e) == Role::Init => {
-                    uses.read.extend(cx.let_of(e).into_iter().flat_map(|(pat, _)| cx.bindings(pat)));
+                    uses.read.extend(
+                        cx.let_of(e)
+                            .into_iter()
+                            .flat_map(|(pat, _)| cx.bindings(pat)),
+                    );
                 }
                 _ => {}
             }
@@ -149,22 +180,36 @@ fn variables(cx: &BodyCx<'_>, uses: &Uses) {
         if uses.read.contains(&id) || !is_named(name) {
             continue;
         }
-        let Some(places) = uses.places.get(&id) else { continue };
+        let Some(places) = uses.places.get(&id) else {
+            continue;
+        };
         // Of desugared code.
         if cx.snippet(local.name.span).trim_start_matches("r#") != name.trim_start_matches("r#") {
             continue;
         }
         if uses.written.contains(&id) {
             // It may be there for what happens when it's dropped.
-            if cx.needs_drop(cx.types.local_tys[index]) && uses.of.values().all(|&(local, kind)| local != id || kind != Use::Write) {
+            if cx.needs_drop(cx.types.local_tys[index])
+                && uses
+                    .of
+                    .values()
+                    .all(|&(local, kind)| local != id || kind != Use::Write)
+            {
                 continue;
             }
             let message = format!("variable `{name}` is assigned to, but never used");
             let finding = Finding::new(UNUSED_VARIABLES, local.name.span, message);
-            cx.lint_pat(places[0], finding.note(format!("consider using `_{name}` instead")));
+            cx.lint_pat(
+                places[0],
+                finding.note(format!("consider using `_{name}` instead")),
+            );
             continue;
         }
-        let mut finding = Finding::new(UNUSED_VARIABLES, local.name.span, format!("unused variable: `{name}`"));
+        let mut finding = Finding::new(
+            UNUSED_VARIABLES,
+            local.name.span,
+            format!("unused variable: `{name}`"),
+        );
         let mut edits = Vec::new();
         let mut is_short = false;
         for (at, &pat) in places.iter().enumerate() {
@@ -174,7 +219,9 @@ fn variables(cx: &BodyCx<'_>, uses: &Uses) {
             }
             // The name is the end of `ref mut name`.
             let name_span = match cx.pat(pat) {
-                PatKind::Binding { sub: None, .. } => span.with_lo(span.hi.saturating_sub(name.len() as u32)),
+                PatKind::Binding { sub: None, .. } => {
+                    span.with_lo(span.hi.saturating_sub(name.len() as u32))
+                }
                 _ => local.name.span,
             };
             if is_field(cx, pat) {
@@ -197,15 +244,19 @@ fn variables(cx: &BodyCx<'_>, uses: &Uses) {
 }
 
 fn has_or(cx: &BodyCx<'_>, pat: PatId) -> bool {
-    matches!(cx.pat(pat), PatKind::Or(_)) || cx.body.pat_children(pat).into_iter().any(|pat| has_or(cx, pat))
+    matches!(cx.pat(pat), PatKind::Or(_))
+        || cx
+            .body
+            .pat_children(pat)
+            .into_iter()
+            .any(|pat| has_or(cx, pat))
 }
 
 /// Whether it's the `x` of `S { x }`.
 fn is_field(cx: &BodyCx<'_>, pat: PatId) -> bool {
     cx.body.pats.iter().any(|around| match &around.kind {
-        PatKind::Struct { fields, .. } => {
-            (fields.iter()).any(|field| field.pat == pat && cx.pat_span(pat).hi == field.name.span.hi)
-        }
+        PatKind::Struct { fields, .. } => (fields.iter())
+            .any(|field| field.pat == pat && cx.pat_span(pat).hi == field.name.span.hi),
         _ => false,
     })
 }
@@ -307,7 +358,10 @@ impl Flow<'_> {
         };
         let message = format!("value {how} `{}` is never read", name.as_str());
         let finding = Finding::new(UNUSED_ASSIGNMENTS, span, message);
-        self.found.push((finding.help("maybe it is overwritten before being read?"), at));
+        self.found.push((
+            finding.help("maybe it is overwritten before being read?"),
+            at,
+        ));
     }
 
     /// What a pattern binds isn't live before it.
@@ -324,7 +378,12 @@ impl Flow<'_> {
         if let PatKind::Binding { local, .. } = self.cx.pat(pat) {
             // Of the places of an or-pattern, one is enough.
             let is_first = self.uses.places[local][0] == pat;
-            if is_first && !how.is_empty() && self.uses.read.contains(local) && self.uses.written.contains(local) && self.is_dead(*local) {
+            if is_first
+                && !how.is_empty()
+                && self.uses.read.contains(local)
+                && self.uses.written.contains(local)
+                && self.is_dead(*local)
+            {
                 self.report(*local, how, At::Pat(pat));
             }
         }
@@ -405,7 +464,11 @@ impl Flow<'_> {
                 self.after.insert(*id, self.live.clone());
                 let was_final = std::mem::replace(&mut self.is_final, false);
                 loop {
-                    let head = self.heads.entry(*id).or_insert_with(|| self.empty.clone()).clone();
+                    let head = self
+                        .heads
+                        .entry(*id)
+                        .or_insert_with(|| self.empty.clone())
+                        .clone();
                     self.live = head.clone();
                     self.block(body);
                     self.live.add(&head);
@@ -430,7 +493,9 @@ impl Flow<'_> {
                 let fails = self.live.clone();
                 self.condition(*cond, holds, &fails);
             }
-            ExprKind::Match { scrutinee, arms, .. } => {
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => {
                 let after = self.live.clone();
                 let mut next = self.empty.clone();
                 for arm in arms.iter().rev() {
@@ -474,7 +539,9 @@ impl Flow<'_> {
                 self.expr(*value);
             }
             ExprKind::Assign(place, value) => self.assign(e, *place, *value),
-            ExprKind::AssignOp(_, place, value) if !cx.types.overloaded.contains_key(&e) => self.assign(e, *place, *value),
+            ExprKind::AssignOp(_, place, value) if !cx.types.overloaded.contains_key(&e) => {
+                self.assign(e, *place, *value)
+            }
             ExprKind::Closure(id) => self.closure(*id),
             _ => {
                 if cx.ty(e).is_never() {
@@ -494,7 +561,8 @@ impl Flow<'_> {
         }
         match self.uses.of.get(&base) {
             Some(&(local, kind)) if kind != Use::Read => {
-                let is_guard = kind == Use::WriteIn && self.cx.needs_drop(self.cx.types.local_tys[local.index()]);
+                let is_guard = kind == Use::WriteIn
+                    && self.cx.needs_drop(self.cx.types.local_tys[local.index()]);
                 if self.is_dead(local) && !is_guard {
                     self.report(local, "assigned to", At::Expr(e));
                 }
@@ -518,8 +586,14 @@ impl Flow<'_> {
         // What it reads of what's around it.
         self.live.add(&live);
         if let Some(Some(result)) = self.cx.types.closures.get(id.index()) {
-            result.mentioned.iter().for_each(|&local| self.live.insert(local));
-            result.upvars.iter().for_each(|upvar| self.live.insert(upvar.local));
+            result
+                .mentioned
+                .iter()
+                .for_each(|&local| self.live.insert(local));
+            result
+                .upvars
+                .iter()
+                .for_each(|upvar| self.live.insert(upvar.local));
         }
     }
 }

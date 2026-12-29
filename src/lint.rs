@@ -20,7 +20,9 @@ pub(crate) fn options(opts: &Options, flags: Vec<(String, String)>) -> urc_lint:
     urc_lint::Options {
         flags: (flags.iter())
             .flat_map(|(flag, names)| {
-                names.split(',').map(|name| (level(flag), name.trim().to_owned()))
+                names
+                    .split(',')
+                    .map(|name| (level(flag), name.trim().to_owned()))
             })
             .collect(),
         cap: opts.cap_lints.as_deref().and_then(Level::parse),

@@ -36,7 +36,10 @@ fn traits(cx: &Cx<'_>) -> FxHashMap<DefId, FxHashSet<DefId>> {
                     _ => None,
                 }
             };
-            (r.parent_module(body.owner), types.type_dependent.values().filter_map(of_trait).collect())
+            (
+                r.parent_module(body.owner),
+                types.type_dependent.values().filter_map(of_trait).collect(),
+            )
         })
         .collect();
     let mut traits: FxHashMap<DefId, FxHashSet<DefId>> = FxHashMap::default();
@@ -50,23 +53,39 @@ fn unused(cx: &Cx<'_>) {
     let r = cx.inputs.resolver;
     // Code with errors may use anything.
     let traits = traits(cx);
-    let unused = r.unused_imports(&|module, def| traits.get(&module).is_some_and(|traits| traits.contains(&def)));
-    let spans: FxHashSet<(DefId, u32, u32)> = unused.iter().map(|import| (import.module, import.span.lo, import.span.hi)).collect();
+    let unused = r.unused_imports(&|module, def| {
+        traits
+            .get(&module)
+            .is_some_and(|traits| traits.contains(&def))
+    });
+    let spans: FxHashSet<(DefId, u32, u32)> = unused
+        .iter()
+        .map(|import| (import.module, import.span.lo, import.span.hi))
+        .collect();
     if spans.is_empty() {
         return;
     }
     for (module, item) in &r.uses {
-        let Written::Use(tree) = &item.kind else { continue };
+        let Written::Use(tree) = &item.kind else {
+            continue;
+        };
         if r.def(*module).krate != cx.inputs.krate {
             continue;
         }
         let is_unused = |tree: &UseTree| spans.contains(&(*module, tree.span.lo, tree.span.hi));
         let mut leaves = Vec::new();
         collect(tree, &is_unused, &mut leaves);
-        let Some(first) = leaves.iter().map(|leaf| leaf.span).min_by_key(|span| span.lo) else {
+        let Some(first) = leaves
+            .iter()
+            .map(|leaf| leaf.span)
+            .min_by_key(|span| span.lo)
+        else {
             continue;
         };
-        let mut names: Vec<String> = leaves.iter().map(|leaf| format!("`{}`", name(leaf))).collect();
+        let mut names: Vec<String> = leaves
+            .iter()
+            .map(|leaf| format!("`{}`", name(leaf)))
+            .collect();
         names.sort();
         let message = match names.as_slice() {
             [name] => format!("unused import: {name}"),
@@ -90,18 +109,27 @@ fn unused(cx: &Cx<'_>) {
             };
             finding = finding.suggest_all(help, edits, Applicability::Exact);
         }
-        let set = (cx.levels.of_node(item.span)).or_else(|| set_of(cx, *module)).unwrap_or(Levels::ROOT);
+        let set = (cx.levels.of_node(item.span))
+            .or_else(|| set_of(cx, *module))
+            .unwrap_or(Levels::ROOT);
         cx.emit_at(set, finding);
     }
 }
 
 pub fn set_of(cx: &Cx<'_>, module: DefId) -> Option<levels::SetId> {
-    std::iter::successors(Some(module), |&def| cx.hir.parent(def)).find_map(|def| cx.levels.of_def(def))
+    std::iter::successors(Some(module), |&def| cx.hir.parent(def))
+        .find_map(|def| cx.levels.of_def(def))
 }
 
-fn collect<'t>(tree: &'t UseTree, is_unused: &dyn Fn(&UseTree) -> bool, leaves: &mut Vec<&'t UseTree>) {
+fn collect<'t>(
+    tree: &'t UseTree,
+    is_unused: &dyn Fn(&UseTree) -> bool,
+    leaves: &mut Vec<&'t UseTree>,
+) {
     match &tree.kind {
-        UseTreeKind::Nested { items, .. } => items.iter().for_each(|(tree, _)| collect(tree, is_unused, leaves)),
+        UseTreeKind::Nested { items, .. } => items
+            .iter()
+            .for_each(|(tree, _)| collect(tree, is_unused, leaves)),
         _ if is_unused(tree) => leaves.push(tree),
         _ => {}
     }
@@ -109,7 +137,11 @@ fn collect<'t>(tree: &'t UseTree, is_unused: &dyn Fn(&UseTree) -> bool, leaves: 
 
 /// How rustc writes an import.
 fn name(tree: &UseTree) -> String {
-    let segments = tree.prefix.segments.iter().map(|segment| segment.ident.as_str());
+    let segments = tree
+        .prefix
+        .segments
+        .iter()
+        .map(|segment| segment.ident.as_str());
     let mut path: Vec<&str> = segments.filter(|name| *name != "{{root}}").collect();
     match &tree.kind {
         UseTreeKind::Glob => {
@@ -122,12 +154,20 @@ fn name(tree: &UseTree) -> String {
 }
 
 /// Finds what to remove from a tree. Returns whether that's all of it.
-fn remove(cx: &Cx<'_>, tree: &UseTree, is_unused: &dyn Fn(&UseTree) -> bool, edits: &mut Vec<(Span, String)>) -> bool {
+fn remove(
+    cx: &Cx<'_>,
+    tree: &UseTree,
+    is_unused: &dyn Fn(&UseTree) -> bool,
+    edits: &mut Vec<(Span, String)>,
+) -> bool {
     let UseTreeKind::Nested { items, .. } = &tree.kind else {
         return is_unused(tree);
     };
     let mut inside = Vec::new();
-    let gone: Vec<bool> = items.iter().map(|(tree, _)| remove(cx, tree, is_unused, &mut inside)).collect();
+    let gone: Vec<bool> = items
+        .iter()
+        .map(|(tree, _)| remove(cx, tree, is_unused, &mut inside))
+        .collect();
     if gone.iter().all(|&gone| gone) {
         return !items.is_empty();
     }
@@ -141,7 +181,9 @@ fn remove(cx: &Cx<'_>, tree: &UseTree, is_unused: &dyn Fn(&UseTree) -> bool, edi
         // With the comma after it, or those at the end with the one before.
         let removed = match index < last_kept {
             true => span(index).with_hi(span(index + 1).lo),
-            false => span(index - 1).with_lo(span(index - 1).hi).with_hi(span(index).hi),
+            false => span(index - 1)
+                .with_lo(span(index - 1).hi)
+                .with_hi(span(index).hi),
         };
         edits.push((removed, String::new()));
     }
@@ -151,7 +193,11 @@ fn remove(cx: &Cx<'_>, tree: &UseTree, is_unused: &dyn Fn(&UseTree) -> bool, edi
 /// An item with the line end after it, if there's nothing else on its lines.
 fn whole_line(cx: &Cx<'_>, span: Span) -> Span {
     let after = cx.snippet(span.with_lo(span.hi).with_hi(span.hi + 1));
-    if after == "\n" { span.with_hi(span.hi + 1) } else { span }
+    if after == "\n" {
+        span.with_hi(span.hi + 1)
+    } else {
+        span
+    }
 }
 
 fn macros(cx: &Cx<'_>) {
@@ -159,18 +205,28 @@ fn macros(cx: &Cx<'_>) {
     for (index, node) in r.nodes.iter().enumerate().skip(r.base.defs) {
         let def = DefId(index as u32);
         let ItemNode::Item(item) = node else { continue };
-        let Written::MacroDef(ast::MacroDef { macro_rules, .. }) = &item.kind else { continue };
+        let Written::MacroDef(ast::MacroDef { macro_rules, .. }) = &item.kind else {
+            continue;
+        };
         let is_public = match macro_rules {
             true => crate::attrs::has(&item.attrs, "macro_export"),
             false => r.def(def).vis == Vis::Public,
         };
-        if r.def(def).krate != cx.inputs.krate || is_public || r.is_macro_used(def) || item.ident.as_str().starts_with('_') {
+        if r.def(def).krate != cx.inputs.krate
+            || is_public
+            || r.is_macro_used(def)
+            || item.ident.as_str().starts_with('_')
+        {
             continue;
         }
         if is_in_attribute(cx, item.ident.as_str()) {
             continue;
         }
-        let set = cx.levels.of_node(item.span).or_else(|| set_of(cx, def)).unwrap_or(Levels::ROOT);
+        let set = cx
+            .levels
+            .of_node(item.span)
+            .or_else(|| set_of(cx, def))
+            .unwrap_or(Levels::ROOT);
         let message = format!("unused macro definition: `{}`", item.ident.as_str());
         cx.emit_at(set, Finding::new(UNUSED_MACROS, item.ident.span, message));
     }
@@ -180,9 +236,12 @@ fn macros(cx: &Cx<'_>) {
 fn is_in_attribute(cx: &Cx<'_>, name: &str) -> bool {
     let r = cx.inputs.resolver;
     (r.base.defs..r.nodes.len()).any(|index| {
-        cx.inputs.attributes_of(DefId(index as u32)).iter().any(|attribute| {
-            let span = attribute.span;
-            cx.snippet(span).contains(&format!("{name}!"))
-        })
+        cx.inputs
+            .attributes_of(DefId(index as u32))
+            .iter()
+            .any(|attribute| {
+                let span = attribute.span;
+                cx.snippet(span).contains(&format!("{name}!"))
+            })
     })
 }

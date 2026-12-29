@@ -77,17 +77,19 @@ fn eq_op(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
     // Floats have NaN; macros may give the same by chance.
     let is_macro = cx.span(a).from_expansion() || cx.span(b).from_expansion();
     let is_zero = |e| matches!(cx.value(e), Some(Value::Float(v)) if v.to_bits() == 0);
-    if op == Div
-        && is_zero(a)
-        && is_zero(b)
-    {
+    if op == Div && is_zero(a) && is_zero(b) {
         let name = if cx.ty(e) == Type::F32 { "f32" } else { "f64" };
         let finding = Finding::new(
             ZERO_DIVIDED_BY_ZERO,
             cx.span(e),
             "constant division of `0.0` with `0.0` will always result in NaN",
         );
-        cx.lint(e, finding.help(format!("consider using `{name}::NAN` if you would like a constant representing NaN")));
+        cx.lint(
+            e,
+            finding.help(format!(
+                "consider using `{name}::NAN` if you would like a constant representing NaN"
+            )),
+        );
     }
     let has_macro = |e| crate::tree::any(cx.body, e, &mut |e| cx.span(e).from_expansion());
     let is_sum = matches!(cx.kind(a), ExprKind::Lit(_)) && matches!(cx.kind(b), ExprKind::Lit(_));
@@ -140,12 +142,16 @@ fn identity(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
     let span = cx.span(e);
     let is_ref = matches!(cx.ty(kept).kind(), Kind::Ref(..));
     let text = cx.text_in(kept, span);
-    let around = cx.parent(e).map_or(Prec::Jump, |parent| match cx.kind(parent) {
-        ExprKind::Binary(op, ..) => Prec::of(*op),
-        ExprKind::Unary(..) | ExprKind::Cast(..) => Prec::Prefix,
-        ExprKind::MethodCall { .. } if cx.role(e) == crate::tree::Role::Receiver => Prec::Postfix,
-        _ => Prec::Jump,
-    });
+    let around = cx
+        .parent(e)
+        .map_or(Prec::Jump, |parent| match cx.kind(parent) {
+            ExprKind::Binary(op, ..) => Prec::of(*op),
+            ExprKind::Unary(..) | ExprKind::Cast(..) => Prec::Prefix,
+            ExprKind::MethodCall { .. } if cx.role(e) == crate::tree::Role::Receiver => {
+                Prec::Postfix
+            }
+            _ => Prec::Jump,
+        });
     let text = match (is_ref, cx.precedence(kept) < around) {
         (true, _) => format!("*{text}"),
         (false, true) => format!("({text})"),
@@ -164,7 +170,8 @@ fn erasing(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         _ => false,
     };
     if erased {
-        let message = "this operation will always return zero. This is likely not the intended outcome";
+        let message =
+            "this operation will always return zero. This is likely not the intended outcome";
         cx.lint(e, Finding::new(ERASING_OP, cx.span(e), message));
     }
 }
@@ -176,7 +183,10 @@ fn arithmetic(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
     if op == Rem && ty.is_integral() {
         match cx.constant(b) {
             Some(Value::Int(1)) => {
-                cx.lint(e, Finding::new(MODULO_ONE, span, "any number modulo 1 will be 0"));
+                cx.lint(
+                    e,
+                    Finding::new(MODULO_ONE, span, "any number modulo 1 will be 0"),
+                );
             }
             Some(Value::Int(-1)) => {
                 let message = "any number modulo -1 will panic/overflow or result in 0";
@@ -196,25 +206,40 @@ fn arithmetic(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
             {
                 let text = format!("-{}", cx.text_at(other, Prec::Prefix, span));
                 let text = match cx.parent(e).map(|parent| cx.kind(parent)) {
-                    Some(ExprKind::MethodCall { .. }) if cx.role(e) == crate::tree::Role::Receiver => {
+                    Some(ExprKind::MethodCall { .. })
+                        if cx.role(e) == crate::tree::Role::Receiver =>
+                    {
                         format!("({text})")
                     }
                     _ => text,
                 };
-                cx.replace(NEG_MULTIPLY, e, "this multiplication by -1 can be written more succinctly", "consider using", text);
+                cx.replace(
+                    NEG_MULTIPLY,
+                    e,
+                    "this multiplication by -1 can be written more succinctly",
+                    "consider using",
+                    text,
+                );
                 break;
             }
         }
     }
-    if matches!(op, Div) && ty.is_integral() && cx.value(e).is_none() && cx.wants(INTEGER_DIVISION) {
+    if matches!(op, Div) && ty.is_integral() && cx.value(e).is_none() && cx.wants(INTEGER_DIVISION)
+    {
         let finding = Finding::new(INTEGER_DIVISION, span, "integer division");
-        cx.lint(e, finding.help("division of integers may cause loss of precision. consider using floats"));
+        cx.lint(
+            e,
+            finding.help("division of integers may cause loss of precision. consider using floats"),
+        );
     }
     if matches!(op, Div | Rem) && ty.is_integral() && cx.wants(INTEGER_DIVISION_REMAINDER_USED) {
         let finding = Finding::new(
             INTEGER_DIVISION_REMAINDER_USED,
             span,
-            format!("use of `{}` has been disallowed in this context", op.as_str()),
+            format!(
+                "use of `{}` has been disallowed in this context",
+                op.as_str()
+            ),
         );
         cx.lint(e, finding);
     }
@@ -228,7 +253,10 @@ fn arithmetic(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
             cx.ty(up).is_float() && matches!(cx.kind(up), ExprKind::Binary(..)) || matches!(cx.kind(up), ExprKind::AssignOp(..))
         })
     {
-        cx.lint(e, Finding::new(FLOAT_ARITHMETIC, span, "floating-point arithmetic detected"));
+        cx.lint(
+            e,
+            Finding::new(FLOAT_ARITHMETIC, span, "floating-point arithmetic detected"),
+        );
     }
     div_ceil(cx, e, op, a, b);
     if matches!(op, BitAnd | BitOr) && cx.ty(e) == Type::BOOL && cx.wants(NEEDLESS_BITWISE_BOOL) {
@@ -272,14 +300,25 @@ fn rem_euclid(cx: &BodyCx<'_>, e: ExprId, a: ExprId, b: ExprId) {
         return;
     };
     // The type has to be known without the operators.
-    if divisor <= 0 || !is_divisor(*by) || !cx.local(*value).is_some_and(|local| cx.is_local_certain(local)) {
+    if divisor <= 0
+        || !is_divisor(*by)
+        || !cx
+            .local(*value)
+            .is_some_and(|local| cx.is_local_certain(local))
+    {
         return;
     }
     let text = format!(
         "{}.rem_euclid({divisor})",
         cx.text_at(*value, Prec::Postfix, cx.span(e))
     );
-    cx.replace(MANUAL_REM_EUCLID, e, "manual `rem_euclid` implementation", "consider using", text);
+    cx.replace(
+        MANUAL_REM_EUCLID,
+        e,
+        "manual `rem_euclid` implementation",
+        "consider using",
+        text,
+    );
 }
 
 /// `(x + y - 1) / y`
@@ -324,7 +363,13 @@ fn div_ceil(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         base = format!("{base}_{}", urc_ty::print::ty_to_string(cx.ty(value)));
     }
     let text = format!("{base}.div_ceil({})", cx.text_in(b, span));
-    cx.replace(MANUAL_DIV_CEIL, e, "manually reimplementing `div_ceil`", "consider using `.div_ceil()`", text);
+    cx.replace(
+        MANUAL_DIV_CEIL,
+        e,
+        "manually reimplementing `div_ceil`",
+        "consider using `.div_ceil()`",
+        text,
+    );
 }
 
 /// `x % 2 == 0`
@@ -354,7 +399,13 @@ fn multiple_of(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) 
         cx.text_at(*x, Prec::Postfix, span),
         cx.text_in(*y, span)
     );
-    cx.replace(MANUAL_IS_MULTIPLE_OF, e, "manual implementation of `.is_multiple_of()`", "replace with", text);
+    cx.replace(
+        MANUAL_IS_MULTIPLE_OF,
+        e,
+        "manual implementation of `.is_multiple_of()`",
+        "replace with",
+        text,
+    );
 }
 
 fn bit_mask(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, masked: ExprId, value: ExprId) {
@@ -368,9 +419,10 @@ fn bit_mask(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, masked: ExprId, value: Ex
     if !matches!(bit_op, BitAnd | BitOr | BitXor) || cx.types.overloaded.contains_key(&masked) {
         return;
     }
-    let (Some(Value::Int(mask)), Some(Value::Int(value))) =
-        (cx.constant(*x).or_else(|| cx.constant(*y)), cx.constant(value))
-    else {
+    let (Some(Value::Int(mask)), Some(Value::Int(value))) = (
+        cx.constant(*x).or_else(|| cx.constant(*y)),
+        cx.constant(value),
+    ) else {
         return;
     };
     if mask < 0 || value < 0 {
@@ -383,11 +435,19 @@ fn bit_mask(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, masked: ExprId, value: Ex
     };
     let ineffective = |which: &str| {
         let message = "this comparison's result is unaffected by the bitwise operation";
-        let note = format!("the bits of `0x{mask:x}` are all in the trailing {which} of `0x{value:x}`");
-        cx.lint(e, Finding::new(INEFFECTIVE_BIT_MASK, span, message).note(note));
+        let note =
+            format!("the bits of `0x{mask:x}` are all in the trailing {which} of `0x{value:x}`");
+        cx.lint(
+            e,
+            Finding::new(INEFFECTIVE_BIT_MASK, span, message).note(note),
+        );
     };
     let bad = |is, what: &str| {
-        result(BAD_BIT_MASK, is, format!("`0x{mask:x}` {what} the compared constant `0x{value:x}`"));
+        result(
+            BAD_BIT_MASK,
+            is,
+            format!("`0x{mask:x}` {what} the compared constant `0x{value:x}`"),
+        );
     };
     let is_unsigned = !cx.ty(*x).is_signed();
     // `<=` is the opposite of `>`, and so on.
@@ -403,16 +463,26 @@ fn bit_mask(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, masked: ExprId, value: Ex
                 Gt => 0 > value,
                 _ => 0 >= value,
             };
-            result(BAD_BIT_MASK, is, "`_ & 0` is always equal to zero".to_owned());
+            result(
+                BAD_BIT_MASK,
+                is,
+                "`_ & 0` is always equal to zero".to_owned(),
+            );
         }
-        (Eq | Ne, BitAnd) if mask & value != value => bad(is_negated, "is missing bits contained in"),
+        (Eq | Ne, BitAnd) if mask & value != value => {
+            bad(is_negated, "is missing bits contained in")
+        }
         (Eq | Ne, BitOr) if mask | value != value => bad(is_negated, "has bits not contained in"),
         (Lt | Ge, BitAnd) if is_unsigned && mask < value => bad(!is_negated, "is less than"),
         (Lt | Ge, BitOr) if is_unsigned && mask >= value => {
             bad(is_negated, "is greater than or equal to");
         }
         (Lt | Ge, BitXor) if is_unsigned && mask == 0 && value == 0 => {
-            result(BAD_BIT_MASK, is_negated, "with constants resolved this is `_ ^ 0 < 0`".to_owned());
+            result(
+                BAD_BIT_MASK,
+                is_negated,
+                "with constants resolved this is `_ ^ 0 < 0`".to_owned(),
+            );
         }
         (Lt | Ge, BitOr | BitXor) if is_unsigned && trailing((value as u128).trailing_zeros()) => {
             ineffective("zeros");
@@ -454,15 +524,17 @@ fn extreme(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
     }
     let ty = cx.ty(a);
     let is_sized = |ty: Type| ty == Type::USIZE || ty == Type::ISIZE;
-    let is_cast = |e: ExprId| {
-        matches!(cx.kind(e), ExprKind::Cast(inner, _) if is_sized(cx.ty(*inner)) != is_sized(cx.ty(e)))
-    };
+    let is_cast = |e: ExprId| matches!(cx.kind(e), ExprKind::Cast(inner, _) if is_sized(cx.ty(*inner)) != is_sized(cx.ty(e)));
     if ty != cx.ty(b) || is_cast(a) || is_cast(b) {
         return;
     }
     let value = match (cx.constant(b), ty) {
         (Some(Value::Bool(value)), Type::BOOL) => {
-            if value { Some(1) } else { Some(-1) }
+            if value {
+                Some(1)
+            } else {
+                Some(-1)
+            }
         }
         (Some(value), _) => cx.int_range(ty).and_then(|(min, max)| match value {
             Value::Int(value) if value == min => Some(-1),
@@ -476,10 +548,16 @@ fn extreme(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
     let (what, instead) = match (op, value) {
         (Lt, -1) => ("this comparison is always false", None),
         (Ge, -1) => ("this comparison is always true", None),
-        (Le, -1) => ("the case where the two sides are not equal never occurs", Some("==")),
+        (Le, -1) => (
+            "the case where the two sides are not equal never occurs",
+            Some("=="),
+        ),
         (Gt, 1) => ("this comparison is always false", None),
         (Le, 1) => ("this comparison is always true", None),
-        (Ge, 1) => ("the case where the two sides are not equal never occurs", Some("==")),
+        (Ge, 1) => (
+            "the case where the two sides are not equal never occurs",
+            Some("=="),
+        ),
         _ => return,
     };
     let extreme = if value < 0 { "minimum" } else { "maximum" };
@@ -496,7 +574,12 @@ fn extreme(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         cx.span(e),
         "this comparison involving the minimum or maximum element for this type contains a case that is always true or always false",
     );
-    cx.lint(e, finding.help(format!("because `{b_text}` is the {extreme} value for this type, {conclusion}")));
+    cx.lint(
+        e,
+        finding.help(format!(
+            "because `{b_text}` is the {extreme} value for this type, {conclusion}"
+        )),
+    );
 }
 
 /// `x == "a".to_string()`
@@ -519,7 +602,9 @@ fn cmp_owned(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, other: ExprId, made: Exp
     if cx.span(source).from_expansion() || cx.span(made).from_expansion() {
         return;
     }
-    let Some(eq) = cx.std_trait("PartialEq") else { return };
+    let Some(eq) = cx.std_trait("PartialEq") else {
+        return;
+    };
     let source_ty = cx.ty(source);
     let other_ty = cx.ty(other);
     let borrowed = cx.peel_refs(source_ty);
@@ -533,7 +618,11 @@ fn cmp_owned(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, other: ExprId, made: Exp
     };
     let span = cx.span(made);
     let text = format!("{stars}{}", cx.text_at(source, Prec::Prefix, span));
-    let finding = Finding::new(CMP_OWNED, span, "this creates an owned instance just for comparison");
+    let finding = Finding::new(
+        CMP_OWNED,
+        span,
+        "this creates an owned instance just for comparison",
+    );
     cx.lint(e, finding.suggest("try", span, text, Applicability::Exact));
 }
 
@@ -542,7 +631,8 @@ fn to_none(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         return;
     }
     let is_none = |e: ExprId| {
-        cx.is_none(cx.peel_blocks(cx.peel_refs_of(e))) && !cx.span(cx.peel_refs_of(e)).from_expansion()
+        cx.is_none(cx.peel_blocks(cx.peel_refs_of(e)))
+            && !cx.span(cx.peel_refs_of(e)).from_expansion()
     };
     if !is_none(b) || is_none(a) || !cx.is(cx.peel_refs(cx.ty(a)), "Option") {
         return;
@@ -553,10 +643,20 @@ fn to_none(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
     while let ExprKind::Unary(UnOp::Deref, inner) | ExprKind::AddrOf(_, _, inner) = cx.kind(a) {
         a = *inner;
     }
-    let method = if op == BinOpKind::Eq { "is_none" } else { "is_some" };
+    let method = if op == BinOpKind::Eq {
+        "is_none"
+    } else {
+        "is_some"
+    };
     let text = format!("{}.{method}()", cx.text_at(a, Prec::Postfix, span));
     let help = format!("use `Option::{method}()` instead");
-    cx.replace(PARTIALEQ_TO_NONE, e, "binary comparison to literal `Option::None`", &help, text);
+    cx.replace(
+        PARTIALEQ_TO_NONE,
+        e,
+        "binary comparison to literal `Option::None`",
+        &help,
+        text,
+    );
 }
 
 /// `x >= y + 1`
@@ -584,13 +684,19 @@ fn plus_one(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         _ => return,
     };
     let span = cx.span(e);
-    let text = format!("{} {op} {}", cx.text_at(a, Prec::BitOr, span), cx.text_at(b, Prec::BitOr, span));
+    let text = format!(
+        "{} {op} {}",
+        cx.text_at(a, Prec::BitOr, span),
+        cx.text_at(b, Prec::BitOr, span)
+    );
     let message = "unnecessary `>= y + 1` or `x - 1 >=`";
     cx.replace(INT_PLUS_ONE, e, message, "change it to", text);
 }
 
 fn float_cmp(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
-    if !matches!(op, BinOpKind::Eq | BinOpKind::Ne) || !cx.wants(FLOAT_CMP) && !cx.wants(FLOAT_CMP_CONST) {
+    if !matches!(op, BinOpKind::Eq | BinOpKind::Ne)
+        || !cx.wants(FLOAT_CMP) && !cx.wants(FLOAT_CMP_CONST)
+    {
         return;
     }
     let ty = cx.peel_refs(cx.ty(a));
@@ -635,8 +741,15 @@ fn float_cmp(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
                 matches!(cx.path_res(e), Some(Res::Def(DefKind::Const, _)))
             })
     };
-    let lint = if is_const(a) || is_const(b) { FLOAT_CMP_CONST } else { FLOAT_CMP };
-    cx.lint(e, Finding::new(lint, cx.span(e), "strict comparison of `f32` or `f64`"));
+    let lint = if is_const(a) || is_const(b) {
+        FLOAT_CMP_CONST
+    } else {
+        FLOAT_CMP
+    };
+    cx.lint(
+        e,
+        Finding::new(lint, cx.span(e), "strict comparison of `f32` or `f64`"),
+    );
 }
 
 fn cmp_null(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
@@ -661,7 +774,10 @@ fn cmp_null(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
     }
     let span = cx.span(e);
     let not = if op == BinOpKind::Ne { "!" } else { "" };
-    let text = format!("{not}{}.is_null()", cx.text_at(pointer, Prec::Postfix, span));
+    let text = format!(
+        "{not}{}.is_null()",
+        cx.text_at(pointer, Prec::Postfix, span)
+    );
     let message = "comparing with null is better expressed by the `.is_null()` method";
     cx.replace(CMP_NULL, e, message, "try", text);
 }
@@ -672,7 +788,8 @@ fn double_comparison(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: Ex
     if !cx.wants(DOUBLE_COMPARISONS) {
         return;
     }
-    let (ExprKind::Binary(f, x1, y1), ExprKind::Binary(g, x2, y2)) = (cx.kind(a), cx.kind(b)) else {
+    let (ExprKind::Binary(f, x1, y1), ExprKind::Binary(g, x2, y2)) = (cx.kind(a), cx.kind(b))
+    else {
         return;
     };
     if !cx.same(*x1, *x2) || !cx.same(*y1, *y2) || !cx.is_pure(*x1) || !cx.is_pure(*y1) {
@@ -691,7 +808,13 @@ fn double_comparison(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: Ex
         cx.text_at(*x1, Prec::BitOr, span),
         cx.text_at(*y1, Prec::BitOr, span)
     );
-    cx.replace(DOUBLE_COMPARISONS, e, "this binary expression can be simplified", "try", text);
+    cx.replace(
+        DOUBLE_COMPARISONS,
+        e,
+        "this binary expression can be simplified",
+        "try",
+        text,
+    );
 }
 
 /// `x >= 3 && x < 8`
@@ -739,7 +862,8 @@ fn range_of(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) -> 
         Gt | Ge => (true, op == Ge),
         _ => (false, op == Le),
     };
-    let ((first_lower, first_incl), (second_lower, second_incl)) = (is_lower(first.1), is_lower(second.1));
+    let ((first_lower, first_incl), (second_lower, second_incl)) =
+        (is_lower(first.1), is_lower(second.1));
     if first_lower == second_lower {
         return false;
     }
@@ -780,12 +904,18 @@ fn range_of(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) -> 
     let low_text = cx.text_in(low.2, span);
     // `1.0..2.0` is read well; `1.` isn't.
     let space = if low_text.ends_with('.') { " " } else { "" };
-    let text = format!("{not}({low_text}{space}{dots}{}).contains(&{name})", cx.text_in(high.2, span));
+    let text = format!(
+        "{not}({low_text}{space}{dots}{}).contains(&{name})",
+        cx.text_in(high.2, span)
+    );
     let what = if high_incl { "RangeInclusive" } else { "Range" };
     let finding = Finding::new(
         MANUAL_RANGE_CONTAINS,
         span,
-        format!("manual `{}{what}::contains` implementation", if op == Or { "!" } else { "" }),
+        format!(
+            "manual `{}{what}::contains` implementation",
+            if op == Or { "!" } else { "" }
+        ),
     );
     cx.lint(e, finding.suggest("use", span, text, Applicability::Exact));
     true
@@ -811,9 +941,13 @@ fn op_ref(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         Eq | Ne => "PartialEq",
         _ => "PartialOrd",
     };
-    let Some(trait_) = cx.std_trait(trait_) else { return };
+    let Some(trait_) = cx.std_trait(trait_) else {
+        return;
+    };
     let refs = |e: ExprId| match cx.kind(e) {
-        ExprKind::AddrOf(BorrowKind::Ref, Mutability::Not, inner) if !cx.span(e).from_expansion() => {
+        ExprKind::AddrOf(BorrowKind::Ref, Mutability::Not, inner)
+            if !cx.span(e).from_expansion() =>
+        {
             Some(*inner)
         }
         _ => None,
@@ -825,7 +959,12 @@ fn op_ref(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
     {
         return;
     }
-    let is_unsized = |ty: Type| matches!(ty.kind(), Kind::Str | Kind::Slice(_) | Kind::Dynamic(..) | Kind::Param(..));
+    let is_unsized = |ty: Type| {
+        matches!(
+            ty.kind(),
+            Kind::Str | Kind::Slice(_) | Kind::Dynamic(..) | Kind::Param(..)
+        )
+    };
     match (refs(a), refs(b)) {
         (Some(x), Some(y)) => {
             let (tx, ty) = (cx.ty(x), cx.ty(y));
@@ -834,7 +973,9 @@ fn op_ref(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
             }
             let is_comparison = op.is_comparison();
             // Without the references, arithmetic takes the operands by value.
-            if !is_comparison && !(cx.is_copy(tx) && cx.is_copy(ty)) || is_unsized(tx) != is_unsized(ty) {
+            if !is_comparison && !(cx.is_copy(tx) && cx.is_copy(ty))
+                || is_unsized(tx) != is_unsized(ty)
+            {
                 return;
             }
             let edits = vec![
@@ -843,7 +984,10 @@ fn op_ref(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
             ];
             let message = "needlessly taken reference of both operands";
             let finding = Finding::new(OP_REF, cx.span(e), message);
-            cx.lint(e, finding.suggest_all("use the values directly", edits, Applicability::Exact));
+            cx.lint(
+                e,
+                finding.suggest_all("use the values directly", edits, Applicability::Exact),
+            );
         }
         (Some(x), None) => {
             let tx = cx.ty(x);
@@ -866,17 +1010,25 @@ fn one_ref(cx: &BodyCx<'_>, e: ExprId, whole: ExprId, inner: ExprId, side: &str)
     let finding = Finding::new(OP_REF, cx.span(e), message);
     let text = cx.text_in(inner, cx.span(e));
     let help = format!("use the {side} value directly");
-    cx.lint(e, finding.suggest(help, cx.span(whole), text, Applicability::Exact));
+    cx.lint(
+        e,
+        finding.suggest(help, cx.span(whole), text, Applicability::Exact),
+    );
 }
 
 fn is_partial(cx: &BodyCx<'_>, ty: Type) -> bool {
-    !cx.implements(ty, "Ord") && cx.std_trait("PartialOrd").is_some_and(|partial| cx.holds(partial, ty, &[ty]))
+    !cx.implements(ty, "Ord")
+        && cx
+            .std_trait("PartialOrd")
+            .is_some_and(|partial| cx.holds(partial, ty, &[ty]))
 }
 
 /// `assert_eq!(a, a)`, by the `match` that it is.
 pub fn assertion(cx: &BodyCx<'_>, e: ExprId, scrutinee: ExprId) {
     let span = cx.span(e);
-    if !span.from_expansion() || !(cx.wants(EQ_OP) || cx.wants(UNIT_CMP) || cx.wants(BOOL_ASSERT_COMPARISON)) {
+    if !span.from_expansion()
+        || !(cx.wants(EQ_OP) || cx.wants(UNIT_CMP) || cx.wants(BOOL_ASSERT_COMPARISON))
+    {
         return;
     }
     let expn = span.ctxt.outer_expn().data();
@@ -915,12 +1067,18 @@ pub fn unary(cx: &BodyCx<'_>, e: ExprId, op: UnOp, inner: ExprId) {
     }
     // `!(a < b)` of what's only partially ordered.
     if let ExprKind::Binary(cmp, a, _) = cx.kind(inner)
-        && matches!(cmp, BinOpKind::Lt | BinOpKind::Le | BinOpKind::Gt | BinOpKind::Ge)
+        && matches!(
+            cmp,
+            BinOpKind::Lt | BinOpKind::Le | BinOpKind::Gt | BinOpKind::Ge
+        )
         && cx.wants(NEG_CMP_OP_ON_PARTIAL_ORD)
         && is_partial(cx, cx.peel_refs(cx.ty(*a)))
     {
         let message = "the use of negated comparison operators on partially ordered types produces code that is hard to read and refactor, please consider using the `partial_cmp` method instead, to make it clear that the two values could be incomparable";
-        cx.lint(e, Finding::new(NEG_CMP_OP_ON_PARTIAL_ORD, cx.span(e), message));
+        cx.lint(
+            e,
+            Finding::new(NEG_CMP_OP_ON_PARTIAL_ORD, cx.span(e), message),
+        );
     }
 }
 
@@ -938,8 +1096,10 @@ pub fn assign(cx: &BodyCx<'_>, e: ExprId, place: ExprId, value: ExprId) {
         return;
     };
     use BinOpKind::*;
-    if !matches!(op, Add | Sub | Mul | Div | Rem | BitAnd | BitOr | BitXor | Shl | Shr)
-        || !cx.wants(ASSIGN_OP_PATTERN)
+    if !matches!(
+        op,
+        Add | Sub | Mul | Div | Rem | BitAnd | BitOr | BitXor | Shl | Shr
+    ) || !cx.wants(ASSIGN_OP_PATTERN)
         || cx.span(value).from_expansion()
     {
         return;
@@ -975,12 +1135,17 @@ pub fn assign(cx: &BodyCx<'_>, e: ExprId, place: ExprId, value: ExprId) {
             Shl => "ShlAssign",
             _ => "ShrAssign",
         };
-        let Some(trait_) = cx.std_trait(trait_) else { return };
+        let Some(trait_) = cx.std_trait(trait_) else {
+            return;
+        };
         if !cx.holds(trait_, cx.ty(place), &[cx.ty(other)]) {
             return;
         }
         // In the operator's own impl it would call itself.
-        let own = cx.hir.parent(cx.def).and_then(|parent| cx.tcx.impl_trait_ref(parent));
+        let own = cx
+            .hir
+            .parent(cx.def)
+            .and_then(|parent| cx.tcx.impl_trait_ref(parent));
         if own.is_some_and(|own| own.def == trait_) {
             return;
         }
@@ -997,7 +1162,12 @@ pub fn assign(cx: &BodyCx<'_>, e: ExprId, place: ExprId, value: ExprId) {
         return;
     }
     let span = cx.span(e);
-    let text = format!("{} {}= {}", cx.text_in(place, span), op.as_str(), cx.text_in(other, span));
+    let text = format!(
+        "{} {}= {}",
+        cx.text_in(place, span),
+        op.as_str(),
+        cx.text_in(other, span)
+    );
     cx.replace(
         ASSIGN_OP_PATTERN,
         e,
@@ -1028,8 +1198,16 @@ pub fn assign_op(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, place: ExprId, value
             None
         };
         if let Some(other) = other {
-            let (a, r, op) = (cx.text_in(place, span), cx.text_in(other, span), op.as_str());
-            let finding = Finding::new(MISREFACTORED_ASSIGN_OP, span, "variable appears on both sides of an assignment operation");
+            let (a, r, op) = (
+                cx.text_in(place, span),
+                cx.text_in(other, span),
+                op.as_str(),
+            );
+            let finding = Finding::new(
+                MISREFACTORED_ASSIGN_OP,
+                span,
+                "variable appears on both sides of an assignment operation",
+            );
             let finding = finding
                 .suggest(
                     format!("did you mean `{a} = {a} {op} {r}` or `{a} = {a} {op} {}`? Consider replacing it with", cx.text_in(value, span)),
@@ -1041,11 +1219,20 @@ pub fn assign_op(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, place: ExprId, value
         }
     }
     if !cx.types.overloaded.contains_key(&e) {
-        if cx.ty(place).is_float() && cx.wants(FLOAT_ARITHMETIC) && matches!(op, Add | Sub | Mul | Div | Rem) {
-            cx.lint(e, Finding::new(FLOAT_ARITHMETIC, span, "floating-point arithmetic detected"));
+        if cx.ty(place).is_float()
+            && cx.wants(FLOAT_ARITHMETIC)
+            && matches!(op, Add | Sub | Mul | Div | Rem)
+        {
+            cx.lint(
+                e,
+                Finding::new(FLOAT_ARITHMETIC, span, "floating-point arithmetic detected"),
+            );
         }
         if op == Rem && cx.ty(place).is_integral() && cx.constant(value) == Some(Value::Int(1)) {
-            cx.lint(e, Finding::new(MODULO_ONE, span, "any number modulo 1 will be 0"));
+            cx.lint(
+                e,
+                Finding::new(MODULO_ONE, span, "any number modulo 1 will be 0"),
+            );
         }
     }
 }

@@ -84,7 +84,11 @@ fn container(hir: &Crate, def: DefId) -> &'static str {
         return hir.name(def).as_str();
     };
     match &implementation.of_trait {
-        Some(of_trait) => of_trait.path.segments.last().map_or("", |s| s.ident.name.as_str()),
+        Some(of_trait) => of_trait
+            .path
+            .segments
+            .last()
+            .map_or("", |s| s.ident.name.as_str()),
         None => self_name(&implementation.self_ty),
     }
 }

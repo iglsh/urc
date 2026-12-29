@@ -28,8 +28,10 @@ pub fn early(cx: &mut EarlyCx<'_>, f: &ast::Fn, span: Span, place: FnPlace) {
         && inputs.len() > limit
         && !matches!(place, FnPlace::Foreign | FnPlace::Impl { of_trait: true })
     {
-        let message =
-            format!("this function has too many arguments ({}/{limit})", inputs.len());
+        let message = format!(
+            "this function has too many arguments ({}/{limit})",
+            inputs.len()
+        );
         cx.emit(Finding::new(TOO_MANY_ARGUMENTS, header(f, span), message));
     }
     if f.body.is_some() {
@@ -84,7 +86,10 @@ fn too_many_lines(cx: &mut EarlyCx<'_>, f: &ast::Fn, span: Span) {
         code = code.replacen(comment, &"\n".repeat(comment.matches('\n').count()), 1);
     }
     let inside = code.trim().trim_start_matches('{').trim_end_matches('}');
-    let lines = inside.lines().filter(|line| !line.trim().is_empty()).count();
+    let lines = inside
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count();
     if lines > limit {
         let message = format!("this function has too many lines ({lines}/{limit})");
         cx.emit(Finding::new(TOO_MANY_LINES, header(f, span), message));
@@ -106,13 +111,13 @@ struct Decl<'a> {
 
 impl Decl<'_> {
     fn in_trait(&self) -> bool {
-        self.container.is_some_and(|item| matches!(item.kind, ItemKind::Trait(_)))
+        self.container
+            .is_some_and(|item| matches!(item.kind, ItemKind::Trait(_)))
     }
 
     fn of_trait(&self) -> bool {
-        self.container.is_some_and(|item| {
-            matches!(&item.kind, ItemKind::Impl(i) if i.of_trait.is_some())
-        })
+        self.container
+            .is_some_and(|item| matches!(&item.kind, ItemKind::Impl(i) if i.of_trait.is_some()))
     }
 
     fn header(&self) -> Span {
@@ -140,7 +145,13 @@ pub fn item<'a>(cx: &Cx<'a>, item: &'a Item, f: &'a FnItem) {
     must_use(cx, &decl, sig.output());
     mut_from_ref(cx, &decl);
     if let Some(container) = decl.container {
-        methods(cx, &decl, container, sig.inputs().first().copied(), sig.output());
+        methods(
+            cx,
+            &decl,
+            container,
+            sig.inputs().first().copied(),
+            sig.output(),
+        );
     }
     if f.body.is_none() && f.sig.abi == Abi::Rust {
         for (ty, input) in sig.inputs().iter().zip(&f.sig.inputs) {
@@ -194,7 +205,10 @@ fn errors(cx: &Cx<'_>, decl: &Decl<'_>, output: Type) {
         let adt = cx.tcx.adt_def(def);
         let largest = (adt.variants.iter())
             .map(|variant| {
-                let sizes = variant.fields.iter().map(|field| cx.approximate_size(field.ty.subst(args)));
+                let sizes = variant
+                    .fields
+                    .iter()
+                    .map(|field| cx.approximate_size(field.ty.subst(args)));
                 (sizes.sum::<u64>(), variant)
             })
             .max_by_key(|(size, _)| *size);
@@ -203,8 +217,10 @@ fn errors(cx: &Cx<'_>, decl: &Decl<'_>, output: Type) {
         {
             let mut finding = Finding::new(RESULT_LARGE_ERR, written.span, message);
             if let Some(Variant { span, .. }) = variant_item(cx, def, variant.def) {
-                finding = finding
-                    .also(*span, format!("the largest variant contains at least {size} bytes"));
+                finding = finding.also(
+                    *span,
+                    format!("the largest variant contains at least {size} bytes"),
+                );
             }
             cx.emit(finding.help(help));
         }
@@ -245,7 +261,12 @@ fn must_use(cx: &Cx<'_>, decl: &Decl<'_>, output: Type) {
         return;
     }
     let remove = |finding: Finding| match decl.attributes {
-        [_] => finding.suggest("remove the attribute", attribute.span, "", Applicability::Exact),
+        [_] => finding.suggest(
+            "remove the attribute",
+            attribute.span,
+            "",
+            Applicability::Exact,
+        ),
         _ => finding.help("remove `must_use`"),
     };
     let has_reason = attrs::value(attribute).is_some();
@@ -259,17 +280,20 @@ fn must_use(cx: &Cx<'_>, decl: &Decl<'_>, output: Type) {
         let message = "this function has a `#[must_use]` attribute with no message, but returns a type already considered as `#[must_use]`";
         let finding = remove(Finding::new(DOUBLE_MUST_USE, decl.header(), message));
         cx.emit(
-            finding.note("alternatively, you may add an explicit reason to the `must_use` attribute"),
+            finding
+                .note("alternatively, you may add an explicit reason to the `must_use` attribute"),
         );
     } else if !has_reason {
         let message = "`#[must_use]` attribute without a reason";
         let help = "add a reason why the value must be used";
-        cx.emit(Finding::new(MUST_USE_WITHOUT_REASON, attribute.span, message).suggest(
-            help,
-            attribute.span,
-            "#[must_use = \"<REASON>\"]",
-            Applicability::Placeholders,
-        ));
+        cx.emit(
+            Finding::new(MUST_USE_WITHOUT_REASON, attribute.span, message).suggest(
+                help,
+                attribute.span,
+                "#[must_use = \"<REASON>\"]",
+                Applicability::Placeholders,
+            ),
+        );
     }
 }
 
@@ -299,25 +323,37 @@ fn must_use_candidate(cx: &Cx<'_>, decl: &Decl<'_>, output: Type) {
     if takes_mutable || changes_static(cx, body, &types) {
         return;
     }
-    let what = if decl.container.is_some() { "method" } else { "function" };
+    let what = if decl.container.is_some() {
+        "method"
+    } else {
+        "function"
+    };
     let message = format!("this {what} could have a `#[must_use]` attribute");
     let start = decl.f.sig_span;
     let indent = cx.indent(start);
-    cx.emit(Finding::new(MUST_USE_CANDIDATE, decl.item.name_span, message).suggest(
-        "add the attribute",
-        start.with_hi(start.lo),
-        format!("#[must_use]\n{indent}"),
-        Applicability::Exact,
-    ));
+    cx.emit(
+        Finding::new(MUST_USE_CANDIDATE, decl.item.name_span, message).suggest(
+            "add the attribute",
+            start.with_hi(start.lo),
+            format!("#[must_use]\n{indent}"),
+            Applicability::Exact,
+        ),
+    );
 }
 
 fn is_mutable(cx: &Cx<'_>, ty: Type) -> bool {
     match *ty.kind() {
-        Kind::Bool | Kind::Char | Kind::Int(_) | Kind::Uint(_) | Kind::Float(_) | Kind::Str => false,
+        Kind::Bool | Kind::Char | Kind::Int(_) | Kind::Uint(_) | Kind::Float(_) | Kind::Str => {
+            false
+        }
         Kind::Adt(_, args) => {
             !cx.is_freeze(ty)
                 || matches!(cx.std_ty(ty), Some("Rc" | "Arc"))
-                    && args.as_slice().iter().filter_map(|a| a.as_ty()).any(|ty| is_mutable(cx, ty))
+                    && args
+                        .as_slice()
+                        .iter()
+                        .filter_map(|a| a.as_ty())
+                        .any(|ty| is_mutable(cx, ty))
         }
         Kind::Tuple(types) => types.as_slice().iter().any(|&ty| is_mutable(cx, ty)),
         Kind::Array(ty, _) | Kind::Slice(ty) => is_mutable(cx, ty),
@@ -352,7 +388,11 @@ fn changes_static(cx: &Cx<'_>, body: &Body, types: &urc_ty::typeck::TypeckResult
 /// The lifetimes in a type, with the mutability of the reference that has it, if it's one.
 fn lifetimes(ty: &Ty, found: &mut Vec<(Lifetime, Option<Mutability>, Span)>) {
     let of_args = |args: &GenericArgs, found: &mut Vec<_>| {
-        found.extend(args.lifetimes.iter().map(|lifetime| (lifetime.clone(), None, args.span)));
+        found.extend(
+            args.lifetimes
+                .iter()
+                .map(|lifetime| (lifetime.clone(), None, args.span)),
+        );
         for arg in &args.args {
             if let GenericArg::Type(ty) = arg {
                 lifetimes(ty, found);
@@ -366,9 +406,17 @@ fn lifetimes(ty: &Ty, found: &mut Vec<(Lifetime, Option<Mutability>, Span)>) {
     };
     let of_path = |path: &Path, found: &mut Vec<_>| {
         if let Some(left_out) = &path.left_out {
-            found.extend(left_out.iter().map(|lifetime| (lifetime.clone(), None, path.span)));
+            found.extend(
+                left_out
+                    .iter()
+                    .map(|lifetime| (lifetime.clone(), None, path.span)),
+            );
         }
-        for args in path.segments.iter().filter_map(|segment| segment.args.as_ref()) {
+        for args in path
+            .segments
+            .iter()
+            .filter_map(|segment| segment.args.as_ref())
+        {
             of_args(args, found);
         }
     };
@@ -422,21 +470,31 @@ fn mut_from_ref(cx: &Cx<'_>, decl: &Decl<'_>) {
         return;
     }
     let mut inputs = Vec::new();
-    decl.f.sig.inputs.iter().for_each(|ty| lifetimes(ty, &mut inputs));
+    decl.f
+        .sig
+        .inputs
+        .iter()
+        .for_each(|ty| lifetimes(ty, &mut inputs));
     let is_unsafe = || {
-        decl.f.sig.safety_unsafe
-            || decl.f.body.is_none_or(|body| {
-                let body = cx.hir.body(body);
-                crate::tree::any(body, body.value, &mut |e| {
-                    matches!(&body.expr(e).kind, ExprKind::Block(block, _) if block.unsafe_)
-                })
-            })
+        decl.f.sig.safety_unsafe || decl.f.body.is_none_or(|body| {
+            let body = cx.hir.body(body);
+            crate::tree::any(
+                body,
+                body.value,
+                &mut |e| matches!(&body.expr(e).kind, ExprKind::Block(block, _) if block.unsafe_),
+            )
+        })
     };
     for (lifetime, _, span) in outputs {
-        let from: Vec<_> = inputs.iter().filter(|(input, ..)| *input == lifetime).collect();
+        let from: Vec<_> = inputs
+            .iter()
+            .filter(|(input, ..)| *input == lifetime)
+            .collect();
         if matches!(lifetime, Lifetime::Inferred)
             || from.is_empty()
-            || from.iter().any(|(_, mutability, _)| *mutability != Some(Mutability::Not))
+            || from
+                .iter()
+                .any(|(_, mutability, _)| *mutability != Some(Mutability::Not))
             || !is_unsafe()
         {
             continue;
@@ -479,7 +537,9 @@ impl SelfKind {
                 match *ty.kind() {
                     _ if self == SelfKind::Ref && ty == of && cx.is_copy(ty) => true,
                     Kind::Ref(inner, m) => m == mutability && inner == of,
-                    _ => cx.std_trait(name).is_some_and(|name| cx.holds(name, ty, &[of])),
+                    _ => cx
+                        .std_trait(name)
+                        .is_some_and(|name| cx.holds(name, ty, &[of])),
                 }
             }
             SelfKind::No => [SelfKind::Value, SelfKind::Ref, SelfKind::RefMut]
@@ -621,7 +681,10 @@ fn convention(cx: &Cx<'_>, decl: &Decl<'_>, of: Type, first: Type) {
             false => (" not", &[Ref]),
         };
         let what = "methods with the following characteristics";
-        (format!("{what}: (`to_*` and `self` type is{not} `Copy`)"), kinds)
+        (
+            format!("{what}: (`to_*` and `self` type is{not} `Copy`)"),
+            kinds,
+        )
     } else {
         return;
     };
@@ -655,30 +718,108 @@ enum Output {
 /// it takes `self` and what it returns.
 const TRAIT_METHODS: &[(&str, &str, usize, SelfKind, Output)] = &[
     ("std::ops::Add", "add", 2, SelfKind::Value, Output::Any),
-    ("std::convert::AsMut", "as_mut", 1, SelfKind::RefMut, Output::Ref),
-    ("std::convert::AsRef", "as_ref", 1, SelfKind::Ref, Output::Ref),
-    ("std::ops::BitAnd", "bitand", 2, SelfKind::Value, Output::Any),
+    (
+        "std::convert::AsMut",
+        "as_mut",
+        1,
+        SelfKind::RefMut,
+        Output::Ref,
+    ),
+    (
+        "std::convert::AsRef",
+        "as_ref",
+        1,
+        SelfKind::Ref,
+        Output::Ref,
+    ),
+    (
+        "std::ops::BitAnd",
+        "bitand",
+        2,
+        SelfKind::Value,
+        Output::Any,
+    ),
     ("std::ops::BitOr", "bitor", 2, SelfKind::Value, Output::Any),
-    ("std::ops::BitXor", "bitxor", 2, SelfKind::Value, Output::Any),
-    ("std::borrow::Borrow", "borrow", 1, SelfKind::Ref, Output::Ref),
-    ("std::borrow::BorrowMut", "borrow_mut", 1, SelfKind::RefMut, Output::Ref),
+    (
+        "std::ops::BitXor",
+        "bitxor",
+        2,
+        SelfKind::Value,
+        Output::Any,
+    ),
+    (
+        "std::borrow::Borrow",
+        "borrow",
+        1,
+        SelfKind::Ref,
+        Output::Ref,
+    ),
+    (
+        "std::borrow::BorrowMut",
+        "borrow_mut",
+        1,
+        SelfKind::RefMut,
+        Output::Ref,
+    ),
     ("std::clone::Clone", "clone", 1, SelfKind::Ref, Output::Any),
     ("std::cmp::Ord", "cmp", 2, SelfKind::Ref, Output::Any),
-    ("std::default::Default", "default", 0, SelfKind::No, Output::Any),
+    (
+        "std::default::Default",
+        "default",
+        0,
+        SelfKind::No,
+        Output::Any,
+    ),
     ("std::ops::Deref", "deref", 1, SelfKind::Ref, Output::Ref),
-    ("std::ops::DerefMut", "deref_mut", 1, SelfKind::RefMut, Output::Ref),
+    (
+        "std::ops::DerefMut",
+        "deref_mut",
+        1,
+        SelfKind::RefMut,
+        Output::Ref,
+    ),
     ("std::ops::Div", "div", 2, SelfKind::Value, Output::Any),
     ("std::ops::Drop", "drop", 1, SelfKind::RefMut, Output::Unit),
     ("std::cmp::PartialEq", "eq", 2, SelfKind::Ref, Output::Bool),
-    ("std::iter::FromIterator", "from_iter", 1, SelfKind::No, Output::Any),
-    ("std::str::FromStr", "from_str", 1, SelfKind::No, Output::Any),
+    (
+        "std::iter::FromIterator",
+        "from_iter",
+        1,
+        SelfKind::No,
+        Output::Any,
+    ),
+    (
+        "std::str::FromStr",
+        "from_str",
+        1,
+        SelfKind::No,
+        Output::Any,
+    ),
     ("std::hash::Hash", "hash", 2, SelfKind::Ref, Output::Unit),
     ("std::ops::Index", "index", 2, SelfKind::Ref, Output::Ref),
-    ("std::ops::IndexMut", "index_mut", 2, SelfKind::RefMut, Output::Ref),
-    ("std::iter::IntoIterator", "into_iter", 1, SelfKind::Value, Output::Any),
+    (
+        "std::ops::IndexMut",
+        "index_mut",
+        2,
+        SelfKind::RefMut,
+        Output::Ref,
+    ),
+    (
+        "std::iter::IntoIterator",
+        "into_iter",
+        1,
+        SelfKind::Value,
+        Output::Any,
+    ),
     ("std::ops::Mul", "mul", 2, SelfKind::Value, Output::Any),
     ("std::ops::Neg", "neg", 1, SelfKind::Value, Output::Any),
-    ("std::iter::Iterator", "next", 1, SelfKind::RefMut, Output::Any),
+    (
+        "std::iter::Iterator",
+        "next",
+        1,
+        SelfKind::RefMut,
+        Output::Any,
+    ),
     ("std::ops::Not", "not", 1, SelfKind::Value, Output::Any),
     ("std::ops::Rem", "rem", 2, SelfKind::Value, Output::Any),
     ("std::ops::Shl", "shl", 2, SelfKind::Value, Output::Any),
@@ -689,20 +830,24 @@ const TRAIT_METHODS: &[(&str, &str, usize, SelfKind, Output)] = &[
 fn like_trait(cx: &Cx<'_>, decl: &Decl<'_>, of: Type, first: Option<Type>, span: Span) {
     let sig = &decl.f.sig;
     let name = decl.item.name.as_str();
-    let Some((trait_, _, _, _, _)) = TRAIT_METHODS.iter().find(|(_, method, count, kind, output)| {
-        let is_unit = |ty: &Ty| matches!(&ty.kind, TyKind::Tup(types) if types.is_empty());
-        *method == name
-            && sig.inputs.len() == *count
-            && first.is_none_or(|first| kind.matches(cx, of, first))
-            && match (output, &sig.output) {
-                (Output::Unit, None) => true,
-                (Output::Unit, Some(ty)) => is_unit(ty),
-                (Output::Any, Some(ty)) => !is_unit(ty),
-                (Output::Ref, Some(ty)) => matches!(ty.kind, TyKind::Ref(..)),
-                (Output::Bool, Some(ty)) => cx.snippet(ty.span) == "bool",
-                _ => false,
-            }
-    }) else {
+    let Some((trait_, _, _, _, _)) =
+        TRAIT_METHODS
+            .iter()
+            .find(|(_, method, count, kind, output)| {
+                let is_unit = |ty: &Ty| matches!(&ty.kind, TyKind::Tup(types) if types.is_empty());
+                *method == name
+                    && sig.inputs.len() == *count
+                    && first.is_none_or(|first| kind.matches(cx, of, first))
+                    && match (output, &sig.output) {
+                        (Output::Unit, None) => true,
+                        (Output::Unit, Some(ty)) => is_unit(ty),
+                        (Output::Any, Some(ty)) => !is_unit(ty),
+                        (Output::Ref, Some(ty)) => matches!(ty.kind, TyKind::Ref(..)),
+                        (Output::Bool, Some(ty)) => cx.snippet(ty.span) == "bool",
+                        _ => false,
+                    }
+            })
+    else {
         return;
     };
     let is_plain = !sig.safety_unsafe && !sig.is_const && !sig.is_async && sig.abi == Abi::Rust;
@@ -711,12 +856,13 @@ fn like_trait(cx: &Cx<'_>, decl: &Decl<'_>, of: Type, first: Option<Type>, span:
     if !is_plain || !is_known || has_lifetime {
         return;
     }
-    let message = format!(
-        "method `{name}` can be confused for the standard trait method `{trait_}::{name}`"
+    let message =
+        format!("method `{name}` can be confused for the standard trait method `{trait_}::{name}`");
+    cx.emit(
+        Finding::new(SHOULD_IMPLEMENT_TRAIT, span, message).help(format!(
+            "consider implementing the trait `{trait_}` or choosing a less ambiguous method name"
+        )),
     );
-    cx.emit(Finding::new(SHOULD_IMPLEMENT_TRAIT, span, message).help(format!(
-        "consider implementing the trait `{trait_}` or choosing a less ambiguous method name"
-    )));
 }
 
 fn without_default(
@@ -747,9 +893,9 @@ fn without_default(
         return;
     };
     let is_for_it = |&imp: &DefId| {
-        cx.tcx.impl_trait_ref(imp).is_some_and(|of| {
-            matches!(*of.self_ty().kind(), Kind::Adt(def, _) if def == adt)
-        })
+        cx.tcx
+            .impl_trait_ref(imp)
+            .is_some_and(|of| matches!(*of.self_ty().kind(), Kind::Adt(def, _) if def == adt))
     };
     if cx.tcx.trait_impls(default).iter().any(is_for_it) {
         return;
@@ -763,19 +909,30 @@ fn without_default(
     let head = cx.snippet(container.span);
     let written = head.split_once("impl").map_or("", |(_, rest)| rest);
     let params = match written.starts_with('<') {
-        true => written.split_once(ty).map_or("", |(params, _)| params.trim_end()),
+        true => written
+            .split_once(ty)
+            .map_or("", |(params, _)| params.trim_end()),
         false => "",
     };
-    let has_where = head.split('{').next().is_some_and(|head| head.contains("where"));
+    let has_where = head
+        .split('{')
+        .next()
+        .is_some_and(|head| head.contains("where"));
     let text = format!(
         "\n\nimpl{params} Default for {ty} {{\n    fn default() -> Self {{\n        Self::new()\n    }}\n}}"
     );
     let is_sure = decl.attributes.is_empty() && !has_where;
-    let applicability = if is_sure { Applicability::Exact } else { Applicability::Maybe };
-    cx.emit(
-        Finding::new(NEW_WITHOUT_DEFAULT, span, message)
-            .suggest("try adding this", end, text, applicability),
-    );
+    let applicability = if is_sure {
+        Applicability::Exact
+    } else {
+        Applicability::Maybe
+    };
+    cx.emit(Finding::new(NEW_WITHOUT_DEFAULT, span, message).suggest(
+        "try adding this",
+        end,
+        text,
+        applicability,
+    ));
 }
 
 /// `impl Into<T> for S`
@@ -797,7 +954,8 @@ pub fn implementation(cx: &Cx<'_>, item: &Item, i: &ImplItem) {
     let has_blanket = cx.std_trait("From").is_some_and(|from| {
         cx.tcx.trait_impls(from).iter().any(|&imp| {
             cx.tcx.impl_trait_ref(imp).is_some_and(|from| {
-                from.self_ty() == of_trait.self_ty() && matches!(from.args.ty(1).kind(), Kind::Param(..))
+                from.self_ty() == of_trait.self_ty()
+                    && matches!(from.args.ty(1).kind(), Kind::Param(..))
             })
         })
     });
@@ -805,12 +963,15 @@ pub fn implementation(cx: &Cx<'_>, item: &Item, i: &ImplItem) {
         return;
     }
     let text = cx.snippet(item.span);
-    let head = item.span.with_hi(item.span.lo + text.find('{').unwrap_or(text.len()) as u32);
+    let head = item
+        .span
+        .with_hi(item.span.lo + text.find('{').unwrap_or(text.len()) as u32);
     let message = "an implementation of `From` is preferred since it gives you `Into<_>` for free where the reverse isn't true";
     let ty = urc_ty::print::ty_to_string(of_trait.self_ty());
     cx.emit(
-        Finding::new(FROM_OVER_INTO, cx.trimmed(head), message)
-            .help(format!("replace the `Into` implementation with `From<{ty}>`")),
+        Finding::new(FROM_OVER_INTO, cx.trimmed(head), message).help(format!(
+            "replace the `Into` implementation with `From<{ty}>`"
+        )),
     );
 }
 
@@ -842,8 +1003,12 @@ fn raw_pointers(cx: &BodyCx<'_>, f: &FnItem) {
     }
     let report = |e: ExprId| {
         if cx.local(e).is_some_and(|local| pointers.contains(&local)) {
-            let message = "this public function might dereference a raw pointer but is not marked `unsafe`";
-            cx.lint(e, Finding::new(NOT_UNSAFE_PTR_ARG_DEREF, cx.span(e), message));
+            let message =
+                "this public function might dereference a raw pointer but is not marked `unsafe`";
+            cx.lint(
+                e,
+                Finding::new(NOT_UNSAFE_PTR_ARG_DEREF, cx.span(e), message),
+            );
         }
     };
     crate::tree::any(cx.body, cx.body.value, &mut |e| {
@@ -902,7 +1067,10 @@ fn misnamed_getter(cx: &BodyCx<'_>, f: &FnItem) {
     };
     let adt = cx.tcx.adt_def(def);
     let find = |name: &str| {
-        adt.variants.iter().flat_map(|v| &v.fields).find(|field| field.name.as_str() == name)
+        adt.variants
+            .iter()
+            .flat_map(|v| &v.fields)
+            .find(|field| field.name.as_str() == name)
     };
     let (Some(wrong), Some(right)) = (find(used.as_str()), find(name)) else {
         return;
@@ -962,7 +1130,9 @@ impl Owned {
             _ => return None,
         };
         let text = cx.snippet(written.span);
-        let before = text.split_once(cx.snippet(path.span)).map_or("&", |(before, _)| before);
+        let before = text
+            .split_once(cx.snippet(path.span))
+            .map_or("&", |(before, _)| before);
         Some(Owned {
             span: written.span,
             name,
@@ -980,13 +1150,19 @@ impl Owned {
             self.name, self.brief
         );
         edits.insert(0, (self.span, self.better.clone()));
-        Finding::new(PTR_ARG, self.span, message)
-            .suggest_all("change this to", edits, Applicability::Maybe)
+        Finding::new(PTR_ARG, self.span, message).suggest_all(
+            "change this to",
+            edits,
+            Applicability::Maybe,
+        )
     }
 }
 
 fn owned_arguments(cx: &BodyCx<'_>, f: &FnItem) {
-    let container = f.container.and_then(|def| cx.hir.get_item(def)).map(|item| &item.kind);
+    let container = f
+        .container
+        .and_then(|def| cx.hir.get_item(def))
+        .map(|item| &item.kind);
     let of_trait = matches!(container, Some(ItemKind::Impl(i)) if i.of_trait.is_some());
     if f.sig.abi != Abi::Rust || of_trait || !cx.wants(PTR_ARG) {
         return;
@@ -1113,10 +1289,13 @@ fn ref_to_cow(cx: &BodyCx<'_>, f: &FnItem, ty: Type, written: &Ty, param: PatId)
         return;
     }
     let message = "using a reference to `Cow` is not recommended";
-    cx.lint_pat(param, Finding::new(PTR_ARG, written.span, message).suggest(
-        "change this to",
-        written.span,
-        format!("&{}", cx.snippet(borrowed.span)),
-        Applicability::Maybe,
-    ));
+    cx.lint_pat(
+        param,
+        Finding::new(PTR_ARG, written.span, message).suggest(
+            "change this to",
+            written.span,
+            format!("&{}", cx.snippet(borrowed.span)),
+            Applicability::Maybe,
+        ),
+    );
 }

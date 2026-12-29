@@ -31,8 +31,15 @@ pub fn check(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty) {
         return;
     }
     if cx.wants(AS_CONVERSIONS) && !(span.from_expansion() && cx.snippet(span).contains('$')) {
-        let finding = Finding::new(AS_CONVERSIONS, span, "using a potentially dangerous silent `as` conversion");
-        cx.lint(e, finding.help("consider using a safe wrapper for this conversion"));
+        let finding = Finding::new(
+            AS_CONVERSIONS,
+            span,
+            "using a potentially dangerous silent `as` conversion",
+        );
+        cx.lint(
+            e,
+            finding.help("consider using a safe wrapper for this conversion"),
+        );
     }
     if unnecessary(cx, e, inner, to_ty, from, to) {
         return;
@@ -49,8 +56,15 @@ pub fn check(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty) {
             precision(cx, e, from, to);
             sign(cx, e, inner, from, to);
             abs(cx, e, inner, from, to);
-            if from.is_float() && to.is_integral() && matches!(cx.constant(inner), Some(Value::Float(v)) if v.is_nan()) {
-                let finding = Finding::new(CAST_NAN_TO_INT, span, format!("casting a known NaN to {to}"));
+            if from.is_float()
+                && to.is_integral()
+                && matches!(cx.constant(inner), Some(Value::Float(v)) if v.is_nan())
+            {
+                let finding = Finding::new(
+                    CAST_NAN_TO_INT,
+                    span,
+                    format!("casting a known NaN to {to}"),
+                );
                 cx.lint(e, finding.note("this always evaluates to 0"));
             }
         }
@@ -74,9 +88,16 @@ fn is_alias(ty: &Ty) -> bool {
 
 /// Whether it's one of several, for which the crate is configured.
 fn hangs_on_cfg(cx: &BodyCx<'_>, ty: &Ty) -> bool {
-    let TyKind::Path(QPath::Resolved(_, path)) = &ty.kind else { return false };
-    let Res::Def(_, def) = path.res else { return false };
-    cx.inputs.attributes_of(def).iter().any(|a| a.name().is_some_and(|name| matches!(name.as_str(), "cfg" | "cfg_attr")))
+    let TyKind::Path(QPath::Resolved(_, path)) = &ty.kind else {
+        return false;
+    };
+    let Res::Def(_, def) = path.res else {
+        return false;
+    };
+    cx.inputs.attributes_of(def).iter().any(|a| {
+        a.name()
+            .is_some_and(|name| matches!(name.as_str(), "cfg" | "cfg_attr"))
+    })
 }
 
 /// Whether the type of something is that of an alias, which may be another one elsewhere.
@@ -88,10 +109,13 @@ fn hangs_on_alias(cx: &BodyCx<'_>, e: ExprId) -> bool {
                 let Some((init, ty)) = cx.let_with(pat) else {
                     return false;
                 };
-                ty.is_some_and(is_alias) || init.is_some_and(|init| init != e && hangs_on_alias(cx, init))
+                ty.is_some_and(is_alias)
+                    || init.is_some_and(|init| init != e && hangs_on_alias(cx, init))
             }
             Some(Res::Def(DefKind::Fn, def)) => match cx.hir.get_item(def).map(|item| &item.kind) {
-                Some(ItemKind::Fn(f)) if cx.is_local(def) => f.sig.output.as_ref().is_some_and(is_alias),
+                Some(ItemKind::Fn(f)) if cx.is_local(def) => {
+                    f.sig.output.as_ref().is_some_and(is_alias)
+                }
                 _ => true,
             },
             Some(Res::Def(DefKind::Const | DefKind::Static { .. }, def)) => {
@@ -113,10 +137,18 @@ fn number<'a>(cx: &BodyCx<'a>, e: ExprId) -> Option<&'a Lit> {
         ExprKind::Unary(UnOp::Neg | UnOp::Not, inner) => *inner,
         _ => e,
     };
-    cx.lit(e).filter(|lit| matches!(lit.kind, LitKind::Integer | LitKind::Float))
+    cx.lit(e)
+        .filter(|lit| matches!(lit.kind, LitKind::Integer | LitKind::Float))
 }
 
-fn unnecessary(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, from: Type, to: Type) -> bool {
+fn unnecessary(
+    cx: &BodyCx<'_>,
+    e: ExprId,
+    inner: ExprId,
+    to_ty: &Ty,
+    from: Type,
+    to: Type,
+) -> bool {
     let span = cx.span(e);
     if span.from_expansion() || cx.levels.is_mixed(span) || !cx.wants(UNNECESSARY_CAST) {
         return false;
@@ -137,7 +169,13 @@ fn unnecessary(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, from: Type
         let message = format!(
             "casting raw pointers to the same type and constness is unnecessary (`{from}` -> `{to}`)"
         );
-        cx.replace_maybe(UNNECESSARY_CAST, e, &message, "try", cx.text_in(inner, span).to_owned());
+        cx.replace_maybe(
+            UNNECESSARY_CAST,
+            e,
+            &message,
+            "try",
+            cx.text_in(inner, span).to_owned(),
+        );
         return false;
     }
     if !is_primitive(to_ty) {
@@ -147,20 +185,36 @@ fn unnecessary(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, from: Type
         && !cx.is_macro(inner)
     {
         let literal = |text: &str| {
-            let kind = if from.is_integral() { "integer" } else { "float" };
+            let kind = if from.is_integral() {
+                "integer"
+            } else {
+                "float"
+            };
             let text = text.replace(['(', ')'], "");
             let text = format!("{}_{to}", text.trim_end_matches('.'));
             let is_receiver = cx.role(e) == Role::Receiver && text.starts_with(['-', '!']);
-            let text = if is_receiver { format!("({text})") } else { text };
+            let text = if is_receiver {
+                format!("({text})")
+            } else {
+                text
+            };
             let message = format!("casting {kind} literal to `{to}` is unnecessary");
             cx.replace(UNNECESSARY_CAST, e, &message, "try", text);
         };
         let text = cx.text(inner);
-        let kind = if from.is_float() { LitKind::Float } else { LitKind::Integer };
+        let kind = if from.is_float() {
+            LitKind::Float
+        } else {
+            LitKind::Integer
+        };
         let has_suffix = !lit.suffix.as_str().is_empty();
         let digits = lit.symbol.as_str();
-        let unsuffixed = text.strip_suffix(lit.suffix.as_str()).unwrap_or(text).trim_end_matches('_');
-        let is_decimal = !digits.starts_with("0x") && !digits.starts_with("0b") && !digits.starts_with("0o");
+        let unsuffixed = text
+            .strip_suffix(lit.suffix.as_str())
+            .unwrap_or(text)
+            .trim_end_matches('_');
+        let is_decimal =
+            !digits.starts_with("0x") && !digits.starts_with("0b") && !digits.starts_with("0o");
         if kind == LitKind::Integer
             && to.is_float()
             && is_decimal
@@ -200,9 +254,15 @@ fn unnecessary(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, from: Type
         return false;
     }
     let text = cx.text_in(inner, span);
-    let text = match cx.parent(e).filter(|&parent| !cx.is_made_up(parent)).map(|parent| cx.kind(parent)) {
+    let text = match cx
+        .parent(e)
+        .filter(|&parent| !cx.is_made_up(parent))
+        .map(|parent| cx.kind(parent))
+    {
         // What was a copy would be the place itself.
-        Some(ExprKind::AddrOf(..)) if !cx.span(cx.parent(e).unwrap()).from_expansion() => format!("{{ {text} }}"),
+        Some(ExprKind::AddrOf(..)) if !cx.span(cx.parent(e).unwrap()).from_expansion() => {
+            format!("{{ {text} }}")
+        }
         Some(ExprKind::MethodCall { .. }) if cx.role(e) == Role::Receiver => {
             match cx.precedence(inner) < Prec::Postfix {
                 true => format!("({text})"),
@@ -210,7 +270,9 @@ fn unnecessary(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, from: Type
                 false => text.to_owned(),
             }
         }
-        Some(ExprKind::Binary(op, ..)) if cx.precedence(inner) <= Prec::of(*op) => format!("({text})"),
+        Some(ExprKind::Binary(op, ..)) if cx.precedence(inner) <= Prec::of(*op) => {
+            format!("({text})")
+        }
         Some(ExprKind::Unary(..)) if cx.precedence(inner) < Prec::Prefix => format!("({text})"),
         Some(ExprKind::Cast(..)) if cx.precedence(inner) < Prec::Cast => format!("({text})"),
         _ => text.to_owned(),
@@ -238,11 +300,20 @@ fn char_literal(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to: Type) {
         && cx.wants(CHAR_LIT_AS_U8)
     {
         let span = cx.span(e);
-        let mut finding = Finding::new(CHAR_LIT_AS_U8, span, "casting a character literal to `u8` truncates")
-            .note("`char` is four bytes wide, but `u8` is a single byte");
+        let mut finding = Finding::new(
+            CHAR_LIT_AS_U8,
+            span,
+            "casting a character literal to `u8` truncates",
+        )
+        .note("`char` is four bytes wide, but `u8` is a single byte");
         if matches!(cx.value(inner), Some(Value::Char(c)) if c < 128) {
             let text = format!("b{}", cx.text_in(inner, span));
-            finding = finding.suggest("use a byte literal instead", span, text, Applicability::Exact);
+            finding = finding.suggest(
+                "use a byte literal instead",
+                span,
+                text,
+                Applicability::Exact,
+            );
         }
         cx.lint(e, finding);
     }
@@ -257,7 +328,10 @@ fn bits(cx: &BodyCx<'_>, ty: Type) -> Option<(u32, bool)> {
     if !ty.is_integral() {
         return None;
     }
-    let is_size = matches!(ty.kind(), Kind::Int(IntTy::Isize) | Kind::Uint(UintTy::Usize));
+    let is_size = matches!(
+        ty.kind(),
+        Kind::Int(IntTy::Isize) | Kind::Uint(UintTy::Usize)
+    );
     let bits = urc_ty::consteval::int_bits(ty, cx.tcx.pointer_width) as u32;
     Some((if is_size { 64 } else { bits }, is_size))
 }
@@ -285,7 +359,9 @@ fn reduced(cx: &BodyCx<'_>, bits: u32, e: ExprId, is_signed: bool) -> u32 {
                 };
                 reduced(cx, bits, *a, is_signed).saturating_sub(less)
             }
-            BinOpKind::Rem => constant_bits(cx, *b).unwrap_or(u32::MAX).min(reduced(cx, bits, *a, is_signed)),
+            BinOpKind::Rem => constant_bits(cx, *b)
+                .unwrap_or(u32::MAX)
+                .min(reduced(cx, bits, *a, is_signed)),
             BinOpKind::BitAnd => constant_bits(cx, *b)
                 .unwrap_or(u32::MAX)
                 .min(constant_bits(cx, *a).unwrap_or(u32::MAX))
@@ -300,12 +376,16 @@ fn reduced(cx: &BodyCx<'_>, bits: u32, e: ExprId, is_signed: bool) -> u32 {
             }
             _ => bits,
         },
-        ExprKind::MethodCall { receiver, segment, args } => match (segment.ident.as_str(), args.as_slice()) {
+        ExprKind::MethodCall {
+            receiver,
+            segment,
+            args,
+        } => match (segment.ident.as_str(), args.as_slice()) {
             _ if is_signed && args.len() == 1 => bits,
-            ("min", [most]) => {
-                reduced(cx, bits, *receiver, is_signed).min(constant_bits(cx, *most).unwrap_or(u32::MAX))
-            }
-            ("clamp", [least, most]) => match (constant_bits(cx, *least), constant_bits(cx, *most)) {
+            ("min", [most]) => reduced(cx, bits, *receiver, is_signed)
+                .min(constant_bits(cx, *most).unwrap_or(u32::MAX)),
+            ("clamp", [least, most]) => match (constant_bits(cx, *least), constant_bits(cx, *most))
+            {
                 (Some(least), Some(most)) => least.max(most),
                 _ => bits,
             },
@@ -349,7 +429,11 @@ fn truncation(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, from: Type,
     if !cx.in_const(e) && !from.is_float() {
         let text = match to_ty.kind {
             TyKind::Infer => format!("{}.try_into()", cx.text_at(inner, Prec::Postfix, span)),
-            _ => format!("{}::try_from({})", cx.snippet(to_ty.span), cx.text_in(inner, span)),
+            _ => format!(
+                "{}::try_from({})",
+                cx.snippet(to_ty.span),
+                cx.text_in(inner, span)
+            ),
         };
         let help = "... or use `try_from` and handle the error accordingly";
         finding = finding.suggest(help, span, text, Applicability::Unspecified);
@@ -358,11 +442,22 @@ fn truncation(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, from: Type,
 }
 
 /// Suggests `cast_signed` and `cast_unsigned` for types of the same size.
-fn sign_method(cx: &BodyCx<'_>, finding: Finding, e: ExprId, inner: ExprId, from: Type, to: Type) -> Finding {
+fn sign_method(
+    cx: &BodyCx<'_>,
+    finding: Finding,
+    e: ExprId,
+    inner: ExprId,
+    from: Type,
+    to: Type,
+) -> Finding {
     if bits(cx, from) != bits(cx, to) || from.is_signed() == to.is_signed() || !cx.msrv(1, 87) {
         return finding;
     }
-    let method = if to.is_signed() { "cast_signed()" } else { "cast_unsigned()" };
+    let method = if to.is_signed() {
+        "cast_signed()"
+    } else {
+        "cast_unsigned()"
+    };
     let span = cx.span(e);
     let text = format!("{}.{method}", cx.text_at(inner, Prec::Postfix, span));
     let help = format!("if this is intentional, use `{method}` instead");
@@ -373,7 +468,8 @@ fn wrap(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) {
     if !cx.wants(CAST_POSSIBLE_WRAP) || from.is_signed() || !to.is_signed() {
         return;
     }
-    let (Some((from_bits, from_size)), Some((to_bits, to_size))) = (bits(cx, from), bits(cx, to)) else {
+    let (Some((from_bits, from_size)), Some((to_bits, to_size))) = (bits(cx, from), bits(cx, to))
+    else {
         return;
     };
     let on = match (from_size, to_size) {
@@ -383,7 +479,9 @@ fn wrap(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) {
         (false, true) if matches!(from_bits, 16 | 32 | 64) => Some(from_bits),
         _ => return,
     };
-    let suffix = on.map_or(String::new(), |bits| format!(" on targets with {bits}-bit wide pointers"));
+    let suffix = on.map_or(String::new(), |bits| {
+        format!(" on targets with {bits}-bit wide pointers")
+    });
     let message = format!("casting `{from}` to `{to}` may wrap around the value{suffix}");
     let mut finding = Finding::new(CAST_POSSIBLE_WRAP, cx.span(e), message);
     if on == Some(16) {
@@ -424,13 +522,20 @@ fn is_negative(cx: &BodyCx<'_>, e: ExprId) -> Option<bool> {
         _ => {}
     }
     let mut method = cx.method(e)?;
-    while matches!(method.name, "unwrap" | "expect" | "unwrap_unchecked" | "into_ok")
-        && let Some(inner) = cx.method(method.receiver)
+    while matches!(
+        method.name,
+        "unwrap" | "expect" | "unwrap_unchecked" | "into_ok"
+    ) && let Some(inner) = cx.method(method.receiver)
     {
         method = inner;
     }
     match method.name {
-        "checked_abs" | "saturating_abs" | "isqrt" | "checked_isqrt" | "rem_euclid" | "checked_rem_euclid"
+        "checked_abs"
+        | "saturating_abs"
+        | "isqrt"
+        | "checked_isqrt"
+        | "rem_euclid"
+        | "checked_rem_euclid"
         | "wrapping_rem_euclid" => Some(false),
         "pow" | "saturating_pow" | "checked_pow" => {
             let [exponent] = method.args else { return None };
@@ -489,7 +594,12 @@ fn sign(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) {
 }
 
 fn abs(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) {
-    if !from.is_signed() || !from.is_integral() || to.is_signed() || !to.is_integral() || !cx.msrv(1, 51) {
+    if !from.is_signed()
+        || !from.is_integral()
+        || to.is_signed()
+        || !to.is_integral()
+        || !cx.msrv(1, 51)
+    {
         return;
     }
     if let Some(m) = cx.method(inner)
@@ -500,10 +610,16 @@ fn abs(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) {
         let is_same_size = bits(cx, from) == bits(cx, to);
         let outer = cx.span(e);
         let span = if is_same_size { outer } else { cx.span(inner) };
-        let text = format!("{}.unsigned_abs()", cx.text_at(m.receiver, Prec::Postfix, outer));
+        let text = format!(
+            "{}.unsigned_abs()",
+            cx.text_at(m.receiver, Prec::Postfix, outer)
+        );
         let message = format!("casting the result of `{from}::abs()` to {to}");
         let finding = Finding::new(CAST_ABS_TO_UNSIGNED, span, message);
-        cx.lint(e, finding.suggest("replace with", span, text, Applicability::Exact));
+        cx.lint(
+            e,
+            finding.suggest("replace with", span, text, Applicability::Exact),
+        );
     }
 }
 
@@ -515,7 +631,9 @@ fn lossless(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, from: Type, t
         (Some((from_bits, false)), Some((to_bits, false))) => {
             from_bits < to_bits && !(from.is_signed() && !to.is_signed())
         }
-        (Some((from_bits, false)), None) => to.is_float() && from_bits < if to == Type::F32 { 32 } else { 64 },
+        (Some((from_bits, false)), None) => {
+            to.is_float() && from_bits < if to == Type::F32 { 32 } else { 64 }
+        }
         (None, Some(_)) => from == Type::BOOL && cx.msrv(1, 28),
         _ => from == Type::F32 && to == Type::F64,
     };
@@ -531,8 +649,14 @@ fn lossless(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, from: Type, t
             "use `Into::into` instead".to_owned(),
             format!("{}.into()", cx.text_at(inner, Prec::Postfix, span)),
         ),
-        _ if has_args => (format!("use `<{ty}>::from` instead"), format!("<{ty}>::from({})", cx.text_in(inner, span))),
-        _ => (format!("use `{ty}::from` instead"), format!("{ty}::from({})", cx.text_in(inner, span))),
+        _ if has_args => (
+            format!("use `<{ty}>::from` instead"),
+            format!("<{ty}>::from({})", cx.text_in(inner, span)),
+        ),
+        _ => (
+            format!("use `{ty}::from` instead"),
+            format!("{ty}::from({})", cx.text_in(inner, span)),
+        ),
     };
     let message = format!("casts from `{from}` to `{to}` can be expressed infallibly using `From`");
     let finding = Finding::new(CAST_LOSSLESS, span, message)
@@ -553,15 +677,26 @@ fn is_constructor(cx: &BodyCx<'_>, e: ExprId) -> Option<(DefId, CtorKind)> {
 fn variant(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) {
     let span = cx.span(e);
     if matches!(from.kind(), Kind::FnDef(..)) && is_constructor(cx, inner).is_some() {
-        cx.lint(e, Finding::new(CAST_ENUM_CONSTRUCTOR, span, "cast of an enum tuple constructor to an integer"));
+        cx.lint(
+            e,
+            Finding::new(
+                CAST_ENUM_CONSTRUCTOR,
+                span,
+                "cast of an enum tuple constructor to an integer",
+            ),
+        );
         return;
     }
-    let Kind::Adt(def, _) = *from.kind() else { return };
+    let Kind::Adt(def, _) = *from.kind() else {
+        return;
+    };
     if !(cx.wants(CAST_ENUM_TRUNCATION) || cx.wants(CAST_POSSIBLE_TRUNCATION)) {
         return;
     }
     let adt = cx.tcx.adt_def(def);
-    let Some((to_bits, to_size)) = bits(cx, to) else { return };
+    let Some((to_bits, to_size)) = bits(cx, to) else {
+        return;
+    };
     let values = urc_mir::discriminants(cx.tcx, &adt);
     let width = |value: i128| match value < 0 {
         true => 128 - (-(value + 1)).leading_zeros() + 1,
@@ -572,23 +707,34 @@ fn variant(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) {
             DefKind::Variant => ctor,
             _ => cx.hir.parent(ctor)?,
         };
-        let at = adt.variants.iter().position(|v| v.def == variant || v.def == ctor)?;
+        let at = adt
+            .variants
+            .iter()
+            .position(|v| v.def == variant || v.def == ctor)?;
         Some((at, adt.variants[at].name))
     });
     let from_bits = match one {
         Some((at, _)) => values.get(at).copied().map_or(0, width),
         None => {
-            let (min, max) = (values.iter().min().copied().unwrap_or(0), values.iter().max().copied().unwrap_or(0));
-            let unsigned = if max < 0 { 0 } else { 128 - max.leading_zeros() };
+            let (min, max) = (
+                values.iter().min().copied().unwrap_or(0),
+                values.iter().max().copied().unwrap_or(0),
+            );
+            let unsigned = if max < 0 {
+                0
+            } else {
+                128 - max.leading_zeros()
+            };
             match min < 0 {
                 true => width(min).max(unsigned + 1),
                 false => unsigned,
             }
         }
     };
-    let is_size = adt.repr.int.is_none_or(|int| {
-        matches!(int, PrimTy::Int(IntTy::Isize) | PrimTy::Uint(UintTy::Usize))
-    });
+    let is_size = adt
+        .repr
+        .int
+        .is_none_or(|int| matches!(int, PrimTy::Int(IntTy::Isize) | PrimTy::Uint(UintTy::Usize)));
     let suffix = match (is_size, to_size) {
         (_, false) if from_bits > to_bits => "",
         (false, true) if from_bits > 64 => "",
@@ -597,13 +743,17 @@ fn variant(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) {
     };
     match one {
         Some((_, name)) => {
-            let message = format!("casting `{from}::{name}` to `{to}` will truncate the value{suffix}");
+            let message =
+                format!("casting `{from}::{name}` to `{to}` will truncate the value{suffix}");
             cx.lint(e, Finding::new(CAST_ENUM_TRUNCATION, span, message));
         }
         None => {
             let message = format!("casting `{from}` to `{to}` may truncate the value{suffix}");
             let help = "if this is intentional allow the lint with `#[allow(clippy::cast_possible_truncation)]` ...";
-            cx.lint(e, Finding::new(CAST_POSSIBLE_TRUNCATION, span, message).help(help));
+            cx.lint(
+                e,
+                Finding::new(CAST_POSSIBLE_TRUNCATION, span, message).help(help),
+            );
         }
     }
 }
@@ -618,22 +768,47 @@ fn function(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) {
         let message = format!("casting function pointer `{text}` to `{to}`");
         let finding = Finding::new(FN_TO_NUMERIC_CAST_ANY, span, message);
         let help = "did you mean to invoke the function?";
-        cx.lint(e, finding.suggest(help, span, format!("{text}() as {to}"), Applicability::Maybe));
+        cx.lint(
+            e,
+            finding.suggest(
+                help,
+                span,
+                format!("{text}() as {to}"),
+                Applicability::Maybe,
+            ),
+        );
     }
-    let Some((_, is_size)) = bits(cx, to) else { return };
+    let Some((_, is_size)) = bits(cx, to) else {
+        return;
+    };
     let to_bits = urc_ty::consteval::int_bits(to, cx.tcx.pointer_width) as u32;
     if to_bits < pointer_width(cx) {
-        let message = format!("casting function pointer `{text}` to `{to}`, which truncates the value");
-        cx.replace_maybe(FN_TO_NUMERIC_CAST_WITH_TRUNCATION, e, &message, "try", format!("{text} as usize"));
+        let message =
+            format!("casting function pointer `{text}` to `{to}`, which truncates the value");
+        cx.replace_maybe(
+            FN_TO_NUMERIC_CAST_WITH_TRUNCATION,
+            e,
+            &message,
+            "try",
+            format!("{text} as usize"),
+        );
     } else if !(is_size && !to.is_signed()) {
         let message = format!("casting function pointer `{text}` to `{to}`");
-        cx.replace_maybe(FN_TO_NUMERIC_CAST, e, &message, "try", format!("{text} as usize"));
+        cx.replace_maybe(
+            FN_TO_NUMERIC_CAST,
+            e,
+            &message,
+            "try",
+            format!("{text} as usize"),
+        );
     }
 }
 
 /// `u16::max as usize`
 fn method_name(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) {
-    let Kind::FnDef(def, args) = *from.kind() else { return };
+    let Kind::FnDef(def, args) = *from.kind() else {
+        return;
+    };
     let Some((of, name)) = cx.std_name(def).and_then(|name| name.split_once("::")) else {
         return;
     };
@@ -651,23 +826,47 @@ fn method_name(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, from: Type, to: Type) 
         _ if INTS.contains(&of) => of.to_owned(),
         _ => return,
     };
-    let message = format!("casting function pointer `{}` to `{to}`", cx.text_in(inner, cx.span(e)));
+    let message = format!(
+        "casting function pointer `{}` to `{to}`",
+        cx.text_in(inner, cx.span(e))
+    );
     let help = "did you mean to use the associated constant?";
-    cx.replace_maybe(CONFUSING_METHOD_TO_NUMERIC_CAST, e, &message, help, format!("{ty}::{constant} as {to}"));
+    cx.replace_maybe(
+        CONFUSING_METHOD_TO_NUMERIC_CAST,
+        e,
+        &message,
+        help,
+        format!("{ty}::{constant} as {to}"),
+    );
 }
 
 fn underscore(cx: &BodyCx<'_>, e: ExprId, to_ty: &Ty, to: Type) {
     if cx.wants(AS_UNDERSCORE) && matches!(to_ty.kind, TyKind::Infer) {
         let finding = Finding::new(AS_UNDERSCORE, cx.span(e), "using `as _` conversion");
         let help = "consider giving the type explicitly";
-        cx.lint(e, finding.suggest(help, to_ty.span, ty_to_string(to), Applicability::Exact));
+        cx.lint(
+            e,
+            finding.suggest(help, to_ty.span, ty_to_string(to), Applicability::Exact),
+        );
     }
     if cx.wants(AS_POINTER_UNDERSCORE)
         && let TyKind::Ptr(_, pointee) = &to_ty.kind
         && matches!(pointee.kind, TyKind::Infer)
     {
-        let finding = Finding::new(AS_POINTER_UNDERSCORE, to_ty.span, "using inferred pointer cast");
-        cx.lint(e, finding.suggest("use explicit type", to_ty.span, ty_to_string(to), Applicability::Exact));
+        let finding = Finding::new(
+            AS_POINTER_UNDERSCORE,
+            to_ty.span,
+            "using inferred pointer cast",
+        );
+        cx.lint(
+            e,
+            finding.suggest(
+                "use explicit type",
+                to_ty.span,
+                ty_to_string(to),
+                Applicability::Exact,
+            ),
+        );
     }
 }
 
@@ -696,7 +895,9 @@ fn to_pointer(
     let made = cx.peel_unsafe(inner);
     if matches!(pointee.kind(), Kind::Slice(_))
         && let ExprKind::Call(_, args) = cx.kind(made)
-        && let Some(name) = cx.std_call(made).and_then(|name| name.strip_prefix("raw::"))
+        && let Some(name) = cx
+            .std_call(made)
+            .and_then(|name| name.strip_prefix("raw::"))
         && matches!(name, "from_raw_parts" | "from_raw_parts_mut")
         && cx.span(inner).ctxt == span.ctxt
         && cx.msrv(1, 42)
@@ -709,13 +910,23 @@ fn to_pointer(
         let message = format!("casting the result of `{name}` to {to}");
         cx.replace(CAST_SLICE_FROM_RAW_PARTS, e, &message, "replace with", text);
     }
-    if cx.is_lit(inner, 0) && (cx.msrv(1, 24) || !cx.in_const(e)) && !cx.span(inner).from_expansion() && matches!(to_ty.kind, TyKind::Ptr(..)) {
+    if cx.is_lit(inner, 0)
+        && (cx.msrv(1, 24) || !cx.in_const(e))
+        && !cx.span(inner).from_expansion()
+        && matches!(to_ty.kind, TyKind::Ptr(..))
+    {
         let (message, function) = match is_mut {
             true => ("`0 as *mut _` detected", "null_mut"),
             false => ("`0 as *const _` detected", "null"),
         };
         let args = turbofish(cx, to_ty).unwrap_or_default();
-        cx.replace(ZERO_PTR, e, message, "try", format!("{std}::ptr::{function}{args}()"));
+        cx.replace(
+            ZERO_PTR,
+            e,
+            message,
+            "try",
+            format!("{std}::ptr::{function}{args}()"),
+        );
         return;
     }
     dangling(cx, e, inner, to_ty, pointee, is_mut);
@@ -729,8 +940,10 @@ fn to_pointer(
     };
     alignment(cx, e, from, to, from_pointee, pointee);
     if from_mutability == mutability && cx.wants(PTR_AS_PTR) && cx.msrv(1, 38) {
-        let is_sized = !matches!(pointee.kind(), Kind::Slice(_) | Kind::Str | Kind::Dynamic(_))
-            && cx.implements(pointee, "Sized");
+        let is_sized = !matches!(
+            pointee.kind(),
+            Kind::Slice(_) | Kind::Str | Kind::Dynamic(_)
+        ) && cx.implements(pointee, "Sized");
         if let Some(args) = turbofish(cx, to_ty)
             && is_sized
         {
@@ -738,7 +951,11 @@ fn to_pointer(
             let (help, text) = match cx.std_call(inner) {
                 Some("ptr::null" | "ptr::null_mut") => {
                     let text = cx.text_in(inner, span);
-                    let path = text.split("::<").next().unwrap_or(text).trim_end_matches("()");
+                    let path = text
+                        .split("::<")
+                        .next()
+                        .unwrap_or(text)
+                        .trim_end_matches("()");
                     ("try call directly", format!("{path}{args}()"))
                 }
                 _ => (
@@ -758,8 +975,16 @@ fn to_pointer(
         && m.name == "as_ptr"
         && m.args.is_empty()
         && let Some(def) = cx.callee(cx.peel_blocks(inner))
-        && cx.tcx.fn_sig(def).inputs().first().is_some_and(|ty| matches!(ty.kind(), Kind::Ref(_, Mutability::Not)))
-        && !matches!(cx.std_name(def), Some("CStr::as_ptr" | "NonNull::as_ptr" | "Cell::as_ptr" | "RefCell::as_ptr"))
+        && cx
+            .tcx
+            .fn_sig(def)
+            .inputs()
+            .first()
+            .is_some_and(|ty| matches!(ty.kind(), Kind::Ref(_, Mutability::Not)))
+        && !matches!(
+            cx.std_name(def),
+            Some("CStr::as_ptr" | "NonNull::as_ptr" | "Cell::as_ptr" | "RefCell::as_ptr")
+        )
     {
         let message = format!("casting the result of `as_ptr` to *mut {pointee}");
         let text = format!("{}.as_mut_ptr()", cx.text_in(m.receiver, span));
@@ -779,14 +1004,24 @@ fn constness(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, is_mut: bool) {
             "ptr::null" => ("const", "mutable", "null_mut"),
             _ => ("mutable", "const", "null"),
         };
-        let message = format!("`as` casting to make a {source} null pointer into a {target} null pointer");
+        let message =
+            format!("`as` casting to make a {source} null pointer into a {target} null pointer");
         let text = format!("{}::ptr::{function}::<{args}", cx.std());
-        cx.replace(PTR_CAST_CONSTNESS, e, &message, &format!("use `{function}()` directly instead"), text);
+        cx.replace(
+            PTR_CAST_CONSTNESS,
+            e,
+            &message,
+            &format!("use `{function}()` directly instead"),
+            text,
+        );
         return;
     }
     if cx.msrv(1, 65) {
         let constness = if is_mut { "mut" } else { "const" };
-        let text = format!("{}.cast_{constness}()", cx.text_at(inner, Prec::Postfix, span));
+        let text = format!(
+            "{}.cast_{constness}()",
+            cx.text_at(inner, Prec::Postfix, span)
+        );
         let message = "`as` casting between raw pointers while changing only its constness";
         let help = format!("try `pointer::cast_{constness}`, a safer alternative");
         cx.replace(PTR_CAST_CONSTNESS, e, message, &help, text);
@@ -803,7 +1038,11 @@ fn from_reference(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, is_mut:
             || !matches!(ty.kind, TyKind::TraitObject(..)))
     {
         if cx.wants(BORROW_AS_PTR) {
-            let (new, old) = if is_mut { ("mut", "addr_of_mut") } else { ("const", "addr_of") };
+            let (new, old) = if is_mut {
+                ("mut", "addr_of_mut")
+            } else {
+                ("const", "addr_of")
+            };
             let text = match cx.msrv(1, 82) {
                 true => format!("&raw {new} {}", cx.text_at(*place, Prec::Prefix, span)),
                 false => format!("{}::ptr::{old}!({})", cx.std(), cx.text_in(*place, span)),
@@ -818,7 +1057,11 @@ fn from_reference(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, is_mut:
     if cx.wants(REF_AS_PTR) && cx.msrv(1, 76) && !is_kept {
         let function = if is_mut { "from_mut" } else { "from_ref" };
         let args = turbofish(cx, to_ty).unwrap_or_default();
-        let text = format!("{}::ptr::{function}{args}({})", cx.std(), cx.text_in(inner, span));
+        let text = format!(
+            "{}::ptr::{function}{args}({})",
+            cx.std(),
+            cx.text_in(inner, span)
+        );
         let help = format!("try `ptr::{function}`");
         cx.replace(REF_AS_PTR, e, "reference as raw pointer", &help, text);
     }
@@ -826,7 +1069,14 @@ fn from_reference(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, is_mut:
 
 /// `let p: *const i32 = &x;`
 pub fn borrow(cx: &BodyCx<'_>, e: ExprId, place: ExprId) {
-    if !cx.wants(BORROW_AS_PTR) || !cx.msrv(1, 82) || cx.span(e).from_expansion() || !is_place(cx, place) || cx.parent(e).is_some_and(|p| matches!(cx.kind(p), ExprKind::Cast(..))) {
+    if !cx.wants(BORROW_AS_PTR)
+        || !cx.msrv(1, 82)
+        || cx.span(e).from_expansion()
+        || !is_place(cx, place)
+        || cx
+            .parent(e)
+            .is_some_and(|p| matches!(cx.kind(p), ExprKind::Cast(..)))
+    {
         return;
     }
     let steps = cx.types.adjustments.get(&e).map_or(&[][..], |steps| steps);
@@ -834,15 +1084,28 @@ pub fn borrow(cx: &BodyCx<'_>, e: ExprId, place: ExprId) {
         && matches!(deref.kind, Adjust::Deref(None))
         && let Adjust::RawBorrow(mutability) = raw.kind
     {
-        let new = if mutability == Mutability::Mut { "mut" } else { "const" };
+        let new = if mutability == Mutability::Mut {
+            "mut"
+        } else {
+            "const"
+        };
         let text = format!("&raw {new} {}", cx.text_at(place, Prec::Prefix, cx.span(e)));
-        cx.replace(BORROW_AS_PTR, e, "implicit borrow as raw pointer", "use a raw pointer instead", text);
+        cx.replace(
+            BORROW_AS_PTR,
+            e,
+            "implicit borrow as raw pointer",
+            "use a raw pointer instead",
+            text,
+        );
     }
 }
 
 fn is_place(cx: &BodyCx<'_>, e: ExprId) -> bool {
     match cx.kind(e) {
-        ExprKind::Path(_) => matches!(cx.path_res(e), Some(Res::Local(_) | Res::Def(DefKind::Static { .. }, _))),
+        ExprKind::Path(_) => matches!(
+            cx.path_res(e),
+            Some(Res::Local(_) | Res::Def(DefKind::Static { .. }, _))
+        ),
         ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) => true,
         _ => false,
     }
@@ -855,20 +1118,36 @@ fn dangling(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty, pointee: Type
     }
     let value = cx.initializer(inner);
     let is_dangling = match cx.kind(value) {
-        ExprKind::Call(f, _) if cx.std_path(*f) == Some("mem::align_of") => match *cx.ty(*f).kind() {
-            Kind::FnDef(_, args) => args.as_slice().first().and_then(|arg| arg.as_ty()) == Some(pointee),
+        ExprKind::Call(f, _) if cx.std_path(*f) == Some("mem::align_of") => match *cx.ty(*f).kind()
+        {
+            Kind::FnDef(_, args) => {
+                args.as_slice().first().and_then(|arg| arg.as_ty()) == Some(pointee)
+            }
             _ => false,
         },
         _ => match cx.int_lit(value) {
-            Some(value) if value != 0 => cx.align_of(pointee).is_some_and(|align| value <= align as u128),
+            Some(value) if value != 0 => cx
+                .align_of(pointee)
+                .is_some_and(|align| value <= align as u128),
             _ => false,
         },
     };
-    if is_dangling && !matches!(pointee.kind(), Kind::Slice(_) | Kind::Str | Kind::Dynamic(_)) {
+    if is_dangling
+        && !matches!(
+            pointee.kind(),
+            Kind::Slice(_) | Kind::Str | Kind::Dynamic(_)
+        )
+    {
         let function = if is_mut { "dangling_mut" } else { "dangling" };
         let args = turbofish(cx, to_ty).unwrap_or_default();
         let text = format!("{}::ptr::{function}{args}()", cx.std());
-        cx.replace(MANUAL_DANGLING_PTR, e, "manual creation of a dangling pointer", "use", text);
+        cx.replace(
+            MANUAL_DANGLING_PTR,
+            e,
+            "manual creation of a dangling pointer",
+            "use",
+            text,
+        );
     }
 }
 
@@ -883,7 +1162,13 @@ fn alignment(cx: &BodyCx<'_>, e: ExprId, from: Type, to: Type, a: Type, b: Type)
         return;
     }
     let is_unaligned = |name: &str| {
-        matches!(name, "read_unaligned" | "write_unaligned" | "unaligned_volatile_load" | "unaligned_volatile_store")
+        matches!(
+            name,
+            "read_unaligned"
+                | "write_unaligned"
+                | "unaligned_volatile_load"
+                | "unaligned_volatile_store"
+        )
     };
     if let Some(parent) = cx.parent(e)
         && let Some(name) = cx.std_call(parent)
@@ -912,7 +1197,8 @@ pub fn call(cx: &BodyCx<'_>, e: ExprId) {
         && m.name == "cast"
         && m.args.is_empty()
         && matches!(cx.kind(e), ExprKind::MethodCall { segment, .. } if segment.args.is_some())
-        && let (Kind::RawPtr(a, _), Kind::RawPtr(b, _)) = (cx.ty(m.receiver).kind(), cx.ty(e).kind())
+        && let (Kind::RawPtr(a, _), Kind::RawPtr(b, _)) =
+            (cx.ty(m.receiver).kind(), cx.ty(e).kind())
     {
         alignment(cx, e, cx.ty(m.receiver), cx.ty(e), *a, *b);
     }
@@ -922,7 +1208,9 @@ pub fn call(cx: &BodyCx<'_>, e: ExprId) {
         && matches!(name, "from_raw_parts" | "from_raw_parts_mut")
         && !cx.span(e).from_expansion()
         && matches!(cx.ty_adjusted(e).kind(), Kind::RawPtr(ty, _) if matches!(ty.kind(), Kind::Slice(_)))
-        && !cx.parent(e).is_some_and(|parent| matches!(cx.kind(parent), ExprKind::Cast(..)))
+        && !cx
+            .parent(e)
+            .is_some_and(|parent| matches!(cx.kind(parent), ExprKind::Cast(..)))
         && cx.msrv(1, 42)
     {
         let span = cx.span(e);
@@ -932,14 +1220,23 @@ pub fn call(cx: &BodyCx<'_>, e: ExprId) {
             cx.text_in(args[0], span),
             cx.text_in(args[1], span)
         );
-        let message = format!("implicitly casting the result of `{name}` to `{}`", cx.ty_adjusted(e));
+        let message = format!(
+            "implicitly casting the result of `{name}` to `{}`",
+            cx.ty_adjusted(e)
+        );
         cx.replace(CAST_SLICE_FROM_RAW_PARTS, e, &message, "replace_with", text);
     }
 }
 
 /// What a block evaluates to.
 fn result(cx: &BodyCx<'_>, mut e: ExprId) -> ExprId {
-    while let ExprKind::Block(Block { tail: Some(tail), .. }, None) = cx.kind(e) {
+    while let ExprKind::Block(
+        Block {
+            tail: Some(tail), ..
+        },
+        None,
+    ) = cx.kind(e)
+    {
         e = *tail;
     }
     e
@@ -964,14 +1261,19 @@ pub fn slices(cx: &BodyCx<'_>, e: ExprId) {
     {
         whole = parent;
     }
-    let Some((end, mutability)) = element(cx.ty(e)) else { return };
+    let Some((end, mutability)) = element(cx.ty(e)) else {
+        return;
+    };
     let mut value = whole;
     while cx.role(value) == Role::Tail
         && let Some(parent) = cx.parent(value)
     {
         value = parent;
     }
-    if cx.parent(value).is_some_and(|parent| matches!(cx.kind(parent), ExprKind::Cast(..))) {
+    if cx
+        .parent(value)
+        .is_some_and(|parent| matches!(cx.kind(parent), ExprKind::Cast(..)))
+    {
         return;
     }
     let (mut left, mut start) = (e, None);
@@ -985,26 +1287,56 @@ pub fn slices(cx: &BodyCx<'_>, e: ExprId) {
         (left, start) = (*inner, Some(found.0));
     }
     let Some(start) = start else { return };
-    let (Some(from), Some(to)) = (cx.size_of(start), cx.size_of(end)) else { return };
+    let (Some(from), Some(to)) = (cx.size_of(start), cx.size_of(end)) else {
+        return;
+    };
     if from == to || from == 0 || to == 0 {
         return;
     }
-    let (suffix, keyword) = if mutability == Mutability::Mut { ("_mut", "mut") } else { ("", "const") };
+    let (suffix, keyword) = if mutability == Mutability::Mut {
+        ("_mut", "mut")
+    } else {
+        ("", "const")
+    };
     let message = format!(
         "casting between raw pointers to `[{start}]` (element size {from}) and `[{end}]` (element size {to}) does not adjust the count"
     );
-    let text = format!("core::ptr::slice_from_raw_parts{suffix}({} as *{keyword} {end}, ..)", cx.text(left));
+    let text = format!(
+        "core::ptr::slice_from_raw_parts{suffix}({} as *{keyword} {end}, ..)",
+        cx.text(left)
+    );
     let help = format!("replace with `ptr::slice_from_raw_parts{suffix}`");
     let span = cx.span(whole);
-    cx.lint(e, Finding::new(CAST_SLICE_DIFFERENT_SIZES, span, message).suggest(help, span, text, Applicability::Placeholders));
+    cx.lint(
+        e,
+        Finding::new(CAST_SLICE_DIFFERENT_SIZES, span, message).suggest(
+            help,
+            span,
+            text,
+            Applicability::Placeholders,
+        ),
+    );
 }
 
 // -------------------------------------------------------------------------------------------
 // `std::u32::MAX`
 
 const FLOAT_CONSTS: [&str; 15] = [
-    "DIGITS", "EPSILON", "INFINITY", "MANTISSA_DIGITS", "MAX", "MAX_10_EXP", "MAX_EXP", "MIN", "MIN_10_EXP",
-    "MIN_EXP", "MIN_POSITIVE", "NAN", "NEG_INFINITY", "RADIX", "",
+    "DIGITS",
+    "EPSILON",
+    "INFINITY",
+    "MANTISSA_DIGITS",
+    "MAX",
+    "MAX_10_EXP",
+    "MAX_EXP",
+    "MIN",
+    "MIN_10_EXP",
+    "MIN_EXP",
+    "MIN_POSITIVE",
+    "NAN",
+    "NEG_INFINITY",
+    "RADIX",
+    "",
 ];
 
 fn is_legacy(module: &str, name: &str) -> bool {
@@ -1021,7 +1353,9 @@ pub fn legacy_constant(cx: &BodyCx<'_>, e: ExprId) {
     let ExprKind::Path(QPath::Resolved(None, path)) = cx.kind(e) else {
         return;
     };
-    let Res::Def(DefKind::Const, def) = path.res else { return };
+    let Res::Def(DefKind::Const, def) = path.res else {
+        return;
+    };
     let Some((module, name)) = cx.std_name(def).and_then(|name| name.split_once("::")) else {
         return;
     };
@@ -1029,7 +1363,13 @@ pub fn legacy_constant(cx: &BodyCx<'_>, e: ExprId) {
         if a.args.is_none() && b.args.is_none() && a.ident.as_str() == module && b.ident.as_str() == name);
     if is_legacy(module, name) && !is_canonical {
         let message = "usage of a legacy numeric constant";
-        cx.replace(LEGACY_NUMERIC_CONSTANTS, e, message, "use the associated constant instead", format!("{module}::{name}"));
+        cx.replace(
+            LEGACY_NUMERIC_CONSTANTS,
+            e,
+            message,
+            "use the associated constant instead",
+            format!("{module}::{name}"),
+        );
     }
 }
 
@@ -1043,7 +1383,13 @@ pub fn legacy_method(cx: &BodyCx<'_>, e: ExprId, f: ExprId) {
     {
         let text = format!("{}::{}", cx.snippet(ty.span), &name[..3].to_uppercase());
         let message = "usage of a legacy numeric method";
-        cx.replace(LEGACY_NUMERIC_CONSTANTS, e, message, "use the associated constant instead", text);
+        cx.replace(
+            LEGACY_NUMERIC_CONSTANTS,
+            e,
+            message,
+            "use the associated constant instead",
+            text,
+        );
     }
 }
 
@@ -1052,10 +1398,17 @@ pub fn legacy_import(cx: &mut EarlyCx<'_>, tree: &ast::UseTree, before: &[String
         return;
     }
     let mut path = before.to_vec();
-    path.extend(tree.prefix.segments.iter().map(|segment| segment.ident.as_str().to_owned()));
+    path.extend(
+        tree.prefix
+            .segments
+            .iter()
+            .map(|segment| segment.ident.as_str().to_owned()),
+    );
     path.retain(|name| !name.starts_with('{'));
     if let ast::UseTreeKind::Nested { items, .. } = &tree.kind {
-        items.iter().for_each(|(tree, _)| legacy_import(cx, tree, &path));
+        items
+            .iter()
+            .for_each(|(tree, _)| legacy_import(cx, tree, &path));
         return;
     }
     let path: Vec<&str> = path.iter().map(String::as_str).collect();

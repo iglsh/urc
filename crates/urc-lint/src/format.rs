@@ -47,7 +47,9 @@ impl Literal {
 
 impl<'a> BodyCx<'a> {
     pub fn format(&self, e: ExprId) -> Option<Format<'a>> {
-        let ExprKind::FormatArgs(args) = self.kind(e) else { return None };
+        let ExprKind::FormatArgs(args) = self.kind(e) else {
+            return None;
+        };
         let mut expn = args.span.ctxt.outer_expn().data();
         if expn.call_site.is_dummy() {
             return None;
@@ -56,13 +58,18 @@ impl<'a> BodyCx<'a> {
             expn = expn.call_site.ctxt.outer_expn().data();
         }
         let call = expn.call_site;
-        let holes = args.template.iter().filter(|piece| matches!(piece, FormatPiece::Placeholder { .. })).count();
+        let holes = args
+            .template
+            .iter()
+            .filter(|piece| matches!(piece, FormatPiece::Placeholder { .. }))
+            .count();
         Some(Format {
             args,
             name: expn.name.as_str(),
             call,
             is_std: self.inputs.std_names.is_std_crate(expn.def_crate),
-            literal: literal(call, self.snippet(call)).filter(|literal| literal.holes.len() == holes),
+            literal: literal(call, self.snippet(call))
+                .filter(|literal| literal.holes.len() == holes),
         })
     }
 }
@@ -72,8 +79,13 @@ fn literal(call: Span, text: &'static str) -> Option<Literal> {
     let open = open + text[open..].find(['(', '[', '{'])? + 1;
     let inside = text.get(open..text.len() - 1)?;
     let spans = parts(inside);
-    let span = |(lo, hi): (usize, usize)| call.with_lo(call.lo + (open + lo) as u32).with_hi(call.lo + (open + hi) as u32);
-    let index = spans.iter().position(|&(lo, hi)| string_end(&inside[lo..hi]) == Some(hi - lo))?;
+    let span = |(lo, hi): (usize, usize)| {
+        call.with_lo(call.lo + (open + lo) as u32)
+            .with_hi(call.lo + (open + hi) as u32)
+    };
+    let index = spans
+        .iter()
+        .position(|&(lo, hi)| string_end(&inside[lo..hi]) == Some(hi - lo))?;
     let (lo, hi) = spans[index];
     let text = &inside[lo..hi];
     let is_raw = text.starts_with('r');
@@ -217,7 +229,9 @@ fn holes(text: &str, is_raw: bool) -> Vec<(usize, usize)> {
             }
             b'{' if bytes.get(at + 1) == Some(&b'{') => at += 1,
             b'{' => {
-                let Some(end) = text[at..].find('}') else { break };
+                let Some(end) = text[at..].find('}') else {
+                    break;
+                };
                 holes.push((at, at + end + 1));
                 at += end;
             }
@@ -233,19 +247,33 @@ mod tests {
     use super::{holes, parts};
 
     fn split(text: &str) -> Vec<&str> {
-        parts(text).into_iter().map(|(lo, hi)| &text[lo..hi]).collect()
+        parts(text)
+            .into_iter()
+            .map(|(lo, hi)| &text[lo..hi])
+            .collect()
     }
 
     #[test]
     fn splits_arguments() {
-        assert_eq!(split(r#" w, "a, {}", f(1, 2), ',', x "#), ["w", r#""a, {}""#, "f(1, 2)", "','", "x"]);
-        assert_eq!(split("r#\"a\", \"#, // no, really\n b::<'a>(), '\\'', /* , */ c,"), ["r#\"a\", \"#", "b::<'a>()", "'\\''", "c"]);
+        assert_eq!(
+            split(r#" w, "a, {}", f(1, 2), ',', x "#),
+            ["w", r#""a, {}""#, "f(1, 2)", "','", "x"]
+        );
+        assert_eq!(
+            split("r#\"a\", \"#, // no, really\n b::<'a>(), '\\'', /* , */ c,"),
+            ["r#\"a\", \"#", "b::<'a>()", "'\\''", "c"]
+        );
         assert!(split("  ").is_empty());
     }
 
     #[test]
     fn finds_placeholders() {
-        let found = |text: &str| holes(text, false).into_iter().map(|(lo, hi)| text[lo..hi].to_owned()).collect::<Vec<_>>();
+        let found = |text: &str| {
+            holes(text, false)
+                .into_iter()
+                .map(|(lo, hi)| text[lo..hi].to_owned())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(found(r#""{} {{no}} \u{61} {x:>5}""#), ["{}", "{x:>5}"]);
     }
 }

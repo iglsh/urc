@@ -12,7 +12,9 @@ use urc_hir::*;
 use urc_ty::TyKind as Kind;
 
 pub fn method(cx: &BodyCx<'_>, e: ExprId) {
-    let (Some(name), Some(m)) = (cx.std_call(e), cx.method(e)) else { return };
+    let (Some(name), Some(m)) = (cx.std_call(e), cx.method(e)) else {
+        return;
+    };
     match name {
         "Iterator::map" | "Option::map" => {
             filter_then_map(cx, e, m, name == "Option::map");
@@ -37,9 +39,16 @@ pub fn method(cx: &BodyCx<'_>, e: ExprId) {
                 let message = format!("using `{name}` with a constant chunk size");
                 let new = name.replace("chunks_exact", "as_chunks");
                 let size = cx.text_in(size, cx.span(e));
-                let size = if size.chars().all(char::is_alphanumeric) { size.to_owned() } else { format!("{{ {size} }}") };
+                let size = if size.chars().all(char::is_alphanumeric) {
+                    size.to_owned()
+                } else {
+                    format!("{{ {size} }}")
+                };
                 let finding = Finding::new(CHUNKS_EXACT_TO_AS_CHUNKS, cx.call_span(e, &m), message);
-                cx.lint(e, finding.help(format!("consider using `{new}::<{size}>()` instead")));
+                cx.lint(
+                    e,
+                    finding.help(format!("consider using `{new}::<{size}>()` instead")),
+                );
             }
         }
         _ => {}
@@ -49,7 +58,9 @@ pub fn method(cx: &BodyCx<'_>, e: ExprId) {
 
 /// `filter(|x| f(x).is_some()).map(|x| f(x).unwrap())`
 fn filter_then_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, on_option: bool) {
-    let Some(filter) = cx.method(m.receiver) else { return };
+    let Some(filter) = cx.method(m.receiver) else {
+        return;
+    };
     let (name, lint) = match cx.std_call(m.receiver) {
         Some("Iterator::filter" | "Option::filter") => ("filter", MANUAL_FILTER_MAP),
         Some("Iterator::find") => ("find", MANUAL_FIND_MAP),
@@ -72,7 +83,8 @@ fn filter_then_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, on_option: bool) {
                 _ => return None,
             };
             let m = cx.method(body)?;
-            (cx.pat_local(pat).is_some() && cx.local(m.receiver) == cx.pat_local(pat)).then_some(which)
+            (cx.pat_local(pat).is_some() && cx.local(m.receiver) == cx.pat_local(pat))
+                .then_some(which)
         }
     };
     let is_unwrap = |f: ExprId| match cx.std_path(f) {
@@ -80,7 +92,9 @@ fn filter_then_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, on_option: bool) {
         _ => cx.closure1(f).is_some_and(|(pat, body)| {
             let body = cx.peel_blocks(body);
             matches!(cx.std_call(body), Some("Option::unwrap" | "Result::unwrap"))
-                && cx.method(body).is_some_and(|m| cx.pat_local(pat).is_some() && cx.local(m.receiver) == cx.pat_local(pat))
+                && cx.method(body).is_some_and(|m| {
+                    cx.pat_local(pat).is_some() && cx.local(m.receiver) == cx.pat_local(pat)
+                })
         }),
     };
     if name == "filter"
@@ -91,28 +105,54 @@ fn filter_then_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, on_option: bool) {
         if on_option && which == "Ok" {
             return;
         }
-        let lint = if which == "Some" { OPTION_FILTER_MAP } else { RESULT_FILTER_MAP };
+        let lint = if which == "Some" {
+            OPTION_FILTER_MAP
+        } else {
+            RESULT_FILTER_MAP
+        };
         let message = format!("`filter` for `{which}` followed by `unwrap`");
         let finding = Finding::new(lint, span, message);
-        cx.lint(e, finding.suggest("consider using `flatten` instead", span, "flatten()", Applicability::Exact));
+        cx.lint(
+            e,
+            finding.suggest(
+                "consider using `flatten` instead",
+                span,
+                "flatten()",
+                Applicability::Exact,
+            ),
+        );
         return;
     }
     if on_option && name == "filter" || !cx.wants(lint) {
         return;
     }
-    let (Some((test_pat, test)), Some((pat, value))) = (cx.closure1(filter.args[0]), cx.closure1(m.args[0])) else { return };
+    let (Some((test_pat, test)), Some((pat, value))) =
+        (cx.closure1(filter.args[0]), cx.closure1(m.args[0]))
+    else {
+        return;
+    };
     let (test_pat, is_peeled) = match cx.pat(test_pat) {
         PatKind::Ref(inner, _) => (*inner, true),
         _ => (test_pat, false),
     };
-    let (Some(tested), Some(param)) = (cx.pat_local(test_pat), cx.pat_local(pat)) else { return };
+    let (Some(tested), Some(param)) = (cx.pat_local(test_pat), cx.pat_local(pat)) else {
+        return;
+    };
     let (test, value) = (cx.peel_blocks(test), cx.peel_blocks(value));
     let (Some(test), Some(unwrap)) = (
-        cx.method(test).filter(|_| matches!(cx.std_call(test), Some("Option::is_some" | "Result::is_ok"))),
+        cx.method(test)
+            .filter(|_| matches!(cx.std_call(test), Some("Option::is_some" | "Result::is_ok"))),
         cx.method(value).filter(|_| {
             matches!(
                 cx.std_call(value),
-                Some("Option::unwrap" | "Option::expect" | "Option::unwrap_or" | "Result::unwrap" | "Result::expect" | "Result::unwrap_or")
+                Some(
+                    "Option::unwrap"
+                        | "Option::expect"
+                        | "Option::unwrap_or"
+                        | "Result::unwrap"
+                        | "Result::expect"
+                        | "Result::unwrap_or"
+                )
             )
         }),
     ) else {
@@ -126,9 +166,13 @@ fn filter_then_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, on_option: bool) {
             crate::tree::any(cx.body, e, &mut |e| {
                 is_plain &= !cx.span(e).from_expansion();
                 if cx.local(e) == Some(local) {
-                    let star = cx.parent(e).filter(|&p| matches!(cx.kind(p), ExprKind::Unary(UnOp::Deref, _)) && !cx.is_made_up(p));
-                    let is_receiver = matches!(cx.parent(e).map(|p| cx.kind(p)), Some(ExprKind::Field(..) | ExprKind::MethodCall { .. }))
-                        && !matches!(cx.role(e), Role::Arg(_));
+                    let star = cx.parent(e).filter(|&p| {
+                        matches!(cx.kind(p), ExprKind::Unary(UnOp::Deref, _)) && !cx.is_made_up(p)
+                    });
+                    let is_receiver = matches!(
+                        cx.parent(e).map(|p| cx.kind(p)),
+                        Some(ExprKind::Field(..) | ExprKind::MethodCall { .. })
+                    ) && !matches!(cx.role(e), Role::Arg(_));
                     is_plain &= local != tested || is_peeled || star.is_some() || is_receiver;
                     uses.push(cx.span(star.unwrap_or(e)));
                 }
@@ -148,7 +192,17 @@ fn filter_then_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, on_option: bool) {
     let mut same = unwrap.receiver;
     while !matches(test.receiver, same) {
         let Some(m) = cx.method(same).filter(|m| {
-            m.args.is_empty() && matches!(m.name, "as_ref" | "as_mut" | "as_deref" | "as_deref_mut" | "copied" | "cloned" | "clone")
+            m.args.is_empty()
+                && matches!(
+                    m.name,
+                    "as_ref"
+                        | "as_mut"
+                        | "as_deref"
+                        | "as_deref_mut"
+                        | "copied"
+                        | "cloned"
+                        | "clone"
+                )
         }) else {
             return;
         };
@@ -157,20 +211,37 @@ fn filter_then_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, on_option: bool) {
     if !crate::same::Same::without_effects(cx).exprs(same, same) && cx.can_leave(same) {
         return;
     }
-    let ok = if cx.is(cx.peel_refs(cx.ty(unwrap.receiver)), "Result") { ".ok()" } else { "" };
+    let ok = if cx.is(cx.peel_refs(cx.ty(unwrap.receiver)), "Result") {
+        ".ok()"
+    } else {
+        ""
+    };
     let new = format!("{name}_map");
     let pat = cx.snippet(cx.pat_span(pat));
-    let text = format!("{new}(|{pat}| {}{ok})", cx.text_at(unwrap.receiver, Prec::Postfix, cx.span(e)));
+    let text = format!(
+        "{new}(|{pat}| {}{ok})",
+        cx.text_at(unwrap.receiver, Prec::Postfix, cx.span(e))
+    );
     let message = format!("`{name}(..).map(..)` can be simplified as `{new}(..)`");
-    cx.lint(e, Finding::new(lint, span, message).suggest("try", span, text, Applicability::Exact));
+    cx.lint(
+        e,
+        Finding::new(lint, span, message).suggest("try", span, text, Applicability::Exact),
+    );
 }
 
 /// `map.iter().map(|(k, _)| k)`
 fn keys_or_values(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
-    let Some(all) = cx.method(m.receiver) else { return };
+    let Some(all) = cx.method(m.receiver) else {
+        return;
+    };
     let ty = cx.ty(all.receiver);
     let of = cx.peel_refs(ty);
-    let (Some(called), true) = (cx.std_call(m.receiver), cx.is(of, "HashMap") || cx.is(of, "BTreeMap")) else { return };
+    let (Some(called), true) = (
+        cx.std_call(m.receiver),
+        cx.is(of, "HashMap") || cx.is(of, "BTreeMap"),
+    ) else {
+        return;
+    };
     let prefix = match called.rsplit("::").next() {
         Some("iter") => "",
         Some("iter_mut") => "mut",
@@ -178,15 +249,24 @@ fn keys_or_values(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         Some("into_iter") if !matches!(ty.kind(), Kind::Ref(..)) => "into_",
         _ => return,
     };
-    if prefix == "into_" && !cx.msrv(1, 54) || !cx.wants(ITER_KV_MAP) || cx.span(e).from_expansion() {
+    if prefix == "into_" && !cx.msrv(1, 54) || !cx.wants(ITER_KV_MAP) || cx.span(e).from_expansion()
+    {
         return;
     }
-    let Some((pat, body)) = cx.closure1(m.args[0]) else { return };
-    let PatKind::Tuple { pats, .. } = cx.pat(pat) else { return };
-    let &[key, value] = pats.as_slice() else { return };
+    let Some((pat, body)) = cx.closure1(m.args[0]) else {
+        return;
+    };
+    let PatKind::Tuple { pats, .. } = cx.pat(pat) else {
+        return;
+    };
+    let &[key, value] = pats.as_slice() else {
+        return;
+    };
     let is_unused = |p: PatId| match cx.pat(p) {
         PatKind::Wild => true,
-        _ => cx.binding(p).is_some_and(|(local, _)| cx.body.local(local).name.as_str().starts_with('_') && !cx.uses(body, local)),
+        _ => cx.binding(p).is_some_and(|(local, _)| {
+            cx.body.local(local).name.as_str().starts_with('_') && !cx.uses(body, local)
+        }),
     };
     let (kind, bound) = match (is_unused(key), is_unused(value)) {
         (true, false) => ("value", value),
@@ -199,12 +279,25 @@ fn keys_or_values(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     };
     let span = cx.span(e);
     let receiver = cx.text_at(all.receiver, Prec::Postfix, span);
-    let is_whole = m.name == "map" && cx.pat_local(bound).is_some() && cx.local(cx.peel_blocks(body)) == cx.pat_local(bound);
+    let is_whole = m.name == "map"
+        && cx.pat_local(bound).is_some()
+        && cx.local(cx.peel_blocks(body)) == cx.pat_local(bound);
     let text = match is_whole {
         true => format!("{receiver}.{method}()"),
-        false => format!("{receiver}.{method}().{}(|{}| {})", m.name, cx.snippet(cx.pat_span(bound)), cx.text_in(body, span)),
+        false => format!(
+            "{receiver}.{method}().{}(|{}| {})",
+            m.name,
+            cx.snippet(cx.pat_span(bound)),
+            cx.text_in(body, span)
+        ),
     };
-    cx.replace(ITER_KV_MAP, e, &format!("iterating on a map's {kind}s"), "try", text);
+    cx.replace(
+        ITER_KV_MAP,
+        e,
+        &format!("iterating on a map's {kind}s"),
+        "try",
+        text,
+    );
 }
 
 /// `map(|x| { println!("{x}"); x })`
@@ -212,13 +305,28 @@ fn inspect(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     if !cx.wants(MANUAL_INSPECT) || m.name_span.from_expansion() {
         return;
     }
-    if !cx.std_call(e).is_some_and(|name| name.starts_with("Iterator")) && !cx.msrv(1, 76) {
+    if !cx
+        .std_call(e)
+        .is_some_and(|name| name.starts_with("Iterator"))
+        && !cx.msrv(1, 76)
+    {
         return;
     }
-    let Some((pat, body)) = cx.closure1(m.args[0]) else { return };
-    let Some(local) = cx.pat_local(pat) else { return };
-    let ExprKind::Block(block, None) = cx.kind(body) else { return };
-    let Some(tail) = block.tail.filter(|&tail| cx.local(tail) == Some(local) && !cx.is_adjusted(tail)) else { return };
+    let Some((pat, body)) = cx.closure1(m.args[0]) else {
+        return;
+    };
+    let Some(local) = cx.pat_local(pat) else {
+        return;
+    };
+    let ExprKind::Block(block, None) = cx.kind(body) else {
+        return;
+    };
+    let Some(tail) = block
+        .tail
+        .filter(|&tail| cx.local(tail) == Some(local) && !cx.is_adjusted(tail))
+    else {
+        return;
+    };
     if block.stmts.is_empty() || cx.body.local(local).mutable {
         return;
     }
@@ -237,13 +345,17 @@ fn inspect(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         }
         let parent = cx.parent(u);
         match parent.map(|p| cx.kind(p)) {
-            Some(ExprKind::AddrOf(BorrowKind::Ref, Mutability::Not, _)) if !cx.span(u).from_expansion() => {
+            Some(ExprKind::AddrOf(BorrowKind::Ref, Mutability::Not, _))
+                if !cx.span(u).from_expansion() =>
+            {
                 let p = cx.span(parent.unwrap_or(u));
                 edits.push((p.with_hi(cx.span(u).lo), String::new()));
             }
             Some(ExprKind::MethodCall { .. }) if cx.role(u) == Role::Receiver => {
                 let steps = cx.types.adjustments.get(&u).into_iter().flatten();
-                let is_mut = steps.into_iter().any(|step| matches!(step.kind, urc_ty::typeck::Adjust::Borrow(Mutability::Mut)));
+                let is_mut = steps.into_iter().any(|step| {
+                    matches!(step.kind, urc_ty::typeck::Adjust::Borrow(Mutability::Mut))
+                });
                 let is_borrowed = matches!(cx.ty_adjusted(u).kind(), Kind::Ref(_, Mutability::Not));
                 is_fine &= !is_mut && (is_borrowed || cx.is_copy(cx.ty(u)));
             }
@@ -254,7 +366,8 @@ fn inspect(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
             }
             _ => {
                 needs_ref = true;
-                is_fine &= cx.is_copy(ty) && !matches!(parent.map(|p| cx.kind(p)), Some(ExprKind::AddrOf(..)));
+                is_fine &= cx.is_copy(ty)
+                    && !matches!(parent.map(|p| cx.kind(p)), Some(ExprKind::AddrOf(..)));
             }
         }
         false
@@ -265,14 +378,22 @@ fn inspect(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     if needs_ref {
         edits = vec![(cx.pat_span(pat).shrink_to_lo(), "&".to_owned())];
     }
-    let new = if m.name == "map" { "inspect" } else { "inspect_err" };
+    let new = if m.name == "map" {
+        "inspect"
+    } else {
+        "inspect_err"
+    };
     let gap = cx.span(tail).lo - {
         let before = cx.snippet(cx.span(body).with_hi(cx.span(tail).lo));
         (before.len() - before.trim_end().len()) as u32
     };
     edits.push((m.name_span, new.to_owned()));
     edits.push((cx.span(tail).with_lo(gap), String::new()));
-    let finding = Finding::new(MANUAL_INSPECT, m.name_span, format!("using `{}` over `{new}`", m.name));
+    let finding = Finding::new(
+        MANUAL_INSPECT,
+        m.name_span,
+        format!("using `{}` over `{new}`", m.name),
+    );
     cx.lint(e, finding.suggest_all("try", edits, Applicability::Maybe));
 }
 
@@ -287,7 +408,9 @@ fn find_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     if !cx.wants(UNNECESSARY_FIND_MAP) {
         return;
     }
-    let Some((pat, body)) = cx.closure1(m.args[0]) else { return };
+    let Some((pat, body)) = cx.closure1(m.args[0]) else {
+        return;
+    };
     if cx.can_leave(body) {
         return;
     }
@@ -313,11 +436,19 @@ fn find_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
                 Some(tail) => ends(cx, tail, param, out),
                 None => out.is_known = false,
             },
-            ExprKind::If { then, els: Some(els), .. } => {
+            ExprKind::If {
+                then,
+                els: Some(els),
+                ..
+            } => {
                 ends(cx, *then, param, out);
                 ends(cx, *els, param, out);
             }
-            ExprKind::Match { arms, source: MatchSource::Normal, .. } => {
+            ExprKind::Match {
+                arms,
+                source: MatchSource::Normal,
+                ..
+            } => {
                 arms.iter().for_each(|arm| ends(cx, arm.body, param, out));
             }
             ExprKind::MethodCall { args, .. } if cx.std_call(e) == Some("bool::then_some") => {
@@ -327,7 +458,10 @@ fn find_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
             _ => out.is_known = false,
         }
     }
-    let mut found = Ends { is_known: true, ..Ends::default() };
+    let mut found = Ends {
+        is_known: true,
+        ..Ends::default()
+    };
     ends(cx, body, cx.pat_local(pat), &mut found);
     let instead = match (found.is_known, found.changes, found.filters) {
         (true, true, false) => "map(..).next()",
@@ -341,9 +475,18 @@ fn find_map(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
 /// `fold(Some(0), |acc, x| …)`
 fn try_fold(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     let ty = cx.ty(m.args[0]);
-    let ExprKind::Closure(_) = cx.kind(m.args[1]) else { return };
-    let ExprKind::Call(f, args) = cx.kind(m.args[0]) else { return };
-    let is_ctor = cx.path_def(*f).is_some_and(|def| matches!(cx.hir.def_kind(def), DefKind::Ctor(..) | DefKind::Variant | DefKind::Struct));
+    let ExprKind::Closure(_) = cx.kind(m.args[1]) else {
+        return;
+    };
+    let ExprKind::Call(f, args) = cx.kind(m.args[0]) else {
+        return;
+    };
+    let is_ctor = cx.path_def(*f).is_some_and(|def| {
+        matches!(
+            cx.hir.def_kind(def),
+            DefKind::Ctor(..) | DefKind::Variant | DefKind::Struct
+        )
+    });
     if !cx.implements(ty, "Try") || !is_ctor || !cx.msrv(1, 27) || cx.span(e).from_expansion() {
         return;
     }
@@ -352,30 +495,62 @@ fn try_fold(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         _ => "...",
     };
     let text = cx.text_in(m.args[1], cx.span(e));
-    let params = text.char_indices().filter(|(_, c)| *c == '|').nth(1).map_or("..", |(at, _)| &text[..=at]);
+    let params = text
+        .char_indices()
+        .filter(|(_, c)| *c == '|')
+        .nth(1)
+        .map_or("..", |(at, _)| &text[..=at]);
     let span = cx.call_span(e, &m);
-    let finding = Finding::new(MANUAL_TRY_FOLD, span, "usage of `Iterator::fold` on a type that implements `Try`");
+    let finding = Finding::new(
+        MANUAL_TRY_FOLD,
+        span,
+        "usage of `Iterator::fold` on a type that implements `Try`",
+    );
     let text = format!("try_fold({init}, {params} ...)");
-    cx.lint(e, finding.suggest("use `try_fold` instead", span, text, Applicability::Placeholders));
+    cx.lint(
+        e,
+        finding.suggest(
+            "use `try_fold` instead",
+            span,
+            text,
+            Applicability::Placeholders,
+        ),
+    );
 }
 
 /// Whether the type of an expression has to be that of others.
 fn meets_others(cx: &BodyCx<'_>, e: ExprId) -> bool {
-    matches!(cx.role(e), Role::Tail | Role::Then | Role::Else | Role::Arm | Role::Body | Role::Return | Role::Break)
+    matches!(
+        cx.role(e),
+        Role::Tail | Role::Then | Role::Else | Role::Arm | Role::Body | Role::Return | Role::Break
+    )
 }
 
 fn repeat_n(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
-    if cx.std_call(m.receiver) != Some("iter::repeat") && cx.std_call(m.receiver) != Some("repeat::repeat") {
+    if cx.std_call(m.receiver) != Some("iter::repeat")
+        && cx.std_call(m.receiver) != Some("repeat::repeat")
+    {
         return;
     }
-    let ExprKind::Call(_, args) = cx.kind(m.receiver) else { return };
+    let ExprKind::Call(_, args) = cx.kind(m.receiver) else {
+        return;
+    };
     if !cx.msrv(1, 82) || meets_others(cx, e) || cx.span(e).from_expansion() {
         return;
     }
-    let (item, count) = (cx.text_in(args[0], cx.span(e)), cx.text_in(m.args[0], cx.span(e)));
+    let (item, count) = (
+        cx.text_in(args[0], cx.span(e)),
+        cx.text_in(m.args[0], cx.span(e)),
+    );
     let text = format!("{}::iter::repeat_n({item}, {count})", cx.std());
     let message = "this `repeat().take()` can be written more concisely";
-    cx.replace(MANUAL_REPEAT_N, e, message, "consider using `repeat_n()` instead", text);
+    cx.replace(
+        MANUAL_REPEAT_N,
+        e,
+        message,
+        "consider using `repeat_n()` instead",
+        text,
+    );
 }
 
 /// How many items an iterator has, if it's made there.
@@ -387,7 +562,9 @@ fn count(cx: &BodyCx<'_>, iter: ExprId) -> Option<u64> {
             _ => None,
         };
     }
-    let m = cx.method(iter).filter(|m| matches!(m.name, "iter" | "iter_mut" | "into_iter"))?;
+    let m = cx
+        .method(iter)
+        .filter(|m| matches!(m.name, "iter" | "iter_mut" | "into_iter"))?;
     cx.std_call(iter)?;
     let of = cx.peel_refs_of(m.receiver);
     if let Kind::Array(_, len) = cx.peel_refs(cx.ty(m.receiver)).kind() {
@@ -418,8 +595,12 @@ fn out_of_bounds(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, is_skip: bool) {
     if !cx.wants(ITER_OUT_OF_BOUNDS) {
         return;
     }
-    let Some(Value::Int(n)) = cx.constant(cx.initializer(m.args[0])) else { return };
-    let Some(count) = count(cx, m.receiver) else { return };
+    let Some(Value::Int(n)) = cx.constant(cx.initializer(m.args[0])) else {
+        return;
+    };
+    let Some(count) = count(cx, m.receiver) else {
+        return;
+    };
     if n <= i128::from(count) {
         return;
     }
@@ -433,15 +614,24 @@ fn out_of_bounds(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, is_skip: bool) {
             "this operation is useless and the returned iterator will simply yield the same items",
         ),
     };
-    cx.lint(e, Finding::new(ITER_OUT_OF_BOUNDS, cx.span(e), message).note(note));
+    cx.lint(
+        e,
+        Finding::new(ITER_OUT_OF_BOUNDS, cx.span(e), message).note(note),
+    );
 }
 
 fn peek(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
-    let Some(peekable) = cx.std_method(m.receiver, "Iterator::peekable") else { return };
-    let Some(by_ref) = cx.std_method(peekable.receiver, "Iterator::by_ref") else { return };
+    let Some(peekable) = cx.std_method(m.receiver, "Iterator::peekable") else {
+        return;
+    };
+    let Some(by_ref) = cx.std_method(peekable.receiver, "Iterator::by_ref") else {
+        return;
+    };
     let message = "calling `.by_ref().peekable().peek()` will advance the underlying iterator and consume its first output";
     let mut finding = Finding::new(BY_REF_PEEKABLE_PEEK, cx.span(e), message);
-    if cx.implements(cx.peel_refs(cx.ty(by_ref.receiver)), "Clone") && !by_ref.name_span.from_expansion() {
+    if cx.implements(cx.peel_refs(cx.ty(by_ref.receiver)), "Clone")
+        && !by_ref.name_span.from_expansion()
+    {
         let span = cx.span(e).with_lo(cx.span(by_ref.receiver).hi);
         let help = "to peek the first item without advancing the underlying iterator, use";
         finding = finding.suggest(help, span, ".clone().next().as_ref()", Applicability::Maybe);
@@ -461,37 +651,54 @@ fn end(cx: &BodyCx<'_>, e: ExprId) -> End {
     let least = |a: End, b: End| if a < b { a } else { b };
     let most = |a: End, b: End| if a > b { a } else { b };
     if let Some(range) = cx.range(e) {
-        return if range.end.is_none() && range.start.is_some() { End::Never } else { End::Certain };
+        return if range.end.is_none() && range.start.is_some() {
+            End::Never
+        } else {
+            End::Certain
+        };
     }
     match cx.kind(e) {
-        ExprKind::MethodCall { receiver, segment, args } => {
-            if !cx.std_call(e).is_some_and(|name| name.starts_with("Iterator::")) {
+        ExprKind::MethodCall {
+            receiver,
+            segment,
+            args,
+        } => {
+            if !cx
+                .std_call(e)
+                .is_some_and(|name| name.starts_with("Iterator::"))
+            {
                 return End::Certain;
             }
             match segment.ident.as_str() {
                 "cycle" => End::Never,
                 "zip" => least(end(cx, *receiver), end(cx, args[0])),
                 "chain" => most(end(cx, *receiver), end(cx, args[0])),
-                "map" | "by_ref" | "cloned" | "rev" | "enumerate" | "peekable" | "fuse" | "skip"
-                | "filter" | "filter_map" | "flat_map" => end(cx, *receiver),
+                "map" | "by_ref" | "cloned" | "rev" | "enumerate" | "peekable" | "fuse"
+                | "skip" | "filter" | "filter_map" | "flat_map" => end(cx, *receiver),
                 "take_while" | "scan" => least(end(cx, *receiver), End::Possible),
                 _ => End::Certain,
             }
         }
         ExprKind::Block(block, None) => block.tail.map_or(End::Certain, |tail| end(cx, tail)),
         ExprKind::AddrOf(BorrowKind::Ref, _, inner) => end(cx, *inner),
-        ExprKind::Call(..) if matches!(cx.std_call(e), Some("repeat::repeat" | "iter::repeat")) => End::Never,
+        ExprKind::Call(..) if matches!(cx.std_call(e), Some("repeat::repeat" | "iter::repeat")) => {
+            End::Never
+        }
         _ => End::Certain,
     }
 }
 
 fn infinite(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
-    if !cx.wants(INFINITE_ITER) && !cx.wants(MAYBE_INFINITE_ITER) || !cx.std_call(e).is_some_and(|name| name.starts_with("Iterator::")) {
+    if !cx.wants(INFINITE_ITER) && !cx.wants(MAYBE_INFINITE_ITER)
+        || !cx
+            .std_call(e)
+            .is_some_and(|name| name.starts_with("Iterator::"))
+    {
         return;
     }
     let end = match m.name {
-        "count" | "fold" | "for_each" | "partition" | "max" | "max_by" | "max_by_key" | "min" | "min_by" | "min_by_key" | "sum"
-        | "product" => end(cx, m.receiver),
+        "count" | "fold" | "for_each" | "partition" | "max" | "max_by" | "max_by_key" | "min"
+        | "min_by" | "min_by_key" | "sum" | "product" => end(cx, m.receiver),
         "find" | "rfind" | "position" | "rposition" | "any" | "all" => match end(cx, m.receiver) {
             End::Certain => End::Certain,
             _ => End::Possible,
@@ -500,7 +707,16 @@ fn infinite(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         "collect"
             if matches!(
                 cx.std_ty(cx.ty(e)),
-                Some("BinaryHeap" | "BTreeMap" | "BTreeSet" | "HashMap" | "HashSet" | "LinkedList" | "Vec" | "VecDeque")
+                Some(
+                    "BinaryHeap"
+                        | "BTreeMap"
+                        | "BTreeSet"
+                        | "HashMap"
+                        | "HashSet"
+                        | "LinkedList"
+                        | "Vec"
+                        | "VecDeque"
+                )
             ) =>
         {
             end(cx, m.receiver)
@@ -521,11 +737,16 @@ pub fn range(cx: &BodyCx<'_>, e: ExprId) {
         return;
     }
     let Some(range) = cx.range(e) else { return };
-    let (Some(start), Some(end)) = (range.start, range.end) else { return };
+    let (Some(start), Some(end)) = (range.start, range.end) else {
+        return;
+    };
     if !matches!(cx.ty(start).kind(), Kind::Int(_) | Kind::Uint(_)) {
         return;
     }
-    let (Some(Value::Int(from)), Some(Value::Int(to))) = (cx.constant(start), cx.constant(end)) else { return };
+    let (Some(Value::Int(from)), Some(Value::Int(to))) = (cx.constant(start), cx.constant(end))
+    else {
+        return;
+    };
     let is_equal = from == to;
     if from < to || is_equal && range.closed {
         return;
@@ -535,7 +756,8 @@ pub fn range(cx: &BodyCx<'_>, e: ExprId) {
     while let Some(parent) = cx.parent(at) {
         if let ExprKind::Index(_, index, _) = cx.kind(parent) {
             if *index == at && !is_equal {
-                let message = "this range is reversed and using it to index a slice will panic at run-time";
+                let message =
+                    "this range is reversed and using it to index a slice will panic at run-time";
                 cx.lint(e, Finding::new(REVERSED_EMPTY_RANGES, cx.span(e), message));
             }
             return;
@@ -545,14 +767,26 @@ pub fn range(cx: &BodyCx<'_>, e: ExprId) {
         }
         at = parent;
     }
-    let is_looped = cx.around(e).skip(1).take(2).any(|p| cx.for_loop(p).is_some_and(|l| l.iter == e));
+    let is_looped = cx
+        .around(e)
+        .skip(1)
+        .take(2)
+        .any(|p| cx.for_loop(p).is_some_and(|l| l.iter == e));
     if is_equal && !is_looped {
         return;
     }
-    let mut finding = Finding::new(REVERSED_EMPTY_RANGES, cx.span(e), "this range is empty so it will yield no values");
+    let mut finding = Finding::new(
+        REVERSED_EMPTY_RANGES,
+        cx.span(e),
+        "this range is empty so it will yield no values",
+    );
     if !is_equal {
         let dots = if range.closed { "..=" } else { ".." };
-        let text = format!("({}{dots}{}).rev()", cx.text_in(end, cx.span(e)), cx.text_in(start, cx.span(e)));
+        let text = format!(
+            "({}{dots}{}).rev()",
+            cx.text_in(end, cx.span(e)),
+            cx.text_in(start, cx.span(e))
+        );
         let help = "consider using the following if you are attempting to iterate over this range in reverse";
         finding = finding.suggest(help, cx.span(e), text, Applicability::Maybe);
     }
@@ -564,25 +798,39 @@ pub fn retain(cx: &BodyCx<'_>, e: ExprId, place: ExprId, value: ExprId) {
     if !cx.wants(MANUAL_RETAIN) || cx.span(e).from_expansion() {
         return;
     }
-    let Some(collect) = cx.std_method(value, "Iterator::collect") else { return };
+    let Some(collect) = cx.std_method(value, "Iterator::collect") else {
+        return;
+    };
     let mut filtered = collect.receiver;
     let mut is_cloned = false;
-    if let Some(m) = cx.method(filtered).filter(|_| matches!(cx.std_call(filtered), Some("Iterator::copied" | "Iterator::cloned" | "ToOwned::to_owned"))) {
+    if let Some(m) = cx.method(filtered).filter(|_| {
+        matches!(
+            cx.std_call(filtered),
+            Some("Iterator::copied" | "Iterator::cloned" | "ToOwned::to_owned")
+        )
+    }) {
         filtered = m.receiver;
         is_cloned = m.name != "to_owned";
     }
     if matches!(cx.kind(value), ExprKind::MethodCall { segment, .. } if segment.args.is_some()) {
         return;
     }
-    let Some(filter) = cx.std_method(filtered, "Iterator::filter") else { return };
-    if !cx.method(filter.receiver).is_some_and(|all| all.args.is_empty() && cx.same(all.receiver, place)) {
+    let Some(filter) = cx.std_method(filtered, "Iterator::filter") else {
+        return;
+    };
+    if !cx
+        .method(filter.receiver)
+        .is_some_and(|all| all.args.is_empty() && cx.same(all.receiver, place))
+    {
         return;
     }
     let ty = cx.ty(place);
     if ty != cx.ty(value) {
         return;
     }
-    let (Some(name), Some(called)) = (cx.std_ty(ty), cx.std_call(filter.receiver)) else { return };
+    let (Some(name), Some(called)) = (cx.std_ty(ty), cx.std_call(filter.receiver)) else {
+        return;
+    };
     let method = called.rsplit("::").next().unwrap_or_default();
     let is_map = matches!(name, "HashMap" | "BTreeMap");
     let is_supported = match name {
@@ -599,7 +847,12 @@ pub fn retain(cx: &BodyCx<'_>, e: ExprId, place: ExprId, value: ExprId) {
         "chars" => name == "String",
         _ => false,
     };
-    let Some((pat, body)) = cx.closure1(filter.args[0]).filter(|_| is_supported && is_whole) else { return };
+    let Some((pat, body)) = cx
+        .closure1(filter.args[0])
+        .filter(|_| is_supported && is_whole)
+    else {
+        return;
+    };
     let text = cx.snippet(cx.pat_span(pat));
     let pat = match (method, cx.pat(pat)) {
         _ if is_map => match cx.pat(pat) {
@@ -617,9 +870,25 @@ pub fn retain(cx: &BodyCx<'_>, e: ExprId, place: ExprId, value: ExprId) {
         _ => return,
     };
     let span = cx.span(e);
-    let new = format!("{}.retain(|{pat}| {})", cx.text_at(place, Prec::Postfix, span), cx.text_in(body, span));
-    let finding = Finding::new(MANUAL_RETAIN, span, "this expression can be written more simply using `.retain()`");
-    cx.lint(e, finding.suggest("consider calling `.retain()` instead", span, new, Applicability::Maybe));
+    let new = format!(
+        "{}.retain(|{pat}| {})",
+        cx.text_at(place, Prec::Postfix, span),
+        cx.text_in(body, span)
+    );
+    let finding = Finding::new(
+        MANUAL_RETAIN,
+        span,
+        "this expression can be written more simply using `.retain()`",
+    );
+    cx.lint(
+        e,
+        finding.suggest(
+            "consider calling `.retain()` instead",
+            span,
+            new,
+            Applicability::Maybe,
+        ),
+    );
 }
 
 pub fn call(cx: &BodyCx<'_>, e: ExprId, f: ExprId) {
@@ -629,7 +898,11 @@ pub fn call(cx: &BodyCx<'_>, e: ExprId, f: ExprId) {
         && !cx.span(e).from_expansion()
     {
         let written = match &ty.kind {
-            TyKind::Path(QPath::Resolved(_, path)) => path.segments.last().and_then(|segment| segment.args.as_ref()).is_some(),
+            TyKind::Path(QPath::Resolved(_, path)) => path
+                .segments
+                .last()
+                .and_then(|segment| segment.args.as_ref())
+                .is_some(),
             _ => false,
         };
         let item = cx.item_ty(cx.ty(e)).filter(|_| written);
@@ -638,7 +911,10 @@ pub fn call(cx: &BodyCx<'_>, e: ExprId, f: ExprId) {
             text[text.find('<').unwrap_or(0)..].to_owned()
         });
         let path = format!("{}::iter::empty", cx.std());
-        let text = format!("{path}{}()", item.map_or(String::new(), |item| format!("::{item}")));
+        let text = format!(
+            "{path}{}()",
+            item.map_or(String::new(), |item| format!("::{item}"))
+        );
         let message = format!("`{path}()` is the more idiomatic way");
         cx.replace(DEFAULT_INSTEAD_OF_ITER_EMPTY, e, &message, "try", text);
     }
@@ -647,14 +923,23 @@ pub fn call(cx: &BodyCx<'_>, e: ExprId, f: ExprId) {
 /// `for i in 0_u8.. {}`
 pub fn unbounded(cx: &BodyCx<'_>, e: ExprId) {
     let Some(l) = cx.for_loop(e) else { return };
-    let Some(range) = cx.range(l.iter).filter(|range| range.end.is_none()) else { return };
-    let Some(start) = range.start.filter(|_| cx.wants(FOR_UNBOUNDED_RANGE)) else { return };
+    let Some(range) = cx.range(l.iter).filter(|range| range.end.is_none()) else {
+        return;
+    };
+    let Some(start) = range.start.filter(|_| cx.wants(FOR_UNBOUNDED_RANGE)) else {
+        return;
+    };
     let ty = cx.ty(start);
-    let is_small = matches!(ty.kind(), Kind::Uint(UintTy::U8 | UintTy::U16) | Kind::Int(IntTy::I8 | IntTy::I16) | Kind::Char);
+    let is_small = matches!(
+        ty.kind(),
+        Kind::Uint(UintTy::U8 | UintTy::U16) | Kind::Int(IntTy::I8 | IntTy::I16) | Kind::Char
+    );
     if !is_small || cx.can_leave(l.body) || cx.span(l.iter).from_expansion() {
         return;
     }
-    let leaves = crate::tree::any_here(cx.body, l.body, &mut |e| matches!(cx.kind(e), ExprKind::Break { .. } | ExprKind::Return(_)) || cx.ty(e).is_never());
+    let leaves = crate::tree::any_here(cx.body, l.body, &mut |e| {
+        matches!(cx.kind(e), ExprKind::Break { .. } | ExprKind::Return(_)) || cx.ty(e).is_never()
+    });
     if leaves {
         return;
     }
@@ -662,5 +947,8 @@ pub fn unbounded(cx: &BodyCx<'_>, e: ExprId) {
     let end = span.with_lo(span.hi);
     let finding = Finding::new(FOR_UNBOUNDED_RANGE, span, "for loop on unbounded range");
     let help = "for loops over unbounded ranges will wrap around and may panic, consider adding an inclusive high bound";
-    cx.lint(e, finding.suggest(help, end, format!("={}::MAX", ty), Applicability::Maybe));
+    cx.lint(
+        e,
+        finding.suggest(help, end, format!("={}::MAX", ty), Applicability::Maybe),
+    );
 }

@@ -164,7 +164,8 @@ impl Levels {
             if level > Level::Expect {
                 self.silent[id.0 as usize] = false;
             }
-            if let Some(Level::Forbid | Level::ForceWarn) = self.spec(set, id).map(|spec| spec.level)
+            if let Some(Level::Forbid | Level::ForceWarn) =
+                self.spec(set, id).map(|spec| spec.level)
                 && level != Level::Forbid
             {
                 continue;
@@ -216,7 +217,9 @@ impl Levels {
     }
 
     pub fn nodes(&self) -> impl Iterator<Item = (Span, SetId)> {
-        self.nodes.iter().map(|(&(lo, hi, _), &set)| (Span::new(lo, hi), set))
+        self.nodes
+            .iter()
+            .map(|(&(lo, hi, _), &set)| (Span::new(lo, hi), set))
     }
 
     pub fn has_nodes(&self) -> bool {

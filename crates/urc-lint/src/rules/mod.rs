@@ -56,7 +56,9 @@ pub fn early_crate(cx: &mut EarlyCx<'_>, attributes: &[Attribute]) {
     attributes::check(cx, attributes);
     if let Some(file) = cx.root_file() {
         let (written, _) = attributes::leading(cx, file);
-        let inner: Vec<Span> = (written.into_iter()).filter(|&span| cx.text(span).starts_with("#!")).collect();
+        let inner: Vec<Span> = (written.into_iter())
+            .filter(|&span| cx.text(span).starts_with("#!"))
+            .collect();
         attributes::conditional(cx, &inner);
     }
 }
@@ -82,7 +84,12 @@ pub fn early_item(cx: &mut EarlyCx<'_>, item: &Item) {
     };
     docs::around(cx, &item.attrs, &placed);
     if let ItemKind::Fn(f) = &item.kind {
-        attributes::inline_always(cx, &item.attrs, item.ident.as_str(), f.body.as_ref().map(|body| body.span));
+        attributes::inline_always(
+            cx,
+            &item.attrs,
+            item.ident.as_str(),
+            f.body.as_ref().map(|body| body.span),
+        );
     }
     if let ItemKind::Use(tree) = &item.kind {
         casts::legacy_import(cx, tree, &[]);
@@ -121,20 +128,32 @@ pub fn early_assoc_item(cx: &mut EarlyCx<'_>, item: &AssocItem, place: FnPlace) 
             if f.body.is_none() {
                 attributes::inline_without_body(cx, &item.attrs, item.ident.as_str());
             }
-            attributes::inline_always(cx, &item.attrs, item.ident.as_str(), f.body.as_ref().map(|body| body.span));
+            attributes::inline_always(
+                cx,
+                &item.attrs,
+                item.ident.as_str(),
+                f.body.as_ref().map(|body| body.span),
+            );
             "function"
         }
         AssocItemKind::Type(_) => "type alias",
         AssocItemKind::MacCall(_) => "item macro invocation",
     };
-    let placed = docs::Placed { kind, start, is_free: false };
+    let placed = docs::Placed {
+        kind,
+        start,
+        is_free: false,
+    };
     docs::around(cx, &item.attrs, &placed);
 }
 
 pub fn early_generics(cx: &mut EarlyCx<'_>, generics: &Generics) {
     style::generics(cx, generics);
     naming::generics(cx, generics);
-    generics.params.iter().for_each(|param| units::bounds(cx, &param.bounds));
+    generics
+        .params
+        .iter()
+        .for_each(|param| units::bounds(cx, &param.bounds));
     for predicate in &generics.where_clause.predicates {
         if let WherePredicateKind::Bound { bounds, .. } = &predicate.kind {
             units::bounds(cx, bounds);
@@ -353,7 +372,11 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             pointers::cast(cx, e, *inner);
             casts::slices(cx, e);
         }
-        ExprKind::Match { scrutinee, arms, source } => {
+        ExprKind::Match {
+            scrutinee,
+            arms,
+            source,
+        } => {
             question::used(cx, e);
             operators::assertion(cx, e, *scrutinee);
             if *source == hir::MatchSource::ForLoop {

@@ -17,7 +17,11 @@ pub fn unreachable(tcx: &TyCtxt<'_>, id: BodyId) -> Vec<PatId> {
     let mut found = Vec::new();
     for expr in &body.exprs {
         match &expr.kind {
-            ExprKind::Match { scrutinee, arms, source: MatchSource::Normal } => {
+            ExprKind::Match {
+                scrutinee,
+                arms,
+                source: MatchSource::Normal,
+            } => {
                 checker.unreachable_arms(*scrutinee, arms, &mut found);
             }
             ExprKind::Let { pat, .. } => checker.unreachable_parts(&[], *pat, &mut found),
@@ -59,13 +63,27 @@ impl<'a> Checker<'a, '_> {
     /// Whether constants are in it of which the value isn't known.
     fn has_opaque(&self, pat: PatId) -> bool {
         self.results.pat_consts.contains_key(&pat) && self.lower_unadjusted(pat).ctor == Ctor::Wild
-            || self.body.pat_children(pat).into_iter().any(|pat| self.has_opaque(pat))
+            || self
+                .body
+                .pat_children(pat)
+                .into_iter()
+                .any(|pat| self.has_opaque(pat))
     }
 
     fn unreachable_parts(&self, rows: &[(Pattern, bool)], pat: PatId, found: &mut Vec<PatId>) {
         let ty = self.normalize(self.matched_ty(pat));
         if !self.has_opaque(pat) {
-            self.unreachable_in(rows, pat, false, Column { ty, valid: true, top: true }, found);
+            self.unreachable_in(
+                rows,
+                pat,
+                false,
+                Column {
+                    ty,
+                    valid: true,
+                    top: true,
+                },
+                found,
+            );
         }
     }
 
@@ -97,8 +115,11 @@ impl<'a> Checker<'a, '_> {
                 if self.unknown.replace(false) {
                     return;
                 }
-                let rows: Vec<(Pattern, bool)> =
-                    rows.iter().cloned().chain(before.map(|before| (before, guarded))).collect();
+                let rows: Vec<(Pattern, bool)> = rows
+                    .iter()
+                    .cloned()
+                    .chain(before.map(|before| (before, guarded)))
+                    .collect();
                 if self.is_covered(&rows, &pattern, column) {
                     found.push(alt);
                 } else {
@@ -121,7 +142,12 @@ impl<'a> Checker<'a, '_> {
         !self.unknown.replace(false) && !is_useful
     }
 
-    fn is_useful<'p>(&self, rows: Vec<Patterns<'p>>, wanted: Patterns<'p>, columns: &mut Vec<Column>) -> bool {
+    fn is_useful<'p>(
+        &self,
+        rows: Vec<Patterns<'p>>,
+        wanted: Patterns<'p>,
+        columns: &mut Vec<Column>,
+    ) -> bool {
         let Some(&column) = columns.last() else {
             return rows.is_empty();
         };
@@ -133,7 +159,8 @@ impl<'a> Checker<'a, '_> {
         self.fuel.set(self.fuel.get() - cost);
         let head = |row: &Patterns<'p>| row[row.len() - 1];
         let mut expanded = Vec::with_capacity(rows.len());
-        rows.into_iter().for_each(|row| alternatives(row, &mut expanded));
+        rows.into_iter()
+            .for_each(|row| alternatives(row, &mut expanded));
         let rows = expanded;
         if head(&wanted).ctor == Ctor::Or {
             let mut each = Vec::new();
@@ -143,10 +170,16 @@ impl<'a> Checker<'a, '_> {
         columns.pop();
         let known = rows.iter().chain([&wanted]).find_map(|row| head(row).ty);
         let ty = match known {
-            Some(known) if matches!(column.ty.kind(), TyKind::Alias(..) | TyKind::Param(..)) => self.normalize(known),
+            Some(known) if matches!(column.ty.kind(), TyKind::Alias(..) | TyKind::Param(..)) => {
+                self.normalize(known)
+            }
             _ => self.normalize(column.ty),
         };
-        let heads: Vec<Ctor> = rows.iter().chain([&wanted]).map(|row| head(row).ctor).collect();
+        let heads: Vec<Ctor> = rows
+            .iter()
+            .chain([&wanted])
+            .map(|row| head(row).ctor)
+            .collect();
         let split = self.split(ty, column, heads.iter().copied());
         let depth = columns.len();
         let mut is_useful = false;
@@ -157,19 +190,35 @@ impl<'a> Checker<'a, '_> {
             }
             let fields = self.field_types(ctor, ty);
             let count = fields.len();
-            let Some(wanted) = self.specialize(&wanted, ctor, count) else { continue };
+            let Some(wanted) = self.specialize(&wanted, ctor, count) else {
+                continue;
+            };
             let valid = column.valid && !matches!(ty.kind(), TyKind::Ref(..));
-            columns.extend(fields.into_iter().rev().map(|ty| Column { ty, valid, top: false }));
-            let rows = rows.iter().filter_map(|row| self.specialize(row, ctor, count)).collect();
+            columns.extend(fields.into_iter().rev().map(|ty| Column {
+                ty,
+                valid,
+                top: false,
+            }));
+            let rows = rows
+                .iter()
+                .filter_map(|row| self.specialize(row, ctor, count))
+                .collect();
             is_useful = self.is_useful(rows, wanted, columns);
             columns.truncate(depth);
             if is_useful || self.unknown.get() {
                 break;
             }
         }
-        if !is_useful && ((split.unlisted || split.has_empty) && head(&wanted).ctor == Ctor::Wild || head(&wanted).ctor == Ctor::Opaque) {
+        if !is_useful
+            && ((split.unlisted || split.has_empty) && head(&wanted).ctor == Ctor::Wild
+                || head(&wanted).ctor == Ctor::Opaque)
+        {
             let rest = |row: &Patterns<'p>| row[..row.len() - 1].to_vec();
-            let rows = rows.iter().filter(|row| head(row).ctor == Ctor::Wild).map(rest).collect();
+            let rows = rows
+                .iter()
+                .filter(|row| head(row).ctor == Ctor::Wild)
+                .map(rest)
+                .collect();
             is_useful = self.is_useful(rows, rest(&wanted), columns);
         }
         columns.push(column);

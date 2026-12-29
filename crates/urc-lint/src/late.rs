@@ -10,7 +10,10 @@ use urc_hir::*;
 /// Whether a `derive` wrote it.
 fn is_derived(hir: &Crate, mut def: DefId) -> bool {
     loop {
-        if hir.get_item(def).is_some_and(|item| item.attrs.automatically_derived) {
+        if hir
+            .get_item(def)
+            .is_some_and(|item| item.attrs.automatically_derived)
+        {
             return true;
         }
         match hir.parent(def) {

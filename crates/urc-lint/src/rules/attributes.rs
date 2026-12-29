@@ -41,10 +41,18 @@ pub fn leading(cx: &EarlyCx<'_>, span: Span) -> (Vec<Span>, Span) {
         if trimmed.starts_with("//") {
             at += trimmed.find('\n').unwrap_or(trimmed.len());
         } else if trimmed.starts_with("/*") {
-            at += crate::cx::comments(trimmed).first().map_or(trimmed.len(), |comment| comment.len());
+            at += crate::cx::comments(trimmed)
+                .first()
+                .map_or(trimmed.len(), |comment| comment.len());
         } else if trimmed.starts_with("#[") || trimmed.starts_with("#![") {
-            let Some(len) = attribute_len(trimmed) else { break };
-            found.push(Span { lo: span.lo + at as u32, hi: span.lo + (at + len) as u32, ..span });
+            let Some(len) = attribute_len(trimmed) else {
+                break;
+            };
+            found.push(Span {
+                lo: span.lo + at as u32,
+                hi: span.lo + (at + len) as u32,
+                ..span
+            });
             at += len;
         } else {
             break;
@@ -80,22 +88,54 @@ pub fn conditional(cx: &mut EarlyCx<'_>, found: &[Span]) {
     for &span in found {
         let text = cx.text(span);
         let is_inner = text.starts_with("#!");
-        let Some(inner) = text.trim_start_matches(['#', '!', '[']).trim_start().strip_prefix("cfg_attr") else {
+        let Some(inner) = text
+            .trim_start_matches(['#', '!', '['])
+            .trim_start()
+            .strip_prefix("cfg_attr")
+        else {
             continue;
         };
         let inner = inner.trim_end_matches(']').trim();
-        let Some(inner) = inner.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')) else { continue };
+        let Some(inner) = inner
+            .strip_prefix('(')
+            .and_then(|inner| inner.strip_suffix(')'))
+        else {
+            continue;
+        };
         for (at, name) in inner.match_indices("feature = \"cargo-clippy\"") {
             let lo = span.lo + (inner.as_ptr() as usize - text.as_ptr() as usize + at) as u32;
-            let part = Span { lo, hi: lo + name.len() as u32, ..span };
+            let part = Span {
+                lo,
+                hi: lo + name.len() as u32,
+                ..span
+            };
             let message = "`feature = \"cargo-clippy\"` was replaced by `clippy`";
-            cx.replace(DEPRECATED_CLIPPY_CFG_ATTR, part, message, "replace with", "clippy");
+            cx.replace(
+                DEPRECATED_CLIPPY_CFG_ATTR,
+                part,
+                message,
+                "replace with",
+                "clippy",
+            );
         }
-        let Some((condition, attribute)) = inner.split_once(',') else { continue };
+        let Some((condition, attribute)) = inner.split_once(',') else {
+            continue;
+        };
         let attribute = attribute.trim().trim_end_matches(',').trim();
-        if condition.trim() == "rustfmt" && !is_inner && matches!(attribute, "rustfmt_skip" | "rustfmt::skip") && cx.msrv(1, 30) {
-            let message = "`cfg_attr` is deprecated for rustfmt and got replaced by tool attributes";
-            cx.replace(DEPRECATED_CFG_ATTR, span, message, "use", "#[rustfmt::skip]");
+        if condition.trim() == "rustfmt"
+            && !is_inner
+            && matches!(attribute, "rustfmt_skip" | "rustfmt::skip")
+            && cx.msrv(1, 30)
+        {
+            let message =
+                "`cfg_attr` is deprecated for rustfmt and got replaced by tool attributes";
+            cx.replace(
+                DEPRECATED_CFG_ATTR,
+                span,
+                message,
+                "use",
+                "#[rustfmt::skip]",
+            );
         }
         if condition.trim() == "clippy"
             && let Some((level, lints)) = attribute.split_once('(')
@@ -105,14 +145,34 @@ pub fn conditional(cx: &mut EarlyCx<'_>, found: &[Span]) {
         {
             let message = "no need to put clippy lints behind a `clippy` cfg";
             let mark = if is_inner { "!" } else { "" };
-            let all = || lints.split(',').map(str::trim).filter(|lint| !lint.is_empty());
+            let all = || {
+                lints
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|lint| !lint.is_empty())
+            };
             let of_clippy: Vec<&str> = all().filter(|lint| lint.starts_with("clippy::")).collect();
             if of_clippy.len() == all().count() {
-                cx.replace(UNNECESSARY_CLIPPY_CFG, span, message, "replace with", format!("#{mark}[{attribute}]"));
+                cx.replace(
+                    UNNECESSARY_CLIPPY_CFG,
+                    span,
+                    message,
+                    "replace with",
+                    format!("#{mark}[{attribute}]"),
+                );
             } else if let (Some(first), Some(last)) = (of_clippy.first(), of_clippy.last()) {
-                let place = |part: &str| span.lo + (part.as_ptr() as usize - text.as_ptr() as usize) as u32;
-                let part = Span { lo: place(first), hi: place(last) + last.len() as u32, ..span };
-                let note = format!("write instead: `#{mark}[{}({})]`", level.trim(), of_clippy.join(", "));
+                let place =
+                    |part: &str| span.lo + (part.as_ptr() as usize - text.as_ptr() as usize) as u32;
+                let part = Span {
+                    lo: place(first),
+                    hi: place(last) + last.len() as u32,
+                    ..span
+                };
+                let note = format!(
+                    "write instead: `#{mark}[{}({})]`",
+                    level.trim(),
+                    of_clippy.join(", ")
+                );
                 cx.emit(Finding::new(UNNECESSARY_CLIPPY_CFG, part, message).note(note));
             }
         }
@@ -125,12 +185,17 @@ fn is_level(name: &str) -> bool {
 
 /// For whatever has attributes.
 pub fn check(cx: &mut EarlyCx<'_>, attributes: &[Attribute]) {
-    if attributes.iter().all(|a| matches!(a.kind, AttrKind::DocComment(..))) {
+    if attributes
+        .iter()
+        .all(|a| matches!(a.kind, AttrKind::DocComment(..)))
+    {
         return;
     }
     duplicates(cx, attributes);
     for attribute in attributes {
-        let Some(name) = attribute.name() else { continue };
+        let Some(name) = attribute.name() else {
+            continue;
+        };
         if attribute.span.from_expansion() {
             continue;
         }
@@ -144,7 +209,10 @@ pub fn check(cx: &mut EarlyCx<'_>, attributes: &[Attribute]) {
             }
             "inline" => {}
             "should_panic" if attrs::value(attribute).is_none() => {
-                if !attrs::list(attribute).iter().any(|meta| meta.path == "expected" && meta.value.is_some()) {
+                if !attrs::list(attribute)
+                    .iter()
+                    .any(|meta| meta.path == "expected" && meta.value.is_some())
+                {
                     let finding = Finding::new(
                         SHOULD_PANIC_WITHOUT_EXPECT,
                         attribute.span,
@@ -152,12 +220,21 @@ pub fn check(cx: &mut EarlyCx<'_>, attributes: &[Attribute]) {
                     );
                     let text = "#[should_panic(expected = /* panic message */)]";
                     let help = "consider specifying the expected panic";
-                    cx.emit(finding.suggest(help, attribute.span, text, Applicability::Placeholders));
+                    cx.emit(finding.suggest(
+                        help,
+                        attribute.span,
+                        text,
+                        Applicability::Placeholders,
+                    ));
                 }
             }
             "deprecated" => semver(cx, attribute),
             "ignore" if attrs::value(attribute).is_none() && attrs::list(attribute).is_empty() => {
-                let finding = Finding::new(IGNORE_WITHOUT_REASON, attribute.span, "`#[ignore]` without reason");
+                let finding = Finding::new(
+                    IGNORE_WITHOUT_REASON,
+                    attribute.span,
+                    "`#[ignore]` without reason",
+                );
                 cx.emit(finding.help("add a reason with `= \"..\"`"));
             }
             _ => {}
@@ -178,9 +255,19 @@ fn level(cx: &mut EarlyCx<'_>, attribute: &Attribute, name: &str) {
     if name == "allow" && is_outer && cx.msrv(1, 81) && cx.is_on(ALLOW_ATTRIBUTES) {
         // `#[allow]`: only its name.
         let start = attribute.span.lo + cx.text(attribute.span).find("allow").unwrap_or(2) as u32;
-        let span = Span { lo: start, hi: start + 5, ..attribute.span };
+        let span = Span {
+            lo: start,
+            hi: start + 5,
+            ..attribute.span
+        };
         let help = "replace it with";
-        cx.replace(ALLOW_ATTRIBUTES, span, "#[allow] attribute found", help, "expect");
+        cx.replace(
+            ALLOW_ATTRIBUTES,
+            span,
+            "#[allow] attribute found",
+            help,
+            "expect",
+        );
     }
     let has_reason = parts.iter().any(|part| part.path == "reason");
     if matches!(name, "allow" | "expect") && !has_reason && cx.msrv(1, 81) {
@@ -196,15 +283,22 @@ fn duplicates(cx: &mut EarlyCx<'_>, attributes: &[Attribute]) {
     }
     let mut seen: FxHashMap<String, Span> = FxHashMap::default();
     for attribute in attributes.iter().filter(|a| !a.span.from_expansion()) {
-        let Some(level) = attribute.name().filter(|name| is_level(name.as_str())) else { continue };
+        let Some(level) = attribute.name().filter(|name| is_level(name.as_str())) else {
+            continue;
+        };
         for part in attrs::list(attribute) {
             if part.path == "reason" || part.path.is_empty() || part.span.from_expansion() {
                 continue;
             }
             match seen.get(&format!("{level}:{}", part.path)) {
                 Some(&first) => {
-                    let finding = Finding::new(DUPLICATED_ATTRIBUTES, part.span, "duplicated attribute");
-                    cx.emit(finding.note_at(first, "first defined here").help("remove this attribute"));
+                    let finding =
+                        Finding::new(DUPLICATED_ATTRIBUTES, part.span, "duplicated attribute");
+                    cx.emit(
+                        finding
+                            .note_at(first, "first defined here")
+                            .help("remove this attribute"),
+                    );
                 }
                 None => {
                     seen.insert(format!("{level}:{}", part.path), part.span);
@@ -240,9 +334,19 @@ fn minimal(cx: &mut EarlyCx<'_>, parts: &[Meta<'_>]) {
 fn cargo_clippy(cx: &mut EarlyCx<'_>, part: &Meta<'_>) {
     if matches!(part.path.as_str(), "any" | "all" | "not") {
         part.items().iter().for_each(|part| cargo_clippy(cx, part));
-    } else if part.path == "feature" && part.value.is_some_and(|value| value.as_str() == "cargo-clippy") {
+    } else if part.path == "feature"
+        && part
+            .value
+            .is_some_and(|value| value.as_str() == "cargo-clippy")
+    {
         let message = "`feature = \"cargo-clippy\"` was replaced by `clippy`";
-        cx.replace(DEPRECATED_CLIPPY_CFG_ATTR, part.span, message, "replace with", "clippy");
+        cx.replace(
+            DEPRECATED_CLIPPY_CFG_ATTR,
+            part.span,
+            message,
+            "replace with",
+            "clippy",
+        );
     }
 }
 
@@ -251,19 +355,29 @@ fn semver(cx: &mut EarlyCx<'_>, attribute: &Attribute) {
         let core = text.split(['-', '+']).next().unwrap_or("");
         let numbers: Vec<&str> = core.split('.').collect();
         let is_number = |n: &&str| {
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && (*n == "0" || !n.starts_with('0'))
+            !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && (*n == "0" || !n.starts_with('0'))
         };
         numbers.len() == 3 && numbers.iter().all(is_number)
     };
     for part in attrs::list(attribute) {
-        let Some(since) = part.value.filter(|_| part.path == "since") else { continue };
+        let Some(since) = part.value.filter(|_| part.path == "since") else {
+            continue;
+        };
         if matches!(since.as_str(), "TBD" | "CURRENT_RUSTC_VERSION") || is_version(since.as_str()) {
             continue;
         }
         let text = cx.text(part.span);
-        let start = text.find('"').map_or(part.span.lo, |at| part.span.lo + at as u32);
+        let start = text
+            .find('"')
+            .map_or(part.span.lo, |at| part.span.lo + at as u32);
         let message = "the since field must contain a semver-compliant version";
-        cx.emit(Finding::new(DEPRECATED_SEMVER, part.span.with_lo(start), message));
+        cx.emit(Finding::new(
+            DEPRECATED_SEMVER,
+            part.span.with_lo(start),
+            message,
+        ));
     }
 }
 
@@ -273,29 +387,59 @@ pub fn item(cx: &mut EarlyCx<'_>, attributes: &[Attribute], span: Span, is_impor
     if is_import && !span.from_expansion() {
         useless(cx, attributes);
     }
-    if attributes.iter().any(|a| a.name().is_some_and(|name| name.as_str() == "repr")) {
+    if attributes
+        .iter()
+        .any(|a| a.name().is_some_and(|name| name.as_str() == "repr"))
+    {
         packed(cx, attributes, span);
     }
 }
 
-pub fn inline_always(cx: &mut EarlyCx<'_>, attributes: &[Attribute], name: &str, body: Option<Span>) {
+pub fn inline_always(
+    cx: &mut EarlyCx<'_>,
+    attributes: &[Attribute],
+    name: &str,
+    body: Option<Span>,
+) {
     // One that only panics is there for the caller.
     let is_panic = body.is_some_and(|body| {
         let mut text = cx.text(body).trim_start_matches('{').trim_start();
         while let Some(comment) = text.strip_prefix("//") {
-            text = comment.split_once('\n').map_or("", |(_, rest)| rest.trim_start());
+            text = comment
+                .split_once('\n')
+                .map_or("", |(_, rest)| rest.trim_start());
         }
         // Nor does clippy look behind items at its start.
-        ["panic!", "unreachable!", "return;", "}", "use ", "fn ", "const fn ", "unsafe fn ", "extern ", "struct ", "static ", "#[cold", "#[inline"].iter().any(|start| text.starts_with(start))
+        [
+            "panic!",
+            "unreachable!",
+            "return;",
+            "}",
+            "use ",
+            "fn ",
+            "const fn ",
+            "unsafe fn ",
+            "extern ",
+            "struct ",
+            "static ",
+            "#[cold",
+            "#[inline",
+        ]
+        .iter()
+        .any(|start| text.starts_with(start))
     });
     if is_panic {
         return;
     }
     if let Some(attribute) = attrs::find(attributes, "inline")
-        && attrs::list(attribute).iter().any(|meta| meta.path == "always")
+        && attrs::list(attribute)
+            .iter()
+            .any(|meta| meta.path == "always")
         && !attribute.span.from_expansion()
     {
-        let message = format!("you have declared `#[inline(always)]` on `{name}`. This is usually a bad idea");
+        let message = format!(
+            "you have declared `#[inline(always)]` on `{name}`. This is usually a bad idea"
+        );
         cx.emit(Finding::new(INLINE_ALWAYS, attribute.span, message));
     }
 }
@@ -310,36 +454,62 @@ pub fn inline_without_body(cx: &mut EarlyCx<'_>, attributes: &[Attribute], name:
 }
 
 fn mixed(cx: &mut EarlyCx<'_>, attributes: &[Attribute], span: Span) {
-    if !cx.is_on(MIXED_ATTRIBUTES_STYLE) || !attributes.iter().any(|a| a.style == AttrStyle::Inner) {
+    if !cx.is_on(MIXED_ATTRIBUTES_STYLE) || !attributes.iter().any(|a| a.style == AttrStyle::Inner)
+    {
         return;
     }
     let file = source_map().file_of(span.lo).map(|file| file.start);
     let here: Vec<&Attribute> = attributes
         .iter()
-        .filter(|a| !a.span.from_expansion() && source_map().file_of(a.span.lo).map(|file| file.start) == file)
+        .filter(|a| {
+            !a.span.from_expansion()
+                && source_map().file_of(a.span.lo).map(|file| file.start) == file
+        })
         .collect();
     let kind = |a: &Attribute| attrs::path(a).unwrap_or_default();
     let is_mixed = here.iter().any(|a| {
-        a.style == AttrStyle::Inner && here.iter().any(|b| b.style == AttrStyle::Outer && kind(a) == kind(b))
+        a.style == AttrStyle::Inner
+            && here
+                .iter()
+                .any(|b| b.style == AttrStyle::Outer && kind(a) == kind(b))
     });
     let mut written = attributes.iter().filter(|a| !a.span.from_expansion());
-    if is_mixed
-        && let (Some(first), Some(last)) = (written.next(), written.next_back())
-    {
+    if is_mixed && let (Some(first), Some(last)) = (written.next(), written.next_back()) {
         let span = first.span.with_hi(last.span.hi);
-        cx.emit(Finding::new(MIXED_ATTRIBUTES_STYLE, span, "item has both inner and outer attributes"));
+        cx.emit(Finding::new(
+            MIXED_ATTRIBUTES_STYLE,
+            span,
+            "item has both inner and outer attributes",
+        ));
     }
 }
 
 /// Lints that make sense on an import.
 const FOR_IMPORTS: &[&str] = &[
-    "ambiguous_glob_reexports", "dead_code", "deprecated", "deprecated_in_future", "exported_private_dependencies",
-    "hidden_glob_reexports", "unreachable_pub", "unused", "unused_braces", "unused_import_braces", "unused_imports",
-    "redundant_imports", "unused_extern_crates",
+    "ambiguous_glob_reexports",
+    "dead_code",
+    "deprecated",
+    "deprecated_in_future",
+    "exported_private_dependencies",
+    "hidden_glob_reexports",
+    "unreachable_pub",
+    "unused",
+    "unused_braces",
+    "unused_import_braces",
+    "unused_imports",
+    "redundant_imports",
+    "unused_extern_crates",
 ];
 const CLIPPY_FOR_IMPORTS: &[&str] = &[
-    "wildcard_imports", "enum_glob_use", "redundant_pub_crate", "macro_use_imports", "unsafe_removed_from_name",
-    "module_name_repetitions", "single_component_path_imports", "disallowed_types", "unused_trait_names",
+    "wildcard_imports",
+    "enum_glob_use",
+    "redundant_pub_crate",
+    "macro_use_imports",
+    "unsafe_removed_from_name",
+    "module_name_repetitions",
+    "single_component_path_imports",
+    "disallowed_types",
+    "unused_trait_names",
     "allow_attributes",
 ];
 
@@ -354,7 +524,11 @@ fn useless(cx: &mut EarlyCx<'_>, attributes: &[Attribute]) {
         }
         let is_known = |part: &Meta<'_>| match part.path.strip_prefix("clippy::") {
             Some(name) => CLIPPY_FOR_IMPORTS.contains(&name),
-            None => FOR_IMPORTS.contains(&part.path.as_str()) || part.path.contains("::") || part.path == "reason",
+            None => {
+                FOR_IMPORTS.contains(&part.path.as_str())
+                    || part.path.contains("::")
+                    || part.path == "reason"
+            }
         };
         if parts.iter().any(is_known) {
             return;
@@ -363,7 +537,12 @@ fn useless(cx: &mut EarlyCx<'_>, attributes: &[Attribute]) {
         if text.contains("#[") {
             let finding = Finding::new(USELESS_ATTRIBUTE, attribute.span, "useless lint attribute");
             let text = text.replacen("#[", "#![", 1);
-            cx.emit(finding.suggest("if you just forgot a `!`, use", attribute.span, text, Applicability::Maybe));
+            cx.emit(finding.suggest(
+                "if you just forgot a `!`, use",
+                attribute.span,
+                text,
+                Applicability::Maybe,
+            ));
         }
     }
 }
@@ -374,8 +553,14 @@ fn packed(cx: &mut EarlyCx<'_>, attributes: &[Attribute], span: Span) {
         .filter(|a| a.name().is_some_and(|name| name.as_str() == "repr"))
         .flat_map(attrs::list)
         .collect();
-    let Some(packed) = reprs.iter().find(|part| part.path == "packed") else { return };
-    if reprs.iter().any(|part| matches!(part.path.as_str(), "C" | "Rust")) || !cx.msrv(1, 74) {
+    let Some(packed) = reprs.iter().find(|part| part.path == "packed") else {
+        return;
+    };
+    if reprs
+        .iter()
+        .any(|part| matches!(part.path.as_str(), "C" | "Rust"))
+        || !cx.msrv(1, 74)
+    {
         return;
     }
     let message = "item uses `packed` representation without ABI-qualification";

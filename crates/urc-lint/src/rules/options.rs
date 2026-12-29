@@ -13,15 +13,26 @@ use urc_hir::*;
 use urc_ty::{Ty as Type, TyKind as Kind};
 
 pub fn method(cx: &BodyCx<'_>, e: ExprId) {
-    let (Some(name), Some(m)) = (cx.std_call(e), cx.method(e)) else { return };
+    let (Some(name), Some(m)) = (cx.std_call(e), cx.method(e)) else {
+        return;
+    };
     match name {
         "Option::map_or" | "Result::map_or" => map_or(cx, e, m, name),
         "Option::map_or_else" | "Result::map_or_else" => {
             if name.starts_with("Option") && cx.is_identity(m.args[1]) {
                 let message = "unused \"map closure\" when calling `Option::map_or_else` value";
                 let receiver = cx.text_at(m.receiver, Prec::Postfix, cx.span(e));
-                let text = format!("{receiver}.unwrap_or_else({})", cx.text_in(m.args[0], cx.span(e)));
-                cx.replace(UNNECESSARY_OPTION_MAP_OR_ELSE, e, message, "consider using `unwrap_or_else`", text);
+                let text = format!(
+                    "{receiver}.unwrap_or_else({})",
+                    cx.text_in(m.args[0], cx.span(e))
+                );
+                cx.replace(
+                    UNNECESSARY_OPTION_MAP_OR_ELSE,
+                    e,
+                    message,
+                    "consider using `unwrap_or_else`",
+                    text,
+                );
             }
         }
         "Option::and_then" => zip(cx, e, m),
@@ -30,13 +41,23 @@ pub fn method(cx: &BodyCx<'_>, e: ExprId) {
                 if cx.is_none(side) && !cx.span(side).from_expansion() {
                     let message = "calling `.zip()` on an `Option` where one side is `None` always returns `None`";
                     let finding = Finding::new(OPTION_ZIP_NONE, cx.span(e), message);
-                    cx.lint(e, finding.suggest("use `None` directly", cx.span(e), "None", Applicability::Maybe));
+                    cx.lint(
+                        e,
+                        finding.suggest(
+                            "use `None` directly",
+                            cx.span(e),
+                            "None",
+                            Applicability::Maybe,
+                        ),
+                    );
                     break;
                 }
             }
         }
         "Option::map" | "Result::map" | "Result::map_err" => on_constructor(cx, e, m),
-        "Option::unwrap_or" | "Option::unwrap_or_else" | "Option::unwrap_or_default" => if_else(cx, e, m),
+        "Option::unwrap_or" | "Option::unwrap_or_else" | "Option::unwrap_or_default" => {
+            if_else(cx, e, m)
+        }
         "Option::is_some" | "Option::is_none" => check(cx, e, m, name == "Option::is_some"),
         "Option::unwrap" | "Option::expect" | "Result::unwrap" | "Result::expect" => {
             env(cx, e, m);
@@ -48,7 +69,10 @@ pub fn method(cx: &BodyCx<'_>, e: ExprId) {
 }
 
 pub fn call(cx: &BodyCx<'_>, e: ExprId) {
-    if matches!(cx.std_call(e), Some("TryInto::try_into" | "TryFrom::try_from")) {
+    if matches!(
+        cx.std_call(e),
+        Some("TryInto::try_into" | "TryFrom::try_from")
+    ) {
         fallible(cx, e, e);
     }
 }
@@ -60,21 +84,39 @@ fn map_or(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, name: &str) {
         let message = format!("unused \"map closure\" when calling `{name}` value");
         let receiver = cx.text_at(m.receiver, Prec::Postfix, span);
         let text = format!("{receiver}.unwrap_or({})", cx.text_in(default, span));
-        cx.replace(MAP_OR_IDENTITY, e, &message, "consider using `unwrap_or`", text);
+        cx.replace(
+            MAP_OR_IDENTITY,
+            e,
+            &message,
+            "consider using `unwrap_or`",
+            text,
+        );
         return;
     }
-    let is_ok = matches!(cx.path_def(f).and_then(|def| cx.std_name(def)), Some("Result::Ok"))
-        || cx.closure1(f).is_some_and(|(pat, body)| {
-            let wrapped = cx.wrapped(cx.peel_blocks(body)).filter(|(name, _)| *name == "Ok");
-            wrapped.is_some_and(|(_, inner)| cx.pat_local(pat).is_some() && cx.local(inner) == cx.pat_local(pat))
-        });
+    let is_ok = matches!(
+        cx.path_def(f).and_then(|def| cx.std_name(def)),
+        Some("Result::Ok")
+    ) || cx.closure1(f).is_some_and(|(pat, body)| {
+        let wrapped = cx
+            .wrapped(cx.peel_blocks(body))
+            .filter(|(name, _)| *name == "Ok");
+        wrapped.is_some_and(|(_, inner)| {
+            cx.pat_local(pat).is_some() && cx.local(inner) == cx.pat_local(pat)
+        })
+    });
     if name.starts_with("Option")
         && is_ok
         && let Some(("Err", error)) = cx.wrapped(default)
     {
         let receiver = cx.text_at(m.receiver, Prec::Postfix, span);
         let text = format!("{receiver}.ok_or({})", cx.text_in(error, span));
-        cx.replace(MANUAL_OK_OR, e, "this pattern reimplements `Option::ok_or`", "replace with", text);
+        cx.replace(
+            MANUAL_OK_OR,
+            e,
+            "this pattern reimplements `Option::ok_or`",
+            "replace with",
+            text,
+        );
     }
 }
 
@@ -83,12 +125,22 @@ fn zip(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     if !cx.wants(MANUAL_OPTION_ZIP) {
         return;
     }
-    let Some((first, body)) = cx.closure1(m.args[0]) else { return };
+    let Some((first, body)) = cx.closure1(m.args[0]) else {
+        return;
+    };
     let body = cx.peel_blocks(body);
-    let Some(map) = cx.std_method(body, "Option::map") else { return };
-    let Some((second, pair)) = cx.closure1(map.args[0]) else { return };
-    let ExprKind::Tuple(parts) = cx.kind(cx.peel_blocks(pair)) else { return };
-    let (Some(a), Some(b)) = (cx.pat_local(first), cx.pat_local(second)) else { return };
+    let Some(map) = cx.std_method(body, "Option::map") else {
+        return;
+    };
+    let Some((second, pair)) = cx.closure1(map.args[0]) else {
+        return;
+    };
+    let ExprKind::Tuple(parts) = cx.kind(cx.peel_blocks(pair)) else {
+        return;
+    };
+    let (Some(a), Some(b)) = (cx.pat_local(first), cx.pat_local(second)) else {
+        return;
+    };
     let &[x, y] = parts.as_slice() else { return };
     if cx.uses(map.receiver, a) || cx.is_adjusted(x) || cx.is_adjusted(y) {
         return;
@@ -103,19 +155,38 @@ fn zip(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         return;
     }
     let span = cx.span(e);
-    let text = format!("{}.zip({})", cx.text_at(left, Prec::Postfix, span), cx.text_in(right, span));
-    cx.replace(MANUAL_OPTION_ZIP, e, "manual implementation of `Option::zip`", "use", text);
+    let text = format!(
+        "{}.zip({})",
+        cx.text_at(left, Prec::Postfix, span),
+        cx.text_in(right, span)
+    );
+    cx.replace(
+        MANUAL_OPTION_ZIP,
+        e,
+        "manual implementation of `Option::zip`",
+        "use",
+        text,
+    );
 }
 
 /// `Some(x).map(f)`
 fn on_constructor(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
-    let Some((name, inner)) = cx.wrapped(m.receiver) else { return };
+    let Some((name, inner)) = cx.wrapped(m.receiver) else {
+        return;
+    };
     let is_mapped = matches!((name, m.name), ("Some" | "Ok", "map") | ("Err", "map_err"));
     let f = m.args[0];
-    if !is_mapped || !matches!(cx.kind(f), ExprKind::Path(_)) || cx.span(e).from_expansion() || cx.span(inner).from_expansion() || cx.span(f).from_expansion() {
+    if !is_mapped
+        || !matches!(cx.kind(f), ExprKind::Path(_))
+        || cx.span(e).from_expansion()
+        || cx.span(inner).from_expansion()
+        || cx.span(f).from_expansion()
+    {
         return;
     }
-    let ExprKind::Call(ctor, _) = cx.kind(m.receiver) else { return };
+    let ExprKind::Call(ctor, _) = cx.kind(m.receiver) else {
+        return;
+    };
     let ctor = cx.text(*ctor);
     let message = format!("unnecessary `{}` on constructor `{ctor}(_)`", m.name);
     let text = format!("{ctor}({}({}))", cx.text(f), cx.text(inner));
@@ -128,7 +199,9 @@ fn if_else(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         return;
     }
     let span = cx.span(e);
-    let Some(then) = cx.method(m.receiver) else { return };
+    let Some(then) = cx.method(m.receiver) else {
+        return;
+    };
     let value = match cx.std_call(m.receiver) {
         Some("bool::then_some") => then.args[0],
         Some("bool::then") => match cx.closure0(then.args[0]) {
@@ -143,7 +216,9 @@ fn if_else(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         "unwrap_or" => {
             let other = m.args[0];
             // They were both run.
-            if has_effects(other) && cx.role(e) != (Role::Stmt { semi: true }) || !is_lazy && has_effects(value) && cx.role(e) != (Role::Stmt { semi: true }) {
+            if has_effects(other) && cx.role(e) != (Role::Stmt { semi: true })
+                || !is_lazy && has_effects(value) && cx.role(e) != (Role::Stmt { semi: true })
+            {
                 return;
             }
             cx.text_in(other, span).to_owned()
@@ -161,10 +236,19 @@ fn if_else(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         true => text.to_owned(),
         false => format!("{{ {text} }}"),
     };
-    let text = format!("if {} {} else {}", cx.text_in(then.receiver, span), block(cx.text_in(value, span)), block(&other));
+    let text = format!(
+        "if {} {} else {}",
+        cx.text_in(then.receiver, span),
+        block(cx.text_in(value, span)),
+        block(&other)
+    );
     // It would be read as a statement.
     let is_left = matches!(cx.role(e), Role::Left | Role::Receiver)
-        || cx.role(e) == Role::Operand && !matches!(cx.parent(e).map(|p| cx.kind(p)), Some(ExprKind::Unary(..) | ExprKind::Cast(..)));
+        || cx.role(e) == Role::Operand
+            && !matches!(
+                cx.parent(e).map(|p| cx.kind(p)),
+                Some(ExprKind::Unary(..) | ExprKind::Cast(..))
+            );
     let text = if is_left { format!("({text})") } else { text };
     let message = "this method chain can be written more clearly with `if .. else ..`";
     cx.replace(OBFUSCATED_IF_ELSE, e, message, "try", text);
@@ -172,7 +256,9 @@ fn if_else(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
 
 /// `v.first().is_some()`, `map.get("a").is_none()`
 fn check(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, is_some: bool) {
-    let Some(get) = cx.method(m.receiver) else { return };
+    let Some(get) = cx.method(m.receiver) else {
+        return;
+    };
     let span = cx.span(e);
     if span.from_expansion() {
         return;
@@ -180,20 +266,47 @@ fn check(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, is_some: bool) {
     let receiver = cx.text_at(get.receiver, Prec::Postfix, span);
     match cx.std_call(m.receiver) {
         Some("slice::first") => {
-            let (not, what) = if is_some { ("!", "is not empty") } else { ("", "is empty") };
+            let (not, what) = if is_some {
+                ("!", "is not empty")
+            } else {
+                ("", "is empty")
+            };
             let used = cx.snippet(span.with_lo(get.name_span.lo));
             let message = format!("unnecessary use of `{used}` to check if slice {what}");
-            cx.replace(UNNECESSARY_FIRST_THEN_CHECK, e, &message, "replace this with", format!("{not}{receiver}.is_empty()"));
+            cx.replace(
+                UNNECESSARY_FIRST_THEN_CHECK,
+                e,
+                &message,
+                "replace this with",
+                format!("{not}{receiver}.is_empty()"),
+            );
         }
         Some(name @ ("HashSet::get" | "HashMap::get" | "BTreeSet::get" | "BTreeMap::get")) => {
-            let contains = if name.contains("Map") { "contains_key" } else { "contains" };
+            let contains = if name.contains("Map") {
+                "contains_key"
+            } else {
+                "contains"
+            };
             let used = cx.snippet(span.with_lo(get.name_span.lo));
-            let turbofish = cx.snippet(get.name_span.with_lo(get.name_span.hi).with_hi(cx.span(get.args[0]).lo));
+            let turbofish = cx.snippet(
+                get.name_span
+                    .with_lo(get.name_span.hi)
+                    .with_hi(cx.span(get.args[0]).lo),
+            );
             let turbofish = turbofish.trim_end().trim_end_matches('(');
             let not = if is_some { "" } else { "!" };
             let message = format!("unnecessary use of `{used}`");
-            let text = format!("{not}{receiver}.{contains}{turbofish}({})", cx.text_in(get.args[0], span));
-            cx.replace(UNNECESSARY_GET_THEN_CHECK, e, &message, "replace it with", text);
+            let text = format!(
+                "{not}{receiver}.{contains}{turbofish}({})",
+                cx.text_in(get.args[0], span)
+            );
+            cx.replace(
+                UNNECESSARY_GET_THEN_CHECK,
+                e,
+                &message,
+                "replace it with",
+                text,
+            );
         }
         _ => {}
     }
@@ -201,7 +314,8 @@ fn check(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, is_some: bool) {
 
 fn env(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     if macro_name(cx, m.receiver) == Some("option_env") && matches!(m.name, "unwrap" | "expect") {
-        let message = "this will panic at run-time if the environment variable doesn't exist at compile-time";
+        let message =
+            "this will panic at run-time if the environment variable doesn't exist at compile-time";
         let finding = Finding::new(OPTION_ENV_UNWRAP, cx.span(e), message);
         cx.lint(e, finding.help("consider using the `env!` macro instead"));
     }
@@ -215,20 +329,31 @@ fn fallible(cx: &BodyCx<'_>, e: ExprId, of: ExprId) {
     let is_macro = |e: ExprId| cx.span(e).from_expansion();
     let is_unwrapped = |e: ExprId| {
         cx.parent(e).is_some_and(|p| {
-            matches!(cx.std_call(p), Some("Result::unwrap" | "Result::expect")) && cx.role(e) == Role::Receiver
+            matches!(cx.std_call(p), Some("Result::unwrap" | "Result::expect"))
+                && cx.role(e) == Role::Receiver
         })
     };
     if e == of && is_unwrapped(e) {
         return;
     }
-    let Some((target, error)) = super::methods::option::result_types(cx, of) else { return };
-    let Some(name @ ("TryInto::try_into" | "TryFrom::try_from")) = cx.std_call(of) else { return };
+    let Some((target, error)) = super::methods::option::result_types(cx, of) else {
+        return;
+    };
+    let Some(name @ ("TryInto::try_into" | "TryFrom::try_from")) = cx.std_call(of) else {
+        return;
+    };
     let (source, span, new) = match cx.kind(of) {
-        ExprKind::MethodCall { receiver, segment, .. } => {
+        ExprKind::MethodCall {
+            receiver, segment, ..
+        } => {
             if is_macro(*receiver) {
                 return;
             }
-            (cx.ty(*receiver), segment.ident.span.with_hi(cx.span(e).hi), "into()".to_owned())
+            (
+                cx.ty(*receiver),
+                segment.ident.span.with_hi(cx.span(e).hi),
+                "into()".to_owned(),
+            )
         }
         ExprKind::Call(f, args) => {
             let text = cx.text(*f);
@@ -236,34 +361,75 @@ fn fallible(cx: &BodyCx<'_>, e: ExprId, of: ExprId) {
                 "TryFrom::try_from" => text.replace("TryFrom", "From").replace("try_from", "from"),
                 _ => text.replace("TryInto", "Into").replace("try_into", "into"),
             };
-            (cx.ty(args[0]), cx.span(e), format!("{new}({})", cx.text(args[0])))
+            (
+                cx.ty(args[0]),
+                cx.span(e),
+                format!("{new}({})", cx.text(args[0])),
+            )
         }
         _ => return,
     };
-    let Some(from) = cx.std_trait("From") else { return };
-    if !cx.is(error, "Infallible") || source.has_params() || target.has_params() || !cx.holds(from, target, &[source]) {
+    let Some(from) = cx.std_trait("From") else {
+        return;
+    };
+    if !cx.is(error, "Infallible")
+        || source.has_params()
+        || target.has_params()
+        || !cx.holds(from, target, &[source])
+    {
         return;
     }
     let message = "use of a fallible conversion when an infallible one could be used";
     let finding = Finding::new(UNNECESSARY_FALLIBLE_CONVERSIONS, span, message);
     let finding = finding.note(format!("converting `{source}` to `{target}` cannot fail"));
-    cx.lint(e, finding.suggest("use", span, new, if e == of { Applicability::Maybe } else { Applicability::Exact }));
+    cx.lint(
+        e,
+        finding.suggest(
+            "use",
+            span,
+            new,
+            if e == of {
+                Applicability::Maybe
+            } else {
+                Applicability::Exact
+            },
+        ),
+    );
 }
 
 /// `if let Some(x) = y.ok()`
 pub fn let_ok(cx: &BodyCx<'_>, e: ExprId, pat: PatId, init: ExprId) {
-    let Some(("Some", inner)) = cx.wrapped_pat(pat) else { return };
-    let Some(m) = cx.std_method(init, "Result::ok").filter(|_| !cx.span(init).from_expansion()) else { return };
+    let Some(("Some", inner)) = cx.wrapped_pat(pat) else {
+        return;
+    };
+    let Some(m) = cx
+        .std_method(init, "Result::ok")
+        .filter(|_| !cx.span(init).from_expansion())
+    else {
+        return;
+    };
     let Some(parent) = cx.parent(e) else { return };
     // It's run again and again.
-    let is_looped = cx.around(parent).take(3).any(|up| cx.while_loop(up).is_some_and(|(cond, _)| cond == e));
-    if is_looped && cx.path_res(m.receiver).is_some() || !matches!(cx.kind(parent), ExprKind::If { cond, .. } if *cond == e) {
+    let is_looped = cx
+        .around(parent)
+        .take(3)
+        .any(|up| cx.while_loop(up).is_some_and(|(cond, _)| cond == e));
+    if is_looped && cx.path_res(m.receiver).is_some()
+        || !matches!(cx.kind(parent), ExprKind::If { cond, .. } if *cond == e)
+    {
         return;
     }
     let bound = cx.snippet(cx.pat_span(inner));
     let span = cx.span(e);
-    let edits = vec![(cx.pat_span(pat), format!("Ok({bound})")), (cx.span(init).with_lo(cx.span(m.receiver).hi), String::new())];
-    let finding = Finding::new(MATCH_RESULT_OK, span, "matching on `Some` with `ok()` is redundant");
+    let edits = vec![
+        (cx.pat_span(pat), format!("Ok({bound})")),
+        (cx.span(init).with_lo(cx.span(m.receiver).hi), String::new()),
+    ];
+    let finding = Finding::new(
+        MATCH_RESULT_OK,
+        span,
+        "matching on `Some` with `ok()` is redundant",
+    );
     let help = format!("consider matching on `Ok({bound})` and removing the call to `ok` instead");
     cx.lint(e, finding.suggest_all(help, edits, Applicability::Exact));
 }
@@ -280,7 +446,9 @@ pub fn returned(cx: &BodyCx<'_>, e: ExprId) {
         },
         _ => e,
     };
-    let Some((name @ ("Some" | "Ok"), inner)) = cx.wrapped(e) else { return };
+    let Some((name @ ("Some" | "Ok"), inner)) = cx.wrapped(e) else {
+        return;
+    };
     let Some(tried) = cx.tried(inner) else { return };
     if cx.ty(tried) != cx.ty(e) || cx.is_adjusted(inner) || cx.span(tried).ctxt != cx.span(e).ctxt {
         return;
@@ -290,8 +458,15 @@ pub fn returned(cx: &BodyCx<'_>, e: ExprId) {
     if from.is_dummy() || to.from_expansion() && from.ctxt != to.ctxt {
         return;
     }
-    let edits = vec![(to.with_hi(from.lo), String::new()), (to.with_lo(from.hi), String::new())];
-    let finding = Finding::new(NEEDLESS_QUESTION_MARK, span, format!("enclosing `{name}` and `?` operator are unneeded"));
+    let edits = vec![
+        (to.with_hi(from.lo), String::new()),
+        (to.with_lo(from.hi), String::new()),
+    ];
+    let finding = Finding::new(
+        NEEDLESS_QUESTION_MARK,
+        span,
+        format!("enclosing `{name}` and `?` operator are unneeded"),
+    );
     let help = format!("remove the enclosing `{name}` and `?` operator");
     cx.lint(e, finding.suggest_all(help, edits, Applicability::Exact));
 }
@@ -300,18 +475,27 @@ pub fn body(cx: &BodyCx<'_>) {
     if cx.body.kind == BodyKind::Fn {
         returned(cx, cx.body.value);
     }
-    cx.body.closures.iter().for_each(|closure| returned(cx, closure.body));
+    cx.body
+        .closures
+        .iter()
+        .for_each(|closure| returned(cx, closure.body));
 }
 
 /// `return Err(())?;`
 pub fn statement(cx: &BodyCx<'_>, stmt: &Stmt) {
     let StmtKind::Expr(e) = stmt.kind else { return };
-    let ExprKind::Return(Some(value)) = cx.kind(e) else { return };
+    let ExprKind::Return(Some(value)) = cx.kind(e) else {
+        return;
+    };
     if !stmt.semi || cx.body.kind != BodyKind::Fn || cx.span(e).from_expansion() {
         return;
     }
-    let Some(tried) = cx.tried(*value) else { return };
-    let Some(("Err", _)) = cx.wrapped(tried) else { return };
+    let Some(tried) = cx.tried(*value) else {
+        return;
+    };
+    let Some(("Err", _)) = cx.wrapped(tried) else {
+        return;
+    };
     // The last statement of a function has to return.
     let is_last = match cx.kind(cx.body.value) {
         ExprKind::Block(block, _) => match block.stmts.last() {
@@ -325,13 +509,23 @@ pub fn statement(cx: &BodyCx<'_>, stmt: &Stmt) {
     let ends_block = cx.parent(e).is_some_and(|block| {
         matches!(cx.kind(block), ExprKind::Block(block, _) if block.tail.is_none() && block.stmts.last().is_some_and(|last| last.span == stmt.span))
     });
-    let is_then = cx.parent(e).and_then(|block| cx.parent(block)).is_some_and(|parent| matches!(cx.kind(parent), ExprKind::If { els: None, .. }));
+    let is_then = cx
+        .parent(e)
+        .and_then(|block| cx.parent(block))
+        .is_some_and(|parent| matches!(cx.kind(parent), ExprKind::If { els: None, .. }));
     if is_last || ends_block && !is_unit && !is_then {
         return;
     }
     let span = cx.span(e).with_hi(cx.span(*value).lo);
-    let finding = Finding::new(NEEDLESS_RETURN_WITH_QUESTION_MARK, span, "unneeded `return` statement with `?` operator");
-    cx.lint(e, finding.suggest("remove it", span, "", Applicability::Exact));
+    let finding = Finding::new(
+        NEEDLESS_RETURN_WITH_QUESTION_MARK,
+        span,
+        "unneeded `return` statement with `?` operator",
+    );
+    cx.lint(
+        e,
+        finding.suggest("remove it", span, "", Applicability::Exact),
+    );
 }
 
 struct Known {
@@ -367,7 +561,12 @@ fn known(cx: &BodyCx<'_>, cond: ExprId, is_true: bool, is_all: bool, out: &mut V
                 root = *of;
             }
             if cx.local(root).is_some() && !matches!(cx.ty(*receiver).kind(), Kind::Ref(..)) {
-                out.push(Known { place: *receiver, check: cond, is_there, is_all });
+                out.push(Known {
+                    place: *receiver,
+                    check: cond,
+                    is_there,
+                    is_all,
+                });
             }
         }
         _ => {}
@@ -391,17 +590,24 @@ pub fn unwraps(cx: &BodyCx<'_>, e: ExprId, cond: ExprId, then: ExprId, els: Opti
         let mut found = Vec::new();
         known(cx, cond, is_true, true, &mut found);
         for of in found {
-            let Some(local) = root(cx, of.place) else { continue };
+            let Some(local) = root(cx, of.place) else {
+                continue;
+            };
             if cx.uses_mutably(cond, local) || cx.uses_mutably(branch, local) {
                 continue;
             }
             any(cx.body, branch, &mut |u| {
                 if let Some(mut m) = cx.method(u)
-                    && cx.std_call(u).is_some_and(|name| name.starts_with("Option::") || name.starts_with("Result::"))
+                    && cx.std_call(u).is_some_and(|name| {
+                        name.starts_with("Option::") || name.starts_with("Result::")
+                    })
                     && !cx.span(u).from_expansion()
                     && {
                         if let Some(inner) = cx.method(m.receiver).filter(|_| {
-                            matches!(cx.std_call(m.receiver), Some("Option::as_ref" | "Result::as_ref"))
+                            matches!(
+                                cx.std_call(m.receiver),
+                                Some("Option::as_ref" | "Result::as_ref")
+                            )
                         }) {
                             m.receiver = inner.receiver;
                         }
@@ -429,7 +635,11 @@ fn unwrapped(cx: &BodyCx<'_>, outer: ExprId, u: ExprId, m: Method<'_>, of: &Know
         if name.ends_with("unchecked") {
             return;
         }
-        let finding = Finding::new(PANICKING_UNWRAP, cx.span(u), format!("this call to `{name}()` will always panic"));
+        let finding = Finding::new(
+            PANICKING_UNWRAP,
+            cx.span(u),
+            format!("this call to `{name}()` will always panic"),
+        );
         cx.lint(u, finding.also(cx.span(of.check), "because of this check"));
         return;
     }

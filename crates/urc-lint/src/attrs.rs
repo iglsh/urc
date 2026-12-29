@@ -26,7 +26,12 @@ pub fn path(attribute: &Attribute) -> Option<String> {
     let AttrKind::Normal(item) = &attribute.kind else {
         return None;
     };
-    let names: Vec<&str> = item.path.segments.iter().map(|s| s.ident.as_str()).collect();
+    let names: Vec<&str> = item
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.as_str())
+        .collect();
     Some(names.join("::"))
 }
 
@@ -38,7 +43,10 @@ pub fn find<'a>(attributes: &'a [Attribute], name: &str) -> Option<&'a Attribute
     let is_it = |attribute: &&Attribute| match &attribute.kind {
         AttrKind::Normal(item) => {
             let mut wanted = name.split("::");
-            item.path.segments.iter().all(|s| wanted.next() == Some(s.ident.as_str()))
+            item.path
+                .segments
+                .iter()
+                .all(|s| wanted.next() == Some(s.ident.as_str()))
                 && wanted.next().is_none()
         }
         AttrKind::DocComment(..) => false,
@@ -80,7 +88,10 @@ fn group_end(tokens: &[Token], open: usize) -> usize {
 }
 
 fn metas(tokens: &[Token]) -> Vec<Meta<'_>> {
-    urc_resolve::cfg::split_commas(tokens).into_iter().filter_map(meta).collect()
+    urc_resolve::cfg::split_commas(tokens)
+        .into_iter()
+        .filter_map(meta)
+        .collect()
 }
 
 fn meta(tokens: &[Token]) -> Option<Meta<'_>> {
@@ -98,7 +109,10 @@ fn meta(tokens: &[Token]) -> Option<Meta<'_>> {
             TokenKind::Literal(_) if at == 0 => meta.value = Some(token.sym),
             TokenKind::Eq => {
                 meta.value = tokens.get(at + 1).and_then(|value| {
-                    let is_text = matches!(value.kind, TokenKind::Literal(LitKind::Str | LitKind::StrRaw(_)));
+                    let is_text = matches!(
+                        value.kind,
+                        TokenKind::Literal(LitKind::Str | LitKind::StrRaw(_))
+                    );
                     is_text.then_some(value.sym)
                 });
                 return Some(meta);

@@ -9,7 +9,8 @@ use crate::lint::*;
 use urc_hir::{DefKind, LocalId, PatId, PatKind, QPath, Res};
 use urc_span::Ident;
 use urc_syntax::ast::{
-    self, AssocItem, AssocItemKind, AttrKind, Attribute, Extern, FnDecl, GenericParamKind, Generics, Item, ItemKind, FieldDef, Variant,
+    self, AssocItem, AssocItemKind, AttrKind, Attribute, Extern, FieldDef, FnDecl,
+    GenericParamKind, Generics, Item, ItemKind, Variant,
 };
 
 /// Some characters have a case but can't be given another one.
@@ -20,18 +21,25 @@ fn has_case(c: char) -> bool {
 
 fn is_camel_case(name: &str) -> bool {
     let name = name.trim_matches('_');
-    let Some(first) = name.chars().next() else { return true };
+    let Some(first) = name.chars().next() else {
+        return true;
+    };
     let is_around = |(a, b)| match (a, b) {
         ('_', '_') => true,
         ('_', c) | (c, '_') => has_case(c),
         _ => false,
     };
-    !(first.is_lowercase() && has_case(first)) && !name.chars().zip(name.chars().skip(1)).any(is_around)
+    !(first.is_lowercase() && has_case(first))
+        && !name.chars().zip(name.chars().skip(1)).any(is_around)
 }
 
 fn camel_case(name: &str) -> String {
     let mut out = String::new();
-    for part in name.trim_matches('_').split('_').filter(|part| !part.is_empty()) {
+    for part in name
+        .trim_matches('_')
+        .split('_')
+        .filter(|part| !part.is_empty())
+    {
         let mut chars = part.chars();
         let first = chars.next().unwrap_or_default();
         // `a1_2` isn't `a12`.
@@ -83,23 +91,52 @@ fn upper_case(name: &str) -> Option<String> {
 }
 
 fn finding(lint: LintId, sort: &str, name: Ident, case: &str, better: String) -> Finding {
-    let found = Finding::new(lint, name.span, format!("{sort} `{}` should have {case} name", name.as_str()));
-    if better == name.as_str() || better.is_empty() || better.starts_with(|c: char| c.is_ascii_digit()) {
+    let found = Finding::new(
+        lint,
+        name.span,
+        format!("{sort} `{}` should have {case} name", name.as_str()),
+    );
+    if better == name.as_str()
+        || better.is_empty()
+        || better.starts_with(|c: char| c.is_ascii_digit())
+    {
         return found.label("should have another name");
     }
     // Its uses have to change as well.
-    found.suggest(format!("convert the identifier to {}", case.trim_start_matches("a ").trim_start_matches("an ")), name.span, better, Applicability::Maybe)
+    found.suggest(
+        format!(
+            "convert the identifier to {}",
+            case.trim_start_matches("a ").trim_start_matches("an ")
+        ),
+        name.span,
+        better,
+        Applicability::Maybe,
+    )
 }
 
 fn check_camel(cx: &mut EarlyCx<'_>, sort: &str, name: Ident) {
     if cx.is_on(NON_CAMEL_CASE_TYPES) && !is_camel_case(name.as_str()) {
-        cx.emit(finding(NON_CAMEL_CASE_TYPES, sort, name, "an upper camel case", camel_case(name.as_str())));
+        cx.emit(finding(
+            NON_CAMEL_CASE_TYPES,
+            sort,
+            name,
+            "an upper camel case",
+            camel_case(name.as_str()),
+        ));
     }
 }
 
 fn snake(sort: &str, name: Ident) -> Option<Finding> {
     let is_wrong = !is_snake_case(name.as_str());
-    is_wrong.then(|| finding(NON_SNAKE_CASE, sort, name, "a snake case", snake_case(name.as_str())))
+    is_wrong.then(|| {
+        finding(
+            NON_SNAKE_CASE,
+            sort,
+            name,
+            "a snake case",
+            snake_case(name.as_str()),
+        )
+    })
 }
 
 fn check_snake(cx: &mut EarlyCx<'_>, sort: &str, name: Ident) {
@@ -110,20 +147,29 @@ fn check_snake(cx: &mut EarlyCx<'_>, sort: &str, name: Ident) {
 
 fn check_upper(cx: &mut EarlyCx<'_>, sort: &str, name: Ident) {
     if let Some(better) = upper_case(name.as_str()) {
-        cx.emit(finding(NON_UPPER_CASE_GLOBALS, sort, name, "an upper case", better));
+        cx.emit(finding(
+            NON_UPPER_CASE_GLOBALS,
+            sort,
+            name,
+            "an upper case",
+            better,
+        ));
     }
 }
 
 fn has_repr_c(attributes: &[Attribute]) -> bool {
     let is_repr = |attribute: &&Attribute| attrs::path(attribute).as_deref() == Some("repr");
-    (attributes.iter().filter(is_repr)).any(|attribute| attrs::list(attribute).iter().any(|meta| meta.path == "C"))
+    (attributes.iter().filter(is_repr))
+        .any(|attribute| attrs::list(attribute).iter().any(|meta| meta.path == "C"))
 }
 
 fn is_no_mangle(attributes: &[Attribute]) -> bool {
     attributes.iter().any(|attribute| match &attribute.kind {
         AttrKind::Normal(_) => match attrs::path(attribute).as_deref() {
             Some("no_mangle") => true,
-            Some("unsafe") => attrs::list(attribute).iter().any(|meta| meta.path == "no_mangle"),
+            Some("unsafe") => attrs::list(attribute)
+                .iter()
+                .any(|meta| meta.path == "no_mangle"),
             _ => false,
         },
         AttrKind::DocComment(..) => false,
@@ -132,7 +178,10 @@ fn is_no_mangle(attributes: &[Attribute]) -> bool {
 
 pub fn item(cx: &mut EarlyCx<'_>, item: &Item) {
     let name = item.ident;
-    let is_type = matches!(item.kind, ItemKind::TyAlias(_) | ItemKind::Enum(..) | ItemKind::Struct(..) | ItemKind::Union(..));
+    let is_type = matches!(
+        item.kind,
+        ItemKind::TyAlias(_) | ItemKind::Enum(..) | ItemKind::Struct(..) | ItemKind::Union(..)
+    );
     if is_type && !has_repr_c(&item.attrs) {
         check_camel(cx, "type", name);
     }
@@ -140,7 +189,9 @@ pub fn item(cx: &mut EarlyCx<'_>, item: &Item) {
         ItemKind::Trait(_) => check_camel(cx, "trait", name),
         ItemKind::TraitAlias(..) => check_camel(cx, "trait alias", name),
         ItemKind::Mod(..) => check_snake(cx, "module", name),
-        ItemKind::Static(_) if !is_no_mangle(&item.attrs) => check_upper(cx, "static variable", name),
+        ItemKind::Static(_) if !is_no_mangle(&item.attrs) => {
+            check_upper(cx, "static variable", name)
+        }
         ItemKind::Const(_) => check_upper(cx, "constant", name),
         ItemKind::Fn(f) => {
             let is_foreign = !matches!(f.sig.header.ext, Extern::None);
@@ -173,7 +224,11 @@ pub fn assoc_item(cx: &mut EarlyCx<'_>, item: &AssocItem, place: FnPlace) {
         AssocItemKind::Fn(f) => {
             let is_foreign = !matches!(f.sig.header.ext, Extern::None);
             if is_trait || !is_foreign || !is_no_mangle(&item.attrs) {
-                check_snake(cx, if is_trait { "trait method" } else { "method" }, item.ident);
+                check_snake(
+                    cx,
+                    if is_trait { "trait method" } else { "method" },
+                    item.ident,
+                );
             }
         }
         AssocItemKind::MacCall(_) => {}
@@ -204,10 +259,13 @@ pub fn variables(cx: &BodyCx<'_>) {
         return;
     }
     for (index, local) in cx.body.locals.iter().enumerate() {
-        let Some(finding) = snake("variable", local.name) else { continue };
+        let Some(finding) = snake("variable", local.name) else {
+            continue;
+        };
         let is_field = cx.body.pats.iter().any(|around| match &around.kind {
             PatKind::Struct { fields, .. } => fields.iter().any(|field| {
-                cx.pat_local(field.pat) == Some(LocalId(index as u32)) && field.name.span.hi == cx.pat_span(field.pat).hi
+                cx.pat_local(field.pat) == Some(LocalId(index as u32))
+                    && field.name.span.hi == cx.pat_span(field.pat).hi
             }),
             _ => false,
         });
@@ -223,6 +281,15 @@ pub fn constant_pattern(cx: &BodyCx<'_>, p: PatId) {
         && let [segment] = path.segments.as_slice()
         && let Some(better) = upper_case(segment.ident.as_str())
     {
-        cx.lint_pat(p, finding(NON_UPPER_CASE_GLOBALS, "constant in pattern", segment.ident, "an upper case", better));
+        cx.lint_pat(
+            p,
+            finding(
+                NON_UPPER_CASE_GLOBALS,
+                "constant in pattern",
+                segment.ident,
+                "an upper case",
+                better,
+            ),
+        );
     }
 }

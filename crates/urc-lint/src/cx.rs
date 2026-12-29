@@ -8,8 +8,8 @@ use crate::tree::{self, Links, Role, SpanExt};
 use std::cell::RefCell;
 use std::sync::Arc;
 use urc_hir::*;
-use urc_syntax::token::LitKind;
 use urc_span::{Span, Symbol, source_map};
+use urc_syntax::token::LitKind;
 use urc_ty::infer::InferCtxt;
 use urc_ty::traits::{Eval, NoClosures, ParamEnv, Solver};
 use urc_ty::typeck::TypeckResults;
@@ -78,11 +78,16 @@ impl<'a> Cx<'a> {
             .filter(|item| self.is_local(item.def) && is_around(&item.span))
             .filter_map(|item| Some((item.span, self.levels.of_def(item.def)?)));
         let nodes = self.levels.nodes().filter(|(span, _)| is_around(span));
-        items.chain(nodes).min_by_key(|(span, _)| span.hi - span.lo).map_or(Levels::ROOT, |(_, set)| set)
+        items
+            .chain(nodes)
+            .min_by_key(|(span, _)| span.hi - span.lo)
+            .map_or(Levels::ROOT, |(_, set)| set)
     }
 
     pub fn msrv(&self, major: u32, minor: u32) -> bool {
-        self.levels.msrv(self.set).is_none_or(|msrv| msrv >= Msrv(major, minor))
+        self.levels
+            .msrv(self.set)
+            .is_none_or(|msrv| msrv >= Msrv(major, minor))
     }
 
     pub fn is_local(&self, def: DefId) -> bool {
@@ -211,7 +216,11 @@ impl<'a> Cx<'a> {
                 continue;
             };
             for bound in &item.supertraits {
-                if let GenericBound::Trait { trait_ref, maybe: false, .. } = bound
+                if let GenericBound::Trait {
+                    trait_ref,
+                    maybe: false,
+                    ..
+                } = bound
                     && let Res::Def(_, def) = trait_ref.path.res
                     && !found.contains(&def)
                 {
@@ -246,16 +255,25 @@ impl<'a> Cx<'a> {
         }
         let ty = urc_mir::normalize_erasing(self.tcx, ty);
         let layouts = urc_mir::layout::LayoutCx::new(self.tcx);
-        layouts.layout_of(ty).is_ok_and(|layout| layout.niche.is_some())
+        layouts
+            .layout_of(ty)
+            .is_ok_and(|layout| layout.niche.is_some())
     }
 
     fn layout(&self, ty: Type) -> Option<(u64, u64)> {
-        if ty.has_params() || ty.has_errors() || ty.has_infer() || matches!(ty.kind(), Kind::Foreign(..)) {
+        if ty.has_params()
+            || ty.has_errors()
+            || ty.has_infer()
+            || matches!(ty.kind(), Kind::Foreign(..))
+        {
             return None;
         }
         let ty = urc_mir::normalize_erasing(self.tcx, ty);
         let layouts = urc_mir::layout::LayoutCx::new(self.tcx);
-        layouts.layout_of(ty).ok().map(|layout| (layout.size, layout.align))
+        layouts
+            .layout_of(ty)
+            .ok()
+            .map(|layout| (layout.size, layout.align))
     }
 
     /// The type that a written one means here.
@@ -265,7 +283,11 @@ impl<'a> Cx<'a> {
 
     /// The crate to name in suggestions for what `core` has too.
     pub fn std(&self) -> &'static str {
-        if self.inputs.is_no_std() { "core" } else { "std" }
+        if self.inputs.is_no_std() {
+            "core"
+        } else {
+            "std"
+        }
     }
 
     /// The size, or for types that don't have one yet what their parts have at least.
@@ -274,10 +296,15 @@ impl<'a> Cx<'a> {
             return size;
         }
         match *ty.kind() {
-            Kind::Tuple(types) => types.as_slice().iter().map(|&ty| self.approximate_size(ty)).sum(),
-            Kind::Array(ty, len) => {
-                len.try_to_usize().unwrap_or(0).saturating_mul(self.approximate_size(ty))
-            }
+            Kind::Tuple(types) => types
+                .as_slice()
+                .iter()
+                .map(|&ty| self.approximate_size(ty))
+                .sum(),
+            Kind::Array(ty, len) => len
+                .try_to_usize()
+                .unwrap_or(0)
+                .saturating_mul(self.approximate_size(ty)),
             Kind::Adt(def, args) => {
                 let adt = self.tcx.adt_def(def);
                 let sizes = adt.variants.iter().map(|variant| {
@@ -299,12 +326,18 @@ impl<'a> Cx<'a> {
 
     /// Whether values of the type have to be used.
     pub fn is_must_use(&self, ty: Type) -> bool {
-        let marked = |def| self.hir.get_item(def).is_some_and(|item| item.attrs.must_use);
+        let marked = |def| {
+            self.hir
+                .get_item(def)
+                .is_some_and(|item| item.attrs.must_use)
+        };
         match *ty.kind() {
             Kind::Adt(def, args) => {
                 marked(def)
                     || matches!(self.std_ty(ty), Some("Box" | "Pin"))
-                        && args.as_slice()[0].as_ty().is_some_and(|ty| self.is_must_use(ty))
+                        && args.as_slice()[0]
+                            .as_ty()
+                            .is_some_and(|ty| self.is_must_use(ty))
             }
             Kind::Tuple(types) => types.as_slice().iter().any(|&ty| self.is_must_use(ty)),
             Kind::Array(ty, _) => self.is_must_use(ty),
@@ -325,10 +358,11 @@ impl<'a> Cx<'a> {
                     return false;
                 }
                 let adt = self.tcx.adt_def(def);
-                adt.is_phantom_data || adt.variants.iter().all(|variant| {
-                    let mut fields = variant.fields.iter();
-                    fields.all(|field| field.ty == ty || self.is_freeze(field.ty.subst(args)))
-                })
+                adt.is_phantom_data
+                    || adt.variants.iter().all(|variant| {
+                        let mut fields = variant.fields.iter();
+                        fields.all(|field| field.ty == ty || self.is_freeze(field.ty.subst(args)))
+                    })
             }
             Kind::Tuple(types) => types.as_slice().iter().all(|&ty| self.is_freeze(ty)),
             Kind::Array(ty, _) | Kind::Slice(ty) | Kind::Pat(ty, _) => self.is_freeze(ty),
@@ -351,8 +385,17 @@ impl<'a> Cx<'a> {
         match *ty.kind() {
             Kind::Adt(def, args) => {
                 if self.std_ty(ty).is_some_and(|name| {
-                    matches!(name, "MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard" | "Ref"
-                        | "RefMut" | "MappedMutexGuard" | "ReentrantLockGuard" | "PeekMut")
+                    matches!(
+                        name,
+                        "MutexGuard"
+                            | "RwLockReadGuard"
+                            | "RwLockWriteGuard"
+                            | "Ref"
+                            | "RefMut"
+                            | "MappedMutexGuard"
+                            | "ReentrantLockGuard"
+                            | "PeekMut"
+                    )
                 }) {
                     return true;
                 }
@@ -360,16 +403,20 @@ impl<'a> Cx<'a> {
                 if !is_std && self.tcx.has_drop_impl(def) {
                     return true;
                 }
-                (args.as_slice().iter()).any(|arg| {
-                    arg.as_ty().is_some_and(|ty| self.has_significant_drop(ty))
-                }) || (!is_std
-                    && self.tcx.adt_def(def).variants.iter().any(|variant| {
-                        variant.fields.iter().any(|field| {
-                            field.ty != ty && self.drop_of_field(field.ty)
-                        })
-                    }))
+                (args.as_slice().iter())
+                    .any(|arg| arg.as_ty().is_some_and(|ty| self.has_significant_drop(ty)))
+                    || (!is_std
+                        && self.tcx.adt_def(def).variants.iter().any(|variant| {
+                            variant
+                                .fields
+                                .iter()
+                                .any(|field| field.ty != ty && self.drop_of_field(field.ty))
+                        }))
             }
-            Kind::Tuple(types) => types.as_slice().iter().any(|&ty| self.has_significant_drop(ty)),
+            Kind::Tuple(types) => types
+                .as_slice()
+                .iter()
+                .any(|&ty| self.has_significant_drop(ty)),
             Kind::Array(ty, _) | Kind::Slice(ty) => self.has_significant_drop(ty),
             _ => false,
         }
@@ -424,7 +471,11 @@ impl<'a> Cx<'a> {
         let Some(file) = source_map().file_of(span.lo) else {
             return String::new();
         };
-        let before = self.snippet(Span { lo: file.start, hi: span.lo, ..span });
+        let before = self.snippet(Span {
+            lo: file.start,
+            hi: span.lo,
+            ..span
+        });
         let line = &before[before.rfind('\n').map_or(0, |at| at + 1)..];
         line.chars().take_while(|c| c.is_whitespace()).collect()
     }
@@ -432,7 +483,10 @@ impl<'a> Cx<'a> {
     /// Without the spaces at its end.
     pub fn trimmed(&self, span: Span) -> Span {
         let text = self.snippet(span);
-        Span { hi: span.lo + text.trim_end().len() as u32, ..span }
+        Span {
+            hi: span.lo + text.trim_end().len() as u32,
+            ..span
+        }
     }
 
     /// Whether there's a comment in the text.
@@ -462,7 +516,10 @@ fn has_all_args(segment: &PathSegment) -> bool {
             GenericArg::Const(_) => true,
         })
     }
-    segment.args.as_ref().is_some_and(|args| !args.args.is_empty() && args_whole(args))
+    segment
+        .args
+        .as_ref()
+        .is_some_and(|args| !args.args.is_empty() && args_whole(args))
 }
 
 pub fn has_comment(text: &str) -> bool {
@@ -499,12 +556,16 @@ pub fn comments(text: &str) -> Vec<&str> {
             b'\'' if bytes.get(at + 1) == Some(&b'\\') => at += 2,
             b'\'' if bytes.get(at + 2) == Some(&b'\'') => at += 2,
             b'/' if bytes.get(at + 1) == Some(&b'/') => {
-                let end = text[at..].find('\n').map_or(text.len(), |length| at + length);
+                let end = text[at..]
+                    .find('\n')
+                    .map_or(text.len(), |length| at + length);
                 found.push(text[at..end].trim_end());
                 at = end;
             }
             b'/' if bytes.get(at + 1) == Some(&b'*') => {
-                let end = text[at..].find("*/").map_or(text.len(), |length| at + length + 2);
+                let end = text[at..]
+                    .find("*/")
+                    .map_or(text.len(), |length| at + length + 2);
                 found.push(&text[at..end]);
                 at = end - 1;
             }
@@ -602,7 +663,10 @@ impl<'a> BodyCx<'a> {
     }
 
     pub fn is_adjusted(&self, e: ExprId) -> bool {
-        self.types.adjustments.get(&e).is_some_and(|steps| !steps.is_empty())
+        self.types
+            .adjustments
+            .get(&e)
+            .is_some_and(|steps| !steps.is_empty())
     }
 
     pub fn parent(&self, e: ExprId) -> Option<ExprId> {
@@ -669,7 +733,8 @@ impl<'a> BodyCx<'a> {
     pub fn tail_span(&self, e: ExprId, method: &Method<'_>) -> Span {
         let start = self.span(method.receiver).hi;
         let gap = self.snippet(self.span(e).with_lo(start).with_hi(method.name_span.lo));
-        self.span(e).with_lo(start + gap.rfind('.').unwrap_or_default() as u32)
+        self.span(e)
+            .with_lo(start + gap.rfind('.').unwrap_or_default() as u32)
     }
 
     pub fn call_span(&self, e: ExprId, method: &Method<'_>) -> Span {
@@ -724,7 +789,10 @@ impl<'a> BodyCx<'a> {
                 Some(ItemKind::Fn(f)) if f.sig.is_const),
             _ => true,
         };
-        is_const || self.around(e).any(|e| matches!(self.kind(e), ExprKind::ConstBlock(_)))
+        is_const
+            || self
+                .around(e)
+                .any(|e| matches!(self.kind(e), ExprKind::ConstBlock(_)))
     }
 
     // ---------------------------------------------------------------------------------------
@@ -911,21 +979,43 @@ impl<'a> BodyCx<'a> {
         match self.pat(p) {
             PatKind::Lit(_) | PatKind::Range { .. } => true,
             PatKind::Path(path) => !self.is_struct(path),
-            PatKind::TupleStruct { path, .. } | PatKind::Struct { path, .. } if !self.is_struct(path) => true,
-            PatKind::Slice { before, after, has_rest, .. } => {
+            PatKind::TupleStruct { path, .. } | PatKind::Struct { path, .. }
+                if !self.is_struct(path) =>
+            {
+                true
+            }
+            PatKind::Slice {
+                before,
+                after,
+                has_rest,
+                ..
+            } => {
                 let len = before.len() + after.len();
                 let fits = match self.peel_refs(self.types.pat_tys[p.index()]).kind() {
-                    Kind::Array(_, size) => size.try_to_usize().is_some_and(|size| *has_rest || size == len as u64),
+                    Kind::Array(_, size) => size
+                        .try_to_usize()
+                        .is_some_and(|size| *has_rest || size == len as u64),
                     _ => *has_rest && len == 0,
                 };
-                !fits || self.body.pat_children(p).into_iter().any(|p| self.is_refutable(p))
+                !fits
+                    || self
+                        .body
+                        .pat_children(p)
+                        .into_iter()
+                        .any(|p| self.is_refutable(p))
             }
-            _ => self.body.pat_children(p).into_iter().any(|p| self.is_refutable(p)),
+            _ => self
+                .body
+                .pat_children(p)
+                .into_iter()
+                .any(|p| self.is_refutable(p)),
         }
     }
 
     fn is_struct(&self, path: &QPath) -> bool {
-        let QPath::Resolved(_, path) = path else { return false };
+        let QPath::Resolved(_, path) = path else {
+            return false;
+        };
         match path.res {
             Res::Def(DefKind::Struct | DefKind::Ctor(CtorOf::Struct, _), _) => true,
             Res::SelfCtor(_) | Res::SelfTyAlias { .. } => true,
@@ -1081,7 +1171,12 @@ impl<'a> BodyCx<'a> {
 
     /// Whether an expression builds again what a pattern took apart.
     pub fn mirrors(&self, pat: PatId, e: ExprId) -> bool {
-        if self.types.pat_adjustments.get(&pat).is_some_and(|refs| !refs.is_empty()) {
+        if self
+            .types
+            .pat_adjustments
+            .get(&pat)
+            .is_some_and(|refs| !refs.is_empty())
+        {
             return false;
         }
         match (self.pat(pat), self.kind(e)) {
@@ -1094,8 +1189,7 @@ impl<'a> BodyCx<'a> {
                 _,
             ) => self.local(e) == Some(*local),
             (PatKind::Tuple { pats, rest: None }, ExprKind::Tuple(es)) => {
-                pats.len() == es.len()
-                    && pats.iter().zip(es).all(|(&pat, &e)| self.mirrors(pat, e))
+                pats.len() == es.len() && pats.iter().zip(es).all(|(&pat, &e)| self.mirrors(pat, e))
             }
             _ => false,
         }
@@ -1122,7 +1216,8 @@ impl<'a> BodyCx<'a> {
     pub fn is_certain(&self, e: ExprId) -> bool {
         match self.kind(e) {
             ExprKind::Lit(lit) => {
-                !matches!(lit.kind, LitKind::Integer | LitKind::Float) || !lit.suffix.as_str().is_empty()
+                !matches!(lit.kind, LitKind::Integer | LitKind::Float)
+                    || !lit.suffix.as_str().is_empty()
             }
             ExprKind::Path(QPath::Resolved(_, path)) => match path.res {
                 Res::Local(local) => self.is_local_certain(LocalId(local)),
@@ -1135,9 +1230,9 @@ impl<'a> BodyCx<'a> {
                 _ => false,
             },
             ExprKind::Path(QPath::TypeRelative(ty, segment)) => {
-                let is_generic = self.path_def(e).is_none_or(|def| {
-                    self.tcx.generics_of(def).own_count() != 0
-                });
+                let is_generic = self
+                    .path_def(e)
+                    .is_none_or(|def| self.tcx.generics_of(def).own_count() != 0);
                 (!is_generic || has_all_args(segment)) && self.is_ty_certain(ty)
             }
             ExprKind::Call(f, args) => {
@@ -1151,7 +1246,10 @@ impl<'a> BodyCx<'a> {
                 receiver, segment, ..
             } => {
                 let is_generic = self.callee(e).is_none_or(|def| {
-                    let of_trait = self.hir.parent(def).filter(|&of| self.hir.def_kind(of) == DefKind::Trait);
+                    let of_trait = self
+                        .hir
+                        .parent(def)
+                        .filter(|&of| self.hir.def_kind(of) == DefKind::Trait);
                     self.tcx.generics_of(def).own_count() != 0
                         || of_trait.is_some_and(|of| self.tcx.generics_of(of).count() > 1)
                 });
@@ -1224,7 +1322,10 @@ impl<'a> BodyCx<'a> {
         {
             return field.name.span.lo == self.pat_span(p).lo;
         }
-        self.body.pat_children(whole).into_iter().any(|child| self.is_short_field(child, p))
+        self.body
+            .pat_children(whole)
+            .into_iter()
+            .any(|child| self.is_short_field(child, p))
     }
 
     /// Whether a local is changed, or borrowed to be.
@@ -1234,20 +1335,23 @@ impl<'a> BodyCx<'a> {
                 return false;
             }
             let steps = self.types.adjustments.get(&e).into_iter().flatten();
-            let is_borrowed = steps.into_iter().any(|step| {
-                matches!(step.kind, urc_ty::typeck::Adjust::Borrow(Mutability::Mut))
-            });
+            let is_borrowed = steps
+                .into_iter()
+                .any(|step| matches!(step.kind, urc_ty::typeck::Adjust::Borrow(Mutability::Mut)));
             // A part of it is changed.
             let mut e = e;
             while let Some(parent) = self.parent(e)
-                && let ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) = self.kind(parent)
+                && let ExprKind::Field(..) | ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _) =
+                    self.kind(parent)
                 && !matches!(self.role(e), Role::Right | Role::Arg(_))
             {
                 e = parent;
             }
             let steps = self.types.adjustments.get(&e).into_iter().flatten();
             let is_borrowed = is_borrowed
-                || steps.into_iter().any(|step| matches!(step.kind, urc_ty::typeck::Adjust::Borrow(Mutability::Mut)));
+                || steps.into_iter().any(|step| {
+                    matches!(step.kind, urc_ty::typeck::Adjust::Borrow(Mutability::Mut))
+                });
             is_borrowed
                 || match (self.parent(e).map(|parent| self.kind(parent)), self.role(e)) {
                     (Some(ExprKind::Assign(..) | ExprKind::AssignOp(..)), Role::Left) => true,
@@ -1258,27 +1362,44 @@ impl<'a> BodyCx<'a> {
     }
 
     pub fn in_closure(&self, e: ExprId) -> bool {
-        self.around(e).any(|up| matches!(self.kind(up), ExprKind::Closure(_)))
+        self.around(e)
+            .any(|up| matches!(self.kind(up), ExprKind::Closure(_)))
     }
 
     /// Whether a variable, or a part of it, is given away somewhere.
     pub fn is_moved(&self, local: LocalId) -> bool {
-        (0..self.body.exprs.len() as u32).map(ExprId).filter(|&e| self.local(e) == Some(local)).any(|mut e| {
-            loop {
-                if self.is_adjusted(e) {
-                    return false;
+        (0..self.body.exprs.len() as u32)
+            .map(ExprId)
+            .filter(|&e| self.local(e) == Some(local))
+            .any(|mut e| {
+                loop {
+                    if self.is_adjusted(e) {
+                        return false;
+                    }
+                    let Some(parent) = self.parent(e) else {
+                        return true;
+                    };
+                    match self.kind(parent) {
+                        ExprKind::Field(..) => e = parent,
+                        ExprKind::AddrOf(..)
+                        | ExprKind::Unary(UnOp::Deref, _)
+                        | ExprKind::Let { .. }
+                        | ExprKind::FormatArgs(_) => return false,
+                        ExprKind::Match {
+                            scrutinee,
+                            source: MatchSource::Normal,
+                            ..
+                        } if *scrutinee == e => return false,
+                        ExprKind::Index(..) if self.role(e) == Role::Receiver => return false,
+                        ExprKind::Assign(..) | ExprKind::AssignOp(..)
+                            if self.role(e) == Role::Left =>
+                        {
+                            return false;
+                        }
+                        _ => return !self.is_copy(self.ty(e)),
+                    }
                 }
-                let Some(parent) = self.parent(e) else { return true };
-                match self.kind(parent) {
-                    ExprKind::Field(..) => e = parent,
-                    ExprKind::AddrOf(..) | ExprKind::Unary(UnOp::Deref, _) | ExprKind::Let { .. } | ExprKind::FormatArgs(_) => return false,
-                    ExprKind::Match { scrutinee, source: MatchSource::Normal, .. } if *scrutinee == e => return false,
-                    ExprKind::Index(..) if self.role(e) == Role::Receiver => return false,
-                    ExprKind::Assign(..) | ExprKind::AssignOp(..) if self.role(e) == Role::Left => return false,
-                    _ => return !self.is_copy(self.ty(e)),
-                }
-            }
-        })
+            })
     }
 
     pub fn is_unsafe_fn(&self, f: ExprId) -> bool {
@@ -1296,7 +1417,9 @@ impl<'a> BodyCx<'a> {
                 return None;
             };
             block.stmts.iter().find_map(|stmt| match &stmt.kind {
-                StmtKind::Let { pat: p, ty, init, .. } if *p == pat => Some((*init, ty.as_ref())),
+                StmtKind::Let {
+                    pat: p, ty, init, ..
+                } if *p == pat => Some((*init, ty.as_ref())),
                 _ => None,
             })
         })
@@ -1306,7 +1429,13 @@ impl<'a> BodyCx<'a> {
     pub fn initializer(&self, mut e: ExprId) -> ExprId {
         while let Some(local) = self.local(e)
             && let pat = self.body.local(local).pat
-            && matches!(self.pat(pat), PatKind::Binding { mode: BindingMode::Value { mutable: false }, .. })
+            && matches!(
+                self.pat(pat),
+                PatKind::Binding {
+                    mode: BindingMode::Value { mutable: false },
+                    ..
+                }
+            )
             && let Some((Some(init), _)) = self.let_with(pat)
         {
             e = init;
@@ -1329,9 +1458,10 @@ impl<'a> BodyCx<'a> {
                 }
             }
             TyKind::Path(_) => false,
-            TyKind::Ref(_, _, ty) | TyKind::Ptr(_, ty) | TyKind::Slice(ty) | TyKind::Array(ty, _) => {
-                self.is_ty_certain(ty)
-            }
+            TyKind::Ref(_, _, ty)
+            | TyKind::Ptr(_, ty)
+            | TyKind::Slice(ty)
+            | TyKind::Array(ty, _) => self.is_ty_certain(ty),
             TyKind::Tup(types) => types.iter().all(|ty| self.is_ty_certain(ty)),
             TyKind::Infer => false,
             _ => true,
@@ -1411,7 +1541,11 @@ impl<'a> BodyCx<'a> {
     /// Whether the locals of a pattern, `ref` and all, are left as they are.
     pub fn binding(&self, p: PatId) -> Option<(LocalId, BindingMode)> {
         match self.pat(p) {
-            PatKind::Binding { mode, local, sub: None } => Some((*local, *mode)),
+            PatKind::Binding {
+                mode,
+                local,
+                sub: None,
+            } => Some((*local, *mode)),
             _ => None,
         }
     }
@@ -1428,7 +1562,9 @@ impl<'a> BodyCx<'a> {
                 Role::Receiver => {
                     let steps = self.types.adjustments.get(&e);
                     steps.is_some_and(|steps| !steps.is_empty())
-                        || self.parent(e).is_some_and(|p| matches!(self.kind(p), ExprKind::Index(..)))
+                        || self
+                            .parent(e)
+                            .is_some_and(|p| matches!(self.kind(p), ExprKind::Index(..)))
                 }
                 Role::Operand | Role::Scrutinee => true,
                 _ => false,
@@ -1446,9 +1582,14 @@ impl<'a> BodyCx<'a> {
             ExprKind::Block(block, None) => !block.stmts.is_empty(),
             ExprKind::Path(_) => !matches!(
                 self.path_res(e),
-                Some(Res::Def(DefKind::Const | DefKind::AssocConst | DefKind::Ctor(..), _))
+                Some(Res::Def(
+                    DefKind::Const | DefKind::AssocConst | DefKind::Ctor(..),
+                    _
+                ))
             ),
-            ExprKind::Call(f, _) => !matches!(self.path_res(*f), Some(Res::Def(DefKind::Ctor(..), _))),
+            ExprKind::Call(f, _) => {
+                !matches!(self.path_res(*f), Some(Res::Def(DefKind::Ctor(..), _)))
+            }
             _ => true,
         })
     }
@@ -1459,11 +1600,19 @@ impl<'a> BodyCx<'a> {
             let is_told = e == value
                 || match self.role(e) {
                     Role::Part | Role::Arm | Role::Tail | Role::Then | Role::Else => true,
-                    Role::Operand => matches!(self.parent(e).map(|p| self.kind(p)), Some(ExprKind::AddrOf(..))),
+                    Role::Operand => matches!(
+                        self.parent(e).map(|p| self.kind(p)),
+                        Some(ExprKind::AddrOf(..))
+                    ),
                     Role::Arg(_) => self.parent(e).is_some_and(|call| match self.kind(call) {
                         ExprKind::Call(f, _) => match *self.ty(*f).kind() {
-                            Kind::FnDef(def, _) => self.tcx.generics_of(def).count() != 0
-                                || matches!(self.path_res(*f), Some(Res::Def(DefKind::Ctor(..), _))),
+                            Kind::FnDef(def, _) => {
+                                self.tcx.generics_of(def).count() != 0
+                                    || matches!(
+                                        self.path_res(*f),
+                                        Some(Res::Def(DefKind::Ctor(..), _))
+                                    )
+                            }
                             _ => true,
                         },
                         _ => false,
@@ -1506,15 +1655,31 @@ impl<'a> BodyCx<'a> {
             ExprKind::Block(block, None) => !block.stmts.is_empty(),
             ExprKind::Binary(..) | ExprKind::Unary(..) => self.types.overloaded.contains_key(&e),
             ExprKind::Index(..) => self.types.overloaded.contains_key(&e),
-            ExprKind::Call(f, _) => {
-                !matches!(self.path_res(*f), Some(Res::Def(DefKind::Ctor(..), _) | Res::SelfCtor(_)))
-            }
+            ExprKind::Call(f, _) => !matches!(
+                self.path_res(*f),
+                Some(Res::Def(DefKind::Ctor(..), _) | Res::SelfCtor(_))
+            ),
             ExprKind::MethodCall { .. } => !matches!(
                 self.std_call(e),
-                Some("slice::len" | "str::len" | "Vec::len" | "String::len" | "slice::is_empty"
-                    | "str::is_empty" | "Vec::is_empty" | "String::is_empty" | "Option::is_some"
-                    | "Option::is_none" | "Result::is_ok" | "Result::is_err" | "Option::as_ref"
-                    | "Option::as_deref" | "Vec::as_slice" | "String::as_str" | "str::as_bytes")
+                Some(
+                    "slice::len"
+                        | "str::len"
+                        | "Vec::len"
+                        | "String::len"
+                        | "slice::is_empty"
+                        | "str::is_empty"
+                        | "Vec::is_empty"
+                        | "String::is_empty"
+                        | "Option::is_some"
+                        | "Option::is_none"
+                        | "Result::is_ok"
+                        | "Result::is_err"
+                        | "Option::as_ref"
+                        | "Option::as_deref"
+                        | "Vec::as_slice"
+                        | "String::as_str"
+                        | "str::as_bytes"
+                )
             ),
             _ => true,
         })
@@ -1561,9 +1726,10 @@ impl<'a> BodyCx<'a> {
             return Prec::Range;
         }
         match self.kind(e) {
-            ExprKind::Closure(_) | ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Yield(_) => {
-                Prec::Jump
-            }
+            ExprKind::Closure(_)
+            | ExprKind::Return(_)
+            | ExprKind::Break { .. }
+            | ExprKind::Yield(_) => Prec::Jump,
             ExprKind::Assign(..) | ExprKind::AssignOp(..) => Prec::Assign,
             ExprKind::Binary(op, ..) => Prec::of(*op),
             ExprKind::Let { .. } => Prec::And,

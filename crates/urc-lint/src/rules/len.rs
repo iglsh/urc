@@ -32,11 +32,15 @@ pub fn compared(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId)
                 continue;
             }
             let name = if number == 0 { "zero" } else { "one" };
-            let text = format!("{not}{}.is_empty()", cx.text_at(m.receiver, Prec::Postfix, cx.span(e)));
+            let text = format!(
+                "{not}{}.is_empty()",
+                cx.text_at(m.receiver, Prec::Postfix, cx.span(e))
+            );
             let message = format!("length comparison to {name}");
             let help = format!("using `{not}is_empty` is clearer and more explicit");
             cx.replace(LEN_ZERO, e, &message, &help, text);
-        } else if matches!(op, Eq | Ne) && is_empty(cx, cx.peel_refs_of(lit)) && !cx.is_macro(value) {
+        } else if matches!(op, Eq | Ne) && is_empty(cx, cx.peel_refs_of(lit)) && !cx.is_macro(value)
+        {
             let not = if op == Eq { "" } else { "!" };
             to_empty(cx, e, value, not);
         }
@@ -51,9 +55,18 @@ fn to_empty(cx: &BodyCx<'_>, e: ExprId, value: ExprId, not: &str) {
     while let ExprKind::AddrOf(_, _, inner) | ExprKind::Unary(UnOp::Deref, inner) = cx.kind(value) {
         value = *inner;
     }
-    let text = format!("{not}{}.is_empty()", cx.text_at(value, Prec::Postfix, cx.span(e)));
+    let text = format!(
+        "{not}{}.is_empty()",
+        cx.text_at(value, Prec::Postfix, cx.span(e))
+    );
     let help = format!("using `{not}is_empty` is clearer and more explicit");
-    cx.replace(COMPARISON_TO_EMPTY, e, "comparison to empty slice", &help, text);
+    cx.replace(
+        COMPARISON_TO_EMPTY,
+        e,
+        "comparison to empty slice",
+        &help,
+        text,
+    );
 }
 
 /// `if let [] = x`
@@ -62,9 +75,12 @@ pub fn let_empty(cx: &BodyCx<'_>, e: ExprId, pat: PatId, init: ExprId) {
         return;
     }
     let is_it = match cx.pat(pat) {
-        PatKind::Slice { before, rest: None, after, has_rest: false } => {
-            before.is_empty() && after.is_empty()
-        }
+        PatKind::Slice {
+            before,
+            rest: None,
+            after,
+            has_rest: false,
+        } => before.is_empty() && after.is_empty(),
         PatKind::Lit(lit) => is_empty(cx, *lit),
         _ => false,
     };
@@ -75,9 +91,18 @@ pub fn let_empty(cx: &BodyCx<'_>, e: ExprId, pat: PatId, init: ExprId) {
     while let ExprKind::AddrOf(_, _, inner) | ExprKind::Unary(UnOp::Deref, inner) = cx.kind(value) {
         value = *inner;
     }
-    let text = format!("{}.is_empty()", cx.text_at(value, Prec::Postfix, cx.span(e)));
+    let text = format!(
+        "{}.is_empty()",
+        cx.text_at(value, Prec::Postfix, cx.span(e))
+    );
     let message = "comparison to empty slice using `if let`";
-    cx.replace(COMPARISON_TO_EMPTY, e, message, "using `is_empty` is clearer and more explicit", text);
+    cx.replace(
+        COMPARISON_TO_EMPTY,
+        e,
+        message,
+        "using `is_empty` is clearer and more explicit",
+        text,
+    );
 }
 
 /// Whether it's `""` or `[]`.
@@ -100,9 +125,15 @@ fn has_is_empty(cx: &Cx<'_>, ty: Type) -> bool {
         Kind::Str | Kind::Slice(_) | Kind::Array(..) => true,
         Kind::Ref(inner, _) => has_is_empty(cx, inner),
         Kind::Adt(_, args) => {
-            cx.inherent_method(ty, "is_empty").is_some_and(|f| is_simple(cx, f)) && !is_unstable(cx, ty)
+            cx.inherent_method(ty, "is_empty")
+                .is_some_and(|f| is_simple(cx, f))
+                && !is_unstable(cx, ty)
                 || matches!(cx.std_ty(ty), Some("Box" | "Rc" | "Arc" | "Cow"))
-                    && args.as_slice().first().and_then(|arg| arg.as_ty()).is_some_and(|ty| has_is_empty(cx, ty))
+                    && args
+                        .as_slice()
+                        .first()
+                        .and_then(|arg| arg.as_ty())
+                        .is_some_and(|ty| has_is_empty(cx, ty))
         }
         _ => false,
     }
@@ -132,17 +163,24 @@ pub fn item(cx: &Cx<'_>, item: &Item) {
     let name = Symbol::intern("is_empty");
     match &item.kind {
         ItemKind::Fn(f) if cx.hir.name(cx.def).as_str() == "len" => {
-            let Some(parent) = cx.hir.parent(cx.def) else { return };
+            let Some(parent) = cx.hir.parent(cx.def) else {
+                return;
+            };
             let is_inherent = matches!(cx.hir.def_kind(parent), DefKind::Impl { of_trait: false });
             if !is_inherent || f.sig.inputs.len() != 1 || !cx.is_exported(cx.def) {
                 return;
             }
             let sig = cx.tcx.fn_sig(cx.def);
-            let takes_ref = sig.inputs().first().is_some_and(|ty| matches!(ty.kind(), Kind::Ref(_, Mutability::Not)));
+            let takes_ref = sig
+                .inputs()
+                .first()
+                .is_some_and(|ty| matches!(ty.kind(), Kind::Ref(_, Mutability::Not)));
             if !takes_ref || !gives_length(cx, sig.output()) {
                 return;
             }
-            let Kind::Adt(of, _) = *cx.tcx.type_of(parent).kind() else { return };
+            let Kind::Adt(of, _) = *cx.tcx.type_of(parent).kind() else {
+                return;
+            };
             let (what, of_name) = (
                 match cx.hir.def_kind(of) {
                     DefKind::Enum => "enum",
@@ -152,9 +190,13 @@ pub fn item(cx: &Cx<'_>, item: &Item) {
             );
             let found = cx.inherent_method(cx.tcx.type_of(parent), "is_empty");
             let message = match found {
-                None => format!("{what} `{of_name}` has a public `len` method, but no `is_empty` method"),
+                None => format!(
+                    "{what} `{of_name}` has a public `len` method, but no `is_empty` method"
+                ),
                 Some(f) if !cx.is_exported(f) => {
-                    format!("{what} `{of_name}` has a public `len` method, but a private `is_empty` method")
+                    format!(
+                        "{what} `{of_name}` has a public `len` method, but a private `is_empty` method"
+                    )
                 }
                 Some(f) => {
                     let ty = cx.tcx.fn_sig(f);
@@ -171,7 +213,11 @@ pub fn item(cx: &Cx<'_>, item: &Item) {
             };
             let finding = Finding::new(LEN_WITHOUT_IS_EMPTY, item.span, message);
             // Allowing it is done at the type, too.
-            if cx.levels.of_def(of).is_none_or(|set| cx.levels.is_on(set, LEN_WITHOUT_IS_EMPTY)) {
+            if cx
+                .levels
+                .of_def(of)
+                .is_none_or(|set| cx.levels.is_on(set, LEN_WITHOUT_IS_EMPTY))
+            {
                 cx.emit(finding);
             }
         }
@@ -179,12 +225,15 @@ pub fn item(cx: &Cx<'_>, item: &Item) {
             let Some(len) = cx.tcx.assoc_item(cx.def, Symbol::intern("len"), true) else {
                 return;
             };
-            let takes_self = |f: DefId| {
-                cx.tcx.fn_sig(f).inputs().len() == 1 && is_simple(cx, f)
-            };
+            let takes_self = |f: DefId| cx.tcx.fn_sig(f).inputs().len() == 1 && is_simple(cx, f);
             let above = cx.traits_above(cx.def);
-            let has = above.iter().any(|&t| cx.tcx.assoc_item(t, name, true).is_some_and(takes_self));
-            if takes_self(len) && !has && matches!(cx.tcx.fn_sig(len).inputs()[0].kind(), Kind::Ref(..)) {
+            let has = above
+                .iter()
+                .any(|&t| cx.tcx.assoc_item(t, name, true).is_some_and(takes_self));
+            if takes_self(len)
+                && !has
+                && matches!(cx.tcx.fn_sig(len).inputs()[0].kind(), Kind::Ref(..))
+            {
                 let message = format!(
                     "trait `{}` has a `len` method but no (possibly inherited) `is_empty` method",
                     cx.hir.name(cx.def)
@@ -198,13 +247,13 @@ pub fn item(cx: &Cx<'_>, item: &Item) {
 
 fn gives_length(cx: &Cx<'_>, ty: Type) -> bool {
     match *ty.kind() {
-        Kind::Adt(_, args) if matches!(cx.std_ty(ty), Some("Option" | "Result")) => {
-            args.as_slice()[0].as_ty().is_some_and(|ty| ty.is_integral())
-        }
+        Kind::Adt(_, args) if matches!(cx.std_ty(ty), Some("Option" | "Result")) => args.as_slice()
+            [0]
+        .as_ty()
+        .is_some_and(|ty| ty.is_integral()),
         _ => ty.is_integral(),
     }
 }
-
 
 fn gives_bool(cx: &Cx<'_>, ty: Type) -> bool {
     match *ty.kind() {

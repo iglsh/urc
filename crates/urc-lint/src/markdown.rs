@@ -15,7 +15,11 @@ impl Line {
     /// The place of some of the text.
     pub fn span(&self, from: usize, to: usize) -> Option<Span> {
         let start = self.start?;
-        Some(Span { lo: start.lo + from as u32, hi: start.lo + to as u32, ..start })
+        Some(Span {
+            lo: start.lo + from as u32,
+            hi: start.lo + to as u32,
+            ..start
+        })
     }
 }
 
@@ -81,14 +85,23 @@ impl Doc {
                 AttrKind::DocComment(CommentKind::Line, text) => {
                     let span = attribute.span;
                     let is_there = !span.from_expansion() && span.ctxt == SyntaxContext::ROOT;
-                    let start = is_there.then(|| Span { lo: span.lo + 3, ..span });
-                    doc.lines.push(Line { text: text.as_str().to_owned(), start });
+                    let start = is_there.then(|| Span {
+                        lo: span.lo + 3,
+                        ..span
+                    });
+                    doc.lines.push(Line {
+                        text: text.as_str().to_owned(),
+                        start,
+                    });
                 }
                 AttrKind::DocComment(CommentKind::Block, text) => {
                     let span = attribute.span;
                     let text = text.as_str();
                     let is_there = !span.from_expansion() && span.ctxt == SyntaxContext::ROOT;
-                    let has_stars = text.lines().skip(1).all(|line| line.trim_start().starts_with('*') || line.trim().is_empty());
+                    let has_stars = text
+                        .lines()
+                        .skip(1)
+                        .all(|line| line.trim_start().starts_with('*') || line.trim().is_empty());
                     for (at, line) in text.split('\n').enumerate() {
                         let plain = match line.trim_start().strip_prefix('*') {
                             Some(plain) if has_stars && at != 0 => plain,
@@ -97,17 +110,29 @@ impl Doc {
                         let offset = plain.as_ptr() as usize - text.as_ptr() as usize;
                         let lo = span.lo + 3 + offset as u32;
                         let start = is_there.then_some(Span { lo, ..span });
-                        doc.lines.push(Line { text: plain.trim_end_matches('\r').to_owned(), start });
+                        doc.lines.push(Line {
+                            text: plain.trim_end_matches('\r').to_owned(),
+                            start,
+                        });
                     }
                 }
                 AttrKind::Normal(_) => {
                     if is_macro_value(attribute) {
                         doc.is_partial = true;
-                        doc.lines.push(Line { text: "…".to_owned(), start: None });
+                        doc.lines.push(Line {
+                            text: "…".to_owned(),
+                            start: None,
+                        });
                     } else if let Some(text) = crate::attrs::value(attribute) {
                         let lines = text.as_str().split('\n');
-                        doc.lines.extend(lines.map(|line| Line { text: line.to_owned(), start: None }));
-                    } else if crate::attrs::list(attribute).iter().any(|meta| meta.path == "hidden") {
+                        doc.lines.extend(lines.map(|line| Line {
+                            text: line.to_owned(),
+                            start: None,
+                        }));
+                    } else if crate::attrs::list(attribute)
+                        .iter()
+                        .any(|meta| meta.path == "hidden")
+                    {
                         return None;
                     }
                 }
@@ -115,7 +140,13 @@ impl Doc {
         }
         let is_blank = |line: &&mut Line| !line.text.trim().is_empty();
         let indent = |line: &Line| line.text.len() - line.text.trim_start_matches(' ').len();
-        let least = doc.lines.iter_mut().filter(is_blank).map(|line| indent(line)).min().unwrap_or(0);
+        let least = doc
+            .lines
+            .iter_mut()
+            .filter(is_blank)
+            .map(|line| indent(line))
+            .min()
+            .unwrap_or(0);
         for line in &mut doc.lines {
             let least = least.min(indent(line));
             line.text.drain(..least);
@@ -134,7 +165,12 @@ impl Doc {
     pub fn has_heading(&self, names: &[&str]) -> bool {
         self.paragraphs.iter().filter(|p| p.is_heading).any(|p| {
             let (line, from) = p.lines[0];
-            names.contains(&self.lines[line].text[from..].trim().trim_end_matches('#').trim())
+            names.contains(
+                &self.lines[line].text[from..]
+                    .trim()
+                    .trim_end_matches('#')
+                    .trim(),
+            )
         })
     }
 
@@ -159,7 +195,10 @@ impl Doc {
                 leaf = Leaf::None;
             }
             if text[pos..].trim().is_empty() {
-                if let Some(quote) = containers[matched..].iter().position(|c| *c == Container::Quote) {
+                if let Some(quote) = containers[matched..]
+                    .iter()
+                    .position(|c| *c == Container::Quote)
+                {
                     containers.truncate(matched + quote);
                 }
                 leaf = Leaf::None;
@@ -175,7 +214,10 @@ impl Doc {
                 let lead = text.len() - text[pos..].trim_start().len();
                 let trimmed = text[lead..].trim_end();
                 let last = self.paragraphs.last_mut().unwrap();
-                if matched == containers.len() && trimmed.bytes().all(|b| b == b'=' || b == b'-') && is_run(trimmed) {
+                if matched == containers.len()
+                    && trimmed.bytes().all(|b| b == b'=' || b == b'-')
+                    && is_run(trimmed)
+                {
                     last.is_heading = true;
                     leaf = Leaf::None;
                 } else if last.lines.len() == 1 && is_table_rule(trimmed) {
@@ -183,7 +225,11 @@ impl Doc {
                     leaf = Leaf::Table;
                 } else {
                     last.lines.push((at, lead));
-                    self.continuations.push(Continuation { line: at, lead, containers: containers.clone() });
+                    self.continuations.push(Continuation {
+                        line: at,
+                        lead,
+                        containers: containers.clone(),
+                    });
                 }
                 continue;
             }
@@ -205,7 +251,11 @@ impl Doc {
                     Some(Block::Item(marker)) => {
                         let after = &rest[lead + marker..];
                         let spaces = after.len() - after.trim_start().len();
-                        let spaces = if after.trim().is_empty() || spaces > 4 { 1 } else { spaces };
+                        let spaces = if after.trim().is_empty() || spaces > 4 {
+                            1
+                        } else {
+                            spaces
+                        };
                         containers.push(Container::Item(lead + marker + spaces));
                         pos = (pos + lead + marker + spaces).min(text.len());
                     }
@@ -219,7 +269,11 @@ impl Doc {
                         break;
                     }
                     Some(Block::Fence(mark, len)) => {
-                        leaf = Leaf::Fence { mark, len, depth: containers.len() };
+                        leaf = Leaf::Fence {
+                            mark,
+                            len,
+                            depth: containers.len(),
+                        };
                         self.code.push(Code {
                             language: rest[lead + len..].trim().to_owned(),
                             first: at + 1,
@@ -241,7 +295,11 @@ impl Doc {
                                 leaf = Leaf::Note;
                             }
                             // What it leads to is on the next line.
-                            Some((label, "")) if lines.get(at + 1).is_some_and(|next| !next.text.trim().is_empty() && !next.text.trim().contains(' ')) => {
+                            Some((label, ""))
+                                if lines.get(at + 1).is_some_and(|next| {
+                                    !next.text.trim().is_empty() && !next.text.trim().contains(' ')
+                                }) =>
+                            {
                                 let target = lines[at + 1].text.trim().to_owned();
                                 self.definitions.push((label.to_owned(), target));
                                 leaf = Leaf::Note;
@@ -252,7 +310,12 @@ impl Doc {
                                     && is_first
                                 {
                                     let is_quote = *last == Container::Quote;
-                                    self.nested_definitions.push((at, from, from + label.len() + 2, is_quote));
+                                    self.nested_definitions.push((
+                                        at,
+                                        from,
+                                        from + label.len() + 2,
+                                        is_quote,
+                                    ));
                                 }
                             }
                             _ => {
@@ -270,7 +333,10 @@ impl Doc {
                 is_first = true;
                 block = Block::of(&text[pos..], false, false);
                 // Past the space after `>`.
-                if block.is_none() && containers.last() == Some(&Container::Quote) && text[pos..].starts_with(' ') {
+                if block.is_none()
+                    && containers.last() == Some(&Container::Quote)
+                    && text[pos..].starts_with(' ')
+                {
                     pos += 1;
                 }
             }
@@ -282,8 +348,12 @@ impl Doc {
 /// `[label]: target`
 fn definition(text: &str) -> Option<(&str, &str)> {
     let (label, rest) = text.strip_prefix('[')?.split_once("]:")?;
-    let target = rest.trim().split_once(' ').map_or("", |(_, title)| title.trim());
-    let is_title = target.is_empty() || target.starts_with(['"', '\'', '(']) || label.starts_with('^');
+    let target = rest
+        .trim()
+        .split_once(' ')
+        .map_or("", |(_, title)| title.trim());
+    let is_title =
+        target.is_empty() || target.starts_with(['"', '\'', '(']) || label.starts_with('^');
     let is_label = is_title && !label.contains(['[', ']']) && !label.trim().is_empty();
     is_label.then(|| (label, rest.trim()))
 }
@@ -294,7 +364,9 @@ fn is_run(text: &str) -> bool {
 }
 
 fn is_table_rule(text: &str) -> bool {
-    text.contains('-') && text.contains('|') && text.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' '))
+    text.contains('-')
+        && text.contains('|')
+        && text.bytes().all(|b| matches!(b, b'|' | b'-' | b':' | b' '))
 }
 
 /// How many of the containers go on in a line, and where what's in them starts.
@@ -320,7 +392,11 @@ fn enter(text: &str, containers: &[Container]) -> (usize, usize) {
 enum Leaf {
     None,
     Paragraph,
-    Fence { mark: u8, len: usize, depth: usize },
+    Fence {
+        mark: u8,
+        len: usize,
+        depth: usize,
+    },
     Html,
     Table,
     /// `[^1]: text`
@@ -340,11 +416,62 @@ enum Block {
 }
 
 const HTML_BLOCKS: &[&str] = &[
-    "address", "article", "aside", "base", "blockquote", "body", "center", "details", "dialog", "dd", "dir", "div",
-    "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "head",
-    "header", "hr", "html", "iframe", "li", "link", "main", "menu", "nav", "ol", "optgroup", "option", "p", "param",
-    "pre", "script", "section", "style", "summary", "table", "tbody", "td", "textarea", "tfoot", "th", "thead",
-    "title", "tr", "track", "ul",
+    "address",
+    "article",
+    "aside",
+    "base",
+    "blockquote",
+    "body",
+    "center",
+    "details",
+    "dialog",
+    "dd",
+    "dir",
+    "div",
+    "dl",
+    "dt",
+    "fieldset",
+    "figcaption",
+    "figure",
+    "footer",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "header",
+    "hr",
+    "html",
+    "iframe",
+    "li",
+    "link",
+    "main",
+    "menu",
+    "nav",
+    "ol",
+    "optgroup",
+    "option",
+    "p",
+    "param",
+    "pre",
+    "script",
+    "section",
+    "style",
+    "summary",
+    "table",
+    "tbody",
+    "td",
+    "textarea",
+    "tfoot",
+    "th",
+    "thead",
+    "title",
+    "tr",
+    "track",
+    "ul",
 ];
 
 impl Block {
@@ -368,15 +495,21 @@ impl Block {
             }
             b'-' | b'*' | b'_' => {
                 let marks: Vec<u8> = trimmed.bytes().filter(|b| *b != b' ').collect();
-                let is_underline = in_paragraph && first == b'-' && !trimmed.trim_end().contains(' ') && !after_item;
+                let is_underline = in_paragraph
+                    && first == b'-'
+                    && !trimmed.trim_end().contains(' ')
+                    && !after_item;
                 if marks.len() >= 3 && marks.iter().all(|&b| b == first) {
                     return (!is_underline).then_some(Block::Rule);
                 }
             }
             b'<' => {
                 let name = trimmed[1..].trim_start_matches('/');
-                let end = name.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(name.len());
-                let is_block = trimmed.starts_with("<!--") || HTML_BLOCKS.contains(&name[..end].to_lowercase().as_str());
+                let end = name
+                    .find(|c: char| !c.is_ascii_alphanumeric())
+                    .unwrap_or(name.len());
+                let is_block = trimmed.starts_with("<!--")
+                    || HTML_BLOCKS.contains(&name[..end].to_lowercase().as_str());
                 let is_alone = !in_paragraph
                     && trimmed.trim_end().ends_with('>')
                     && trimmed.matches('>').count() == 1
@@ -390,7 +523,8 @@ impl Block {
             b'-' | b'*' | b'+' => 1,
             b'0'..=b'9' => {
                 let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-                let is_marker = digits < 10 && matches!(trimmed.as_bytes().get(digits), Some(b'.' | b')'));
+                let is_marker =
+                    digits < 10 && matches!(trimmed.as_bytes().get(digits), Some(b'.' | b')'));
                 let can_start = !in_paragraph || after_item || &trimmed[..digits] == "1";
                 if !is_marker || !can_start {
                     return None;
@@ -401,6 +535,7 @@ impl Block {
         };
         let after = &trimmed[marker..];
         let is_item = after.starts_with(' ') || after.is_empty();
-        (is_item && !(in_paragraph && !after_item && after.trim().is_empty())).then_some(Block::Item(marker))
+        (is_item && !(in_paragraph && !after_item && after.trim().is_empty()))
+            .then_some(Block::Item(marker))
     }
 }

@@ -2,8 +2,8 @@
 
 use crate::cx::Cx;
 use crate::diag::{Applicability, Finding};
-use crate::lint::*;
 use crate::lint::levels::SetId;
+use crate::lint::*;
 use crate::tree::SpanExt;
 use urc_hir::*;
 use urc_ty::lower_ty::TyLowerer;
@@ -24,25 +24,31 @@ pub fn item(cx: &Cx<'_>, item: &Item) {
         set: cx.set,
     };
     let of_trait = |def: Option<DefId>| {
-        def.and_then(|def| cx.hir.get_item(def)).is_some_and(|item| {
-            matches!(&item.kind, ItemKind::Impl(i) if i.of_trait.is_some())
-        })
+        def.and_then(|def| cx.hir.get_item(def))
+            .is_some_and(|item| matches!(&item.kind, ItemKind::Impl(i) if i.of_trait.is_some()))
     };
     if of_trait(cx.hir.parent(item.def)) {
         return;
     }
     match &item.kind {
         ItemKind::Fn(f) if !f.foreign => {
-            f.sig.inputs.iter().chain(&f.sig.output).for_each(|ty| check(cx, ty, place));
+            f.sig
+                .inputs
+                .iter()
+                .chain(&f.sig.output)
+                .for_each(|ty| check(cx, ty, place));
         }
-        ItemKind::Const { ty, .. } | ItemKind::Static { ty, foreign: false, .. } => {
-            check(cx, ty, place)
-        }
+        ItemKind::Const { ty, .. }
+        | ItemKind::Static {
+            ty, foreign: false, ..
+        } => check(cx, ty, place),
         ItemKind::Struct { data, .. } | ItemKind::Union { data, .. } => {
             fields(cx, data, place, false)
         }
         ItemKind::Enum { variants, .. } => {
-            variants.iter().for_each(|variant| fields(cx, &variant.data, place, true));
+            variants
+                .iter()
+                .for_each(|variant| fields(cx, &variant.data, place, true));
         }
         ItemKind::TyAlias { ty: Some(ty), .. }
             if (cx.hir.parent(item.def).and_then(|def| cx.hir.get_item(def)))
@@ -61,13 +67,30 @@ fn fields(cx: &Cx<'_>, data: &VariantData, place: Place, is_variant: bool) {
         }
         let is_public = is_variant || matches!(field.vis, Vis::Public);
         let set = cx.levels.of_node(field.span).unwrap_or(place.set);
-        check(cx, &field.ty, Place { is_exported: place.is_exported && is_public, set, ..place });
+        check(
+            cx,
+            &field.ty,
+            Place {
+                is_exported: place.is_exported && is_public,
+                set,
+                ..place
+            },
+        );
     }
 }
 
 /// The type of a `let`.
 pub fn local(cx: &Cx<'_>, ty: &Ty, set: SetId) {
-    check(cx, ty, Place { in_body: true, is_exported: false, is_nested: false, set });
+    check(
+        cx,
+        ty,
+        Place {
+            in_body: true,
+            is_exported: false,
+            is_nested: false,
+            set,
+        },
+    );
 }
 
 fn check(cx: &Cx<'_>, ty: &Ty, place: Place) {
@@ -84,7 +107,10 @@ fn check(cx: &Cx<'_>, ty: &Ty, place: Place) {
             return;
         }
     }
-    let nested = Place { is_nested: true, ..place };
+    let nested = Place {
+        is_nested: true,
+        ..place
+    };
     bare_object(cx, ty, place);
     match &ty.kind {
         TyKind::Path(path) => {
@@ -144,8 +170,17 @@ fn bare_object(cx: &Cx<'_>, ty: &Ty, place: Place) {
         return;
     }
     let start = ty.span.with_hi(ty.span.lo);
-    let finding = Finding::new(BARE_TRAIT_OBJECTS, ty.span, "trait objects without an explicit `dyn` are deprecated")
-        .suggest("if this is a dyn-compatible trait, use `dyn`", start, "dyn ", Applicability::Maybe);
+    let finding = Finding::new(
+        BARE_TRAIT_OBJECTS,
+        ty.span,
+        "trait objects without an explicit `dyn` are deprecated",
+    )
+    .suggest(
+        "if this is a dyn-compatible trait, use `dyn`",
+        start,
+        "dyn ",
+        Applicability::Maybe,
+    );
     cx.emit_at(place.set, finding);
 }
 
@@ -175,7 +210,10 @@ fn complexity(ty: &Ty, nest: u64, score: &mut u64) {
         }
     };
     let of_segments = |segments: &[PathSegment], score: &mut u64| {
-        segments.iter().filter_map(|s| s.args.as_ref()).for_each(|args| of_args(args, score));
+        segments
+            .iter()
+            .filter_map(|s| s.args.as_ref())
+            .for_each(|args| of_args(args, score));
     };
     match &ty.kind {
         TyKind::Ptr(_, ty) | TyKind::Ref(_, _, ty) | TyKind::Slice(ty) | TyKind::Array(ty, _) => {
@@ -183,7 +221,10 @@ fn complexity(ty: &Ty, nest: u64, score: &mut u64) {
         }
         TyKind::Tup(types) => types.iter().for_each(|ty| complexity(ty, nest, score)),
         TyKind::FnPtr(f) => {
-            f.inputs.iter().chain(&f.output).for_each(|ty| complexity(ty, nest, score));
+            f.inputs
+                .iter()
+                .chain(&f.output)
+                .for_each(|ty| complexity(ty, nest, score));
         }
         TyKind::Path(QPath::Resolved(of, path)) => {
             if let Some(ty) = of {
@@ -222,11 +263,15 @@ fn std_name(cx: &Cx<'_>, ty: &Ty) -> Option<&'static str> {
 }
 
 fn args_of(ty: &Ty) -> impl Iterator<Item = &Ty> {
-    let args = path_of(ty).and_then(|path| path.segments.last()).and_then(|s| s.args.as_ref());
-    args.into_iter().flat_map(|args| &args.args).filter_map(|arg| match arg {
-        GenericArg::Type(ty) => Some(ty),
-        _ => None,
-    })
+    let args = path_of(ty)
+        .and_then(|path| path.segments.last())
+        .and_then(|s| s.args.as_ref());
+    args.into_iter()
+        .flat_map(|args| &args.args)
+        .filter_map(|arg| match arg {
+            GenericArg::Type(ty) => Some(ty),
+            _ => None,
+        })
 }
 
 fn known(cx: &Cx<'_>, name: &str, ty: &Ty, place: Place) -> bool {
@@ -235,7 +280,8 @@ fn known(cx: &Cx<'_>, name: &str, ty: &Ty, place: Place) -> bool {
         true
     };
     if name == "LinkedList" {
-        let message = "you seem to be using a `LinkedList`! Perhaps you meant some other data structure?";
+        let message =
+            "you seem to be using a `LinkedList`! Perhaps you meant some other data structure?";
         return emit(Finding::new(LINKEDLIST, ty.span, message).help("a `VecDeque` might work"));
     }
     let Some(arg) = args_of(ty).next() else {
@@ -249,7 +295,11 @@ fn known(cx: &Cx<'_>, name: &str, ty: &Ty, place: Place) -> bool {
             | "BTreeSet" | "BinaryHeap" | "String"),
         ) = inner
     {
-        let content = if inner == "String" { inner.to_owned() } else { format!("{inner}<..>") };
+        let content = if inner == "String" {
+            inner.to_owned()
+        } else {
+            format!("{inner}<..>")
+        };
         let message = format!(
             "you seem to be trying to use `Box<{content}>`. Consider using just `{content}`"
         );
@@ -260,12 +310,17 @@ fn known(cx: &Cx<'_>, name: &str, ty: &Ty, place: Place) -> bool {
     if matches!(name, "Box" | "Rc" | "Arc") {
         found |= allocation(cx, name, ty, arg, inner, place);
     }
-    if let ("Rc" | "Arc", Some(buffer @ ("String" | "OsString" | "PathBuf" | "Vec"))) = (name, inner) {
+    if let ("Rc" | "Arc", Some(buffer @ ("String" | "OsString" | "PathBuf" | "Vec"))) =
+        (name, inner)
+    {
         let better = match buffer {
             "String" => "str".to_owned(),
             "OsString" => "std::ffi::OsStr".to_owned(),
             "PathBuf" => "std::path::Path".to_owned(),
-            _ => format!("[{}]", args_of(arg).next().map_or("_", |ty| cx.snippet(ty.span))),
+            _ => format!(
+                "[{}]",
+                args_of(arg).next().map_or("_", |ty| cx.snippet(ty.span))
+            ),
         };
         let message = format!("usage of `{name}<T>` when `T` is a buffer type");
         let finding = Finding::new(RC_BUFFER, ty.span, message);
@@ -296,7 +351,14 @@ fn is_sized(cx: &Cx<'_>, ty: &Ty) -> bool {
     cx.implements(ty, "Sized")
 }
 
-fn allocation(cx: &Cx<'_>, outer: &str, ty: &Ty, arg: &Ty, inner: Option<&str>, place: Place) -> bool {
+fn allocation(
+    cx: &Cx<'_>,
+    outer: &str,
+    ty: &Ty,
+    arg: &Ty,
+    inner: Option<&str>,
+    place: Place,
+) -> bool {
     if matches!(arg.kind, TyKind::Ref(..)) {
         let text = cx.snippet(arg.span);
         let message = format!("usage of `{outer}<{text}>`");
@@ -325,7 +387,12 @@ fn allocation(cx: &Cx<'_>, outer: &str, ty: &Ty, arg: &Ty, inner: Option<&str>, 
         place.set,
         match inner == outer {
             true => finding
-                .suggest("try", ty.span, format!("{outer}<{text}>"), Applicability::Maybe)
+                .suggest(
+                    "try",
+                    ty.span,
+                    format!("{outer}<{text}>"),
+                    Applicability::Maybe,
+                )
                 .note(note),
             false => finding.note(note).help(format!(
                 "consider using just `{outer}<{text}>` or `{inner}<{text}>`"
@@ -348,7 +415,10 @@ fn vec_box(cx: &Cx<'_>, ty: &Ty, boxed: &Ty, place: Place) -> bool {
     let message = "`Vec<T>` is already on the heap, the boxing is unnecessary";
     let text = format!("Vec<{}>", cx.snippet(element.span));
     let finding = Finding::new(VEC_BOX, ty.span, message);
-    cx.emit_at(place.set, finding.suggest("try", ty.span, text, Applicability::Maybe));
+    cx.emit_at(
+        place.set,
+        finding.suggest("try", ty.span, text, Applicability::Maybe),
+    );
     true
 }
 
@@ -366,7 +436,10 @@ fn owned_cow(cx: &Cx<'_>, name: &str, ty: &Ty, place: Place) -> bool {
         Some("PathBuf") => "std::path::Path".to_owned(),
         Some("Vec") => {
             let text = cx.snippet(owned.span);
-            match text.split_once('<').and_then(|(_, args)| args.strip_suffix('>')) {
+            match text
+                .split_once('<')
+                .and_then(|(_, args)| args.strip_suffix('>'))
+            {
                 Some(element) => format!("[{element}]"),
                 None => return false,
             }
@@ -374,7 +447,10 @@ fn owned_cow(cx: &Cx<'_>, name: &str, ty: &Ty, place: Place) -> bool {
         _ => return false,
     };
     let finding = Finding::new(OWNED_COW, owned.span, "needlessly owned Cow type");
-    cx.emit_at(place.set, finding.suggest("use", owned.span, better, Applicability::Maybe));
+    cx.emit_at(
+        place.set,
+        finding.suggest("use", owned.span, better, Applicability::Maybe),
+    );
     true
 }
 
@@ -388,9 +464,11 @@ fn borrowed_box(cx: &Cx<'_>, ty: &Ty, inner: &Ty, place: Place) -> bool {
     let is_object = matches!(boxed.kind, TyKind::TraitObject(_));
     if let TyKind::TraitObject(bounds) = &boxed.kind
         && bounds.iter().any(|bound| match bound {
-            GenericBound::Trait { trait_ref, .. } => {
-                trait_ref.path.segments.last().is_some_and(|s| s.ident.as_str() == "Any")
-            }
+            GenericBound::Trait { trait_ref, .. } => trait_ref
+                .path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident.as_str() == "Any"),
             _ => false,
         })
     {
@@ -398,14 +476,24 @@ fn borrowed_box(cx: &Cx<'_>, ty: &Ty, inner: &Ty, place: Place) -> bool {
     }
     let text = cx.snippet(boxed.span);
     let whole = cx.snippet(ty.span);
-    let before = whole.split_once(cx.snippet(inner.span)).map_or("&", |(before, _)| before);
+    let before = whole
+        .split_once(cx.snippet(inner.span))
+        .map_or("&", |(before, _)| before);
     let better = match is_object && text.contains(" + ") {
         true => format!("{before}({text})"),
         false => format!("{before}{text}"),
     };
-    let mut finding =
-        Finding::new(BORROWED_BOX, ty.span, "you seem to be trying to use `&Box<T>`")
-            .suggest("consider using just `&T`", ty.span, better, Applicability::Maybe);
+    let mut finding = Finding::new(
+        BORROWED_BOX,
+        ty.span,
+        "you seem to be trying to use `&Box<T>`",
+    )
+    .suggest(
+        "consider using just `&T`",
+        ty.span,
+        better,
+        Applicability::Maybe,
+    );
     if is_object {
         finding =
             finding.help("call `.as_ref()` to convert the `&Box<dyn Trait>` to a `&dyn Trait`");

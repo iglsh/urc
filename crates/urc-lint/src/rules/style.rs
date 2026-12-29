@@ -57,10 +57,17 @@ fn static_lifetimes(cx: &mut EarlyCx<'_>, ty: &Ty, what: &str) {
                 && cx.msrv(1, 17)
             {
                 let message = format!("{what} have by default a `'static` lifetime");
-                let mutable = if inner.mutbl == Mutability::Mut { "mut " } else { "" };
+                let mutable = if inner.mutbl == Mutability::Mut {
+                    "mut "
+                } else {
+                    ""
+                };
                 let text = format!("&{mutable}{}", cx.text(inner.ty.span));
-                let finding =
-                    Finding::new(lint::REDUNDANT_STATIC_LIFETIMES, lifetime.ident.span, message);
+                let finding = Finding::new(
+                    lint::REDUNDANT_STATIC_LIFETIMES,
+                    lifetime.ident.span,
+                    message,
+                );
                 let help = "consider removing `'static`";
                 cx.emit(finding.suggest(help, ty.span, text, Applicability::Exact));
             }
@@ -79,12 +86,15 @@ fn unsafe_removed(cx: &mut EarlyCx<'_>, tree: &UseTree, span: Span) {
             let (old, new) = (old.ident.as_str(), new.as_str());
             let is_unsafe = |name: &str| name.contains("Unsafe") || name.contains("unsafe");
             if new != "_" && is_unsafe(old) && !is_unsafe(new) {
-                let message = format!("removed `unsafe` from the name of `{old}` in use as `{new}`");
+                let message =
+                    format!("removed `unsafe` from the name of `{old}` in use as `{new}`");
                 cx.emit(Finding::new(lint::UNSAFE_REMOVED_FROM_NAME, span, message));
             }
         }
         UseTreeKind::Nested { items, .. } => {
-            items.iter().for_each(|(tree, _)| unsafe_removed(cx, tree, span));
+            items
+                .iter()
+                .for_each(|(tree, _)| unsafe_removed(cx, tree, span));
         }
         _ => {}
     }
@@ -98,7 +108,10 @@ fn single_component_import(cx: &mut EarlyCx<'_>, tree: &UseTree, span: Span) {
     // As in clippy, modules others see aren't looked into.
     let mut module = Some(cx.def);
     while let Some(def) = module.filter(|def| *def != cx.inputs.root) {
-        if cx.item_of(def).is_some_and(|item| matches!(item.vis.kind, VisibilityKind::Public)) {
+        if cx
+            .item_of(def)
+            .is_some_and(|item| matches!(item.vis.kind, VisibilityKind::Public))
+        {
             return;
         }
         module = cx.r.def(def).parent;
@@ -120,7 +133,9 @@ fn single_component_import(cx: &mut EarlyCx<'_>, tree: &UseTree, span: Span) {
     for (name, span, is_whole) in found {
         // `self::name` and `use self::{name, …}` can need it.
         let file = urc_span::source_map().file_of(span.lo);
-        let source = file.map_or("", |file| cx.text(span.with_lo(file.start).with_hi(file.end())));
+        let source = file.map_or("", |file| {
+            cx.text(span.with_lo(file.start).with_hi(file.end()))
+        });
         if source.contains(&format!("self::{name}")) || source.contains("self::{") {
             continue;
         }
@@ -138,10 +153,14 @@ fn single_component_import(cx: &mut EarlyCx<'_>, tree: &UseTree, span: Span) {
 /// For the items next to the one being looked at, if that's a module for tests.
 fn items_after_tests(cx: &mut EarlyCx<'_>) {
     let is_tests = |item: &Item| {
-        matches!(&item.kind, ItemKind::Mod(_, ModKind::Loaded { inline: true, .. }))
-            && !item.span.from_expansion()
+        matches!(
+            &item.kind,
+            ItemKind::Mod(_, ModKind::Loaded { inline: true, .. })
+        ) && !item.span.from_expansion()
             && attrs::find(&item.attrs, "cfg").is_some_and(|cfg| {
-                attrs::list(cfg).first().is_some_and(|meta| meta.path == "test")
+                attrs::list(cfg)
+                    .first()
+                    .is_some_and(|meta| meta.path == "test")
             })
     };
     let Some(module) = cx.item_of(cx.def).filter(|item| is_tests(item)) else {
@@ -153,7 +172,10 @@ fn items_after_tests(cx: &mut EarlyCx<'_>) {
         // What procedural macros make is in files of its own.
         .filter(|item| item.span.from_expansion() || crate::is_reportable(cx.inputs, item.span))
         .collect();
-    if around.iter().any(|item| is_tests(item) && item.span.lo < module.span.lo) {
+    if around
+        .iter()
+        .any(|item| is_tests(item) && item.span.lo < module.span.lo)
+    {
         return;
     }
     let position = |span: Span| {
@@ -163,15 +185,21 @@ fn items_after_tests(cx: &mut EarlyCx<'_>) {
         }
         span.lo
     };
-    let mut after = (around.iter()).filter(|item| position(item.span) > module.span.lo).peekable();
+    let mut after = (around.iter())
+        .filter(|item| position(item.span) > module.span.lo)
+        .peekable();
     if after.peek().is_none() {
         return;
     }
     let mut is_allowed = false;
     if after.all(|item| {
         is_allowed |= item.attrs.iter().any(|attribute| {
-            attribute.name().is_some_and(|name| matches!(name.as_str(), "allow" | "expect"))
-                && attrs::list(attribute).iter().any(|m| m.path == "clippy::items_after_test_module")
+            attribute
+                .name()
+                .is_some_and(|name| matches!(name.as_str(), "allow" | "expect"))
+                && attrs::list(attribute)
+                    .iter()
+                    .any(|m| m.path == "clippy::items_after_test_module")
         });
         !matches!(item.kind, ItemKind::Mod(..)) && !item.span.from_expansion()
     }) && !is_allowed
@@ -189,20 +217,42 @@ pub fn generics(cx: &mut EarlyCx<'_>, generics: &Generics) {
         let name = param.ident.as_str();
         let is_builtin = matches!(
             name,
-            "bool" | "char" | "str" | "f16" | "f32" | "f64" | "f128" | "i8" | "i16" | "i32"
-                | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize"
+            "bool"
+                | "char"
+                | "str"
+                | "f16"
+                | "f32"
+                | "f64"
+                | "f128"
+                | "i8"
+                | "i16"
+                | "i32"
+                | "i64"
+                | "i128"
+                | "isize"
+                | "u8"
+                | "u16"
+                | "u32"
+                | "u64"
+                | "u128"
+                | "usize"
         );
         if is_builtin && matches!(param.kind, GenericParamKind::Type { .. }) {
             let message = format!("this generic shadows the built-in type `{name}`");
-            cx.emit(Finding::new(lint::BUILTIN_TYPE_SHADOW, param.ident.span, message));
+            cx.emit(Finding::new(
+                lint::BUILTIN_TYPE_SHADOW,
+                param.ident.span,
+                message,
+            ));
         }
     }
 }
 
 pub fn function(cx: &mut EarlyCx<'_>, f: &Fn) {
     units::function(cx, f);
-    let bounded: Vec<&GenericParam> =
-        (f.generics.params.iter()).filter(|param| !param.bounds.is_empty()).collect();
+    let bounded: Vec<&GenericParam> = (f.generics.params.iter())
+        .filter(|param| !param.bounds.is_empty())
+        .collect();
     for predicate in &f.generics.where_clause.predicates {
         let (name, span) = match &predicate.kind {
             WherePredicateKind::Bound { bounded_ty, .. } => {
@@ -231,12 +281,19 @@ fn self_type(cx: &mut EarlyCx<'_>, param: &Param) {
     let PatKind::Ident(mode, name, _) = &param.pat.kind else {
         return;
     };
-    let is_self = |ty: &Ty| matches!(&ty.kind, TyKind::Path(None, path) if path.is_ident(kw::SelfUpper));
+    let is_self =
+        |ty: &Ty| matches!(&ty.kind, TyKind::Path(None, path) if path.is_ident(kw::SelfUpper));
     let prefix = match &param.ty.kind {
         TyKind::Path(..) if is_self(&param.ty) && mode.by_ref == ByRef::No => String::new(),
         TyKind::Ref(lifetime, inner) if is_self(&inner.ty) && *mode == BindingMode::NONE => {
-            let lifetime = lifetime.as_ref().map_or(String::new(), |l| format!("{} ", l.ident));
-            let mutable = if inner.mutbl == Mutability::Mut { "mut " } else { "" };
+            let lifetime = lifetime
+                .as_ref()
+                .map_or(String::new(), |l| format!("{} ", l.ident));
+            let mutable = if inner.mutbl == Mutability::Mut {
+                "mut "
+            } else {
+                ""
+            };
             format!("&{lifetime}{mutable}")
         }
         _ => return,
@@ -245,7 +302,10 @@ fn self_type(cx: &mut EarlyCx<'_>, param: &Param) {
     // `self` alone is given a type that nobody wrote.
     if param.span.from_expansion()
         || param.ty.span.lo <= name.span.hi
-        || !cx.text(between(name.span, param.ty.span)).trim_start().starts_with(':')
+        || !cx
+            .text(between(name.span, param.ty.span))
+            .trim_start()
+            .starts_with(':')
     {
         return;
     }
@@ -255,8 +315,11 @@ fn self_type(cx: &mut EarlyCx<'_>, param: &Param) {
         edits.push((param.pat.span.with_hi(param.pat.span.lo), prefix));
     }
     cx.emit(
-        Finding::new(lint::NEEDLESS_ARBITRARY_SELF_TYPE, span, message)
-            .suggest_all("remove the type", edits, Applicability::Exact),
+        Finding::new(lint::NEEDLESS_ARBITRARY_SELF_TYPE, span, message).suggest_all(
+            "remove the type",
+            edits,
+            Applicability::Exact,
+        ),
     );
 }
 
@@ -302,15 +365,25 @@ pub fn pattern(cx: &mut EarlyCx<'_>, pat: &Pat) {
             }
         }
         PatKind::TupleStruct(_, _, pats) | PatKind::Tuple(pats) => {
-            let Some(rest) = pats.iter().position(|pat| matches!(pat.kind, PatKind::Rest)) else {
+            let Some(rest) = pats
+                .iter()
+                .position(|pat| matches!(pat.kind, PatKind::Rest))
+            else {
                 return;
             };
-            let before = pats[..rest].iter().rev().take_while(|pat| is_wild(pat)).count();
+            let before = pats[..rest]
+                .iter()
+                .rev()
+                .take_while(|pat| is_wild(pat))
+                .count();
             if before > 0 {
                 let first = pats[rest - before].span;
                 unneeded_wildcards(cx, first.with_hi(pats[rest].span.lo), before);
             }
-            let after = pats[rest + 1..].iter().take_while(|pat| is_wild(pat)).count();
+            let after = pats[rest + 1..]
+                .iter()
+                .take_while(|pat| is_wild(pat))
+                .count();
             if after > 0 {
                 let last = pats[rest + after].span;
                 unneeded_wildcards(cx, last.with_lo(pats[rest].span.hi), after);
@@ -318,8 +391,15 @@ pub fn pattern(cx: &mut EarlyCx<'_>, pat: &Pat) {
         }
         PatKind::Struct(_, path, fields, rest) => {
             fields_pattern(cx, pat, path, fields);
-            let wild = fields.iter().rev().take_while(|field| is_wild(&field.pat)).count();
-            if *rest == PatFieldsRest::Rest && wild > 0 && !cx.is_on(lint::REST_PATTERN_ACCESSIBLE_FIELD) {
+            let wild = fields
+                .iter()
+                .rev()
+                .take_while(|field| is_wild(&field.pat))
+                .count();
+            if *rest == PatFieldsRest::Rest
+                && wild > 0
+                && !cx.is_on(lint::REST_PATTERN_ACCESSIBLE_FIELD)
+            {
                 let first = fields[fields.len() - wild].span;
                 let last = fields[fields.len() - 1].span;
                 let to_rest = first.with_lo(last.hi).with_hi(pat.span.hi);
@@ -334,7 +414,10 @@ pub fn pattern(cx: &mut EarlyCx<'_>, pat: &Pat) {
 
 fn unneeded_wildcards(cx: &mut EarlyCx<'_>, span: Span, count: usize) {
     let (message, help) = match count {
-        1 => ("this pattern is unneeded as the `..` pattern can match that element", "remove it"),
+        1 => (
+            "this pattern is unneeded as the `..` pattern can match that element",
+            "remove it",
+        ),
         _ => (
             "these patterns are unneeded as the `..` pattern can match those elements",
             "remove them",
@@ -365,7 +448,11 @@ fn fields_pattern(cx: &mut EarlyCx<'_>, pat: &Pat, path: &Path, fields: &[PatFie
         .map(|field| cx.text(field.span))
         .collect();
     let rest = rest.join(", ");
-    for (index, field) in fields.iter().filter(|field| is_wild(&field.pat)).enumerate() {
+    for (index, field) in fields
+        .iter()
+        .filter(|field| is_wild(&field.pat))
+        .enumerate()
+    {
         let message = "you matched a field with a wildcard pattern, consider using `..` instead";
         let mut finding = Finding::new(lint::UNNEEDED_FIELD_PATTERN, field.span, message);
         if index + 1 == wild {
@@ -467,7 +554,13 @@ fn double_parens(cx: &mut EarlyCx<'_>, e: &Expr) {
         return;
     }
     let text = cx.text(inner);
-    cx.replace(lint::DOUBLE_PARENS, whole, "unnecessary parentheses", "remove them", text);
+    cx.replace(
+        lint::DOUBLE_PARENS,
+        whole,
+        "unnecessary parentheses",
+        "remove them",
+        text,
+    );
 }
 
 fn field_names(cx: &mut EarlyCx<'_>, s: &StructExpr) {
@@ -484,7 +577,13 @@ fn field_names(cx: &mut EarlyCx<'_>, s: &StructExpr) {
         {
             let message = "redundant field names in struct initialization";
             let name = field.ident.to_string();
-            cx.replace(lint::REDUNDANT_FIELD_NAMES, field.span, message, "replace it with", name);
+            cx.replace(
+                lint::REDUNDANT_FIELD_NAMES,
+                field.span,
+                message,
+                "replace it with",
+                name,
+            );
         }
     }
 }
@@ -510,8 +609,9 @@ fn assignment_spaces(cx: &mut EarlyCx<'_>, a: &Expr, b: &Expr) {
         );
         let span = between(a.span, inner.span);
         cx.emit(
-            Finding::new(lint::SUSPICIOUS_ASSIGNMENT_FORMATTING, span, message)
-                .note(format!("to remove this lint, use either `{op}=` or `= {op}`")),
+            Finding::new(lint::SUSPICIOUS_ASSIGNMENT_FORMATTING, span, message).note(format!(
+                "to remove this lint, use either `{op}=` or `= {op}`"
+            )),
         );
     }
 }
@@ -610,8 +710,12 @@ fn missing_commas(cx: &mut EarlyCx<'_>, elements: &[P<Expr>]) {
         {
             let span = a.span.with_lo(a.span.hi);
             cx.emit(
-                Finding::new(lint::POSSIBLE_MISSING_COMMA, span, "possibly missing a comma here")
-                    .note("to remove this lint, add a comma or write the expr in a single line"),
+                Finding::new(
+                    lint::POSSIBLE_MISSING_COMMA,
+                    span,
+                    "possibly missing a comma here",
+                )
+                .note("to remove this lint, add a comma or write the expr in a single line"),
             );
         }
     }
@@ -638,7 +742,11 @@ fn missing_else(cx: &mut EarlyCx<'_>, first: &Expr, second: &Expr) {
         return;
     }
     let span = between(first.span, second.span);
-    if cx.text(span).chars().any(|c| c == '\n' || !c.is_whitespace()) {
+    if cx
+        .text(span)
+        .chars()
+        .any(|c| c == '\n' || !c.is_whitespace())
+    {
         return;
     }
     let (like, next) = match is_if(second) {
@@ -646,9 +754,11 @@ fn missing_else(cx: &mut EarlyCx<'_>, first: &Expr, second: &Expr) {
         false => ("an `else {..}`", "the next block"),
     };
     let message = format!("this looks like {like} but the `else` is missing");
-    cx.emit(Finding::new(lint::POSSIBLE_MISSING_ELSE, span, message).note(format!(
-        "to remove this lint, add the missing `else` or add a new line before {next}"
-    )));
+    cx.emit(
+        Finding::new(lint::POSSIBLE_MISSING_ELSE, span, message).note(format!(
+            "to remove this lint, add the missing `else` or add a new line before {next}"
+        )),
+    );
 }
 
 fn precedence(cx: &mut EarlyCx<'_>, e: &Expr, op: BinOp, a: &Expr, b: &Expr) {

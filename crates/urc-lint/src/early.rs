@@ -66,7 +66,9 @@ impl<'a> EarlyCx<'a> {
     }
 
     pub fn msrv(&self, major: u32, minor: u32) -> bool {
-        self.levels.msrv(self.set).is_none_or(|msrv| msrv >= Msrv(major, minor))
+        self.levels
+            .msrv(self.set)
+            .is_none_or(|msrv| msrv >= Msrv(major, minor))
     }
 
     pub fn emit(&mut self, finding: Finding) {
@@ -90,12 +92,29 @@ impl<'a> EarlyCx<'a> {
     }
 
     /// Reports that something should be written another way.
-    pub fn replace(&mut self, lint: LintId, span: Span, message: &str, help: &str, text: impl Into<String>) {
-        self.emit(Finding::new(lint, span, message).suggest(help, span, text, Applicability::Exact));
+    pub fn replace(
+        &mut self,
+        lint: LintId,
+        span: Span,
+        message: &str,
+        help: &str,
+        text: impl Into<String>,
+    ) {
+        self.emit(Finding::new(lint, span, message).suggest(
+            help,
+            span,
+            text,
+            Applicability::Exact,
+        ));
     }
 
     /// Runs `f` with the levels that these attributes set.
-    fn with<R>(&mut self, attributes: &[Attribute], span: Span, f: impl FnOnce(&mut Self) -> R) -> R {
+    fn with<R>(
+        &mut self,
+        attributes: &[Attribute],
+        span: Span,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         let before = (self.set, self.in_test);
         self.enter(attributes);
         self.in_test |= attrs::is_test(attributes);
@@ -117,7 +136,8 @@ impl<'a> EarlyCx<'a> {
             let name = item.path.segments[0].ident.as_str();
             if name == "clippy" {
                 if attrs::path(attribute).as_deref() == Some("clippy::msrv")
-                    && let Some(msrv) = attrs::value(attribute).and_then(|v| Msrv::parse(v.as_str()))
+                    && let Some(msrv) =
+                        attrs::value(attribute).and_then(|v| Msrv::parse(v.as_str()))
                 {
                     if self.set == outer {
                         self.set = self.levels.child(outer);
@@ -142,7 +162,10 @@ impl<'a> EarlyCx<'a> {
                 let source = Source::Attribute(meta.span, meta.path.clone(), reason);
                 let is_known = self.levels.set(self.set, level, &meta.path, source, reason);
                 let tool = meta.path.split_once("::").map(|(tool, _)| tool);
-                if !is_known && meta.path != "unknown_lints" && matches!(tool, None | Some("clippy")) {
+                if !is_known
+                    && meta.path != "unknown_lints"
+                    && matches!(tool, None | Some("clippy"))
+                {
                     self.emit(Finding::new(
                         lint::UNKNOWN_LINTS,
                         meta.span,
@@ -169,14 +192,25 @@ impl<'a> EarlyCx<'a> {
 
     /// The whole of the crate's first file.
     pub fn root_file(&self) -> Option<Span> {
-        let items = (self.r.children(self.inputs.root).iter()).filter_map(|child| match &self.r.nodes[child.0 as usize] {
-            ItemNode::Item(item) => Some(item.span),
-            _ => None,
+        let items = (self.r.children(self.inputs.root).iter()).filter_map(|child| {
+            match &self.r.nodes[child.0 as usize] {
+                ItemNode::Item(item) => Some(item.span),
+                _ => None,
+            }
         });
-        let mut spans = self.inputs.attributes.iter().map(|attribute| attribute.span).chain(items);
+        let mut spans = self
+            .inputs
+            .attributes
+            .iter()
+            .map(|attribute| attribute.span)
+            .chain(items);
         let span = spans.find(|span| !span.from_expansion())?;
         let file = source_map().file_of(span.lo)?;
-        Some(Span { lo: file.start, hi: file.start + file.src.len() as u32, ..span })
+        Some(Span {
+            lo: file.start,
+            hi: file.start + file.src.len() as u32,
+            ..span
+        })
     }
 
     fn children(&mut self, parent: DefId) {
@@ -292,7 +326,12 @@ impl<'a> EarlyCx<'a> {
 
     fn assoc_item(&mut self, item: &'a AssocItem) {
         rules::early_attributes(self, &item.attrs, item.span);
-        let place = match self.r.def(self.def).parent.map(|parent| self.r.def_kind(parent)) {
+        let place = match self
+            .r
+            .def(self.def)
+            .parent
+            .map(|parent| self.r.def_kind(parent))
+        {
             Some(DefKind::Impl { of_trait }) => FnPlace::Impl { of_trait },
             _ => FnPlace::Trait,
         };

@@ -54,7 +54,9 @@ impl Resolver<'_> {
     pub fn nameless_exports(&self) -> Vec<DefId> {
         let mut found = Vec::new();
         for import in &self.imports[self.base.imports..] {
-            if let ImportKind::Single { target, results, .. } = &import.kind
+            if let ImportKind::Single {
+                target, results, ..
+            } = &import.kind
                 && target.as_str() == "_"
                 && import.vis == Vis::Public
             {

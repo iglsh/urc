@@ -19,7 +19,10 @@ fn applies(cx: &BodyCx<'_>, e: ExprId) -> bool {
 pub fn used(cx: &BodyCx<'_>, e: ExprId) {
     if cx.wants(QUESTION_MARK_USED) && cx.tried(e).is_some() && !cx.span(e).from_expansion() {
         let finding = Finding::new(QUESTION_MARK_USED, cx.span(e), "the `?` operator was used");
-        cx.lint(e, finding.help("consider using a custom macro or match expression"));
+        cx.lint(
+            e,
+            finding.help("consider using a custom macro or match expression"),
+        );
     }
 }
 
@@ -76,13 +79,22 @@ pub fn if_return(cx: &BodyCx<'_>, e: ExprId, cond: ExprId, then: ExprId) {
     if !cx.is(cx.ty(m.receiver), wanted) {
         return;
     }
-    let Some(value) = returned(cx, then) else { return };
+    let Some(value) = returned(cx, then) else {
+        return;
+    };
     if !is_failure(cx, value, m.receiver, None) {
         return;
     }
     let span = cx.span(e);
-    let is_place = !matches!(cx.kind(m.receiver), ExprKind::Call(..) | ExprKind::MethodCall { .. });
-    let by_ref = if is_place && !cx.is_copy(cx.ty(m.receiver)) { ".as_ref()" } else { "" };
+    let is_place = !matches!(
+        cx.kind(m.receiver),
+        ExprKind::Call(..) | ExprKind::MethodCall { .. }
+    );
+    let by_ref = if is_place && !cx.is_copy(cx.ty(m.receiver)) {
+        ".as_ref()"
+    } else {
+        ""
+    };
     let text = format!("{}{by_ref}?;", cx.text_in(m.receiver, span));
     let message = "this block may be rewritten with the `?` operator";
     cx.replace(QUESTION_MARK, e, message, "replace it with", text);
@@ -90,9 +102,15 @@ pub fn if_return(cx: &BodyCx<'_>, e: ExprId, cond: ExprId, then: ExprId) {
 
 /// `if let Err(e) = x { return Err(e); }`
 fn if_err(cx: &BodyCx<'_>, e: ExprId, pat: PatId, init: ExprId, then: ExprId) {
-    let Some(("Err", inner)) = cx.wrapped_pat(pat) else { return };
-    let Some((error, mode)) = cx.binding(inner) else { return };
-    let Some(value) = returned(cx, then) else { return };
+    let Some(("Err", inner)) = cx.wrapped_pat(pat) else {
+        return;
+    };
+    let Some((error, mode)) = cx.binding(inner) else {
+        return;
+    };
+    let Some(value) = returned(cx, then) else {
+        return;
+    };
     if !cx.is(cx.ty(init), "Result") || !is_failure(cx, value, init, Some(error)) {
         return;
     }
@@ -115,32 +133,44 @@ fn by_ref(mode: BindingMode) -> &'static str {
 
 /// Whether a local that `?` would move is used after `e`.
 pub fn is_used_later(cx: &BodyCx<'_>, e: ExprId, init: ExprId) -> bool {
-    let Some(local) = cx.local(init) else { return false };
+    let Some(local) = cx.local(init) else {
+        return false;
+    };
     if cx.is_copy(cx.ty(init)) {
         return false;
     }
     let end = cx.span(e).hi;
-    let in_loop = cx.around(e).any(|e| matches!(cx.kind(e), ExprKind::Loop { .. }));
+    let in_loop = cx
+        .around(e)
+        .any(|e| matches!(cx.kind(e), ExprKind::Loop { .. }));
     in_loop
-        || (0..cx.body.exprs.len()).map(|i| ExprId(i as u32)).any(|other| {
-            cx.span(other).lo >= end && cx.local(other) == Some(local)
-        })
+        || (0..cx.body.exprs.len())
+            .map(|i| ExprId(i as u32))
+            .any(|other| cx.span(other).lo >= end && cx.local(other) == Some(local))
 }
 
 /// `if let Some(x) = y { x } else { return None }`
 pub fn if_let_else(cx: &BodyCx<'_>, e: ExprId, cond: ExprId, then: ExprId, els: ExprId) {
-    let ExprKind::Let { pat, init } = cx.kind(cond) else { return };
+    let ExprKind::Let { pat, init } = cx.kind(cond) else {
+        return;
+    };
     if !applies(cx, e) {
         return;
     }
-    let Some((name, inner)) = cx.wrapped_pat(*pat) else { return };
+    let Some((name, inner)) = cx.wrapped_pat(*pat) else {
+        return;
+    };
     let wanted = match name {
         "Some" => "Option",
         "Ok" => "Result",
         _ => return,
     };
-    let Some((local, mode)) = cx.binding(inner) else { return };
-    let Some(value) = returned(cx, els) else { return };
+    let Some((local, mode)) = cx.binding(inner) else {
+        return;
+    };
+    let Some(value) = returned(cx, els) else {
+        return;
+    };
     // The error of a `Result` isn't there in `else`.
     if wanted != "Option"
         || !cx.is(cx.ty(*init), wanted)
@@ -160,11 +190,18 @@ pub fn if_let_else(cx: &BodyCx<'_>, e: ExprId, cond: ExprId, then: ExprId, els: 
     }
     let is_stmt = cx.ty(e).is_unit() || matches!(cx.role(e), crate::tree::Role::Stmt { .. });
     let semi = if is_stmt { ";" } else { "" };
-    let mut text = format!("{}{}?{semi}", cx.text_at(*init, Prec::Postfix, span), by_ref(mode));
+    let mut text = format!(
+        "{}{}?{semi}",
+        cx.text_at(*init, Prec::Postfix, span),
+        by_ref(mode)
+    );
     if super::ifs::is_else(cx, e) {
         text = format!("{{ {text} }}");
     }
-    cx.lint(e, finding.suggest("replace it with", span, text, Applicability::Exact));
+    cx.lint(
+        e,
+        finding.suggest("replace it with", span, text, Applicability::Exact),
+    );
 }
 
 /// `match x { Some(x) => x, None => return None }`
@@ -174,7 +211,9 @@ pub fn match_(cx: &BodyCx<'_>, e: ExprId, scrutinee: ExprId, arms: &[Arm]) {
         return;
     }
     // What a closure returns may only be known by the `Err(…)`.
-    let in_closure = cx.around(e).any(|e| matches!(cx.kind(e), ExprKind::Closure(_)));
+    let in_closure = cx
+        .around(e)
+        .any(|e| matches!(cx.kind(e), ExprKind::Closure(_)));
     if in_closure || super::ifs::has_cfg(cx, e) {
         return;
     }
@@ -193,8 +232,12 @@ pub fn match_(cx: &BodyCx<'_>, e: ExprId, scrutinee: ExprId, arms: &[Arm]) {
                 && cx.is_none(*value)
                 && !cx.span(*value).from_expansion();
         }
-        let Some(("Err", pat)) = cx.wrapped_pat(arm.pat) else { return false };
-        let Some(("Err", inner)) = cx.wrapped(*value) else { return false };
+        let Some(("Err", pat)) = cx.wrapped_pat(arm.pat) else {
+            return false;
+        };
+        let Some(("Err", inner)) = cx.wrapped(*value) else {
+            return false;
+        };
         let inner = match cx.std_call(inner) {
             Some("Into::into") => match cx.kind(inner) {
                 ExprKind::MethodCall { receiver, .. } => *receiver,
@@ -211,13 +254,21 @@ pub fn match_(cx: &BodyCx<'_>, e: ExprId, scrutinee: ExprId, arms: &[Arm]) {
         (false, true) => first,
         _ => return,
     };
-    let Some((name, pat)) = cx.wrapped_pat(happy.pat) else { return };
-    let Some((local, mode)) = cx.binding(pat) else { return };
+    let Some((name, pat)) = cx.wrapped_pat(happy.pat) else {
+        return;
+    };
+    let Some((local, mode)) = cx.binding(pat) else {
+        return;
+    };
     if name != if is_option { "Some" } else { "Ok" } {
         return;
     }
     let span = cx.span(e);
-    let finding = Finding::new(QUESTION_MARK, span, "this `match` expression can be replaced with `?`");
+    let finding = Finding::new(
+        QUESTION_MARK,
+        span,
+        "this `match` expression can be replaced with `?`",
+    );
     if cx.local(cx.peel_blocks(happy.body)) != Some(local) {
         // The value is named and worked with.
         cx.lint(e, finding);
@@ -233,12 +284,22 @@ pub fn match_(cx: &BodyCx<'_>, e: ExprId, scrutinee: ExprId, arms: &[Arm]) {
         _ => cx.peel_refs_of(scrutinee),
     };
     let text = format!("{}{by_ref}?", cx.text_at(base, Prec::Postfix, span));
-    cx.lint(e, finding.suggest("try instead", span, text, Applicability::Exact));
+    cx.lint(
+        e,
+        finding.suggest("try instead", span, text, Applicability::Exact),
+    );
 }
 
 /// `let Some(x) = y else { return None };`
 pub fn let_else(cx: &BodyCx<'_>, stmt: &Stmt) {
-    let StmtKind::Let { pat, init: Some(init), els, ty, .. } = &stmt.kind else {
+    let StmtKind::Let {
+        pat,
+        init: Some(init),
+        els,
+        ty,
+        ..
+    } = &stmt.kind
+    else {
         return;
     };
     if stmt.span.from_expansion() {
@@ -253,14 +314,31 @@ pub fn let_else(cx: &BodyCx<'_>, stmt: &Stmt) {
     if !applies(cx, *init) {
         return;
     }
-    let Some(("Some", inner)) = cx.wrapped_pat(*pat) else { return };
+    let Some(("Some", inner)) = cx.wrapped_pat(*pat) else {
+        return;
+    };
     let value = match (els.stmts.as_slice(), els.tail) {
         ([], Some(e)) => returned(cx, e),
-        ([Stmt { kind: StmtKind::Expr(e), .. }], None) => returned(cx, *e),
+        (
+            [
+                Stmt {
+                    kind: StmtKind::Expr(e),
+                    ..
+                },
+            ],
+            None,
+        ) => returned(cx, *e),
         _ => None,
     };
     let Some(value) = value else { return };
-    let has_mode = !matches!(cx.pat(inner), PatKind::Binding { mode: BindingMode::Value { .. }, sub: None, .. });
+    let has_mode = !matches!(
+        cx.pat(inner),
+        PatKind::Binding {
+            mode: BindingMode::Value { .. },
+            sub: None,
+            ..
+        }
+    );
     if !cx.is(cx.ty_adjusted(*init), "Option")
         || cx.is_refutable(inner)
         || !is_failure(cx, value, *init, None)
@@ -288,7 +366,13 @@ pub fn diverges(cx: &BodyCx<'_>, e: ExprId) -> bool {
         || match cx.kind(e) {
             ExprKind::Block(block, None) => match (block.tail, block.stmts.last()) {
                 (Some(tail), _) => diverges(cx, tail),
-                (None, Some(Stmt { kind: StmtKind::Expr(e), .. })) => diverges(cx, *e),
+                (
+                    None,
+                    Some(Stmt {
+                        kind: StmtKind::Expr(e),
+                        ..
+                    }),
+                ) => diverges(cx, *e),
                 _ => false,
             },
             ExprKind::Return(_) | ExprKind::Break { .. } | ExprKind::Continue { .. } => true,
@@ -302,11 +386,19 @@ fn manual_let_else(cx: &BodyCx<'_>, stmt: &Stmt, pat: PatId, init: ExprId) {
         return;
     }
     let (value, inner, body, els) = match cx.kind(init) {
-        ExprKind::If { cond, then, els: Some(els) } => match cx.kind(*cond) {
+        ExprKind::If {
+            cond,
+            then,
+            els: Some(els),
+        } => match cx.kind(*cond) {
             ExprKind::Let { pat, init } => (*init, *pat, *then, *els),
             _ => return,
         },
-        ExprKind::Match { scrutinee, arms, source: MatchSource::Normal } => {
+        ExprKind::Match {
+            scrutinee,
+            arms,
+            source: MatchSource::Normal,
+        } => {
             let [a, b] = arms.as_slice() else { return };
             if a.guard.is_some() || b.guard.is_some() {
                 return;
@@ -336,13 +428,18 @@ fn manual_let_else(cx: &BodyCx<'_>, stmt: &Stmt, pat: PatId, init: ExprId) {
         ([local], _) => cx.local(given) == Some(*local),
         ([], _) => cx.is_unit(given),
         (locals, ExprKind::Tuple(es)) => {
-            es.len() == locals.len() && es.iter().all(|&e| cx.local(e).is_some_and(|l| locals.contains(&l)))
+            es.len() == locals.len()
+                && es
+                    .iter()
+                    .all(|&e| cx.local(e).is_some_and(|l| locals.contains(&l)))
         }
         _ => false,
     };
     // With `?` it's shorter still.
     let is_try = returned(cx, els).is_some_and(|value| cx.is_none(value))
-        && cx.wrapped_pat(inner).is_some_and(|(name, _)| name == "Some");
+        && cx
+            .wrapped_pat(inner)
+            .is_some_and(|(name, _)| name == "Some");
     let is_simple_name = match (cx.pat(pat), cx.kind(given)) {
         (PatKind::Tuple { pats, rest: None }, ExprKind::Tuple(es)) => pats.len() == es.len(),
         (_, ExprKind::Tuple(es)) => es.is_empty(),
@@ -351,7 +448,11 @@ fn manual_let_else(cx: &BodyCx<'_>, stmt: &Stmt, pat: PatId, init: ExprId) {
     if !is_simple || is_try && cx.wants(QUESTION_MARK) || !is_simple_name {
         return;
     }
-    let mut finding = Finding::new(MANUAL_LET_ELSE, stmt.span, "this could be rewritten as `let...else`");
+    let mut finding = Finding::new(
+        MANUAL_LET_ELSE,
+        stmt.span,
+        "this could be rewritten as `let...else`",
+    );
     if let (Some(outer), [local]) = (cx.pat_local(pat), bound.as_slice()) {
         let name = cx.body.local(*local).name;
         let whole = cx.snippet(cx.pat_span(inner));
@@ -372,7 +473,12 @@ fn manual_let_else(cx: &BodyCx<'_>, stmt: &Stmt, pat: PatId, init: ExprId) {
                 &whole[after..],
                 cx.text_in(value, stmt.span),
             );
-            finding = finding.suggest("consider writing", stmt.span, text, Applicability::Placeholders);
+            finding = finding.suggest(
+                "consider writing",
+                stmt.span,
+                text,
+                Applicability::Placeholders,
+            );
         }
     }
     cx.lint(init, finding);

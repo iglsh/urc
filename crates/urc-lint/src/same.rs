@@ -74,9 +74,7 @@ impl<'b, 'a> Same<'b, 'a> {
             return false;
         }
         match (self.cx.kind(a), self.cx.kind(b)) {
-            (K::Lit(x), K::Lit(y)) => {
-                (x.kind, x.symbol, x.suffix) == (y.kind, y.symbol, y.suffix)
-            }
+            (K::Lit(x), K::Lit(y)) => (x.kind, x.symbol, x.suffix) == (y.kind, y.symbol, y.suffix),
             (K::Path(x), K::Path(y)) => self.qpaths(x, y),
             (K::Unary(o, x), K::Unary(p, y)) => o == p && self.exprs(*x, *y),
             (K::Binary(o, x1, x2), K::Binary(p, y1, y2)) => {
@@ -163,8 +161,18 @@ impl<'b, 'a> Same<'b, 'a> {
                     })
             }
             (
-                K::Loop { body: x, source: s, id: i, .. },
-                K::Loop { body: y, source: t, id: j, .. },
+                K::Loop {
+                    body: x,
+                    source: s,
+                    id: i,
+                    ..
+                },
+                K::Loop {
+                    body: y,
+                    source: t,
+                    id: j,
+                    ..
+                },
             ) => {
                 self.loops.borrow_mut().push((*i, *j));
                 s == t && self.blocks(x, y)
@@ -201,9 +209,9 @@ impl<'b, 'a> Same<'b, 'a> {
                 tails
                     && self.qpaths(p, q)
                     && f.len() == g.len()
-                    && f.iter().zip(g).all(|(f, g)| {
-                        f.name.name == g.name.name && self.exprs(f.expr, g.expr)
-                    })
+                    && f.iter()
+                        .zip(g)
+                        .all(|(f, g)| f.name.name == g.name.name && self.exprs(f.expr, g.expr))
             }
             (K::FormatArgs(x), K::FormatArgs(y)) => {
                 let pieces = |args: &FormatArgs| format!("{:?}", args.template);
@@ -218,7 +226,10 @@ impl<'b, 'a> Same<'b, 'a> {
                     && x.kind == y.kind
                     && x.by_move == y.by_move
                     && x.params.len() == y.params.len()
-                    && x.params.iter().zip(&y.params).all(|(p, q)| self.pats(p.0, q.0))
+                    && x.params
+                        .iter()
+                        .zip(&y.params)
+                        .all(|(p, q)| self.pats(p.0, q.0))
                     && self.exprs(x.body, y.body)
             }
             _ => false,
@@ -295,7 +306,8 @@ impl<'b, 'a> Same<'b, 'a> {
                     _ => false,
                 };
                 self.bound.borrow_mut().push((*x, *y));
-                let same_types = self.cx.types.local_tys[x.index()] == self.cx.types.local_tys[y.index()];
+                let same_types =
+                    self.cx.types.local_tys[x.index()] == self.cx.types.local_tys[y.index()];
                 m == n && subs && names(x) == names(y) && same_types
             }
             (
@@ -384,7 +396,10 @@ impl<'b, 'a> Same<'b, 'a> {
                 };
                 let args = |a: &Path, b: &Path| {
                     a.segments.len() == b.segments.len()
-                        && a.segments.iter().zip(&b.segments).all(|(a, b)| self.segments(a, b))
+                        && a.segments
+                            .iter()
+                            .zip(&b.segments)
+                            .all(|(a, b)| self.segments(a, b))
                 };
                 match (a.res, b.res) {
                     (Res::Local(a), Res::Local(b)) => {

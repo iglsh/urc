@@ -6,14 +6,19 @@ use crate::lint::*;
 use crate::tree::{Role, SpanExt};
 use urc_hir::{ExprId, ExprKind, LocalId, Mutability, PatId, PatKind, UnOp};
 use urc_span::FxHashSet;
-use urc_ty::{Ty, TyKind as Kind};
 use urc_ty::typeck::Adjust;
+use urc_ty::{Ty, TyKind as Kind};
 
 pub fn check(cx: &BodyCx<'_>) {
     if !cx.wants(UNUSED_MUT) || !cx.body.locals.iter().any(|local| local.mutable) {
         return;
     }
-    if cx.body.exprs.iter().any(|e| matches!(e.kind, ExprKind::Err | ExprKind::InlineAsm(_))) {
+    if cx
+        .body
+        .exprs
+        .iter()
+        .any(|e| matches!(e.kind, ExprKind::Err | ExprKind::InlineAsm(_)))
+    {
         return;
     }
     let mut changed: FxHashSet<LocalId> = FxHashSet::default();
@@ -27,7 +32,8 @@ pub fn check(cx: &BodyCx<'_>) {
         match change(cx, e) {
             Change::None => {}
             // The first value of a variable declared without one.
-            Change::Assign if is_late(cx, local) && !may_repeat(cx, e, local) && assigned.insert(local) => {}
+            Change::Assign
+                if is_late(cx, local) && !may_repeat(cx, e, local) && assigned.insert(local) => {}
             _ => {
                 changed.insert(local);
             }
@@ -43,22 +49,37 @@ pub fn check(cx: &BodyCx<'_>) {
                 continue;
             }
             // The pattern of `mut self` is just `self`.
-            let before = cx.snippet(pat.span.with_lo(pat.span.lo.saturating_sub(10)).with_hi(pat.span.lo));
+            let before = cx.snippet(
+                pat.span
+                    .with_lo(pat.span.lo.saturating_sub(10))
+                    .with_hi(pat.span.lo),
+            );
             let text = cx.snippet(pat.span);
             if let Some(rest) = text.strip_prefix("mut") {
                 let len = text.len() - rest.trim_start().len();
                 edits.push((pat.span.with_hi(pat.span.lo + len as u32), String::new()));
             } else if local.name.as_str() == "self" && before.ends_with("mut ") {
-                edits.push((pat.span.with_lo(pat.span.lo - 4).with_hi(pat.span.lo), String::new()));
+                edits.push((
+                    pat.span.with_lo(pat.span.lo - 4).with_hi(pat.span.lo),
+                    String::new(),
+                ));
             }
         }
         // `ref mut` is another thing, and so is what a macro makes up.
         if edits.is_empty() || local.name.as_str().starts_with('_') {
             continue;
         }
-        let finding = Finding::new(UNUSED_MUT, edits[0].0.with_hi(local.name.span.hi), "variable does not need to be mutable");
+        let finding = Finding::new(
+            UNUSED_MUT,
+            edits[0].0.with_hi(local.name.span.hi),
+            "variable does not need to be mutable",
+        );
         let is_plain = !local.name.span.from_expansion();
-        let finding = if is_plain { finding.suggest_all("remove this `mut`", edits, Applicability::Exact) } else { finding };
+        let finding = if is_plain {
+            finding.suggest_all("remove this `mut`", edits, Applicability::Exact)
+        } else {
+            finding
+        };
         cx.lint_pat(local.pat, finding);
     }
 }
@@ -92,16 +113,23 @@ fn change(cx: &BodyCx<'_>, e: ExprId) -> Change {
     loop {
         let mut ty = cx.ty(at);
         let is_operand = |parent: ExprId| {
-            matches!(cx.kind(parent), ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _)) && cx.types.overloaded.contains_key(&parent)
+            matches!(
+                cx.kind(parent),
+                ExprKind::Index(..) | ExprKind::Unary(UnOp::Deref, _)
+            ) && cx.types.overloaded.contains_key(&parent)
         };
         let is_operand = cx.parent(at).is_some_and(is_operand) && cx.role(at) != Role::Right;
         for step in cx.types.adjustments.get(&at).into_iter().flatten() {
             match step.kind {
                 Adjust::Deref(None) if cx.is(ty, "Box") || is_behind && is_changeable(ty) => {}
                 Adjust::Deref(None) => return Change::None,
-                Adjust::Deref(Some(deref)) if deref.mutbl == Mutability::Mut => return Change::Other,
+                Adjust::Deref(Some(deref)) if deref.mutbl == Mutability::Mut => {
+                    return Change::Other;
+                }
                 Adjust::Deref(Some(_)) => is_behind = true,
-                Adjust::Borrow(Mutability::Mut) | Adjust::RawBorrow(Mutability::Mut) => return Change::Other,
+                Adjust::Borrow(Mutability::Mut) | Adjust::RawBorrow(Mutability::Mut) => {
+                    return Change::Other;
+                }
                 Adjust::Borrow(_) if is_operand => {}
                 Adjust::Borrow(_) | Adjust::RawBorrow(_) => return Change::None,
                 _ => return Change::None,
@@ -118,7 +146,11 @@ fn change(cx: &BodyCx<'_>, e: ExprId) -> Change {
                 at = parent;
             }
             (ExprKind::Index(..), Role::Receiver) => at = parent,
-            (ExprKind::Unary(UnOp::Deref, _), _) if cx.is(ty, "Box") || is_behind && is_changeable(ty) => at = parent,
+            (ExprKind::Unary(UnOp::Deref, _), _)
+                if cx.is(ty, "Box") || is_behind && is_changeable(ty) =>
+            {
+                at = parent
+            }
             (ExprKind::Unary(UnOp::Deref, _), _) => return Change::None,
             (ExprKind::Assign(..), Role::Left) if at == e => return Change::Assign,
             (ExprKind::Assign(..) | ExprKind::AssignOp(..), Role::Left) => return Change::Other,
@@ -132,7 +164,11 @@ fn change(cx: &BodyCx<'_>, e: ExprId) -> Change {
                         callee.is_none_or(|callee| cx.hir.name(callee.def).as_str() == "call_mut")
                     }
                 };
-                return if is_changing { Change::Other } else { Change::None };
+                return if is_changing {
+                    Change::Other
+                } else {
+                    Change::None
+                };
             }
             (ExprKind::Match { arms, .. }, Role::Scrutinee) => {
                 return borrowed(cx, arms.iter().map(|arm| arm.pat));

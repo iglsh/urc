@@ -479,7 +479,11 @@ impl<'a, 'h> Checker<'a, 'h> {
             PatKind::Wild | PatKind::Err | PatKind::Never => Pattern::wild(),
             PatKind::Binding { sub, .. } => sub.map_or_else(Pattern::wild, |sub| self.lower(sub)),
             PatKind::Or(alts) => {
-                let alts = self.kept(id, alts).iter().map(|&alt| self.lower(alt)).collect();
+                let alts = self
+                    .kept(id, alts)
+                    .iter()
+                    .map(|&alt| self.lower(alt))
+                    .collect();
                 Pattern::new(Ctor::Or, alts, ty)
             }
             PatKind::Tuple { pats, rest } => {

@@ -113,7 +113,9 @@ impl Finding {
             // Nobody wants to lose what's in a comment.
             let loses_comment = |(span, text): &(Span, String)| {
                 let old = source_map().snippet(*span).unwrap_or_default();
-                crate::cx::comments(old).iter().any(|comment| !text.contains(comment))
+                crate::cx::comments(old)
+                    .iter()
+                    .any(|comment| !text.contains(comment))
             };
             let applicability = match applicability {
                 Applicability::Exact if edits.iter().any(loses_comment) => Applicability::Maybe,
@@ -299,7 +301,11 @@ fn shown(mut span: Span) -> Span {
 /// The offset in the file as it is on disk, which can have a byte order mark and `\r\n`.
 fn offset_on_disk(file: &SourceFile, position: u32) -> usize {
     let offset = (position.saturating_sub(file.start) as usize).min(file.src.len());
-    let Some(raw) = file.path.as_ref().and_then(|path| std::fs::metadata(path).ok()) else {
+    let Some(raw) = file
+        .path
+        .as_ref()
+        .and_then(|path| std::fs::metadata(path).ok())
+    else {
         return offset;
     };
     if raw.len() as usize == file.src.len() {
@@ -308,7 +314,11 @@ fn offset_on_disk(file: &SourceFile, position: u32) -> usize {
     let Some(raw) = (file.path.as_ref()).and_then(|path| std::fs::read(path).ok()) else {
         return offset;
     };
-    let mut at = if raw.starts_with(b"\xEF\xBB\xBF") { 3 } else { 0 };
+    let mut at = if raw.starts_with(b"\xEF\xBB\xBF") {
+        3
+    } else {
+        0
+    };
     let mut left = offset;
     while left > 0 && at < raw.len() {
         if !raw[at..].starts_with(b"\r\n") {
@@ -364,18 +374,29 @@ fn span_json(
 fn render_suggestion(message: &str, edits: &[(Span, String)], color: bool) -> String {
     let (bold, blue, red, green, cyan, reset) = match color {
         true => (
-            "\x1b[1m", "\x1b[1;34m", "\x1b[91m", "\x1b[92m", "\x1b[1;36m", "\x1b[0m",
+            "\x1b[1m",
+            "\x1b[1;34m",
+            "\x1b[91m",
+            "\x1b[92m",
+            "\x1b[1;36m",
+            "\x1b[0m",
         ),
         false => ("", "", "", "", "", ""),
     };
     let mut out = format!("{cyan}help{reset}{bold}: {message}{reset}\n");
     let mut edits: Vec<_> = edits.iter().collect();
     edits.sort_by_key(|(span, _)| (span.lo, span.hi));
-    let Some(file) = edits.first().and_then(|(span, _)| source_map().file_of(span.lo)) else {
+    let Some(file) = edits
+        .first()
+        .and_then(|(span, _)| source_map().file_of(span.lo))
+    else {
         return out;
     };
     let first = file.line_col(edits[0].0.lo).0;
-    let last = (edits.iter()).map(|(span, _)| file.line_col(span.hi).0).max().unwrap_or(first);
+    let last = (edits.iter())
+        .map(|(span, _)| file.line_col(span.hi).0)
+        .max()
+        .unwrap_or(first);
     let start = file.start + file.lines()[first - 1];
     let end = (file.lines().get(last)).map_or(file.end(), |&next| file.start + next - 1);
     let before = file.slice(Span::new(start, end));

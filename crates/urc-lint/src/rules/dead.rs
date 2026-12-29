@@ -13,8 +13,8 @@ use urc_hir::*;
 use urc_resolve::{CtorOf, Ns};
 use urc_span::session::CrateType;
 use urc_span::{FxHashMap, FxHashSet, Span, Symbol, SyntaxContext};
-use urc_ty::typeck::TypeckResults;
 use urc_ty::ty::Predicate;
+use urc_ty::typeck::TypeckResults;
 use urc_ty::{Ty as Type, TyKind as Kind};
 
 /// A field, by the struct or variant that it's in.
@@ -34,12 +34,17 @@ pub fn check(cx: &Cx<'_>) {
     let hir = cx.hir;
     let own: Vec<DefId> = (0..hir.items.len() as u32)
         .map(DefId)
-        .filter(|&def| hir.def_krates[def.0 as usize] == cx.inputs.krate.0 && hir.get_item(def).is_some())
+        .filter(|&def| {
+            hir.def_krates[def.0 as usize] == cx.inputs.krate.0 && hir.get_item(def).is_some()
+        })
         .collect();
     let mut bodies: FxHashMap<DefId, Vec<BodyId>> = FxHashMap::default();
     for (index, body) in hir.bodies.iter().enumerate() {
         if hir.def_krates[body.owner.0 as usize] == cx.inputs.krate.0 {
-            bodies.entry(body.owner).or_default().push(BodyId(index as u32));
+            bodies
+                .entry(body.owner)
+                .or_default()
+                .push(BodyId(index as u32));
         }
     }
     let is_unknown = |id: &BodyId| cx.tcx.typeck(*id).tainted_by_errors;
@@ -48,7 +53,11 @@ pub fn check(cx: &Cx<'_>) {
     }
     let uses: Vec<(DefId, Uses)> = (own.par_iter())
         .map(|&def| {
-            let mut collector = Collector { inputs: cx.inputs, uses: Uses::default(), matched: Vec::new() };
+            let mut collector = Collector {
+                inputs: cx.inputs,
+                uses: Uses::default(),
+                matched: Vec::new(),
+            };
             collector.item(def, bodies.get(&def).map_or(&[], Vec::as_slice));
             (def, collector.uses)
         })
@@ -56,7 +65,11 @@ pub fn check(cx: &Cx<'_>) {
     let uses = uses.into_iter().collect();
     let mut marker = Marker::new(cx, &own);
     marker.run(&uses);
-    let mut reporter = Reporter { cx, live: &marker.live, fields: &marker.fields };
+    let mut reporter = Reporter {
+        cx,
+        live: &marker.live,
+        fields: &marker.fields,
+    };
     own.iter().for_each(|&def| reporter.item(def));
 }
 
@@ -72,11 +85,17 @@ struct Collector<'a> {
 
 impl Collector<'_> {
     fn item(&mut self, def: DefId, bodies: &[BodyId]) {
-        let Some(item) = self.inputs.tcx.hir.get_item(def) else { return };
+        let Some(item) = self.inputs.tcx.hir.get_item(def) else {
+            return;
+        };
         match &item.kind {
             ItemKind::Fn(f) => {
                 self.generics(&f.generics);
-                f.sig.inputs.iter().chain(&f.sig.output).for_each(|ty| self.ty(ty));
+                f.sig
+                    .inputs
+                    .iter()
+                    .chain(&f.sig.output)
+                    .for_each(|ty| self.ty(ty));
                 if let Some(container) = f.container {
                     self.container(container);
                 }
@@ -90,19 +109,33 @@ impl Collector<'_> {
             ItemKind::Struct { data, generics } | ItemKind::Union { data, generics } => {
                 self.generics(generics);
                 data.fields.iter().for_each(|field| self.ty(&field.ty));
-                let is_laid_out = item.attrs.repr.c || item.attrs.repr.transparent || item.attrs.repr.simd;
+                let is_laid_out =
+                    item.attrs.repr.c || item.attrs.repr.transparent || item.attrs.repr.simd;
                 if is_laid_out {
-                    self.uses.fields.extend((0..data.fields.len()).map(|field| (def, field)));
+                    self.uses
+                        .fields
+                        .extend((0..data.fields.len()).map(|field| (def, field)));
                 }
             }
             ItemKind::Enum { variants, generics } => {
                 self.generics(generics);
                 for variant in variants {
-                    variant.data.fields.iter().for_each(|field| self.ty(&field.ty));
-                    variant.discr.iter().for_each(|&body| self.body(body, false));
+                    variant
+                        .data
+                        .fields
+                        .iter()
+                        .for_each(|field| self.ty(&field.ty));
+                    variant
+                        .discr
+                        .iter()
+                        .for_each(|&body| self.body(body, false));
                 }
             }
-            ItemKind::TyAlias { ty, generics, bounds } => {
+            ItemKind::TyAlias {
+                ty,
+                generics,
+                bounds,
+            } => {
                 self.generics(generics);
                 ty.iter().for_each(|ty| self.ty(ty));
                 self.bounds(bounds);
@@ -111,7 +144,8 @@ impl Collector<'_> {
             ItemKind::Trait(t) => {
                 self.generics(&t.generics);
                 self.bounds(&t.supertraits);
-                let is_type = |def: &&DefId| matches!(self.inputs.tcx.hir.def_kind(**def), DefKind::AssocTy);
+                let is_type =
+                    |def: &&DefId| matches!(self.inputs.tcx.hir.def_kind(**def), DefKind::AssocTy);
                 let types: Vec<DefId> = t.items.iter().filter(is_type).copied().collect();
                 self.uses.defs.extend(types);
             }
@@ -132,7 +166,10 @@ impl Collector<'_> {
 
     fn uses_container(&mut self, def: DefId) {
         if let Some(parent) = self.inputs.tcx.hir.parent(def)
-            && matches!(self.inputs.tcx.hir.def_kind(parent), DefKind::Impl { .. } | DefKind::Trait)
+            && matches!(
+                self.inputs.tcx.hir.def_kind(parent),
+                DefKind::Impl { .. } | DefKind::Trait
+            )
         {
             self.container(parent);
         }
@@ -145,7 +182,9 @@ impl Collector<'_> {
             DefKind::Trait => self.uses.defs.push(container),
             DefKind::Impl { of_trait: false } => match self.inputs.tcx.type_of(container).kind() {
                 Kind::Adt(def, _) | Kind::Foreign(def) => self.uses.defs.push(*def),
-                Kind::Dynamic(preds) => self.uses.defs.extend(preds.principal().map(|(def, _)| def)),
+                Kind::Dynamic(preds) => {
+                    self.uses.defs.extend(preds.principal().map(|(def, _)| def))
+                }
                 _ => {}
             },
             _ => {}
@@ -158,11 +197,18 @@ impl Collector<'_> {
         let Some(item) = hir.parent(def).and_then(|parent| hir.get_item(parent)) else {
             return false;
         };
-        let ItemKind::Impl(ImplItem { of_trait: Some(of), .. }) = &item.kind else {
+        let ItemKind::Impl(ImplItem {
+            of_trait: Some(of), ..
+        }) = &item.kind
+        else {
             return false;
         };
         item.attrs.automatically_derived
-            && of.path.segments.last().is_some_and(|segment| matches!(segment.ident.as_str(), "Clone" | "Debug"))
+            && of
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| matches!(segment.ident.as_str(), "Clone" | "Debug"))
     }
 
     fn generics(&mut self, generics: &Generics) {
@@ -206,14 +252,18 @@ impl Collector<'_> {
                 }
             }
             Res::Def(_, def) => self.uses.defs.push(def),
-            Res::SelfTyParam { trait_: def } | Res::SelfTyAlias { alias_to: def } => self.uses.defs.push(def),
+            Res::SelfTyParam { trait_: def } | Res::SelfTyAlias { alias_to: def } => {
+                self.uses.defs.push(def)
+            }
             _ => {}
         }
     }
 
     fn path(&mut self, path: &Path) {
         self.res(path.res);
-        path.segments.iter().for_each(|segment| self.segment(segment));
+        path.segments
+            .iter()
+            .for_each(|segment| self.segment(segment));
     }
 
     fn segment(&mut self, segment: &PathSegment) {
@@ -269,7 +319,9 @@ impl Collector<'_> {
             TyKind::Path(path) => {
                 self.qpath(path, None);
             }
-            TyKind::Ref(_, _, ty) | TyKind::Ptr(_, ty) | TyKind::Slice(ty) | TyKind::Pat(ty, _) => self.ty(ty),
+            TyKind::Ref(_, _, ty) | TyKind::Ptr(_, ty) | TyKind::Slice(ty) | TyKind::Pat(ty, _) => {
+                self.ty(ty)
+            }
             TyKind::Array(ty, len) => {
                 self.ty(ty);
                 self.const_arg(len);
@@ -290,7 +342,12 @@ impl Collector<'_> {
         }
         self.expr(body, &types, body.value);
         for closure in &body.closures {
-            closure.params.iter().filter_map(|(_, ty)| ty.as_ref()).chain(&closure.ret).for_each(|ty| self.ty(ty));
+            closure
+                .params
+                .iter()
+                .filter_map(|(_, ty)| ty.as_ref())
+                .chain(&closure.ret)
+                .for_each(|ty| self.ty(ty));
         }
         if is_trivial {
             self.uses.fields.truncate(before);
@@ -335,7 +392,9 @@ impl Collector<'_> {
                     }
                     if adt.is_union() {
                         let fields = types.struct_fields.get(&e).into_iter().flatten();
-                        self.uses.fields.extend(fields.map(|&field| (adt.def, field)));
+                        self.uses
+                            .fields
+                            .extend(fields.map(|&field| (adt.def, field)));
                     }
                 }
             }
@@ -356,15 +415,21 @@ impl Collector<'_> {
                 }
             }
             ExprKind::Repeat(_, len) => self.const_arg(len),
-            ExprKind::Block(block, _) | ExprKind::Loop { body: block, .. } => self.block(body, types, block),
+            ExprKind::Block(block, _) | ExprKind::Loop { body: block, .. } => {
+                self.block(body, types, block)
+            }
             ExprKind::Let { pat, .. } => self.pat(body, types, *pat),
-            ExprKind::Match { scrutinee, arms, .. } => {
+            ExprKind::Match {
+                scrutinee, arms, ..
+            } => {
                 self.expr(body, types, *scrutinee);
                 for arm in arms {
                     self.pat(body, types, arm.pat);
                     let before = self.matched.len();
                     self.variants(body, types, arm.pat);
-                    arm.guard.iter().for_each(|&guard| self.expr(body, types, guard));
+                    arm.guard
+                        .iter()
+                        .for_each(|&guard| self.expr(body, types, guard));
                     self.expr(body, types, arm.body);
                     self.matched.truncate(before);
                     tree::pattern_exprs(body, arm.pat, &mut |e| self.expr(body, types, e));
@@ -379,7 +444,9 @@ impl Collector<'_> {
             _ => {}
         }
         // Operators, which can be of traits here.
-        self.uses.defs.extend(types.overloaded.get(&e).map(|callee| callee.def));
+        self.uses
+            .defs
+            .extend(types.overloaded.get(&e).map(|callee| callee.def));
         tree::children(body, e, &mut |child, _| self.expr(body, types, child));
     }
 
@@ -396,7 +463,9 @@ impl Collector<'_> {
         {
             self.matched.push(variant);
         }
-        body.pat_children(pat).into_iter().for_each(|pat| self.variants(body, types, pat));
+        body.pat_children(pat)
+            .into_iter()
+            .for_each(|pat| self.variants(body, types, pat));
     }
 
     fn pat(&mut self, body: &Body, types: &TypeckResults, pat: PatId) {
@@ -408,25 +477,36 @@ impl Collector<'_> {
                 self.pattern_path(path);
                 let indices = types.pat_fields.get(&pat).into_iter().flatten();
                 if let Some(variant) = variant {
-                    let named = fields.iter().zip(indices).filter(|(field, _)| !is_wild(field.pat));
-                    self.uses.fields.extend(named.map(|(_, &index)| (variant, index)));
+                    let named = fields
+                        .iter()
+                        .zip(indices)
+                        .filter(|(field, _)| !is_wild(field.pat));
+                    self.uses
+                        .fields
+                        .extend(named.map(|(_, &index)| (variant, index)));
                 }
             }
             PatKind::TupleStruct { path, pats, rest } => {
                 self.pattern_path(path);
                 if let Some(variant) = variant {
-                    let left_out = self.field_count(types.pat_ty(pat), variant).saturating_sub(pats.len());
+                    let left_out = self
+                        .field_count(types.pat_ty(pat), variant)
+                        .saturating_sub(pats.len());
                     for (index, &pat) in pats.iter().enumerate() {
                         if !is_wild(pat) {
                             let is_after = rest.is_some_and(|rest| index >= rest);
-                            self.uses.fields.push((variant, if is_after { index + left_out } else { index }));
+                            self.uses
+                                .fields
+                                .push((variant, if is_after { index + left_out } else { index }));
                         }
                     }
                 }
             }
             PatKind::Path(path) => {
                 self.pattern_path(path);
-                self.uses.defs.extend(types.pat_consts.get(&pat).map(|&(def, _)| def));
+                self.uses
+                    .defs
+                    .extend(types.pat_consts.get(&pat).map(|&(def, _)| def));
             }
             _ => {}
         }
@@ -435,20 +515,30 @@ impl Collector<'_> {
         {
             self.uses.defs.push(*def);
         }
-        body.pat_children(pat).into_iter().for_each(|child| self.pat(body, types, child));
+        body.pat_children(pat)
+            .into_iter()
+            .for_each(|child| self.pat(body, types, child));
     }
 
     fn field_count(&self, ty: Type, variant: DefId) -> usize {
-        let Kind::Adt(def, _) = ty.kind() else { return 0 };
+        let Kind::Adt(def, _) = ty.kind() else {
+            return 0;
+        };
         let adt = self.inputs.tcx.adt_def(*def);
-        adt.variants.iter().find(|of| of.def == variant).map_or(0, |variant| variant.fields.len())
+        adt.variants
+            .iter()
+            .find(|of| of.def == variant)
+            .map_or(0, |variant| variant.fields.len())
     }
 
     /// Looking for a variant doesn't make one.
     fn pattern_path(&mut self, path: &QPath) {
         match path {
             QPath::Resolved(_, path) => match path.res {
-                Res::Def(DefKind::Const | DefKind::AssocConst | DefKind::AssocTy | DefKind::TyAlias, def) => {
+                Res::Def(
+                    DefKind::Const | DefKind::AssocConst | DefKind::AssocTy | DefKind::TyAlias,
+                    def,
+                ) => {
                     self.uses.defs.push(def);
                 }
                 _ => {}
@@ -482,11 +572,18 @@ impl<'a> Marker<'a> {
         };
         let public = Public::new(cx, own);
         for &def in own {
-            let Some(item) = cx.hir.get_item(def) else { continue };
+            let Some(item) = cx.hir.get_item(def) else {
+                continue;
+            };
             if public.defs.contains(&def) || marker.is_root(def, item) {
                 marker.left.push(def);
             }
-            if let ItemKind::Impl(ImplItem { of_trait: Some(of), items, .. }) = &item.kind {
+            if let ItemKind::Impl(ImplItem {
+                of_trait: Some(of),
+                items,
+                ..
+            }) = &item.kind
+            {
                 let trait_ = of.path.res.def_id();
                 let local = |def: DefId| cx.is_local(def).then_some(def);
                 let ty = match cx.tcx.type_of(def).kind() {
@@ -494,7 +591,10 @@ impl<'a> Marker<'a> {
                     _ => None,
                 };
                 // One of a trait that may be unused is for that.
-                if trait_.and_then(local).is_some_and(|def| !marker.is_linted(def)) {
+                if trait_
+                    .and_then(local)
+                    .is_some_and(|def| !marker.is_linted(def))
+                {
                     marker.left.push(def);
                     marker.left.extend(items);
                     continue;
@@ -521,13 +621,28 @@ impl<'a> Marker<'a> {
     /// Whether something that isn't Rust code uses it, or it doesn't matter if something does.
     fn is_root(&self, def: DefId, item: &Item) -> bool {
         let given = &item.attrs;
-        let is_known = given.no_mangle || given.export_name.is_some() || given.used || given.lang.is_some() || given.global_allocator || !given.rustc.is_empty();
+        let is_known = given.no_mangle
+            || given.export_name.is_some()
+            || given.used
+            || given.lang.is_some()
+            || given.global_allocator
+            || !given.rustc.is_empty();
         let attributes = self.cx.inputs.attributes_of(def);
         let has = |name: &str| attrs::has(attributes, name);
         let is_marked = || {
-            ["test", "bench", "test_case", "panic_handler", "proc_macro", "proc_macro_derive", "proc_macro_attribute", "rustc_test_marker", "linkage"]
-                .into_iter()
-                .any(has)
+            [
+                "test",
+                "bench",
+                "test_case",
+                "panic_handler",
+                "proc_macro",
+                "proc_macro_derive",
+                "proc_macro_attribute",
+                "rustc_test_marker",
+                "linkage",
+            ]
+            .into_iter()
+            .any(has)
         };
         is_known
             || matches!(item.kind, ItemKind::GlobalAsm(_))
@@ -549,7 +664,8 @@ impl<'a> Marker<'a> {
                 }
                 if let Some(uses) = uses.get(&def) {
                     self.fields.extend(&uses.fields);
-                    self.left.extend(uses.defs.iter().filter(|def| !self.live.contains(*def)));
+                    self.left
+                        .extend(uses.defs.iter().filter(|def| !self.live.contains(*def)));
                 }
             }
             let live = &self.live;
@@ -574,7 +690,10 @@ fn main(cx: &Cx<'_>) -> Option<DefId> {
         return None;
     }
     let module = cx.inputs.resolver.modules.get(&cx.inputs.root)?;
-    let binding = module.resolutions.get(&(Symbol::intern("main"), Ns::Value, SyntaxContext::ROOT))?;
+    let binding =
+        module
+            .resolutions
+            .get(&(Symbol::intern("main"), Ns::Value, SyntaxContext::ROOT))?;
     binding.res.def_id()
 }
 
@@ -599,7 +718,9 @@ impl<'a> Public<'a> {
         let is_of_known = |def: &DefId| match cx.hir.get_item(*def).map(|item| &item.kind) {
             Some(ItemKind::Impl(i)) => i.of_trait.is_none(),
             // Whether they are used depends on more.
-            _ => !cx.hir.parent(*def).is_some_and(|parent| matches!(cx.hir.def_kind(parent), DefKind::Impl { of_trait: true })),
+            _ => !cx.hir.parent(*def).is_some_and(|parent| {
+                matches!(cx.hir.def_kind(parent), DefKind::Impl { of_trait: true })
+            }),
         };
         let exported = cx.inputs.exported().iter().copied();
         let mut public = Public {
@@ -618,7 +739,9 @@ impl<'a> Public<'a> {
     }
 
     fn visit(&mut self, def: DefId, impls: &FxHashMap<DefId, Vec<DefId>>) {
-        let Some(item) = self.cx.hir.get_item(def) else { return };
+        let Some(item) = self.cx.hir.get_item(def) else {
+            return;
+        };
         let tcx = self.cx.tcx;
         match &item.kind {
             ItemKind::Fn(_) => {
@@ -639,11 +762,17 @@ impl<'a> Public<'a> {
                         self.defs.insert(variant.def);
                     }
                     let fields: &[FieldDef] = match &item.kind {
-                        ItemKind::Struct { data, .. } | ItemKind::Union { data, .. } => &data.fields,
+                        ItemKind::Struct { data, .. } | ItemKind::Union { data, .. } => {
+                            &data.fields
+                        }
                         _ => &[],
                     };
                     for (index, field) in variant.fields.iter().enumerate() {
-                        if adt.is_enum() || fields.get(index).is_some_and(|field| field.vis == Vis::Public) {
+                        if adt.is_enum()
+                            || fields
+                                .get(index)
+                                .is_some_and(|field| field.vis == Vis::Public)
+                        {
                             self.fields.insert((variant.def, index));
                             self.ty(field.ty);
                         }
@@ -656,7 +785,12 @@ impl<'a> Public<'a> {
             ItemKind::Trait(t) => self.left.extend(&t.items),
             ItemKind::Impl(i) => {
                 let is_public = |def: &&DefId| {
-                    i.of_trait.is_some() || self.cx.hir.get_item(**def).is_some_and(|item| item.vis == Vis::Public)
+                    i.of_trait.is_some()
+                        || self
+                            .cx
+                            .hir
+                            .get_item(**def)
+                            .is_some_and(|item| item.vis == Vis::Public)
                 };
                 self.left.extend(i.items.iter().filter(is_public));
             }
@@ -665,7 +799,12 @@ impl<'a> Public<'a> {
         for predicate in tcx.predicates_of(def).iter() {
             if let Predicate::Trait(bound) = predicate {
                 self.left.push(bound.def);
-                bound.args.as_slice().iter().filter_map(|arg| arg.as_ty()).for_each(|ty| self.ty(ty));
+                bound
+                    .args
+                    .as_slice()
+                    .iter()
+                    .filter_map(|arg| arg.as_ty())
+                    .for_each(|ty| self.ty(ty));
             }
         }
     }
@@ -715,8 +854,14 @@ impl Reporter<'_> {
 
     fn dead(&self, item: &Item) -> Dead {
         let what = match &item.kind {
-            ItemKind::Fn(FnItem { container: Some(_), sig, .. }) if sig.has_self => "method",
-            ItemKind::Fn(FnItem { container: Some(_), .. }) => "associated function",
+            ItemKind::Fn(FnItem {
+                container: Some(_),
+                sig,
+                ..
+            }) if sig.has_self => "method",
+            ItemKind::Fn(FnItem {
+                container: Some(_), ..
+            }) => "associated function",
             _ => match self.cx.hir.def_kind(item.def) {
                 DefKind::AssocConst => "associated constant",
                 DefKind::AssocTy => "associated type",
@@ -733,20 +878,32 @@ impl Reporter<'_> {
 
     fn item(&mut self, def: DefId) {
         let hir = self.cx.hir;
-        let Some(item) = hir.get_item(def) else { return };
+        let Some(item) = hir.get_item(def) else {
+            return;
+        };
         let items = match &item.kind {
             ItemKind::Impl(i) if i.of_trait.is_none() => i.items.as_slice(),
             ItemKind::Trait(t) if self.live.contains(&def) => t.items.as_slice(),
             _ => &[],
         };
-        let dead = items.iter().filter(|&&item| !self.is_live(item)).filter_map(|&item| hir.get_item(item));
-        let parent = (matches!(item.kind, ItemKind::Trait(_)).then_some(item.name_span), "used");
+        let dead = items
+            .iter()
+            .filter(|&&item| !self.is_live(item))
+            .filter_map(|&item| hir.get_item(item));
+        let parent = (
+            matches!(item.kind, ItemKind::Trait(_)).then_some(item.name_span),
+            "used",
+        );
         self.report(dead.map(|item| self.dead(item)).collect(), parent);
 
-        let is_free = !hir.parent(def).is_some_and(|parent| matches!(hir.def_kind(parent), DefKind::Impl { .. } | DefKind::Trait));
+        let is_free = !hir.parent(def).is_some_and(|parent| {
+            matches!(hir.def_kind(parent), DefKind::Impl { .. } | DefKind::Trait)
+        });
         if !self.is_live(def) {
             // The items of an unused function are no more than that.
-            let is_inside = self.around(def).is_some_and(|around| !self.live.contains(&around));
+            let is_inside = self
+                .around(def)
+                .is_some_and(|around| !self.live.contains(&around));
             let is_linted = matches!(
                 item.kind,
                 ItemKind::Fn(_)
@@ -760,13 +917,19 @@ impl Reporter<'_> {
                     | ItemKind::Trait(_)
             );
             if is_free && is_linted && !is_inside {
-                let how = if matches!(item.kind, ItemKind::Struct { .. }) { "constructed" } else { "used" };
+                let how = if matches!(item.kind, ItemKind::Struct { .. }) {
+                    "constructed"
+                } else {
+                    "used"
+                };
                 self.report(vec![self.dead(item)], (None, how));
             }
             return;
         }
         match &item.kind {
-            ItemKind::Struct { data, .. } | ItemKind::Union { data, .. } => self.of_fields(def, def, data, item.name_span),
+            ItemKind::Struct { data, .. } | ItemKind::Union { data, .. } => {
+                self.of_fields(def, def, data, item.name_span)
+            }
             ItemKind::Enum { variants, .. } => {
                 let mut dead = Vec::new();
                 for variant in variants {
@@ -790,24 +953,36 @@ impl Reporter<'_> {
     /// The function or other body that an item is in.
     fn around(&self, def: DefId) -> Option<DefId> {
         let mut at = self.cx.hir.parent(def)?;
-        while matches!(self.cx.hir.def_kind(at), DefKind::Block | DefKind::ForeignMod) {
+        while matches!(
+            self.cx.hir.def_kind(at),
+            DefKind::Block | DefKind::ForeignMod
+        ) {
             at = self.cx.hir.parent(at)?;
         }
         (!matches!(self.cx.hir.def_kind(at), DefKind::Mod)).then_some(at)
     }
 
     fn set(&self, def: DefId, span: Span) -> SetId {
-        (self.cx.levels.of_node(span)).or_else(|| self.cx.levels.of_def(def)).unwrap_or(self.cx.set)
+        (self.cx.levels.of_node(span))
+            .or_else(|| self.cx.levels.of_def(def))
+            .unwrap_or(self.cx.set)
     }
 
     fn of_fields(&self, def: DefId, variant: DefId, data: &VariantData, parent: Span) {
         let adt = self.cx.tcx.adt_def(def);
-        let Some(types) = adt.variants.iter().find(|of| of.def == variant || adt.variants.len() == 1) else { return };
+        let Some(types) = adt
+            .variants
+            .iter()
+            .find(|of| of.def == variant || adt.variants.len() == 1)
+        else {
+            return;
+        };
         let mut dead = Vec::new();
         for (index, field) in data.fields.iter().enumerate() {
             let ty = types.fields[index].ty;
             let is_plain = data.kind == CtorShape::Tuple;
-            let is_marker = matches!(ty.kind(), Kind::Adt(def, _) if self.cx.tcx.adt_def(*def).is_phantom_data);
+            let is_marker =
+                matches!(ty.kind(), Kind::Adt(def, _) if self.cx.tcx.adt_def(*def).is_phantom_data);
             // `()` can be the point of one without a name; whether a generic one is empty isn't known.
             let is_empty = is_plain && self.cx.size_of(ty).is_none_or(|size| size == 0);
             if self.fields.contains(&(variant, index)) || is_marker || is_empty {
@@ -815,7 +990,11 @@ impl Reporter<'_> {
             }
             dead.push(Dead {
                 name: field.name.to_string(),
-                span: if is_plain { self.cx.trimmed(field.span) } else { name_span(field.span, field.name.as_str()) },
+                span: if is_plain {
+                    self.cx.trimmed(field.span)
+                } else {
+                    name_span(field.span, field.name.as_str())
+                },
                 what: "field",
                 set: self.set(def, field.span),
             });
@@ -828,19 +1007,31 @@ impl Reporter<'_> {
         let mut groups: Vec<Vec<Dead>> = Vec::new();
         let level = |dead: &Dead| self.cx.levels.level(dead.set, DEAD_CODE);
         for one in dead.into_iter().filter(|dead| !dead.name.starts_with('_')) {
-            match groups.iter_mut().find(|group| group[0].set == one.set || level(&one) != Level::Expect && level(&group[0]) == level(&one)) {
+            match groups.iter_mut().find(|group| {
+                group[0].set == one.set
+                    || level(&one) != Level::Expect && level(&group[0]) == level(&one)
+            }) {
                 Some(group) => group.push(one),
                 None => groups.push(vec![one]),
             }
         }
         for group in groups {
             let first = &group[0];
-            let what = if group.iter().all(|dead| dead.what == first.what) { first.what } else { "associated item" };
-            let names: Vec<String> = group.iter().map(|dead| format!("`{}`", dead.name)).collect();
+            let what = if group.iter().all(|dead| dead.what == first.what) {
+                first.what
+            } else {
+                "associated item"
+            };
+            let names: Vec<String> = group
+                .iter()
+                .map(|dead| format!("`{}`", dead.name))
+                .collect();
             let message = match names.as_slice() {
                 [name] => format!("{what} {name} is never {how}"),
                 [a, b] => format!("{what}s {a} and {b} are never {how}"),
-                [rest @ .., last] if names.len() <= 6 => format!("{what}s {}, and {last} are never {how}", rest.join(", ")),
+                [rest @ .., last] if names.len() <= 6 => {
+                    format!("{what}s {}, and {last} are never {how}", rest.join(", "))
+                }
                 _ => format!("multiple {what}s are never {how}"),
             };
             let mut finding = Finding::new(DEAD_CODE, first.span, message);
@@ -848,7 +1039,13 @@ impl Reporter<'_> {
                 finding = finding.also(dead.span, "");
             }
             if let Some(parent) = parent {
-                finding = finding.also(parent, format!("{what}{} in this item", if group.len() > 1 { "s" } else { "" }));
+                finding = finding.also(
+                    parent,
+                    format!(
+                        "{what}{} in this item",
+                        if group.len() > 1 { "s" } else { "" }
+                    ),
+                );
             }
             self.cx.emit_at(first.set, finding);
         }
@@ -863,7 +1060,11 @@ fn name_span(span: Span, name: &str) -> Span {
         !text[..*at].ends_with(is_word) && !text[at + name.len()..].starts_with(is_word)
     });
     match at {
-        Some((at, _)) => Span { lo: span.lo + at as u32, hi: span.lo + (at + name.len()) as u32, ..span },
+        Some((at, _)) => Span {
+            lo: span.lo + at as u32,
+            hi: span.lo + (at + name.len()) as u32,
+            ..span
+        },
         None => span,
     }
 }

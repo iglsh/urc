@@ -30,13 +30,17 @@ impl BodyCx<'_> {
         }
         let bits = int_bits(ty, self.tcx.pointer_width);
         Some(match ty.is_signed() {
-            true => (-(1i128 << (bits - 1).min(126)) * if bits == 128 { 2 } else { 1 }, (1u128 << (bits - 1)) - 1),
+            true => (
+                -(1i128 << (bits - 1).min(126)) * if bits == 128 { 2 } else { 1 },
+                (1u128 << (bits - 1)) - 1,
+            ),
             false => (0, u128::MAX >> (128 - bits)),
         })
     }
 
     fn fits(&self, value: i128, ty: Type) -> bool {
-        self.int_range(ty).is_some_and(|(min, max)| value >= min && (value < 0 || value as u128 <= max))
+        self.int_range(ty)
+            .is_some_and(|(min, max)| value >= min && (value < 0 || value as u128 <= max))
     }
 
     /// The value of literals and operators on them.
@@ -56,14 +60,15 @@ impl BodyCx<'_> {
                 let text = lit.symbol.as_str();
                 match lit.kind {
                     LitKind::Bool => Some(Value::Bool(text == "true")),
-                    LitKind::Integer if ty.is_float() => text.replace('_', "").parse().ok().map(Value::Float),
+                    LitKind::Integer if ty.is_float() => {
+                        text.replace('_', "").parse().ok().map(Value::Float)
+                    }
                     LitKind::Integer => {
                         let value = parse_int_lit(text)?;
                         Some(i128::try_from(value).map_or(Value::Big(value), Value::Int))
                     }
-                    LitKind::Float => {
-                        parse_float_lit(text, Type::F64).map(|bits| Value::Float(f64::from_bits(bits as u64)))
-                    }
+                    LitKind::Float => parse_float_lit(text, Type::F64)
+                        .map(|bits| Value::Float(f64::from_bits(bits as u64))),
                     LitKind::Char => urc_ty::consteval::parse_char_lit(text).map(Value::Char),
                     LitKind::Byte => {
                         urc_ty::consteval::parse_char_lit(text).map(|c| Value::Int(c.into()))
@@ -74,9 +79,10 @@ impl BodyCx<'_> {
             ExprKind::Block(block, None) if block.stmts.is_empty() => self.eval(block.tail?, paths),
             ExprKind::Unary(op, inner) if !self.types.overloaded.contains_key(&e) => {
                 match (op, self.eval(*inner, paths)?) {
-                    (UnOp::Neg, Value::Int(value)) => {
-                        value.checked_neg().filter(|&value| self.fits(value, ty)).map(Value::Int)
-                    }
+                    (UnOp::Neg, Value::Int(value)) => value
+                        .checked_neg()
+                        .filter(|&value| self.fits(value, ty))
+                        .map(Value::Int),
                     (UnOp::Neg, Value::Float(value)) => Some(Value::Float(-value)),
                     (UnOp::Not, Value::Bool(value)) => Some(Value::Bool(!value)),
                     (UnOp::Not, Value::Int(value)) if ty.is_signed() => Some(Value::Int(!value)),
@@ -102,7 +108,10 @@ impl BodyCx<'_> {
         if !matches!(self.hir.def_kind(def), DefKind::Const | DefKind::AssocConst) {
             return None;
         }
-        let ItemKind::Const { body: Some(body), .. } = &self.hir.get_item(def)?.kind else {
+        let ItemKind::Const {
+            body: Some(body), ..
+        } = &self.hir.get_item(def)?.kind
+        else {
             return None;
         };
         // One that depends on parameters, or that an impl can give another value.
@@ -112,7 +121,10 @@ impl BodyCx<'_> {
         if !ty.is_integral() && ty != Type::BOOL && !ty.is_float() {
             return None;
         }
-        let bits = self.tcx.eval_const_body(*body, ty, urc_ty::Args::EMPTY).try_to_bits()?;
+        let bits = self
+            .tcx
+            .eval_const_body(*body, ty, urc_ty::Args::EMPTY)
+            .try_to_bits()?;
         Some(match ty {
             Type::BOOL => Value::Bool(bits != 0),
             Type::F64 => Value::Float(f64::from_bits(bits as u64)),

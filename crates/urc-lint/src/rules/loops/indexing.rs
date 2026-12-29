@@ -73,7 +73,11 @@ impl Uses<'_, '_> {
             }
             if !is_direct {
                 self.is_indirect = true;
-            } else if !self.direct.iter().any(|(of, e, _)| *of == root && cx.same(*e, nested)) {
+            } else if !self
+                .direct
+                .iter()
+                .any(|(of, e, _)| *of == root && cx.same(*e, nested))
+            {
                 self.direct.push((root, nested, span));
             }
             return false;
@@ -111,19 +115,25 @@ impl Uses<'_, '_> {
                 self.walk(*a, true);
                 self.walk(*b, false);
             }
-            ExprKind::AddrOf(_, mutability, inner) => self.walk(*inner, mutable || *mutability == Mutability::Mut),
+            ExprKind::AddrOf(_, mutability, inner) => {
+                self.walk(*inner, mutable || *mutability == Mutability::Mut)
+            }
             ExprKind::Call(f, args) => {
                 self.walk(*f, mutable);
-                args.iter().for_each(|&arg| self.walk(arg, is_mut(cx.ty_adjusted(arg))));
+                args.iter()
+                    .for_each(|&arg| self.walk(arg, is_mut(cx.ty_adjusted(arg))));
             }
             ExprKind::MethodCall { receiver, args, .. } => {
                 self.walk(*receiver, is_mut(cx.ty_adjusted(*receiver)));
-                args.iter().for_each(|&arg| self.walk(arg, is_mut(cx.ty_adjusted(arg))));
+                args.iter()
+                    .for_each(|&arg| self.walk(arg, is_mut(cx.ty_adjusted(arg))));
             }
             _ => {
                 let mut inside = Vec::new();
                 tree::children(cx.body, e, &mut |child, _| inside.push(child));
-                inside.into_iter().for_each(|child| self.walk(child, mutable));
+                inside
+                    .into_iter()
+                    .for_each(|child| self.walk(child, mutable));
             }
         }
     }
@@ -134,9 +144,13 @@ pub fn check(cx: &BodyCx<'_>, found: &ForLoop) {
     if !cx.wants(NEEDLESS_RANGE_LOOP) {
         return;
     }
-    let Some(range) = cx.range(found.iter) else { return };
+    let Some(range) = cx.range(found.iter) else {
+        return;
+    };
     let Some(start) = range.start else { return };
-    let PatKind::Binding { local: var, .. } = cx.pat(found.pat) else { return };
+    let PatKind::Binding { local: var, .. } = cx.pat(found.pat) else {
+        return;
+    };
     let mut uses = Uses {
         cx,
         var: *var,
@@ -147,7 +161,9 @@ pub fn check(cx: &BodyCx<'_>, found: &ForLoop) {
         is_used_otherwise: false,
     };
     uses.walk(found.body, false);
-    let &[(indexed, e, at)] = uses.direct.as_slice() else { return };
+    let &[(indexed, e, at)] = uses.direct.as_slice() else {
+        return;
+    };
     if uses.is_indirect || uses.referenced.contains(&indexed) {
         return;
     }
@@ -156,7 +172,12 @@ pub fn check(cx: &BodyCx<'_>, found: &ForLoop) {
     }
     let ty = cx.ty(e);
     let inner = cx.peel_refs(ty);
-    if !matches!(inner.kind(), Kind::Slice(_) | Kind::Array(..)) && !matches!(cx.std_ty(inner), Some("Vec" | "VecDeque" | "HashMap" | "BTreeMap")) {
+    if !matches!(inner.kind(), Kind::Slice(_) | Kind::Array(..))
+        && !matches!(
+            cx.std_ty(inner),
+            Some("Vec" | "VecDeque" | "HashMap" | "BTreeMap")
+        )
+    {
         return;
     }
     let is_mutated = uses.mutated.contains(&indexed);
@@ -179,11 +200,13 @@ pub fn check(cx: &BodyCx<'_>, found: &ForLoop) {
                     (count, is_sum) = (*a, true);
                 }
             }
-            let is_len = cx.method(end).is_some_and(|m| m.name == "len" && root(cx, m.receiver) == Some(indexed));
+            let is_len = cx
+                .method(end)
+                .is_some_and(|m| m.name == "len" && root(cx, m.receiver) == Some(indexed));
             let is_whole = match (cx.int_lit(end), ty.kind()) {
-                (Some(end), Kind::Array(_, len)) => {
-                    len.try_to_usize().is_some_and(|len| end + u128::from(range.closed) >= len as u128)
-                }
+                (Some(end), Kind::Array(_, len)) => len
+                    .try_to_usize()
+                    .is_some_and(|len| end + u128::from(range.closed) >= len as u128),
                 _ => false,
             };
             if is_len || is_whole {
@@ -198,24 +221,43 @@ pub fn check(cx: &BodyCx<'_>, found: &ForLoop) {
         }
         None => String::new(),
     };
-    let (borrow, method) = if is_mutated { ("mut ", "iter_mut") } else { ("", "iter") };
+    let (borrow, method) = if is_mutated {
+        ("mut ", "iter_mut")
+    } else {
+        ("", "iter")
+    };
     let is_all = take.is_empty();
     let (first, second) = if is_sum { (skip, take) } else { (take, skip) };
     let name = cx.body.local(*var).name.as_str();
     let what = cx.text_in(e, cx.span(found.body));
     let only = if uses.is_used_otherwise { "" } else { "only " };
     let message = format!("the loop variable `{name}` is {only}used to index `{what}`");
-    let finding = Finding::new(NEEDLESS_RANGE_LOOP, outer, message).note_at(at, "for this index operation");
+    let finding =
+        Finding::new(NEEDLESS_RANGE_LOOP, outer, message).note_at(at, "for this index operation");
     let pat = cx.pat_span(found.pat);
     let finding = if uses.is_used_otherwise {
-        let edits = vec![(pat, format!("({name}, <item>)")), (outer, format!("{what}.{method}().enumerate(){first}{second}"))];
-        finding.suggest_all("consider using an iterator and `.enumerate()`", edits, Applicability::Placeholders)
+        let edits = vec![
+            (pat, format!("({name}, <item>)")),
+            (
+                outer,
+                format!("{what}.{method}().enumerate(){first}{second}"),
+            ),
+        ];
+        finding.suggest_all(
+            "consider using an iterator and `.enumerate()`",
+            edits,
+            Applicability::Placeholders,
+        )
     } else {
         let iter = match is_zero && is_all {
             true => format!("&{borrow}{what}"),
             false => format!("{what}.{method}(){first}{second}"),
         };
-        finding.suggest_all("consider using an iterator", vec![(pat, "<item>".to_owned()), (outer, iter)], Applicability::Placeholders)
+        finding.suggest_all(
+            "consider using an iterator",
+            vec![(pat, "<item>".to_owned()), (outer, iter)],
+            Applicability::Placeholders,
+        )
     };
     cx.lint(found.iter, finding);
 }
@@ -248,9 +290,15 @@ pub fn copy(cx: &BodyCx<'_>, e: ExprId, found: &ForLoop) -> bool {
     if !cx.wants(MANUAL_MEMCPY) {
         return false;
     }
-    let Some(range) = cx.range(found.iter) else { return false };
-    let (Some(start), Some(end)) = (range.start, range.end) else { return false };
-    let Some(var) = cx.pat_local(found.pat) else { return false };
+    let Some(range) = cx.range(found.iter) else {
+        return false;
+    };
+    let (Some(start), Some(end)) = (range.start, range.end) else {
+        return false;
+    };
+    let Some(var) = cx.pat_local(found.pat) else {
+        return false;
+    };
     let mut assignments = Vec::new();
     match cx.kind(found.body) {
         ExprKind::Block(block, _) => {
@@ -262,30 +310,61 @@ pub fn copy(cx: &BodyCx<'_>, e: ExprId, found: &ForLoop) -> bool {
         }
         _ => assignments.push(found.body),
     }
-    if !assignments.iter().any(|&e| matches!(cx.kind(e), ExprKind::Assign(..))) {
+    if !assignments
+        .iter()
+        .any(|&e| matches!(cx.kind(e), ExprKind::Assign(..)))
+    {
         return false;
     }
     let counters = counters(cx, e, found);
     assignments.retain(|&e| {
         !matches!(cx.kind(e), ExprKind::AssignOp(_, to, _) if cx.local(*to).is_some_and(|to| counters.iter().any(|c| c.local == to)))
     });
-    let copies: Option<Vec<String>> =
-        assignments.iter().map(|&e| copied(cx, e, var, &counters, start, end, range.closed)).collect();
-    let Some(copies) = copies.filter(|copies| !copies.is_empty()) else { return false };
+    let copies: Option<Vec<String>> = assignments
+        .iter()
+        .map(|&e| copied(cx, e, var, &counters, start, end, range.closed))
+        .collect();
+    let Some(copies) = copies.filter(|copies| !copies.is_empty()) else {
+        return false;
+    };
     let span = cx.span(e);
-    let finding = Finding::new(MANUAL_MEMCPY, span, "it looks like you're manually copying between slices");
-    cx.lint(e, finding.suggest("try replacing the loop by", span, copies.join("\n    "), Applicability::Unspecified));
+    let finding = Finding::new(
+        MANUAL_MEMCPY,
+        span,
+        "it looks like you're manually copying between slices",
+    );
+    cx.lint(
+        e,
+        finding.suggest(
+            "try replacing the loop by",
+            span,
+            copies.join("\n    "),
+            Applicability::Unspecified,
+        ),
+    );
     true
 }
 
-fn copied(cx: &BodyCx<'_>, e: ExprId, var: LocalId, counters: &[Counter], start: ExprId, end: ExprId, closed: bool) -> Option<String> {
-    let ExprKind::Assign(to, from) = cx.kind(e) else { return None };
+fn copied(
+    cx: &BodyCx<'_>,
+    e: ExprId,
+    var: LocalId,
+    counters: &[Counter],
+    start: ExprId,
+    end: ExprId,
+    closed: bool,
+) -> Option<String> {
+    let ExprKind::Assign(to, from) = cx.kind(e) else {
+        return None;
+    };
     let from = match cx.method(*from) {
         Some(m) if m.name == "clone" && m.args.is_empty() => m.receiver,
         _ => *from,
     };
     let outer = cx.span(e);
-    let (ExprKind::Index(to, to_index, _), ExprKind::Index(from, from_index, _)) = (cx.kind(*to), cx.kind(from)) else {
+    let (ExprKind::Index(to, to_index, _), ExprKind::Index(from, from_index, _)) =
+        (cx.kind(*to), cx.kind(from))
+    else {
         return None;
     };
     let element = |e: ExprId| {
@@ -306,11 +385,20 @@ fn copied(cx: &BodyCx<'_>, e: ExprId, var: LocalId, counters: &[Counter], start:
         if local == var {
             return Some(None);
         }
-        counters.iter().find(|counter| counter.local == local).map(|counter| Some(counter.start))
+        counters
+            .iter()
+            .find(|counter| counter.local == local)
+            .map(|counter| Some(counter.start))
     };
     let offset = |e: ExprId, is_minus: bool| match cx.kind(e) {
-        ExprKind::Lit(_) => cx.int_lit(e).map(|value| Offset { text: value.to_string(), is_minus }),
-        ExprKind::Path(_) if base(e).is_none() => Some(Offset { text: cx.text_in(e, outer).to_owned(), is_minus }),
+        ExprKind::Lit(_) => cx.int_lit(e).map(|value| Offset {
+            text: value.to_string(),
+            is_minus,
+        }),
+        ExprKind::Path(_) if base(e).is_none() => Some(Offset {
+            text: cx.text_in(e, outer).to_owned(),
+            is_minus,
+        }),
         _ => None,
     };
     let split = |index: ExprId| match cx.kind(index) {
@@ -320,14 +408,26 @@ fn copied(cx: &BodyCx<'_>, e: ExprId, var: LocalId, counters: &[Counter], start:
             _ => None,
         },
         ExprKind::Binary(BinOpKind::Sub, a, b) => Some((base(*a)?, offset(*b, true)?)),
-        ExprKind::Path(_) => Some((base(index)?, Offset { text: "0".to_owned(), is_minus: false })),
+        ExprKind::Path(_) => Some((
+            base(index)?,
+            Offset {
+                text: "0".to_owned(),
+                is_minus: false,
+            },
+        )),
         _ => None,
     };
     let around = cx.span(start);
     let (first, last) = (cx.text_in(start, around), cx.text_in(end, cx.span(end)));
     let part = |slice: ExprId, index: ExprId| -> Option<(String, bool)> {
         let (of, offset) = split(index)?;
-        let apply = |text: &str| if offset.is_minus { minus(text, &offset.text) } else { plus(text, &offset.text) };
+        let apply = |text: &str| {
+            if offset.is_minus {
+                minus(text, &offset.text)
+            } else {
+                plus(text, &offset.text)
+            }
+        };
         let (from, mut to) = match of {
             None => (apply(first), apply(last)),
             Some(counter) => {
@@ -335,7 +435,11 @@ fn copied(cx: &BodyCx<'_>, e: ExprId, var: LocalId, counters: &[Counter], start:
                 (apply(counter), minus(&plus(&apply(last), counter), first))
             }
         };
-        let is_len = cx.method(end).is_some_and(|m| m.name == "len" && cx.local(m.receiver).is_some() && cx.local(m.receiver) == cx.local(slice));
+        let is_len = cx.method(end).is_some_and(|m| {
+            m.name == "len"
+                && cx.local(m.receiver).is_some()
+                && cx.local(m.receiver) == cx.local(slice)
+        });
         if is_len {
             if to == last {
                 to.clear();
@@ -344,11 +448,22 @@ fn copied(cx: &BodyCx<'_>, e: ExprId, var: LocalId, counters: &[Counter], start:
             to = plus(&to, "1");
         }
         let from = if from == "0" { String::new() } else { from };
-        let paren = |text: String| if text.contains(' ') { format!("({text})") } else { text };
+        let paren = |text: String| {
+            if text.contains(' ') {
+                format!("({text})")
+            } else {
+                text
+            }
+        };
         let text = cx.text_in(slice, outer);
-        let is_array = match (cx.peel_refs(cx.ty(slice)).kind(), cx.int_lit(start), cx.int_lit(end)) {
+        let is_array = match (
+            cx.peel_refs(cx.ty(slice)).kind(),
+            cx.int_lit(start),
+            cx.int_lit(end),
+        ) {
             (Kind::Array(_, len), Some(a), Some(b)) => {
-                len.try_to_usize().map(|len| len as u128) == Some((b + u128::from(closed)).saturating_sub(a))
+                len.try_to_usize().map(|len| len as u128)
+                    == Some((b + u128::from(closed)).saturating_sub(a))
             }
             _ => false,
         };
@@ -359,14 +474,22 @@ fn copied(cx: &BodyCx<'_>, e: ExprId, var: LocalId, counters: &[Counter], start:
     };
     let (to_text, _) = part(*to, *to_index)?;
     let (from_text, is_whole) = part(*from, *from_index)?;
-    let from_text = match is_whole && !matches!(cx.peel_refs(cx.ty(*from)).kind(), Kind::Array(_, _)) {
-        true => format!("{from_text}[..]"),
-        false => from_text,
-    };
+    let from_text =
+        match is_whole && !matches!(cx.peel_refs(cx.ty(*from)).kind(), Kind::Array(_, _)) {
+            true => format!("{from_text}[..]"),
+            false => from_text,
+        };
     // Something else in the loop could change what's copied.
-    if cx.local(*from).is_some_and(|local| mutation(cx, *to, local).is_some()) {
+    if cx
+        .local(*from)
+        .is_some_and(|local| mutation(cx, *to, local).is_some())
+    {
         return None;
     }
-    let method = if cx.is_copy(ty) { "copy_from_slice" } else { "clone_from_slice" };
+    let method = if cx.is_copy(ty) {
+        "copy_from_slice"
+    } else {
+        "clone_from_slice"
+    };
     Some(format!("{to_text}.{method}(&{from_text});"))
 }

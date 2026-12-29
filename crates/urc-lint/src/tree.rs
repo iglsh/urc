@@ -23,7 +23,9 @@ impl SpanExt for Span {
 pub enum Role {
     /// The value of the whole body.
     Body,
-    Stmt { semi: bool },
+    Stmt {
+        semi: bool,
+    },
     /// Of a `let` statement.
     Init,
     /// The value of a block.
@@ -106,11 +108,15 @@ pub fn children(body: &Body, e: ExprId, f: &mut dyn FnMut(ExprId, Role)) {
         | ExprKind::Err => {}
         ExprKind::Call(callee, args) => {
             f(*callee, Role::Callee);
-            args.iter().zip(0..).for_each(|(&arg, i)| f(arg, Role::Arg(i)));
+            args.iter()
+                .zip(0..)
+                .for_each(|(&arg, i)| f(arg, Role::Arg(i)));
         }
         ExprKind::MethodCall { receiver, args, .. } => {
             f(*receiver, Role::Receiver);
-            args.iter().zip(0..).for_each(|(&arg, i)| f(arg, Role::Arg(i)));
+            args.iter()
+                .zip(0..)
+                .for_each(|(&arg, i)| f(arg, Role::Arg(i)));
         }
         ExprKind::Binary(_, a, b) | ExprKind::Assign(a, b) | ExprKind::AssignOp(_, a, b) => {
             f(*a, Role::Left);
@@ -185,7 +191,9 @@ pub fn any(body: &Body, e: ExprId, f: &mut dyn FnMut(ExprId) -> bool) -> bool {
         return true;
     }
     let mut found = false;
-    children(body, e, &mut |child, _| found = found || any(body, child, f));
+    children(body, e, &mut |child, _| {
+        found = found || any(body, child, f)
+    });
     found
 }
 
@@ -198,7 +206,9 @@ pub fn any_here(body: &Body, e: ExprId, f: &mut dyn FnMut(ExprId) -> bool) -> bo
         return false;
     }
     let mut found = false;
-    children(body, e, &mut |child, _| found = found || any_here(body, child, f));
+    children(body, e, &mut |child, _| {
+        found = found || any_here(body, child, f)
+    });
     found
 }
 
@@ -264,10 +274,14 @@ fn visit(body: &Body, e: ExprId, link: Link, made_up: bool, links: &mut Links) {
         } => parts.iter_mut().for_each(|part| part.2 = true),
         ExprKind::If { .. } if made_up => {
             // Of a `while`: its `break`.
-            parts.iter_mut().filter(|part| part.1 == Role::Else).for_each(|part| part.2 = true);
+            parts
+                .iter_mut()
+                .filter(|part| part.1 == Role::Else)
+                .for_each(|part| part.2 = true);
         }
         ExprKind::Call(callee, _) => {
-            let is_lang = |e: ExprId| matches!(&body.expr(e).kind, ExprKind::Path(QPath::LangItem(..)));
+            let is_lang =
+                |e: ExprId| matches!(&body.expr(e).kind, ExprKind::Path(QPath::LangItem(..)));
             if is_lang(*callee) {
                 parts[0].2 = true;
                 let is_next = made_up

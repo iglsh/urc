@@ -31,7 +31,10 @@ fn last(cx: &BodyCx<'_>, e: ExprId, semi: Option<Span>) {
             (None, Some(stmt)) => {
                 // Items or what `cfg` left out.
                 let after = cx.snippet(stmt.span.shrink_to_hi().to(block.span.shrink_to_hi()));
-                let mut after = after.lines().map(str::trim).filter(|line| !line.starts_with("//"));
+                let mut after = after
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.starts_with("//"));
                 if after.any(|line| line.starts_with(|c: char| c.is_alphabetic() || c == '#')) {
                     return;
                 }
@@ -59,7 +62,8 @@ fn last(cx: &BodyCx<'_>, e: ExprId, semi: Option<Span>) {
 fn needless_return(cx: &BodyCx<'_>, e: ExprId, value: Option<ExprId>, semi: Option<Span>) {
     let span = cx.span(e);
     let is_written = cx.text(e).starts_with("return") && !cx.levels.has_attributes(span);
-    if span.from_expansion() || !is_written || value.is_some_and(|value| cx.leaves_temporary(value)) {
+    if span.from_expansion() || !is_written || value.is_some_and(|value| cx.leaves_temporary(value))
+    {
         return;
     }
     let is_arm = cx.role(e) == Role::Arm;
@@ -106,7 +110,9 @@ pub fn block(cx: &BodyCx<'_>, e: ExprId, block: &Block) {
         return;
     };
     let returned = cx.peel_blocks(tail);
-    let is_same = cx.pat_local(*pat).is_some_and(|local| cx.local(returned) == Some(local));
+    let is_same = cx
+        .pat_local(*pat)
+        .is_some_and(|local| cx.local(returned) == Some(local));
     let ctxt = block.span.ctxt;
     if !is_same
         || block.span.from_expansion()
@@ -135,4 +141,3 @@ pub fn block(cx: &BodyCx<'_>, e: ExprId, block: &Block) {
     );
     cx.lint(e, finding);
 }
-

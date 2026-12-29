@@ -30,7 +30,9 @@ impl Resolver<'_> {
         if !self.sess.opts.lint || idx < self.base.imports {
             return;
         }
-        if !self.used.imports.lock().unwrap().insert(idx) && matches!(binding.kind, BindingKind::Import(_)) {
+        if !self.used.imports.lock().unwrap().insert(idx)
+            && matches!(binding.kind, BindingKind::Import(_))
+        {
             return;
         }
         // What it imports can be an import itself.
@@ -42,10 +44,17 @@ impl Resolver<'_> {
                     _ => return,
                 }
             }
-            ImportKind::Glob { target: Some(module), .. } => (*module, name),
+            ImportKind::Glob {
+                target: Some(module),
+                ..
+            } => (*module, name),
             ImportKind::Glob { .. } => return,
         };
-        let spaces: &[Ns] = if matches!(binding.kind, BindingKind::Glob(_)) { &[ns] } else { &ALL_NS };
+        let spaces: &[Ns] = if matches!(binding.kind, BindingKind::Glob(_)) {
+            &[ns]
+        } else {
+            &ALL_NS
+        };
         for &ns in spaces {
             if let Lookup::Found(binding) = self.lookup_in_module_ident(module, name, ns) {
                 self.note_use(&binding, name, ns);
@@ -69,7 +78,11 @@ impl Resolver<'_> {
     }
 
     pub fn deprecated_macros(&self, krate: CrateNum) -> impl Iterator<Item = (DefId, Span)> {
-        self.used.deprecated.iter().filter(move |used| used.0 == krate).map(|&(_, def, call)| (def, call))
+        self.used
+            .deprecated
+            .iter()
+            .filter(move |used| used.0 == krate)
+            .map(|&(_, def, call)| (def, call))
     }
 
     pub fn is_macro_used(&self, def: DefId) -> bool {
@@ -77,7 +90,9 @@ impl Resolver<'_> {
     }
 
     fn note_main(&self) {
-        let Some(root) = self.crate_roots.first() else { return };
+        let Some(root) = self.crate_roots.first() else {
+            return;
+        };
         let main = Ident::with_dummy_span(Symbol::intern("main"));
         if let Lookup::Found(binding) = self.lookup_in_module_ident(*root, main, Ns::Value) {
             self.note_use(&binding, main, Ns::Value);
@@ -88,15 +103,28 @@ impl Resolver<'_> {
         for (idx, import) in self.imports.iter().enumerate().skip(self.base.imports) {
             let module = self.parent_module(import.module);
             let is_needed = |res: &Res| res.def_id().is_some_and(|def| uses_trait(module, def));
-            let through = |res: Res, kind: BindingKind| Binding { res, vis: import.vis, span: import.span, kind };
+            let through = |res: Res, kind: BindingKind| Binding {
+                res,
+                vis: import.vis,
+                span: import.span,
+                kind,
+            };
             match &import.kind {
-                ImportKind::Single { target, results, .. } => {
+                ImportKind::Single {
+                    target, results, ..
+                } => {
                     if let Some(&res) = results.iter().flatten().find(|res| is_needed(res)) {
                         self.note_use(&through(res, BindingKind::Import(idx)), *target, Ns::Type);
                     }
                 }
-                ImportKind::Glob { target: Some(target), .. } => {
-                    let names = self.modules.get(target).map(|module| module.resolutions.iter());
+                ImportKind::Glob {
+                    target: Some(target),
+                    ..
+                } => {
+                    let names = self
+                        .modules
+                        .get(target)
+                        .map(|module| module.resolutions.iter());
                     for ((name, ns, _), binding) in names.into_iter().flatten() {
                         if is_needed(&binding.res) {
                             let name = Ident::with_dummy_span(*name);
@@ -117,15 +145,24 @@ impl Resolver<'_> {
         let used = self.used.imports.lock().unwrap();
         let mut unused = Vec::new();
         for (idx, import) in self.imports.iter().enumerate().skip(self.base.imports) {
-            if used.contains(&idx) || import.vis == Vis::Public || import.failed || import.span.is_dummy() {
+            if used.contains(&idx)
+                || import.vis == Vis::Public
+                || import.failed
+                || import.span.is_dummy()
+            {
                 continue;
             }
             let is_known = match &import.kind {
                 ImportKind::Single { results, .. } => results.iter().any(Option::is_some),
-                ImportKind::Glob { is_prelude, target, .. } => !is_prelude && target.is_some(),
+                ImportKind::Glob {
+                    is_prelude, target, ..
+                } => !is_prelude && target.is_some(),
             };
             if is_known {
-                unused.push(UnusedImport { module: import.module, span: import.span });
+                unused.push(UnusedImport {
+                    module: import.module,
+                    span: import.span,
+                });
             }
         }
         unused
@@ -146,7 +183,11 @@ impl Resolver<'_> {
             ImportKind::Single { results, .. } => Some(Imported {
                 module: import.module,
                 span: import.span,
-                defs: results.iter().flatten().filter_map(|res| res.def_id()).collect(),
+                defs: results
+                    .iter()
+                    .flatten()
+                    .filter_map(|res| res.def_id())
+                    .collect(),
             }),
             ImportKind::Glob { .. } => None,
         });

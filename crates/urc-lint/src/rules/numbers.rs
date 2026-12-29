@@ -15,10 +15,14 @@ pub fn literal(cx: &BodyCx<'_>, e: ExprId, lit: &Lit) {
     }
     let ty = cx.ty(e);
     let text = lit.symbol.as_str();
-    let is_negated = cx.parent(e).is_some_and(|parent| matches!(cx.kind(parent), ExprKind::Unary(UnOp::Neg, _)));
+    let is_negated = cx
+        .parent(e)
+        .is_some_and(|parent| matches!(cx.kind(parent), ExprKind::Unary(UnOp::Neg, _)));
     match lit.kind {
         LitKind::Integer if ty.is_integral() => {
-            let (Some((_, max)), Some(value)) = (cx.int_range(ty), urc_ty::consteval::parse_int_lit(text)) else {
+            let (Some((_, max)), Some(value)) =
+                (cx.int_range(ty), urc_ty::consteval::parse_int_lit(text))
+            else {
                 return;
             };
             let max = max + u128::from(ty.is_signed() && is_negated);
@@ -27,7 +31,11 @@ pub fn literal(cx: &BodyCx<'_>, e: ExprId, lit: &Lit) {
             }
             let whole = cx.parent(e).filter(|_| is_negated).unwrap_or(e);
             let shown = cx.snippet(cx.span(whole));
-            let mut finding = Finding::new(OVERFLOWING_LITERALS, cx.span(whole), format!("literal out of range for `{ty}`"));
+            let mut finding = Finding::new(
+                OVERFLOWING_LITERALS,
+                cx.span(whole),
+                format!("literal out of range for `{ty}`"),
+            );
             let bits = int_bits(ty, cx.tcx.pointer_width);
             finding = match (ty.is_signed(), is_bits(text)) {
                 (true, true) if value <= u128::MAX >> (128 - bits) => {
@@ -56,7 +64,11 @@ pub fn literal(cx: &BodyCx<'_>, e: ExprId, lit: &Lit) {
                 _ => false,
             };
             if is_infinite {
-                let finding = Finding::new(OVERFLOWING_LITERALS, cx.span(e), format!("literal out of range for `{ty}`"));
+                let finding = Finding::new(
+                    OVERFLOWING_LITERALS,
+                    cx.span(e),
+                    format!("literal out of range for `{ty}`"),
+                );
                 let note = format!(
                     "the literal `{}` does not fit into the type `{ty}` and will be converted to `{ty}::INFINITY`",
                     cx.snippet(cx.span(e))
@@ -106,7 +118,10 @@ pub fn binary(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
 pub fn fails(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
     use BinOpKind::*;
     let ty = cx.ty(a);
-    if !ty.is_integral() || cx.in_const(e) || !(cx.wants(ARITHMETIC_OVERFLOW) || cx.wants(UNCONDITIONAL_PANIC)) {
+    if !ty.is_integral()
+        || cx.in_const(e)
+        || !(cx.wants(ARITHMETIC_OVERFLOW) || cx.wants(UNCONDITIONAL_PANIC))
+    {
         return;
     }
     let (x, y) = (known(cx, a), known(cx, b));
@@ -117,7 +132,11 @@ pub fn fails(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         _ => None,
     };
     let overflow = |label: String| {
-        let finding = Finding::new(ARITHMETIC_OVERFLOW, cx.span(e), "this arithmetic operation will overflow");
+        let finding = Finding::new(
+            ARITHMETIC_OVERFLOW,
+            cx.span(e),
+            "this arithmetic operation will overflow",
+        );
         cx.lint(e, finding.label(label));
     };
     let name = match op {
@@ -130,10 +149,25 @@ pub fn fails(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         _ => "calculate the remainder of",
     };
     if matches!(op, Div | Rem) && y == Some(Value::Int(0)) {
-        let what = if op == Div { "divide" } else { "calculate the remainder of" };
-        let end = if op == Div { "by zero" } else { "with a divisor of zero" };
-        let finding = Finding::new(UNCONDITIONAL_PANIC, cx.span(e), "this operation will panic at runtime");
-        cx.lint(e, finding.label(format!("attempt to {what} `{}` {end}", cx.text(a))));
+        let what = if op == Div {
+            "divide"
+        } else {
+            "calculate the remainder of"
+        };
+        let end = if op == Div {
+            "by zero"
+        } else {
+            "with a divisor of zero"
+        };
+        let finding = Finding::new(
+            UNCONDITIONAL_PANIC,
+            cx.span(e),
+            "this operation will panic at runtime",
+        );
+        cx.lint(
+            e,
+            finding.label(format!("attempt to {what} `{}` {end}", cx.text(a))),
+        );
         return;
     }
     if matches!(op, Shl | Shr) {
@@ -144,7 +178,8 @@ pub fn fails(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         }
         return;
     }
-    let (Some((x, x_big)), Some((y, y_big)), Some((min, max))) = (big(x), big(y), cx.int_range(ty)) else {
+    let (Some((x, x_big)), Some((y, y_big)), Some((min, max))) = (big(x), big(y), cx.int_range(ty))
+    else {
         return;
     };
     let fits = match (x_big, y_big) {
@@ -164,19 +199,37 @@ pub fn fails(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         _ => return,
     };
     if !fits {
-        overflow(format!("attempt to compute `{}`, which would overflow", cx.snippet(cx.span(e))));
+        overflow(format!(
+            "attempt to compute `{}`, which would overflow",
+            cx.snippet(cx.span(e))
+        ));
     }
 }
 
 pub fn negated(cx: &BodyCx<'_>, e: ExprId, inner: ExprId) {
     let ty = cx.ty(e);
-    if !ty.is_integral() || !ty.is_signed() || cx.types.overloaded.contains_key(&e) || !cx.wants(ARITHMETIC_OVERFLOW) {
+    if !ty.is_integral()
+        || !ty.is_signed()
+        || cx.types.overloaded.contains_key(&e)
+        || !cx.wants(ARITHMETIC_OVERFLOW)
+    {
         return;
     }
-    let (Some(Value::Int(value)), Some((min, _))) = (known(cx, inner), cx.int_range(ty)) else { return };
+    let (Some(Value::Int(value)), Some((min, _))) = (known(cx, inner), cx.int_range(ty)) else {
+        return;
+    };
     if value == min && !cx.in_const(e) {
-        let finding = Finding::new(ARITHMETIC_OVERFLOW, cx.span(e), "this arithmetic operation will overflow");
-        cx.lint(e, finding.label(format!("attempt to negate `{ty}::MIN`, which would overflow")));
+        let finding = Finding::new(
+            ARITHMETIC_OVERFLOW,
+            cx.span(e),
+            "this arithmetic operation will overflow",
+        );
+        cx.lint(
+            e,
+            finding.label(format!(
+                "attempt to negate `{ty}::MIN`, which would overflow"
+            )),
+        );
     }
 }
 
@@ -184,11 +237,24 @@ pub fn index(cx: &BodyCx<'_>, e: ExprId, base: ExprId, at: ExprId) {
     if !cx.wants(UNCONDITIONAL_PANIC) || cx.types.overloaded.contains_key(&e) || cx.in_const(e) {
         return;
     }
-    let Kind::Array(_, len) = *cx.peel_refs(cx.ty_adjusted(base)).kind() else { return };
-    let (Some(len), Some(Value::Int(at))) = (len.try_to_usize(), known(cx, at)) else { return };
+    let Kind::Array(_, len) = *cx.peel_refs(cx.ty_adjusted(base)).kind() else {
+        return;
+    };
+    let (Some(len), Some(Value::Int(at))) = (len.try_to_usize(), known(cx, at)) else {
+        return;
+    };
     if at >= len as i128 {
-        let finding = Finding::new(UNCONDITIONAL_PANIC, cx.span(e), "this operation will panic at runtime");
-        cx.lint(e, finding.label(format!("index out of bounds: the length is {len} but the index is {at}")));
+        let finding = Finding::new(
+            UNCONDITIONAL_PANIC,
+            cx.span(e),
+            "this operation will panic at runtime",
+        );
+        cx.lint(
+            e,
+            finding.label(format!(
+                "index out of bounds: the length is {len} but the index is {at}"
+            )),
+        );
     }
 }
 
@@ -199,8 +265,13 @@ fn limits(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         return;
     }
     let ty = cx.ty(a);
-    let ExprKind::Lit(lit) = cx.kind(b) else { return };
-    let (Some((min, max)), Some(value)) = (cx.int_range(ty), urc_ty::consteval::parse_int_lit(lit.symbol.as_str())) else {
+    let ExprKind::Lit(lit) = cx.kind(b) else {
+        return;
+    };
+    let (Some((min, max)), Some(value)) = (
+        cx.int_range(ty),
+        urc_ty::consteval::parse_int_lit(lit.symbol.as_str()),
+    ) else {
         return;
     };
     if lit.kind != LitKind::Integer {
@@ -213,7 +284,14 @@ fn limits(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         _ => value <= max,
     };
     if !is_possible {
-        cx.lint(e, Finding::new(UNUSED_COMPARISONS, cx.span(e), "comparison is useless due to type limits"));
+        cx.lint(
+            e,
+            Finding::new(
+                UNUSED_COMPARISONS,
+                cx.span(e),
+                "comparison is useless due to type limits",
+            ),
+        );
     }
 }
 
@@ -245,7 +323,10 @@ pub fn nan(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
     let mut finding = Finding::new(INVALID_NAN_COMPARISONS, span, message);
     if !span.from_expansion() {
         let start = if op == Ne { "!" } else { "" };
-        let text = format!("{start}{}.is_nan()", cx.text_at(cx.peel_refs_of(other), crate::cx::Prec::Postfix, span));
+        let text = format!(
+            "{start}{}.is_nan()",
+            cx.text_at(cx.peel_refs_of(other), crate::cx::Prec::Postfix, span)
+        );
         let help = "use `f32::is_nan()` or `f64::is_nan()` instead";
         finding = finding.suggest(help, span, text, Applicability::Exact);
     }

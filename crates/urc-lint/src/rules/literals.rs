@@ -83,7 +83,13 @@ fn number(cx: &mut EarlyCx<'_>, span: Span, lit: &Lit, text: &str) {
     let mut number = Number::new(text, suffix, is_float);
     let value = digits_value(number.integer, number.radix);
     if !is_float || !suffix.is_empty() {
-        suffix_style(cx, span, text, suffix, if is_float { "float" } else { "integer" });
+        suffix_style(
+            cx,
+            span,
+            text,
+            suffix,
+            if is_float { "float" } else { "integer" },
+        );
     }
     if !is_float {
         if number.radix == 16 {
@@ -108,7 +114,13 @@ fn number(cx: &mut EarlyCx<'_>, span: Span, lit: &Lit, text: &str) {
     {
         let digits = format!("{value:X}");
         if is_better_in_hex(&digits) {
-            let text = Number { prefix: "0x", radix: 16, integer: &digits, ..number }.format();
+            let text = Number {
+                prefix: "0x",
+                radix: 16,
+                integer: &digits,
+                ..number
+            }
+            .format();
             let message = "integer literal has a better hexadecimal representation";
             let finding = Finding::new(lint::DECIMAL_LITERAL_REPRESENTATION, span, message);
             cx.emit(finding.suggest("consider", span, text, Applicability::Maybe));
@@ -137,7 +149,13 @@ fn suffix_style(cx: &mut EarlyCx<'_>, span: Span, text: &str, suffix: &str, kind
             format!("{digits}_{suffix}"),
         ),
     };
-    cx.replace(lint, span, &format!("{kind} type suffix {how}"), help, better);
+    cx.replace(
+        lint,
+        span,
+        &format!("{kind} type suffix {how}"),
+        help,
+        better,
+    );
 }
 
 fn mixed_case(cx: &mut EarlyCx<'_>, span: Span, digits: &str, suffix: &str) {
@@ -150,19 +168,25 @@ fn mixed_case(cx: &mut EarlyCx<'_>, span: Span, digits: &str, suffix: &str) {
         let (lower, upper) = (digits.to_lowercase(), digits.to_uppercase());
         let message = "inconsistent casing in hexadecimal literal";
         let finding = Finding::new(lint::MIXED_CASE_HEX_LITERALS, span, message);
-        cx.emit(finding.help(format!("consider using `0x{lower}{suffix}` or `0x{upper}{suffix}`")));
+        cx.emit(finding.help(format!(
+            "consider using `0x{lower}{suffix}` or `0x{upper}{suffix}`"
+        )));
     }
 }
 
 fn zero_prefixed(cx: &mut EarlyCx<'_>, span: Span, text: &str) {
     let digits = text.trim_start_matches(['_', '0']);
-    let mut finding = Finding::new(lint::ZERO_PREFIXED_LITERAL, span, "this is a decimal constant")
-        .suggest(
-            "if you mean to use a decimal constant, remove the `0` to avoid confusion",
-            span,
-            digits,
-            Applicability::Maybe,
-        );
+    let mut finding = Finding::new(
+        lint::ZERO_PREFIXED_LITERAL,
+        span,
+        "this is a decimal constant",
+    )
+    .suggest(
+        "if you mean to use a decimal constant, remove the `0` to avoid confusion",
+        span,
+        digits,
+        Applicability::Maybe,
+    );
     if !text.contains(['8', '9']) {
         let help = "if you mean to use an octal constant, use `0o`";
         finding = finding.suggest(help, span, format!("0o{digits}"), Applicability::Maybe);
@@ -203,7 +227,11 @@ fn mistyped_suffix(cx: &mut EarlyCx<'_>, span: Span, number: &mut Number<'_>) ->
         None => number.integer = main,
     }
     let text = format!("{}_{kind}{last}", number.format());
-    let finding = Finding::new(lint::MISTYPED_LITERAL_SUFFIXES, span, "mistyped literal suffix");
+    let finding = Finding::new(
+        lint::MISTYPED_LITERAL_SUFFIXES,
+        span,
+        "mistyped literal suffix",
+    );
     cx.emit(finding.suggest("did you mean to write", span, text, Applicability::Maybe));
     true
 }
@@ -369,7 +397,11 @@ fn group(text: &mut String, digits: &str, size: usize, from_end: bool, pad: bool
         let missing = digits.len().next_multiple_of(size) - digits.len();
         digits.splice(..0, std::iter::repeat_n('0', missing));
     }
-    let offset = if from_end { (size - digits.len() % size) % size } else { 0 };
+    let offset = if from_end {
+        (size - digits.len() % size) % size
+    } else {
+        0
+    };
     for (at, digit) in digits.into_iter().enumerate() {
         if at > 0 && (at + offset) % size == 0 {
             text.push('_');
@@ -391,7 +423,11 @@ fn octal_escapes(cx: &mut EarlyCx<'_>, span: Span, symbol: &str, start: u32) {
         if bytes.get(escape + 1) != Some(&b'0') {
             continue;
         }
-        let digits = bytes[at..].iter().take(2).take_while(|b| matches!(b, b'0'..=b'7')).count();
+        let digits = bytes[at..]
+            .iter()
+            .take(2)
+            .take_while(|b| matches!(b, b'0'..=b'7'))
+            .count();
         if digits == 0 {
             continue;
         }
@@ -403,20 +439,24 @@ fn octal_escapes(cx: &mut EarlyCx<'_>, span: Span, symbol: &str, start: u32) {
         }
         let number = &symbol[at - digits..at];
         let value = u32::from_str_radix(number, 8).unwrap_or_default();
-        let finding = Finding::new(lint::OCTAL_ESCAPES, here, "octal-looking escape in a literal")
-            .help("octal escapes are not supported, `\\0` is always null")
-            .suggest(
-                "if an octal escape is intended, use a hex escape instead",
-                here,
-                format!("\\x{value:02x}"),
-                Applicability::Maybe,
-            )
-            .suggest(
-                "if a null escape is intended, disambiguate using",
-                here,
-                format!("\\x00{number:0>2}"),
-                Applicability::Maybe,
-            );
+        let finding = Finding::new(
+            lint::OCTAL_ESCAPES,
+            here,
+            "octal-looking escape in a literal",
+        )
+        .help("octal escapes are not supported, `\\0` is always null")
+        .suggest(
+            "if an octal escape is intended, use a hex escape instead",
+            here,
+            format!("\\x{value:02x}"),
+            Applicability::Maybe,
+        )
+        .suggest(
+            "if a null escape is intended, disambiguate using",
+            here,
+            format!("\\x00{number:0>2}"),
+            Applicability::Maybe,
+        );
         cx.emit(finding);
     }
 }
@@ -472,7 +512,13 @@ fn peel(mut e: &Expr) -> &Expr {
     e
 }
 
-fn almost_complete_range(cx: &mut EarlyCx<'_>, span: Span, start: &Expr, end: &Expr, between: Span) {
+fn almost_complete_range(
+    cx: &mut EarlyCx<'_>,
+    span: Span,
+    start: &Expr,
+    end: &Expr,
+    between: Span,
+) {
     let letter = |e: &Expr| match &peel(e).kind {
         ExprKind::Lit(lit) if matches!(lit.kind, LitKind::Char | LitKind::Byte) => Some(lit.symbol),
         _ => None,
@@ -480,15 +526,26 @@ fn almost_complete_range(cx: &mut EarlyCx<'_>, span: Span, start: &Expr, end: &E
     let (Some(start), Some(end)) = (letter(start), letter(end)) else {
         return;
     };
-    if !matches!((start.as_str(), end.as_str()), ("a", "z") | ("A", "Z") | ("0", "9")) {
+    if !matches!(
+        (start.as_str(), end.as_str()),
+        ("a", "z") | ("A", "Z") | ("0", "9")
+    ) {
         return;
     }
-    let mut finding =
-        Finding::new(lint::ALMOST_COMPLETE_RANGE, span, "almost complete ascii range");
+    let mut finding = Finding::new(
+        lint::ALMOST_COMPLETE_RANGE,
+        span,
+        "almost complete ascii range",
+    );
     let text = cx.text(between);
     if cx.msrv(1, 26) && text.contains("..") {
         let better = text.replacen("..", "..=", 1);
-        finding = finding.suggest("use an inclusive range", between, better, Applicability::Maybe);
+        finding = finding.suggest(
+            "use an inclusive range",
+            between,
+            better,
+            Applicability::Maybe,
+        );
     }
     cx.emit(finding);
 }
@@ -506,5 +563,11 @@ fn range_literal(cx: &mut EarlyCx<'_>, e: &Expr, is_start: bool) {
     if cx.text(e.span).trim_matches(['(', ')', ' ']) != text {
         return;
     }
-    cx.replace(lint::NEEDLESS_PARENS_ON_RANGE_LITERALS, e.span, message, "try", text);
+    cx.replace(
+        lint::NEEDLESS_PARENS_ON_RANGE_LITERALS,
+        e.span,
+        message,
+        "try",
+        text,
+    );
 }

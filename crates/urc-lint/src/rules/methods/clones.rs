@@ -18,8 +18,12 @@ pub fn check(cx: &BodyCx<'_>, e: ExprId, name: &str, m: Method<'_>) {
             } else {
                 let base = cx.text_at(m.receiver, Prec::Postfix, cx.span(e));
                 let message = "this `to_owned` call clones the `Cow` itself and does not cause its contents to become owned";
-                let finding = Finding::new(SUSPICIOUS_TO_OWNED, cx.span(e), message)
-                    .suggest("depending on intent, either make the `Cow` an `Owned` variant", cx.span(e), format!("{base}.into_owned()"), Applicability::Maybe);
+                let finding = Finding::new(SUSPICIOUS_TO_OWNED, cx.span(e), message).suggest(
+                    "depending on intent, either make the `Cow` an `Owned` variant",
+                    cx.span(e),
+                    format!("{base}.into_owned()"),
+                    Applicability::Maybe,
+                );
                 cx.lint(e, finding);
             }
             if m.name == "to_string" {
@@ -45,7 +49,11 @@ fn clone(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
                 _ => return,
             };
             let base = cx.text_in(m.receiver, span);
-            let amp = if matches!(cx.ty(m.receiver).kind(), Kind::Ref(..)) { "" } else { "&" };
+            let amp = if matches!(cx.ty(m.receiver).kind(), Kind::Ref(..)) {
+                ""
+            } else {
+                "&"
+            };
             cx.replace(
                 CLONE_ON_REF_PTR,
                 e,
@@ -60,7 +68,13 @@ fn clone(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         return;
     }
     let is_by_ref = |(pat, _): (PatId, _)| {
-        matches!(cx.pat(pat), PatKind::Binding { mode: BindingMode::Ref { .. }, .. })
+        matches!(
+            cx.pat(pat),
+            PatKind::Binding {
+                mode: BindingMode::Ref { .. },
+                ..
+            }
+        )
     };
     if cx.let_of(e).is_some_and(is_by_ref) {
         return;
@@ -84,17 +98,25 @@ fn clone(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     }
     let base = cx.text_at(m.receiver, Prec::Prefix, span);
     let steps = cx.types.adjustments.get(&m.receiver).map_or(0, |steps| {
-        steps.iter().filter(|step| matches!(step.kind, urc_ty::typeck::Adjust::Deref(_))).count()
+        steps
+            .iter()
+            .filter(|step| matches!(step.kind, urc_ty::typeck::Adjust::Deref(_)))
+            .count()
     });
     let borrows = cx.types.adjustments.get(&m.receiver).is_some_and(|steps| {
-        steps.iter().any(|step| matches!(step.kind, urc_ty::typeck::Adjust::Borrow(_)))
+        steps
+            .iter()
+            .any(|step| matches!(step.kind, urc_ty::typeck::Adjust::Borrow(_)))
     });
     // Without a borrow, the receiver was the reference that `clone` takes.
     let derefs = if borrows { steps } else { steps + 1 };
     let stars = "*".repeat(derefs);
     let is_operand = derefs > 0
         && matches!(cx.role(e), Role::Receiver | Role::Operand | Role::Callee)
-        && !matches!(cx.parent(e).map(|p| cx.kind(p)), Some(ExprKind::Unary(..) | ExprKind::Cast(..)));
+        && !matches!(
+            cx.parent(e).map(|p| cx.kind(p)),
+            Some(ExprKind::Unary(..) | ExprKind::Cast(..))
+        );
     let text = match derefs {
         0 => cx.text_in(m.receiver, span).to_owned(),
         _ if is_operand => format!("({stars}{base})"),
@@ -102,7 +124,11 @@ fn clone(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     };
     let name = urc_ty::print::ty_to_string(ty);
     let message = format!("using `clone` on type `{name}` which implements the `Copy` trait");
-    let help = if derefs == 0 { "try removing the `clone` call" } else { "try dereferencing it" };
+    let help = if derefs == 0 {
+        "try removing the `clone` call"
+    } else {
+        "try dereferencing it"
+    };
     cx.replace(CLONE_ON_COPY, e, &message, help, text);
 }
 
@@ -128,13 +154,20 @@ pub fn cloned_instead_of_copied(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
             m.name_span,
             "used `cloned` where `copied` could be used instead",
         );
-        cx.lint(e, finding.suggest("try", m.name_span, "copied", Applicability::Exact));
+        cx.lint(
+            e,
+            finding.suggest("try", m.name_span, "copied", Applicability::Exact),
+        );
     }
 }
 
 /// `x.map(|y| y.clone())`
 pub fn map_clone(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
-    if !cx.wants(MAP_CLONE) || cx.method(m.receiver).is_some_and(|before| before.name == "as_ref") {
+    if !cx.wants(MAP_CLONE)
+        || cx
+            .method(m.receiver)
+            .is_some_and(|before| before.name == "as_ref")
+    {
         return;
     }
     let f = m.args[0];
@@ -166,7 +199,9 @@ pub fn map_clone(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
                     local.is_some() && cx.local(body) == local
                 }
                 _ => {
-                    let Some(local) = cx.pat_local(pat) else { return };
+                    let Some(local) = cx.pat_local(pat) else {
+                        return;
+                    };
                     match cx.kind(body) {
                         ExprKind::Unary(UnOp::Deref, e) => {
                             cx.local(*e) == Some(local) && !cx.types.overloaded.contains_key(&body)
@@ -223,7 +258,9 @@ fn useless_as_ref(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     // The trait's own method may be meant.
     if matches!(cx.kind(m.receiver), ExprKind::Path(_)) && from_refs > to_refs + 1
         || cx.hir.name(cx.def).as_str() == m.name
-        || matches!(cx.kind(m.receiver), ExprKind::Path(_)) && cx.text(m.receiver) == "self" && from_refs > to_refs
+        || matches!(cx.kind(m.receiver), ExprKind::Path(_))
+            && cx.text(m.receiver) == "self"
+            && from_refs > to_refs
     {
         return;
     }
@@ -276,7 +313,12 @@ fn implicit_clone(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     let name = urc_ty::print::ty_to_string(inner);
     let message = format!(
         "implicitly cloning a `{}` by calling `{}` on its dereferenced type",
-        name.split(['<', '&']).next().unwrap_or(&name).rsplit("::").next().unwrap_or(&name),
+        name.split(['<', '&'])
+            .next()
+            .unwrap_or(&name)
+            .rsplit("::")
+            .next()
+            .unwrap_or(&name),
         m.name
     );
     cx.replace(IMPLICIT_CLONE, e, &message, "consider using", text);
@@ -301,5 +343,11 @@ fn inefficient_to_string(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
     let text = format!("({}{base}).to_string()", "*".repeat(refs));
     let name = urc_ty::print::ty_to_string(ty);
     let message = format!("calling `to_string` on `&{name}`");
-    cx.replace(INEFFICIENT_TO_STRING, e, &message, "try dereferencing the receiver", text);
+    cx.replace(
+        INEFFICIENT_TO_STRING,
+        e,
+        &message,
+        "try dereferencing the receiver",
+        text,
+    );
 }
