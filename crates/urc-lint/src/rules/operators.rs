@@ -223,6 +223,10 @@ fn arithmetic(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, a: ExprId, b: ExprId) {
         && cx.wants(FLOAT_ARITHMETIC)
         && cx.constant(e).is_none()
         && !cx.in_const(e)
+        // Once for all of a calculation.
+        && !cx.around(e).any(|up| {
+            cx.ty(up).is_float() && matches!(cx.kind(up), ExprKind::Binary(..)) || matches!(cx.kind(up), ExprKind::AssignOp(..))
+        })
     {
         cx.lint(e, Finding::new(FLOAT_ARITHMETIC, span, "floating-point arithmetic detected"));
     }
@@ -426,6 +430,7 @@ fn bit_mask(cx: &BodyCx<'_>, e: ExprId, op: BinOpKind, masked: ExprId, value: Ex
     if matches!(op, Eq | Ne)
         && *bit_op == BitAnd
         && value == 0
+        && [*x, *y].iter().any(|&mask| cx.int_lit(mask).is_some())
         && (mask as u128 + 1).is_power_of_two()
         && mask > cx.inputs.conf.verbose_bit_mask_threshold as i128
     {

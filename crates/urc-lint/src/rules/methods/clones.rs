@@ -221,7 +221,10 @@ fn useless_as_ref(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
         return;
     }
     // The trait's own method may be meant.
-    if matches!(cx.kind(m.receiver), ExprKind::Path(_)) && from_refs > to_refs + 1 {
+    if matches!(cx.kind(m.receiver), ExprKind::Path(_)) && from_refs > to_refs + 1
+        || cx.hir.name(cx.def).as_str() == m.name
+        || matches!(cx.kind(m.receiver), ExprKind::Path(_)) && cx.text(m.receiver) == "self" && from_refs > to_refs
+    {
         return;
     }
     // In generic code it may be another type for others.

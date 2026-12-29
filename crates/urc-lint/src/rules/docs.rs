@@ -433,6 +433,12 @@ fn plain(doc: &Doc, whole: &str) -> Plain {
                     at += 1;
                     continue;
                 };
+                // A footnote
+                if text.get(open + 1) == Some(&b'^') {
+                    blank(&mut text, open, at + 1);
+                    at += 1;
+                    continue;
+                }
                 let (end, target) = match text.get(at + 1) {
                     Some(b'(') => match text[at..].iter().position(|b| *b == b')') {
                         Some(len) => (at + len + 1, whole[at + 2..at + len].to_owned()),
@@ -513,7 +519,8 @@ fn markdown(cx: &mut EarlyCx<'_>, doc: &Doc, paragraph: &Paragraph) {
             word = word.trim_start_matches(':');
         }
         if word.ends_with(':') && !word.ends_with("::") {
-            word = word.trim_end_matches(':');
+            // `_emphasis_:`
+            word = word.trim_end_matches(':').trim_end_matches('_');
         }
         let is_known = cx.inputs.conf.doc_valid_idents.iter().any(|name| name == word);
         if is_known || word.chars().all(|c| c == ':') {
@@ -713,7 +720,7 @@ pub fn sections(cx: &Cx<'_>, item: &hir::Item) {
     }
     let hir::ItemKind::Fn(f) = &item.kind else {
         let has_safety = |doc: Doc| doc.has_heading(SAFETY);
-        let Some(has_safety) = Doc::new(cx.inputs.attributes_of(item.def)).map(has_safety) else { return };
+        let Some(has_safety) = Doc::new(cx.inputs.attributes_of(item.def)).filter(|doc| !doc.is_partial).map(has_safety) else { return };
         let (lint, message) = match (is_unsafe, has_safety) {
             (true, false) => (MISSING_SAFETY_DOC, "docs for unsafe trait missing `# Safety` section"),
             (false, true) => (UNNECESSARY_SAFETY_DOC, "docs for safe trait have unnecessary `# Safety` section"),
@@ -725,7 +732,7 @@ pub fn sections(cx: &Cx<'_>, item: &hir::Item) {
     if cx.hir.name(item.def).as_str() == "main" && f.container.is_none() {
         return;
     }
-    let Some(doc) = Doc::new(cx.inputs.attributes_of(item.def)) else { return };
+    let Some(doc) = Doc::new(cx.inputs.attributes_of(item.def)).filter(|doc| !doc.is_partial) else { return };
     let span = f.sig_span;
     match (is_unsafe, doc.has_heading(SAFETY)) {
         (true, false) => {
@@ -755,6 +762,8 @@ pub fn sections(cx: &Cx<'_>, item: &hir::Item) {
     if cx.wants(MISSING_PANICS_DOC)
         && !doc.has_heading(&["Panics"])
         && let Some(body) = f.body
+        // Another body of a trait's method may not.
+        && !f.container.is_some_and(|of| cx.hir.def_kind(of) == DefKind::Trait)
         && let Some(panic) = find_panic(cx, body)
     {
         let finding = Finding::new(MISSING_PANICS_DOC, span, "docs for function which may panic missing `# Panics` section");

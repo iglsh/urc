@@ -22,12 +22,15 @@ pub fn check(cx: &BodyCx<'_>, e: ExprId, inner: ExprId, to_ty: &Ty) {
     if from.has_errors() || to.has_errors() || from.has_infer() || to.has_infer() {
         return;
     }
+    if hangs_on_cfg(cx, to_ty) {
+        return;
+    }
     let span = cx.span(e);
     if span.from_expansion() && !cx.text(e).contains(" as ") {
         // A procedural macro put it together.
         return;
     }
-    if cx.wants(AS_CONVERSIONS) && !span.from_expansion() {
+    if cx.wants(AS_CONVERSIONS) {
         let finding = Finding::new(AS_CONVERSIONS, span, "using a potentially dangerous silent `as` conversion");
         cx.lint(e, finding.help("consider using a safe wrapper for this conversion"));
     }
@@ -67,6 +70,13 @@ fn is_alias(ty: &Ty) -> bool {
     matches!(&ty.kind, TyKind::Path(QPath::Resolved(_, path)) if matches!(path.res, Res::Def(DefKind::TyAlias, _)))
         || matches!(&ty.kind, TyKind::Path(QPath::TypeRelative(..)))
         || matches!(&ty.kind, TyKind::Path(QPath::Resolved(Some(_), _)))
+}
+
+/// Whether it's one of several, for which the crate is configured.
+fn hangs_on_cfg(cx: &BodyCx<'_>, ty: &Ty) -> bool {
+    let TyKind::Path(QPath::Resolved(_, path)) = &ty.kind else { return false };
+    let Res::Def(_, def) = path.res else { return false };
+    cx.inputs.attributes_of(def).iter().any(|a| a.name().is_some_and(|name| matches!(name.as_str(), "cfg" | "cfg_attr")))
 }
 
 /// Whether the type of something is that of an alias, which may be another one elsewhere.

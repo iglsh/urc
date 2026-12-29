@@ -281,8 +281,12 @@ pub fn item(cx: &mut EarlyCx<'_>, attributes: &[Attribute], span: Span, is_impor
 pub fn inline_always(cx: &mut EarlyCx<'_>, attributes: &[Attribute], name: &str, body: Option<Span>) {
     // One that only panics is there for the caller.
     let is_panic = body.is_some_and(|body| {
-        let text = cx.text(body).trim_start_matches('{').trim_start();
-        ["panic!", "unreachable!", "return;", "}"].iter().any(|start| text.starts_with(start))
+        let mut text = cx.text(body).trim_start_matches('{').trim_start();
+        while let Some(comment) = text.strip_prefix("//") {
+            text = comment.split_once('\n').map_or("", |(_, rest)| rest.trim_start());
+        }
+        // Nor does clippy look behind items at its start.
+        ["panic!", "unreachable!", "return;", "}", "use ", "fn ", "const fn ", "unsafe fn ", "extern ", "struct ", "static ", "#[cold", "#[inline"].iter().any(|start| text.starts_with(start))
     });
     if is_panic {
         return;

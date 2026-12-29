@@ -58,6 +58,8 @@ pub struct Doc {
     pub nested_definitions: Vec<(usize, usize, usize, bool)>,
     /// `[x]: y`
     pub definitions: Vec<(String, String)>,
+    /// Whether a macro makes some of it, so that not all of it is known.
+    pub is_partial: bool,
 }
 
 /// `#[doc = concat!(…)]`, which urc doesn't expand but leaves empty.
@@ -100,6 +102,7 @@ impl Doc {
                 }
                 AttrKind::Normal(_) => {
                     if is_macro_value(attribute) {
+                        doc.is_partial = true;
                         doc.lines.push(Line { text: "…".to_owned(), start: None });
                     } else if let Some(text) = crate::attrs::value(attribute) {
                         let lines = text.as_str().split('\n');
@@ -235,6 +238,12 @@ impl Doc {
                         match definition(&text[from..]) {
                             Some((label, _)) if label.starts_with('^') => {
                                 self.definitions.push((label.to_owned(), String::new()));
+                                leaf = Leaf::Note;
+                            }
+                            // What it leads to is on the next line.
+                            Some((label, "")) if lines.get(at + 1).is_some_and(|next| !next.text.trim().is_empty() && !next.text.trim().contains(' ')) => {
+                                let target = lines[at + 1].text.trim().to_owned();
+                                self.definitions.push((label.to_owned(), target));
                                 leaf = Leaf::Note;
                             }
                             Some((label, target)) if !target.is_empty() => {

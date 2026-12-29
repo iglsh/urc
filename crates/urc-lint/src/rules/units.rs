@@ -378,7 +378,7 @@ pub fn unused(cx: &BodyCx<'_>, stmt: &Stmt) {
         return;
     }
     let PatKind::Binding { local, .. } = cx.pat(*pat) else { return };
-    if cx.body.local(*local).name.as_str().starts_with('_') && has_no_effect(cx, *init) && !cx.uses(cx.body.value, *local) {
+    if cx.body.local(*local).name.as_str().starts_with('_') && !cx.ty(*init).has_params() && has_no_effect(cx, *init) && !cx.uses(cx.body.value, *local) {
         let message = "binding to `_` prefixed variable with no side-effect";
         cx.lint(*init, Finding::new(NO_EFFECT_UNDERSCORE_BINDING, cx.body.local(*local).name.span, message));
     }

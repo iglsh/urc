@@ -322,7 +322,7 @@ fn last(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>) {
 
 fn has_closure(ty: Type) -> bool {
     let mut found = false;
-    ty.walk(&mut |ty| found |= matches!(ty.kind(), Kind::Closure(..) | Kind::FnPtr(_) | Kind::Dynamic(..)));
+    ty.walk(&mut |ty| found |= matches!(ty.kind(), Kind::Closure(..) | Kind::FnPtr(_) | Kind::Dynamic(..) | Kind::Ref(_, Mutability::Mut)));
     found
 }
 

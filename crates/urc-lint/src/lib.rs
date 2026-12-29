@@ -204,9 +204,8 @@ pub fn run<'a>(
     }
     reports.sort_by_key(Report::position);
     // A macro's body is looked at once per use, but it's one place in the source.
-    reports.dedup_by(|a, b| {
-        a.position() == b.position() && a.finding.message == b.finding.message
-    });
+    let mut seen = FxHashSet::default();
+    reports.retain(|report| seen.insert((report.position(), report.finding.message.clone())));
     let mut explained = FxHashSet::default();
     for report in &mut reports {
         if explained.insert(report.finding.lint) {
