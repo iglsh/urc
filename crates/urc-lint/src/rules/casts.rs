@@ -952,14 +952,18 @@ pub fn slices(cx: &BodyCx<'_>, e: ExprId) {
     let mut whole = e;
     while let Some(parent) = cx.parent(whole)
         && matches!(cx.kind(parent), ExprKind::Block(..))
+        && cx.peel_blocks(parent) == cx.peel_blocks(e)
     {
-        if cx.peel_blocks(parent) != cx.peel_blocks(e) {
-            return;
-        }
         whole = parent;
     }
     let Some((end, mutability)) = element(cx.ty(e)) else { return };
-    if cx.parent(whole).is_some_and(|parent| matches!(cx.kind(parent), ExprKind::Cast(..))) {
+    let mut value = whole;
+    while cx.role(value) == Role::Tail
+        && let Some(parent) = cx.parent(value)
+    {
+        value = parent;
+    }
+    if cx.parent(value).is_some_and(|parent| matches!(cx.kind(parent), ExprKind::Cast(..))) {
         return;
     }
     let (mut left, mut start) = (e, None);

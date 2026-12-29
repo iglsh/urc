@@ -648,7 +648,7 @@ fn wild_in_or(cx: &BodyCx<'_>, scrutinee: ExprId, arms: &[Arm]) {
 
 /// `Err(_) => panic!()`
 fn wild_err(cx: &BodyCx<'_>, scrutinee: ExprId, arms: &[Arm]) {
-    if !cx.wants(MATCH_WILD_ERR_ARM) || !cx.is(cx.peel_refs(cx.ty(scrutinee)), "Result") {
+    if !cx.wants(MATCH_WILD_ERR_ARM) || arms.iter().any(|arm| cx.in_const(arm.body)) || !cx.is(cx.peel_refs(cx.ty(scrutinee)), "Result") {
         return;
     }
     for arm in arms {
@@ -664,7 +664,7 @@ fn wild_err(cx: &BodyCx<'_>, scrutinee: ExprId, arms: &[Arm]) {
         };
         let body = cx.peel_stmt_block(arm.body);
         let is_panic = cx.span(body).from_expansion()
-            && cx.span(body).ctxt.outer_expn().data().name.as_str() == "panic";
+            && cx.span(body).ctxt.outer_expn().data().name.as_str().starts_with("panic");
         if is_panic {
             let message = format!("`Err({name})` matches all errors");
             let finding = Finding::new(MATCH_WILD_ERR_ARM, cx.pat_span(arm.pat), message);
@@ -728,6 +728,15 @@ fn overlapping(cx: &BodyCx<'_>, scrutinee: ExprId, arms: &[Arm]) {
     }
 }
 
+/// Whether a pattern of a tuple struct or variant fits any value.
+fn is_only(cx: &BodyCx<'_>, pat: PatId) -> bool {
+    let is_single = match cx.types.pat_tys[pat.index()].kind() {
+        Kind::Adt(def, _) => cx.tcx.adt_def(*def).variants.len() == 1,
+        _ => false,
+    };
+    is_single && !cx.body.pat_children(pat).into_iter().any(|inner| cx.is_refutable(inner))
+}
+
 /// `let x = match y { Wrapper(x) => x };`
 fn infallible(cx: &BodyCx<'_>, e: ExprId, scrutinee: ExprId, arms: &[Arm]) {
     let [arm] = arms else { return };
@@ -737,7 +746,7 @@ fn infallible(cx: &BodyCx<'_>, e: ExprId, scrutinee: ExprId, arms: &[Arm]) {
     let PatKind::TupleStruct { path, pats, .. } = cx.pat(arm.pat) else { return };
     let ([inner], Some((outer, _))) = (pats.as_slice(), cx.let_of(e)) else { return };
     let (Some(local), Some(outer)) = (cx.pat_local(*inner), cx.pat_local(outer)) else { return };
-    if cx.local(cx.peel_blocks(arm.body)) != Some(local) || cx.is_refutable(arm.pat) {
+    if cx.local(cx.peel_blocks(arm.body)) != Some(local) || !is_only(cx, arm.pat) {
         return;
     }
     let is_ref = matches!(cx.pat(*inner), PatKind::Binding { mode: BindingMode::Ref { .. }, .. });

@@ -77,7 +77,6 @@ pub fn early_item(cx: &mut EarlyCx<'_>, item: &Item) {
     attributes::item(cx, &item.attrs, start, is_import);
     let placed = docs::Placed {
         kind: attributes::kind(item),
-        name: Some(item.ident.as_str()),
         start,
         is_free: true,
     };
@@ -128,7 +127,7 @@ pub fn early_assoc_item(cx: &mut EarlyCx<'_>, item: &AssocItem, place: FnPlace) 
         AssocItemKind::Type(_) => "type alias",
         AssocItemKind::MacCall(_) => "item macro invocation",
     };
-    let placed = docs::Placed { kind, name: Some(item.ident.as_str()), start, is_free: false };
+    let placed = docs::Placed { kind, start, is_free: false };
     docs::around(cx, &item.attrs, &placed);
 }
 
@@ -302,6 +301,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             io::method(cx, e);
             chains::method(cx, e);
             options::method(cx, e);
+            methods::option::or_insert(cx, e);
             arithmetic::method(cx, e);
             memory::method(cx, e);
             vectors::method(cx, e);
@@ -347,12 +347,14 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             borrows::borrow_of_deref(cx, e, *place);
         }
         ExprKind::Path(_) => casts::legacy_constant(cx, e),
+        ExprKind::Await(future) => memory::pinned(cx, *future),
         ExprKind::Cast(inner, ty) => {
             casts::check(cx, e, *inner, ty);
             pointers::cast(cx, e, *inner);
             casts::slices(cx, e);
         }
         ExprKind::Match { scrutinee, arms, source } => {
+            question::used(cx, e);
             operators::assertion(cx, e, *scrutinee);
             if *source == hir::MatchSource::ForLoop {
                 loops::check(cx, e);

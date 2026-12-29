@@ -15,6 +15,14 @@ fn applies(cx: &BodyCx<'_>, e: ExprId) -> bool {
 }
 
 /// Whether `?` there would leave a `try` block or a coroutine instead of the function.
+/// `x?`, where it's not wanted
+pub fn used(cx: &BodyCx<'_>, e: ExprId) {
+    if cx.wants(QUESTION_MARK_USED) && cx.tried(e).is_some() && !cx.span(e).from_expansion() {
+        let finding = Finding::new(QUESTION_MARK_USED, cx.span(e), "the `?` operator was used");
+        cx.lint(e, finding.help("consider using a custom macro or match expression"));
+    }
+}
+
 fn in_try_block(cx: &BodyCx<'_>, e: ExprId) -> bool {
     cx.around(e).any(|e| match cx.kind(e) {
         ExprKind::Block(block, _) => block.tail.is_some_and(|tail| match cx.kind(tail) {

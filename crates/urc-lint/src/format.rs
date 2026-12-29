@@ -65,18 +65,6 @@ impl<'a> BodyCx<'a> {
             literal: literal(call, self.snippet(call)).filter(|literal| literal.holes.len() == holes),
         })
     }
-
-    /// The arguments of a function that formats: `format_args!(…)` in what a macro made.
-    pub fn formats_in(&self, e: ExprId) -> Option<ExprId> {
-        let mut found = None;
-        crate::tree::any(self.body, e, &mut |e| {
-            if found.is_none() && matches!(self.kind(e), ExprKind::FormatArgs(_)) {
-                found = Some(e);
-            }
-            found.is_some()
-        });
-        found
-    }
 }
 
 fn literal(call: Span, text: &'static str) -> Option<Literal> {

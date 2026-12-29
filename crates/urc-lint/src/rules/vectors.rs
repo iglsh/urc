@@ -367,10 +367,12 @@ pub fn assign(cx: &BodyCx<'_>, e: ExprId, place: ExprId, value: ExprId) {
     // `Vec::<u8>::new()` and an alias may say what the variable's type is.
     let is_bare = match cx.kind(value) {
         ExprKind::Call(f, _) => match cx.kind(*f) {
-            ExprKind::Path(QPath::TypeRelative(of, _)) => {
-                let name = cx.snippet(of.span);
-                !name.contains('<') && cx.std_ty(ty).is_some_and(|ty| name.rsplit("::").next() == Some(ty))
-            }
+            ExprKind::Path(QPath::TypeRelative(of, _)) => match &of.kind {
+                TyKind::Path(QPath::Resolved(None, path)) => {
+                    matches!(path.res, Res::Def(DefKind::Struct, _)) && path.segments.iter().all(|segment| segment.args.is_none())
+                }
+                _ => false,
+            },
             _ => false,
         },
         _ => false,

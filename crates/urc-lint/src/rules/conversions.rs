@@ -248,7 +248,7 @@ fn replace(cx: &BodyCx<'_>, e: ExprId, to: ExprId, from: ExprId) {
         let help = format!("consider using `{std}::ptr::read` instead");
         cx.replace(MEM_REPLACE_WITH_UNINIT, e, message, &help, format!("{std}::ptr::read({})", cx.text_in(to, span)));
     };
-    match cx.std_call(from) {
+    match cx.std_call(cx.peel_unsafe(from)) {
         Some("MaybeUninit::assume_init") => read("replacing with `mem::MaybeUninit::uninit().assume_init()`"),
         Some("mem::uninitialized") => read("replacing with `mem::uninitialized()`"),
         Some("mem::zeroed") if !is_plain => {

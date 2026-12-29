@@ -275,20 +275,46 @@ pub fn is_default(cx: &BodyCx<'_>, e: ExprId) -> bool {
         ExprKind::Path(_) => return cx.is_none(e),
         _ => {}
     }
-    match cx.std_call(e) {
-        Some("Default::default") => return true,
-        Some(
-            "Vec::new" | "String::new" | "HashMap::new" | "HashSet::new" | "BTreeMap::new"
-            | "BTreeSet::new" | "VecDeque::new" | "LinkedList::new" | "BinaryHeap::new",
-        ) => return true,
-        _ => {}
-    }
-    false
+    cx.std_call(e).is_some_and(is_constructor)
 }
 
 /// `Result::unwrap_or_default` came later than that of `Option`.
 fn has_default_method(cx: &BodyCx<'_>, m: Method<'_>) -> bool {
     cx.is(cx.peel_refs(cx.ty(m.receiver)), "Option") || cx.msrv(1, 16)
+}
+
+/// `map.entry(k).or_insert(Vec::new())`
+pub fn or_insert(cx: &BodyCx<'_>, e: ExprId) {
+    let Some(name) = cx.std_call(e) else { return };
+    if !matches!(name, "Entry::or_insert" | "Entry::or_insert_with") || !cx.wants(UNWRAP_OR_DEFAULT) || cx.span(e).from_expansion() {
+        return;
+    }
+    let Some(m) = cx.method(e) else { return };
+    let arg = m.args[0];
+    let is_made = |value: ExprId| {
+        matches!(cx.kind(cx.peel_blocks(value)), ExprKind::Call(_, args) if args.is_empty()) && !cx.span(value).from_expansion() && is_default(cx, value)
+    };
+    let is_default = match name {
+        "Entry::or_insert" => is_made(arg),
+        _ => match cx.closure0(arg) {
+            Some(body) => is_made(body),
+            None => cx.path_def(arg).and_then(|def| cx.std_name(def)).is_some_and(is_constructor),
+        },
+    };
+    if is_default && cx.msrv(1, 28) && cx.is_certain(m.receiver) {
+        let span = cx.call_span(e, &m);
+        let finding = Finding::new(UNWRAP_OR_DEFAULT, span, format!("use of `{}` to construct default value", m.name));
+        cx.lint(e, finding.suggest("try", span, "or_default()", Applicability::Exact));
+    }
+}
+
+fn is_constructor(name: &str) -> bool {
+    matches!(
+        name,
+        "Default::default"
+            | "Vec::new" | "String::new" | "HashMap::new" | "HashSet::new" | "BTreeMap::new"
+            | "BTreeSet::new" | "VecDeque::new" | "LinkedList::new" | "BinaryHeap::new"
+    )
 }
 
 fn unwrap_or_default(cx: &BodyCx<'_>, e: ExprId, m: Method<'_>, value: ExprId) {
@@ -318,12 +344,7 @@ fn unwrap_or_else(cx: &BodyCx<'_>, e: ExprId, of: &str, m: Method<'_>) {
         && cx.is_certain(m.receiver)
         && let Some(def) = cx.path_def(f)
         && let Some(name) = cx.std_name(def)
-        && (name == "Default::default"
-            || matches!(
-                name,
-                "Vec::new" | "String::new" | "HashMap::new" | "HashSet::new" | "BTreeMap::new"
-                    | "BTreeSet::new" | "VecDeque::new" | "LinkedList::new" | "BinaryHeap::new"
-            ))
+        && is_constructor(name)
     {
         let span = cx.call_span(e, &m);
         let finding = Finding::new(

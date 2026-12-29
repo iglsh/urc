@@ -4,6 +4,7 @@ use crate::cx::Cx;
 use crate::diag::{Applicability, Finding};
 use crate::lint::*;
 use crate::lint::levels::SetId;
+use crate::tree::SpanExt;
 use urc_hir::*;
 use urc_ty::lower_ty::TyLowerer;
 
@@ -84,6 +85,7 @@ fn check(cx: &Cx<'_>, ty: &Ty, place: Place) {
         }
     }
     let nested = Place { is_nested: true, ..place };
+    bare_object(cx, ty, place);
     match &ty.kind {
         TyKind::Path(path) => {
             let may_change = !place.is_exported || !cx.inputs.conf.avoid_breaking_exported_api;
@@ -93,7 +95,7 @@ fn check(cx: &Cx<'_>, ty: &Ty, place: Place) {
             {
                 return;
             }
-            if place.in_body {
+            if place.in_body && is_dyn_needed(cx) {
                 return;
             }
             let segments = match path {
@@ -126,6 +128,25 @@ fn check(cx: &Cx<'_>, ty: &Ty, place: Place) {
         TyKind::Tup(types) => types.iter().for_each(|ty| check(cx, ty, nested)),
         _ => {}
     }
+}
+
+fn is_dyn_needed(cx: &Cx<'_>) -> bool {
+    cx.hir.edition_of(cx.inputs.root) >= urc_span::Edition::E2021
+}
+
+/// `&Trait`, before the edition that took it away
+fn bare_object(cx: &Cx<'_>, ty: &Ty, place: Place) {
+    if !matches!(ty.kind, TyKind::TraitObject(_)) || is_dyn_needed(cx) {
+        return;
+    }
+    let text = cx.snippet(ty.span);
+    if text.is_empty() || text.starts_with("dyn") || text.starts_with('(') {
+        return;
+    }
+    let start = ty.span.with_hi(ty.span.lo);
+    let finding = Finding::new(BARE_TRAIT_OBJECTS, ty.span, "trait objects without an explicit `dyn` are deprecated")
+        .suggest("if this is a dyn-compatible trait, use `dyn`", start, "dyn ", Applicability::Maybe);
+    cx.emit_at(place.set, finding);
 }
 
 fn complexity(ty: &Ty, nest: u64, score: &mut u64) {

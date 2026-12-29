@@ -20,10 +20,6 @@ impl Value {
     pub fn is_zero(self) -> bool {
         matches!(self, Value::Int(0) | Value::Float(0.0))
     }
-
-    pub fn is_one(self) -> bool {
-        matches!(self, Value::Int(1) | Value::Float(1.0))
-    }
 }
 
 impl BodyCx<'_> {

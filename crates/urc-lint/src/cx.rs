@@ -70,10 +70,6 @@ impl<'a> Cx<'a> {
         self.emit_at(self.set, finding);
     }
 
-    pub fn emit_for(&self, def: DefId, finding: Finding) {
-        self.emit_at(self.levels.of_def(def).unwrap_or(self.set), finding);
-    }
-
     /// Whether the crate wants to compile with nothing older than this version, or doesn't say.
     /// The levels at some place in the source.
     pub fn set_around(&self, span: Span) -> SetId {

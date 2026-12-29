@@ -580,7 +580,6 @@ fn is_camel_case(word: &str) -> bool {
 /// What a gap between an attribute and what it belongs to is checked with.
 pub struct Placed<'a> {
     pub kind: &'a str,
-    pub name: Option<&'a str>,
     /// Where the item starts, after its attributes.
     pub start: Span,
     pub is_free: bool,

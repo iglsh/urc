@@ -114,15 +114,6 @@ fn only(cx: &BodyCx<'_>, e: ExprId) -> ExprId {
     cx.peel_stmt_block(e)
 }
 
-fn place_root(cx: &BodyCx<'_>, mut e: ExprId) -> ExprId {
-    loop {
-        match cx.kind(e) {
-            ExprKind::Field(base, _) | ExprKind::Index(base, ..) | ExprKind::Unary(UnOp::Deref, base) => e = *base,
-            _ => return e,
-        }
-    }
-}
-
 /// The first place in `e` where a variable or something in it is changed or lent out for that.
 pub fn mutation(cx: &BodyCx<'_>, e: ExprId, local: LocalId) -> Option<ExprId> {
     let mut found = None;

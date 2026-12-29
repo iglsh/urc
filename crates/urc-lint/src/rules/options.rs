@@ -325,7 +325,8 @@ pub fn statement(cx: &BodyCx<'_>, stmt: &Stmt) {
     let ends_block = cx.parent(e).is_some_and(|block| {
         matches!(cx.kind(block), ExprKind::Block(block, _) if block.tail.is_none() && block.stmts.last().is_some_and(|last| last.span == stmt.span))
     });
-    if is_last || ends_block && !is_unit {
+    let is_then = cx.parent(e).and_then(|block| cx.parent(block)).is_some_and(|parent| matches!(cx.kind(parent), ExprKind::If { els: None, .. }));
+    if is_last || ends_block && !is_unit && !is_then {
         return;
     }
     let span = cx.span(e).with_hi(cx.span(*value).lo);

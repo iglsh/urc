@@ -182,8 +182,8 @@ pub fn anonymous(cx: &mut EarlyCx<'_>, f: &Fn) {
         return;
     }
     for param in &f.sig.decl.inputs {
-        // The parser gives them an empty name.
-        if matches!(&param.pat.kind, PatKind::Ident(_, name, None) if name.as_str().is_empty()) {
+        // The parser gives them a pattern of no width.
+        if matches!(&param.pat.kind, PatKind::Wild) && param.pat.span.lo == param.pat.span.hi {
             let text = cx.text(param.ty.span).to_owned();
             let finding = Finding::new(ANONYMOUS_PARAMETERS, param.ty.span, "anonymous parameters are deprecated and will be removed in the next edition")
                 .suggest("try naming the parameter or explicitly ignoring it", param.ty.span, format!("_: {text}"), Applicability::Exact);
