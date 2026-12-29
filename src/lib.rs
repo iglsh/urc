@@ -7,7 +7,7 @@ mod crate_attributes;
 mod dependencies;
 mod image;
 mod instances;
-mod lint;
+pub mod lint;
 mod native_link;
 mod runtime;
 mod source_metadata;

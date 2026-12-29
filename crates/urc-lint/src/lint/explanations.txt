@@ -89,6 +89,22 @@ Use instead:
 ```rust
 let _ = 'a'..='z';
 ```
+clippy::almost_swapped
+### What it does
+Checks for `foo = bar; bar = foo` sequences.
+
+### Why is this bad?
+This looks like a failed attempt to swap.
+
+### Example
+```rust
+a = b;
+b = a;
+```
+If swapping is intended, use `swap()` instead:
+```rust
+std::mem::swap(&mut a, &mut b);
+```
 clippy::approx_constant
 ### What it does
 Checks for floating point literals that approximate
@@ -474,6 +490,25 @@ Use instead:
 ```rust
 let a: &String = s;
 ```
+clippy::boxed_local
+### What it does
+Checks for usage of `Box<T>` where an unboxed `T` would
+work fine.
+
+### Why is this bad?
+This is an unnecessary allocation, and bad for
+performance. It is only necessary to allocate if you wish to move the box
+into something.
+
+### Example
+```rust
+fn foo(x: Box<u32>) {}
+```
+
+Use instead:
+```rust
+fn foo(x: u32) {}
+```
 clippy::box_collection
 ### What it does
 Checks for usage of `Box<T>` where T is a collection such as Vec anywhere in the code.
@@ -497,6 +532,22 @@ Better:
 struct X {
     values: Vec<Foo>,
 }
+```
+clippy::box_default
+### What it does
+checks for `Box::new(Default::default())`, which can be written as
+`Box::default()`.
+
+### Why is this bad?
+`Box::default()` is equivalent and more concise.
+
+### Example
+```rust
+let x: Box<String> = Box::new(Default::default());
+```
+Use instead:
+```rust
+let x: Box<String> = Box::default();
 ```
 clippy::builtin_type_shadow
 ### What it does
@@ -1031,6 +1082,33 @@ implements `Copy`.
 Use instead:
 ```rust
 [1, 2, 3].iter().copied();
+```
+clippy::cloned_ref_to_slice_refs
+### What it does
+
+Checks for slice references with cloned references such as `&[f.clone()]`.
+
+### Why is this bad
+
+A reference does not need to be owned in order to be used as a slice.
+
+### Known problems
+
+This lint does not know whether or not a clone implementation has side effects.
+
+### Example
+
+```rust
+let data = 10;
+let data_ref = &data;
+take_slice(&[data_ref.clone()]);
+```
+Use instead:
+```rust
+use std::slice;
+let data = 10;
+let data_ref = &data;
+take_slice(slice::from_ref(data_ref));
 ```
 clippy::clone_on_copy
 ### What it does
@@ -1734,6 +1812,20 @@ use std::mem;
 fn remove_all(v: &mut Vec<i32>) -> Vec<i32> {
     mem::take(v)
 }
+```
+clippy::drop_non_drop
+### What it does
+Checks for calls to `std::mem::drop` with a value that does not implement `Drop`.
+
+### Why is this bad?
+Calling `std::mem::drop` is no different than dropping such a type. A different value may
+have been intended.
+
+### Example
+```rust
+struct Foo;
+let x = Foo;
+std::mem::drop(x);
 ```
 clippy::duplicated_attributes
 ### What it does
@@ -2639,6 +2731,20 @@ fn fn1() -> i16 {
 let fn_ptr = fn1 as usize;
 let fn_ptr_truncated = fn_ptr as i32;
 ```
+clippy::forget_non_drop
+### What it does
+Checks for calls to `std::mem::forget` with a value that does not implement `Drop`.
+
+### Why is this bad?
+Calling `std::mem::forget` is no different than dropping such a type. A different value may
+have been intended.
+
+### Example
+```rust
+struct Foo;
+let x = Foo;
+std::mem::forget(x);
+```
 clippy::format_in_format_args
 ### What it does
 Detects `format!` within the arguments of another macro that does
@@ -2778,6 +2884,24 @@ impl From<String> for StringWrapper {
         StringWrapper(s)
     }
 }
+```
+clippy::from_raw_with_void_ptr
+### What it does
+Checks if we're passing a `c_void` raw pointer to `{Box,Rc,Arc,Weak}::from_raw(_)`
+
+### Why is this bad?
+When dealing with `c_void` raw pointers in FFI, it is easy to run into the pitfall of calling `from_raw` with the `c_void` pointer.
+The type signature of `Box::from_raw` is `fn from_raw(raw: *mut T) -> Box<T>`, so if you pass a `*mut c_void` you will get a `Box<c_void>` (and similarly for `Rc`, `Arc` and `Weak`).
+For this to be safe, `c_void` would need to have the same memory layout as the original type, which is often not the case.
+
+### Example
+```rust
+let ptr = Box::into_raw(Box::new(42usize)) as *mut c_void;
+let _ = unsafe { Box::from_raw(ptr) };
+```
+Use instead:
+```rust
+let _ = unsafe { Box::from_raw(ptr as *mut usize) };
 ```
 clippy::from_str_radix_10
 ### What it does
@@ -3901,6 +4025,100 @@ fn foo() -> String {
     String::new()
 }
 ```
+clippy::let_underscore_future
+### What it does
+Checks for `let _ = <expr>` where the resulting type of expr implements `Future`
+
+### Why is this bad?
+Futures must be polled for work to be done. The original intention was most likely to await the future
+and ignore the resulting value.
+
+### Example
+```rust
+async fn foo() -> Result<(), ()> {
+    Ok(())
+}
+let _ = foo();
+```
+
+Use instead:
+```rust
+async fn foo() -> Result<(), ()> {
+    Ok(())
+}
+let _ = foo().await;
+```
+clippy::let_underscore_lock
+### What it does
+Checks for `let _ = sync_lock`. This supports `mutex` and `rwlock` in
+`parking_lot`. For `std` locks see the `rustc` lint
+[`let_underscore_lock`](https://doc.rust-lang.org/nightly/rustc/lints/listing/deny-by-default.html#let-underscore-lock)
+
+### Why is this bad?
+This statement immediately drops the lock instead of
+extending its lifetime to the end of the scope, which is often not intended.
+To extend lock lifetime to the end of the scope, use an underscore-prefixed
+name instead (i.e. _lock). If you want to explicitly drop the lock,
+`std::mem::drop` conveys your intention better and is less error-prone.
+
+### Example
+```rust
+let _ = mutex.lock();
+```
+
+Use instead:
+```rust
+let _lock = mutex.lock();
+```
+clippy::let_underscore_must_use
+### What it does
+Checks for `let _ = <expr>` where expr is `#[must_use]`
+
+### Why restrict this?
+To ensure that all `#[must_use]` types are used rather than ignored.
+
+### Example
+```rust
+fn f() -> Result<u32, u32> {
+    Ok(0)
+}
+
+let _ = f();
+// is_ok() is marked #[must_use]
+let _ = f().is_ok();
+```
+clippy::let_underscore_untyped
+### What it does
+Checks for `let _ = <expr>` without a type annotation, and suggests to either provide one,
+or remove the `let` keyword altogether.
+
+### Why restrict this?
+The `let _ = <expr>` expression ignores the value of `<expr>`, but will continue to do so even
+if the type were to change, thus potentially introducing subtle bugs. By supplying a type
+annotation, one will be forced to re-visit the decision to ignore the value in such cases.
+
+### Known problems
+The `_ = <expr>` is not properly supported by some tools (e.g. IntelliJ) and may seem odd
+to many developers. This lint also partially overlaps with the other `let_underscore_*`
+lints.
+
+### Example
+```rust
+fn foo() -> Result<u32, ()> {
+    Ok(123)
+}
+let _ = foo();
+```
+Use instead:
+```rust
+fn foo() -> Result<u32, ()> {
+    Ok(123)
+}
+// Either provide a type annotation:
+let _: Result<u32, ()> = foo();
+// …or drop the let keyword:
+_ = foo();
+```
 clippy::let_unit_value
 ### What it does
 Checks for binding a unit value.
@@ -4093,6 +4311,25 @@ if x > max { x = max; }
 Use instead:
 ```rust
 input.clamp(min, max)
+```
+clippy::manual_clear
+### What it does
+Checks for `.truncate(0)` calls on standard library types where it can be replaced with `.clear()`.
+
+Currently this includes `Vec`, `VecDeque`, `String`, and `OsString`.
+
+### Why is this bad?
+`clear()` expresses the intent better and is likely to be more efficient than `truncate(0)`.
+
+### Example
+```rust
+let mut v = vec![1, 2, 3];
+v.truncate(0);
+```
+Use instead:
+```rust
+let mut v = vec![1, 2, 3];
+v.clear();
 ```
 clippy::manual_contains
 ### What it does
@@ -4818,6 +5055,56 @@ let x: String = std::iter::repeat('x').take(10).collect();
 Use instead:
 ```rust
 let x: String = "x".repeat(10);
+```
+clippy::manual_swap
+### What it does
+Checks for manual swapping.
+
+Note that the lint will not be emitted in const blocks, as the suggestion would not be applicable.
+
+### Why is this bad?
+The `std::mem::swap` function exposes the intent better
+without deinitializing or copying either variable.
+
+### Example
+```rust
+let mut a = 42;
+let mut b = 1337;
+
+let t = b;
+b = a;
+a = t;
+```
+Use `std::mem::swap()`:
+```rust
+let mut a = 1;
+let mut b = 2;
+std::mem::swap(&mut a, &mut b);
+```
+clippy::manual_take
+### What it does
+Detects manual re-implementations of `std::mem::take`.
+
+### Why is this bad?
+Because the function call is shorter and easier to read.
+
+### Known issues
+Currently the lint only detects cases involving `bool`s.
+
+### Example
+```rust
+let mut x = true;
+let _ = if x {
+    x = false;
+    true
+} else {
+    false
+};
+```
+Use instead:
+```rust
+let mut x = true;
+let _ = std::mem::take(&mut x);
 ```
 clippy::manual_try_fold
 ### What it does
@@ -6655,6 +6942,30 @@ loop {
     break;
 }
 ```
+clippy::new_instead_of_clear
+### What it does
+Checks for assignments of `Collection::new()` or `vec![]` to a collection
+variable that was already initialized.
+
+### Why is this bad?
+The existing allocation is thrown away. `.clear()` empties the collection
+without freeing the memory, so the next push/insert won't need to allocate.
+
+### Example
+```rust
+let mut v = Vec::new();
+v.push(1);
+f(&v);
+v = Vec::new();
+```
+
+Use instead:
+```rust
+let mut v = Vec::new();
+v.push(1);
+f(&v);
+v.clear();
+```
 clippy::new_ret_no_self
 ### What it does
 Checks for `new` not returning a type that contains `Self`.
@@ -7625,6 +7936,37 @@ let b = &[1, 2, 3];
 
 assert!(std::ptr::eq(a, b));
 ```
+clippy::ptr_offset_with_cast
+### What it does
+Checks for usage of the `offset` pointer method with a `usize` cast to an
+`isize`.
+
+### Why is this bad?
+If we’re always increasing the pointer address, we can avoid the numeric
+cast by using the `add` method instead.
+
+### Example
+```rust
+let vec = vec![b'a', b'b', b'c'];
+let ptr = vec.as_ptr();
+let offset = 1_usize;
+
+unsafe {
+    ptr.offset(offset as isize);
+}
+```
+
+Could be written:
+
+```rust
+let vec = vec![b'a', b'b', b'c'];
+let ptr = vec.as_ptr();
+let offset = 1_usize;
+
+unsafe {
+    ptr.add(offset);
+}
+```
 clippy::question_mark
 ### What it does
 Checks for expressions that could be replaced by the `?` operator.
@@ -7707,6 +8049,36 @@ Better:
 
 ```rust
 fn foo(interned: Rc<str>) { ... }
+```
+clippy::rc_clone_in_vec_init
+### What it does
+Checks for reference-counted pointers (`Arc`, `Rc`, `rc::Weak`, and `sync::Weak`)
+in `vec![elem; len]`
+
+### Why is this bad?
+This will create `elem` once and clone it `len` times - doing so with `Arc`/`Rc`/`Weak`
+is a bit misleading, as it will create references to the same pointer, rather
+than different instances.
+
+### Example
+```rust
+let v = vec![std::sync::Arc::new("some data".to_string()); 100];
+// or
+let v = vec![std::rc::Rc::new("some data".to_string()); 100];
+```
+Use instead:
+```rust
+// Initialize each value separately:
+let mut data = Vec::with_capacity(100);
+for _ in 0..100 {
+    data.push(std::rc::Rc::new("some data".to_string()));
+}
+
+// Or if you want clones of the same reference,
+// Create the reference beforehand to clarify that
+// it should be cloned for each value
+let data = std::rc::Rc::new("some data".to_string());
+let v = vec![data; 100];
 ```
 clippy::rc_mutex
 ### What it does
@@ -8148,6 +8520,55 @@ Use instead:
 ```rust
 let x = String::from("hello world").clone();
 ```
+clippy::repeat_vec_with_capacity
+### What it does
+Looks for patterns such as `vec![Vec::with_capacity(x); n]` or `iter::repeat(Vec::with_capacity(x))`.
+
+### Why is this bad?
+These constructs work by cloning the element, but cloning a `Vec<_>` does not
+respect the old vector's capacity and effectively discards it.
+
+This makes `iter::repeat(Vec::with_capacity(x))` especially suspicious because the user most certainly
+expected that the yielded `Vec<_>` will have the requested capacity, otherwise one can simply write
+`iter::repeat(Vec::new())` instead and it will have the same effect.
+
+Similarly for `vec![x; n]`, the element `x` is cloned to fill the vec.
+Unlike `iter::repeat` however, the vec repeat macro does not have to clone the value `n` times
+but just `n - 1` times, because it can reuse the passed value for the last slot.
+That means that the last `Vec<_>` gets the requested capacity but all other ones do not.
+
+### Example
+```rust
+
+let _: Vec<Vec<u8>> = vec![Vec::with_capacity(42); 123];
+let _: Vec<Vec<u8>> = iter::repeat(Vec::with_capacity(42)).take(123).collect();
+```
+Use instead:
+```rust
+
+let _: Vec<Vec<u8>> = iter::repeat_with(|| Vec::with_capacity(42)).take(123).collect();
+//                                      ^^^ this closure executes 123 times
+//                                          and the vecs will have the expected capacity
+```
+clippy::replace_box
+### What it does
+Detects assignments of `Default::default()` or `Box::new(value)`
+to a place of type `Box<T>`.
+
+### Why is this bad?
+This incurs an extra heap allocation compared to assigning the boxed
+storage.
+
+### Example
+```rust
+let mut b = Box::new(1u32);
+b = Default::default();
+```
+Use instead:
+```rust
+let mut b = Box::new(1u32);
+*b = Default::default();
+```
 clippy::repr_packed_without_abi
 ### What it does
 Checks for items with `#[repr(packed)]`-attribute without ABI qualification
@@ -8179,6 +8600,22 @@ struct NetworkPacketHeader {
     header_length: u8,
     header_version: u16
 }
+```
+clippy::reserve_after_initialization
+### What it does
+Informs the user about a more concise way to create a vector with a known capacity.
+
+### Why is this bad?
+The `Vec::with_capacity` constructor is less complex.
+
+### Example
+```rust
+let mut v: Vec<usize> = vec![];
+v.reserve(10);
+```
+Use instead:
+```rust
+let mut v: Vec<usize> = Vec::with_capacity(10);
 ```
 clippy::rest_pattern_accessible_field
 ### What it does
@@ -8811,6 +9248,84 @@ if let Some(ref foo) = x {
     bar(&other_ref);
 }
 ```
+clippy::single_range_in_vec_init
+### What it does
+Checks for `Vec` or array initializations that contain only one range.
+
+### Why is this bad?
+This is almost always incorrect, as it will result in a `Vec` that has only one element.
+Almost always, the programmer intended for it to include all elements in the range or for
+the end of the range to be the length instead.
+
+### Example
+```rust
+let x = [0..200];
+```
+Use instead:
+```rust
+// If it was intended to include every element in the range...
+let x = (0..200).collect::<Vec<i32>>();
+// ...Or if 200 was meant to be the len
+let x = [0; 200];
+```
+clippy::size_of_in_element_count
+### What it does
+Detects expressions where
+`size_of::<T>` or `size_of_val::<T>` is used as a
+count of elements of type `T`
+
+### Why is this bad?
+These functions expect a count
+of `T` and not a number of bytes
+
+### Example
+```rust
+const SIZE: usize = 128;
+let x = [2u8; SIZE];
+let mut y = [2u8; SIZE];
+unsafe { copy_nonoverlapping(x.as_ptr(), y.as_mut_ptr(), size_of::<u8>() * SIZE) };
+```
+clippy::size_of_ref
+### What it does
+
+Checks for calls to `size_of_val()` where the argument is
+a reference to a reference.
+
+### Why is this bad?
+
+Calling `size_of_val()` with a reference to a reference as the argument
+yields the size of the reference-type, not the size of the value behind
+the reference.
+
+### Example
+```rust
+struct Foo {
+    buffer: [u8],
+}
+
+impl Foo {
+    fn size(&self) -> usize {
+        // Note that `&self` as an argument is a `&&Foo`: Because `self`
+        // is already a reference, `&self` is a double-reference.
+        // The return value of `size_of_val()` therefore is the
+        // size of the reference-type, not the size of `self`.
+        size_of_val(&self)
+    }
+}
+```
+Use instead:
+```rust
+struct Foo {
+    buffer: [u8],
+}
+
+impl Foo {
+    fn size(&self) -> usize {
+        // Correct
+        size_of_val(self)
+    }
+}
+```
 clippy::skip_while_next
 ### What it does
 Checks for usage of `_.skip_while(condition).next()`.
@@ -8849,6 +9364,41 @@ Use instead:
 ```rust
 let s = "Lorem ipsum";
 &s.as_bytes()[1..5];
+```
+clippy::slow_vector_initialization
+### What it does
+Checks slow zero-filled vector initialization
+
+### Why is this bad?
+These structures are non-idiomatic and less efficient than simply using
+`vec![0; len]`.
+
+Specifically, for `vec![0; len]`, the compiler can use a specialized type of allocation
+that also zero-initializes the allocated memory in the same call
+(see: [alloc_zeroed](https://doc.rust-lang.org/stable/std/alloc/trait.GlobalAlloc.html#method.alloc_zeroed)).
+
+Writing `Vec::new()` followed by `vec.resize(len, 0)` is suboptimal because,
+while it does do the same number of allocations,
+it involves two operations for allocating and initializing.
+The `resize` call first allocates memory (since `Vec::new()` did not), and only *then* zero-initializes it.
+
+### Example
+```rust
+let mut vec1 = Vec::new();
+vec1.resize(len, 0);
+
+let mut vec2 = Vec::with_capacity(len);
+vec2.resize(len, 0);
+
+let mut vec3 = Vec::with_capacity(len);
+vec3.extend(repeat(0).take(len));
+```
+
+Use instead:
+```rust
+let mut vec1 = vec![0; len];
+let mut vec2 = vec![0; len];
+let mut vec3 = vec![0; len];
 ```
 clippy::some_filter
 ### What it does
@@ -9234,6 +9784,71 @@ Use instead:
 ```rust
 if foo && !bar {}
 ```
+clippy::swap_ptr_to_ref
+### What it does
+Checks for calls to `core::mem::swap` where either parameter is derived from a pointer
+
+### Why is this bad?
+When at least one parameter to `swap` is derived from a pointer it may overlap with the
+other. This would then lead to undefined behavior.
+
+### Example
+```rust
+unsafe fn swap(x: &[*mut u32], y: &[*mut u32]) {
+    for (&x, &y) in x.iter().zip(y) {
+        core::mem::swap(&mut *x, &mut *y);
+    }
+}
+```
+Use instead:
+```rust
+unsafe fn swap(x: &[*mut u32], y: &[*mut u32]) {
+    for (&x, &y) in x.iter().zip(y) {
+        core::ptr::swap(x, y);
+    }
+}
+```
+clippy::swap_with_temporary
+### What it does
+Checks for usage of `std::mem::swap` with temporary values.
+
+### Why is this bad?
+Storing a new value in place of a temporary value which will
+be dropped right after the `swap` is an inefficient way of performing
+an assignment. The same result can be achieved by using a regular
+assignment.
+
+### Examples
+```rust
+fn replace_string(s: &mut String) {
+    std::mem::swap(s, &mut String::from("replaced"));
+}
+```
+Use instead:
+```rust
+fn replace_string(s: &mut String) {
+    *s = String::from("replaced");
+}
+```
+
+Also, swapping two temporary values has no effect, as they will
+both be dropped right after swapping them. This is likely an indication
+of a bug. For example, the following code swaps the references to
+the last element of the vectors, instead of swapping the elements
+themselves:
+
+```rust
+fn bug(v1: &mut [i32], v2: &mut [i32]) {
+    // Incorrect: swapping temporary references (`&mut &mut` passed to swap)
+    std::mem::swap(&mut v1.last_mut().unwrap(), &mut v2.last_mut().unwrap());
+}
+```
+Use instead:
+```rust
+fn correct(v1: &mut [i32], v2: &mut [i32]) {
+    std::mem::swap(v1.last_mut().unwrap(), v2.last_mut().unwrap());
+}
+```
 clippy::tabs_in_doc_comments
 ### What it does
 Checks doc comments for usage of tab characters.
@@ -9614,6 +10229,40 @@ fn main() {
     // ...
 }
 ```
+clippy::type_id_on_box
+### What it does
+Looks for calls to `.type_id()` on a `Box<dyn _>`.
+
+### Why is this bad?
+This almost certainly does not do what the user expects and can lead to subtle bugs.
+Calling `.type_id()` on a `Box<dyn Trait>` returns a fixed `TypeId` of the `Box` itself,
+rather than returning the `TypeId` of the underlying type behind the trait object.
+
+For `Box<dyn Any>` specifically (and trait objects that have `Any` as its supertrait),
+this lint will provide a suggestion, which is to dereference the receiver explicitly
+to go from `Box<dyn Any>` to `dyn Any`.
+This makes sure that `.type_id()` resolves to a dynamic call on the trait object
+and not on the box.
+
+If the fixed `TypeId` of the `Box` is the intended behavior, it's better to be explicit about it
+and write `TypeId::of::<Box<dyn Trait>>()`:
+this makes it clear that a fixed `TypeId` is returned and not the `TypeId` of the implementor.
+
+### Example
+```rust
+use std::any::{Any, TypeId};
+
+let any_box: Box<dyn Any> = Box::new(42_i32);
+assert_eq!(any_box.type_id(), TypeId::of::<i32>()); // ⚠️ this fails!
+```
+Use instead:
+```rust
+use std::any::{Any, TypeId};
+
+let any_box: Box<dyn Any> = Box::new(42_i32);
+assert_eq!((*any_box).type_id(), TypeId::of::<i32>());
+//          ^ dereference first, to call `type_id` on `dyn Any`
+```
 clippy::unbuffered_bytes
 ### What it does
 Checks for calls to `Read::bytes` on types which don't implement `BufRead`.
@@ -9635,6 +10284,77 @@ use std::fs::File;
 let file = BufReader::new(File::open("./bytes.txt").unwrap());
 file.bytes();
 ```
+clippy::uninit_assumed_init
+### What it does
+Checks for `MaybeUninit::uninit().assume_init()`.
+
+### Why is this bad?
+For most types, this is undefined behavior.
+
+### Known problems
+For now, we accept empty tuples and tuples / arrays
+of `MaybeUninit`. There may be other types that allow uninitialized
+data, but those are not yet rigorously defined.
+
+### Example
+```rust
+// Beware the UB
+use std::mem::MaybeUninit;
+
+let _: usize = unsafe { MaybeUninit::uninit().assume_init() };
+```
+
+Note that the following is OK:
+
+```rust
+use std::mem::MaybeUninit;
+
+let _: [MaybeUninit<bool>; 5] = unsafe {
+    MaybeUninit::uninit().assume_init()
+};
+```
+clippy::uninit_vec
+### What it does
+Checks for `set_len()` call that creates `Vec` with uninitialized elements.
+This is commonly caused by calling `set_len()` right after allocating or
+reserving a buffer with `new()`, `default()`, `with_capacity()`, or `reserve()`.
+
+### Why is this bad?
+It creates a `Vec` with uninitialized data, which leads to
+undefined behavior with most safe operations. Notably, uninitialized
+`Vec<u8>` must not be used with generic `Read`.
+
+Moreover, calling `set_len()` on a `Vec` created with `new()` or `default()`
+creates out-of-bound values that lead to heap memory corruption when used.
+
+### Known Problems
+This lint only checks directly adjacent statements.
+
+### Example
+```rust
+let mut vec: Vec<u8> = Vec::with_capacity(1000);
+unsafe { vec.set_len(1000); }
+reader.read(&mut vec); // undefined behavior!
+```
+
+### How to fix?
+1. Use an initialized buffer:
+   ```rust,ignore
+   let mut vec: Vec<u8> = vec![0; 1000];
+   reader.read(&mut vec);
+   ```
+2. Wrap the content in `MaybeUninit`:
+   ```rust,ignore
+   let mut vec: Vec<MaybeUninit<T>> = Vec::with_capacity(1000);
+   vec.set_len(1000);  // `MaybeUninit` can be uninitialized
+   ```
+3. If you are on 1.60.0 or later, `Vec::spare_capacity_mut()` is available:
+   ```rust,ignore
+   let mut vec: Vec<u8> = Vec::with_capacity(1000);
+   let remaining = vec.spare_capacity_mut();  // `&mut [MaybeUninit<u8>]`
+   // perform initialization with `remaining`
+   vec.set_len(...);  // Safe to call `set_len()` on initialized part
+   ```
 clippy::uninlined_format_args
 ### What it does
 Detect when a variable is not inlined in a format string,
@@ -9743,6 +10463,56 @@ Use instead:
 ```rust
 let v = vec![1, 2, 3];
 let v_len = v.len();
+```
+clippy::unnecessary_box_pin
+### What it does
+Checks for calls to `Box::pin` with the `Pin<Box<_>>` not moved and only used in places where a `Pin<&mut _>`
+suffices, in which case the `pin!` macro can be used.
+
+### Why is this bad?
+`Box::pin` creates an extra heap allocation for the pointee, while `pin!` creates a local `Pin<&mut T>`,
+so this saves an extra heap allocation.
+
+See the documentation for [`pin!`](https://doc.rust-lang.org/stable/std/pin/macro.pin.html)
+for a more detailed explanation on how these two differ.
+
+### Known issues
+Currently the lint is fairly limited and only emits a warning if the pinned box is used through `.as_mut()`
+to prevent false positives w.r.t. lifetimes
+(`Pin<Box<_>>` returned by `Box::pin` is `'static`, `Pin<&mut _>` returned by `pin!` is not).
+
+The following works with `Box::pin` but not with `pin!`:
+```rust
+fn assert_static<T: 'static>(_: T) {}
+assert_static(Box::pin(async {}));
+```
+
+Restricting to only lint `.as_mut()` means that we end up with a temporary in both cases,
+so if it compiled with `.as_mut()`, then it ought to work with `pin!` as well.
+
+### Example
+```rust
+
+fn now_or_never<F: Future>(fut: F) -> Option<F::Output> {
+    let mut fut = Box::pin(fut);
+
+    match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(val) => Some(val),
+        Poll::Pending => None
+    }
+}
+```
+Use instead:
+```rust
+
+fn now_or_never<F: Future>(fut: F) -> Option<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+
+    match fut.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(val) => Some(val),
+        Poll::Pending => None
+    }
+}
 ```
 clippy::unnecessary_cast
 ### What it does
@@ -10750,6 +11520,25 @@ something complex is going on.
 ```rust
 core::intrinsics::transmute(t); // where the result type is the same as `t`'s
 ```
+clippy::useless_vec
+### What it does
+Checks for usage of `vec![..]` when using `[..]` would
+be possible.
+
+### Why is this bad?
+This is less efficient.
+
+### Example
+```rust
+fn foo(_x: &[u8]) {}
+
+foo(&vec![1, 2]);
+```
+
+Use instead:
+```rust
+foo(&[1, 2]);
+```
 clippy::use_debug
 ### What it does
 Checks for usage of `Debug` formatting. The purpose of this
@@ -10789,6 +11578,32 @@ struct X {
     values: Vec<i32>,
 }
 ```
+clippy::vec_init_then_push
+### What it does
+Checks for calls to `push` immediately after creating a new `Vec`.
+
+If the `Vec` is created using `with_capacity` this will only lint if the capacity is a
+constant and the number of pushes is greater than or equal to the initial capacity.
+
+If the `Vec` is extended after the initial sequence of pushes and it was default initialized
+then this will only lint after there were at least four pushes. This number may change in
+the future.
+
+### Why is this bad?
+The `vec![]` macro is both more performant and easier to read than
+multiple `push` calls.
+
+### Example
+```rust
+let mut v = Vec::new();
+v.push(0);
+v.push(1);
+v.push(2);
+```
+Use instead:
+```rust
+let v = vec![0, 1, 2];
+```
 clippy::vec_resize_to_zero
 ### What it does
 Finds occurrences of `Vec::resize(0, an_int)`
@@ -10823,6 +11638,22 @@ Use instead:
 
 ```rust
 if x.trailing_zeros() >= 4 { }
+```
+clippy::waker_clone_wake
+### What it does
+Checks for usage of `waker.clone().wake()`
+
+### Why is this bad?
+Cloning the waker is not necessary, `wake_by_ref()` enables the same operation
+without extra cloning/dropping.
+
+### Example
+```rust
+waker.clone().wake();
+```
+Should be written
+```rust
+waker.wake_by_ref();
 ```
 clippy::while_float
 ### What it does
@@ -11123,6 +11954,44 @@ let a = 0 as *const u32;
 Use instead:
 ```rust
 let a = std::ptr::null::<u32>();
+```
+clippy::zero_repeat_side_effects
+### What it does
+Checks for array or vec initializations which contain an expression with side effects,
+but which have a repeat count of zero.
+
+### Why is this bad?
+Such an initialization, despite having a repeat length of 0, will still call the inner function.
+This may not be obvious and as such there may be unintended side effects in code.
+
+### Example
+```rust
+fn side_effect() -> i32 {
+    println!("side effect");
+    10
+}
+let a = [side_effect(); 0];
+```
+Use instead:
+```rust
+fn side_effect() -> i32 {
+    println!("side effect");
+    10
+}
+side_effect();
+let a: [i32; 0] = [];
+```
+clippy::zst_offset
+### What it does
+Checks for `offset(_)`, `wrapping_`{`add`, `sub`}, etc. on raw pointers to
+zero-sized types
+
+### Why is this bad?
+This is a no-op, and likely unintended
+
+### Example
+```rust
+unsafe { (&() as *const ()).offset(1) };
 ```
 ambiguous_wide_pointer_comparisons
 detects ambiguous wide pointer comparisons.

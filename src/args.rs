@@ -428,7 +428,8 @@ pub fn parse(args: Vec<String>) -> Result<Command, String> {
                 *slot = Some(take(&mut i, flag, &args)?);
             }
             "--urc-time" => o.time_passes = true,
-            "--urc-lint" => lint = true,
+            // What follows `=` is for whoever caches the outcome.
+            _ if a == "--urc-lint" || a.starts_with("--urc-lint=") => lint = true,
             "--urc-interface-only" => dev.interface_only = true,
             _ if a.starts_with("--urc-dump=") => dev
                 .dump

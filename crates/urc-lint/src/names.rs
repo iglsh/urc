@@ -96,7 +96,7 @@ fn self_name(ty: &Ty) -> &'static str {
         }
         TyKind::Slice(_) => "slice",
         TyKind::Array(..) => "array",
-        TyKind::Ptr(..) => "pointer",
+        TyKind::Ptr(..) => "raw",
         TyKind::Ref(_, _, ty) => self_name(ty),
         _ => "",
     }

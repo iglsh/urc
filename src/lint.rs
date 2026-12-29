@@ -2,11 +2,12 @@
 
 use std::io::Write;
 use std::path::PathBuf;
-use urc_lint::lint::Level;
+pub use urc_lint::conf::file as settings;
+pub use urc_lint::lint::{Group, Level, LintId, explain};
 use urc_resolve::{CrateNum, Resolver};
 use urc_span::session::{ErrorFormat, Options, Session};
 
-pub fn options(opts: &Options, flags: Vec<(String, String)>) -> urc_lint::Options {
+pub(crate) fn options(opts: &Options, flags: Vec<(String, String)>) -> urc_lint::Options {
     let level = |flag: &str| match flag {
         "-A" | "--allow" => Level::Allow,
         "-W" | "--warn" => Level::Warn,
@@ -30,7 +31,7 @@ pub fn options(opts: &Options, flags: Vec<(String, String)>) -> urc_lint::Option
 }
 
 /// Prints what the linter finds. Returns whether some of it is an error.
-pub fn check(
+pub(crate) fn check(
     sess: &Session,
     resolver: &Resolver<'_>,
     tcx: &urc_ty::TyCtxt<'_>,

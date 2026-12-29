@@ -207,10 +207,15 @@ pub fn ignored(cx: &BodyCx<'_>, stmt: &Stmt) {
     if !cx.wants(RUSTC_LET_UNDERSCORE_LOCK) || !matches!(cx.pat(*pat), PatKind::Wild) || is_place(cx, *init) {
         return;
     }
-    let mut is_lock = false;
-    cx.ty(*init).walk(&mut |ty| {
-        is_lock |= matches!(cx.std_ty(ty), Some("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard"));
-    });
+    // `mutex.lock()` is a `Result` of one.
+    let ty = match cx.ty(*init) {
+        ty if cx.is(ty, "Result") => match ty.kind() {
+            Kind::Adt(_, args) => args.ty(0),
+            _ => ty,
+        },
+        ty => ty,
+    };
+    let is_lock = matches!(cx.std_ty(ty), Some("MutexGuard" | "RwLockReadGuard" | "RwLockWriteGuard"));
     if is_lock {
         let message = "non-binding let on a synchronization lock";
         let finding = Finding::new(RUSTC_LET_UNDERSCORE_LOCK, cx.pat_span(*pat), message)

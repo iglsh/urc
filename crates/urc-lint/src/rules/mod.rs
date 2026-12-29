@@ -21,6 +21,7 @@ mod literals;
 mod liveness;
 mod loops;
 mod matches;
+mod memory;
 mod methods;
 mod must_use;
 mod mutability;
@@ -40,6 +41,7 @@ mod transmutes;
 mod types;
 mod units;
 mod useless;
+mod vectors;
 
 pub use plain::{Scope, enter, jump, leave};
 
@@ -206,6 +208,7 @@ pub fn late_body(cx: &BodyCx<'_>) {
     useless::idle_unsafe(cx);
     formatting::implementation(cx);
     options::body(cx);
+    memory::parameters(cx);
     useless::unreachable_patterns(cx);
 }
 
@@ -214,10 +217,13 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
     borrows::check(cx, e);
     deprecated::expression(cx, e);
     pointers::adjusted(cx, e);
+    vectors::expression(cx, e);
     match cx.kind(e) {
         ExprKind::Block(block, _) => {
             returns::block(cx, e, block);
             io::amounts(cx, block);
+            memory::block(cx, block);
+            vectors::block(cx, block);
             ifs::needless_bool_end(cx, e, block);
             closures::called_once(cx, e, &block.stmts);
             units::late(cx, &block.stmts, block.tail);
@@ -226,6 +232,8 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
         ExprKind::Loop { body, .. } => {
             units::late(cx, &body.stmts, body.tail);
             io::amounts(cx, body);
+            memory::block(cx, body);
+            vectors::block(cx, body);
             body.stmts.iter().for_each(|stmt| statement(cx, stmt, e));
             loops::check(cx, e);
         }
@@ -253,6 +261,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             matches::if_let(cx, e, *cond, *then, *els);
             text::strip(cx, e, *cond, *then);
             options::unwraps(cx, e, *cond, *then, *els);
+            memory::take(cx, e, *cond, *then, *els);
             arithmetic::if_(cx, e, *cond, *then, *els);
             arithmetic::assertion(cx, e, *cond);
             if let Some(els) = els {
@@ -272,6 +281,8 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             operators::assign(cx, e, *a, *b);
             pointers::assign(cx, e, *a);
             chains::retain(cx, e, *a, *b);
+            memory::assign(cx, e, *a, *b);
+            vectors::assign(cx, e, *a, *b);
         }
         ExprKind::AssignOp(op, a, b) => {
             operators::assign_op(cx, e, *op, *a, *b);
@@ -292,6 +303,11 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             chains::method(cx, e);
             options::method(cx, e);
             arithmetic::method(cx, e);
+            memory::method(cx, e);
+            vectors::method(cx, e);
+            if let ExprKind::MethodCall { receiver, args, .. } = cx.kind(e) {
+                memory::method_counts(cx, e, *receiver, args);
+            }
             text::method(cx, e);
             closures::arguments(cx, e);
             units::arguments(cx, e);
@@ -314,6 +330,8 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             chains::call(cx, e, *f);
             options::call(cx, e);
             arithmetic::call(cx, e, args);
+            memory::call(cx, e, *f, args);
+            vectors::call(cx, e, args);
             chains::range(cx, e);
             text::call(cx, e, args);
             useless::call(cx, e, *f, args);
@@ -323,6 +341,7 @@ pub fn late_expr(cx: &BodyCx<'_>, e: hir::ExprId) {
             pointers::borrow(cx, e, *mutability, *place);
             io::separator(cx, e, *place);
             text::borrow(cx, e, *mutability, *place);
+            vectors::borrow(cx, e, *mutability, *place);
             casts::borrow(cx, e, *place);
             borrows::generic_arg(cx, e, *place);
             borrows::borrow_of_deref(cx, e, *place);
@@ -364,6 +383,7 @@ fn statement(cx: &BodyCx<'_>, stmt: &hir::Stmt, block: hir::ExprId) {
     units::unused(cx, stmt);
     question::let_else(cx, stmt);
     options::statement(cx, stmt);
+    memory::ignored(cx, stmt);
     if let hir::StmtKind::Let { ty: Some(ty), .. } = &stmt.kind {
         types::local(cx, ty, cx.levels.of_node(stmt.span).unwrap_or(cx.set));
     }

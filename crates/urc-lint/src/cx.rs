@@ -1261,6 +1261,30 @@ impl<'a> BodyCx<'a> {
         })
     }
 
+    pub fn in_closure(&self, e: ExprId) -> bool {
+        self.around(e).any(|up| matches!(self.kind(up), ExprKind::Closure(_)))
+    }
+
+    /// Whether a variable, or a part of it, is given away somewhere.
+    pub fn is_moved(&self, local: LocalId) -> bool {
+        (0..self.body.exprs.len() as u32).map(ExprId).filter(|&e| self.local(e) == Some(local)).any(|mut e| {
+            loop {
+                if self.is_adjusted(e) {
+                    return false;
+                }
+                let Some(parent) = self.parent(e) else { return true };
+                match self.kind(parent) {
+                    ExprKind::Field(..) => e = parent,
+                    ExprKind::AddrOf(..) | ExprKind::Unary(UnOp::Deref, _) | ExprKind::Let { .. } | ExprKind::FormatArgs(_) => return false,
+                    ExprKind::Match { scrutinee, source: MatchSource::Normal, .. } if *scrutinee == e => return false,
+                    ExprKind::Index(..) if self.role(e) == Role::Receiver => return false,
+                    ExprKind::Assign(..) | ExprKind::AssignOp(..) if self.role(e) == Role::Left => return false,
+                    _ => return !self.is_copy(self.ty(e)),
+                }
+            }
+        })
+    }
+
     pub fn is_unsafe_fn(&self, f: ExprId) -> bool {
         match *self.ty(f).kind() {
             Kind::FnDef(def, _) => self.tcx.fn_sig(def).unsafe_,
