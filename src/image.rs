@@ -36,6 +36,8 @@ const PRECISION: Duration = Duration::from_secs(60);
 const LIMIT: usize = 6;
 /// The same for those with dependencies.
 const DEPENDENCIES_LIMIT: usize = 4;
+/// And for notes of one kind.
+const NOTES_LIMIT: usize = 500;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
@@ -429,22 +431,25 @@ fn record(opts: &Options, place: &Place) -> std::io::Result<()> {
     result
 }
 
-/// Removes what was noted for directories, toolchains and probes long ago.
+/// Removes what was noted for directories, toolchains and probes long ago, or before many others.
 fn remove_old_notes(cache: &Path) {
-    let old = |entry: &std::fs::DirEntry| {
-        let modified = entry.metadata().and_then(|file| file.modified());
-        let age = modified.ok().and_then(|time| time.elapsed().ok());
-        age.is_some_and(|age| age > RETENTION)
-    };
-    for (directory, prefixes) in [
-        (cache.to_owned(), &["active-", "version-"][..]),
-        (cache.join("stdin"), &[""][..]),
+    for (directory, prefix) in [
+        (cache.to_owned(), "active-"),
+        (cache.to_owned(), "version-"),
+        (cache.join("stdin"), ""),
     ] {
+        let mut notes = Vec::new();
         for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if prefixes.iter().any(|prefix| name.starts_with(prefix)) && old(&entry) {
-                let _ = std::fs::remove_file(entry.path());
+            if entry.file_name().to_string_lossy().starts_with(prefix) {
+                let modified = entry.metadata().and_then(|file| file.modified());
+                let age = modified.ok().and_then(|time| time.elapsed().ok());
+                notes.push((age.unwrap_or_default(), entry.path()));
+            }
+        }
+        notes.sort();
+        for (index, (age, note)) in notes.into_iter().enumerate() {
+            if index >= NOTES_LIMIT || age > RETENTION {
+                let _ = std::fs::remove_file(note);
             }
         }
     }
