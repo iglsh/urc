@@ -188,6 +188,29 @@ fn hidden_call(statement: &Statement, tys: &[Ty], layouts: &[Arc<Layout>]) -> bo
     }
 }
 
+/// Sorts ranges by the local they're of, one of `count`, and by where they start.
+fn sort(ranges: &mut Vec<(u32, u32, u32)>, count: usize) {
+    let mut starts = vec![0u32; count + 1];
+    for range in &*ranges {
+        starts[range.0 as usize + 1] += 1;
+    }
+    for local in 0..count {
+        starts[local + 1] += starts[local];
+    }
+    let mut next = starts.clone();
+    let mut sorted = vec![(0, 0, 0); ranges.len()];
+    for &range in &*ranges {
+        let place = &mut next[range.0 as usize];
+        sorted[*place as usize] = range;
+        *place += 1;
+    }
+    for of in starts.windows(2) {
+        // They come nearly in order.
+        sorted[of[0] as usize..of[1] as usize].sort_unstable();
+    }
+    *ranges = sorted;
+}
+
 /// `plain` tells which calls are only a few instructions and leave all these registers alone.
 pub(crate) fn assign(
     body: &Body,
@@ -353,6 +376,12 @@ pub(crate) fn assign(
             }
         }
     }
+    // The others stay in the frame whatever is found out about them.
+    let wanted = |local: usize| shapes[local].is_some() && weight[local] >= 2;
+    let mut mask = vec![0u64; live.words];
+    for local in (0..count).filter(|&local| wanted(local)) {
+        mask[local / 64] |= 1 << (local % 64);
+    }
     let mut crosses = vec![false; count];
     // Each block from its end: a write is where a value starts to matter.
     let mut found: Vec<(u32, u32, u32)> = Vec::new();
@@ -365,9 +394,17 @@ pub(crate) fn assign(
                 .zip(live.row(target))
                 .for_each(|(out, bits)| *out |= bits);
         }
+        row.iter_mut()
+            .zip(&mask)
+            .for_each(|(out, mask)| *out &= mask);
         each(&row, |local| open[local] = end);
         let own = &events[first_event[index]..first_event[index + 1]];
-        for &(local, at, event) in own.iter().rev() {
+        let own = || {
+            own.iter()
+                .filter(|&&(local, ..)| wanted(local as usize))
+                .copied()
+        };
+        for (local, at, event) in own().rev() {
             let end = &mut open[local as usize];
             // Places are not visited in the order they are read and written in.
             *end = (*end).max(at);
@@ -376,7 +413,7 @@ pub(crate) fn assign(
                 *end = 0;
             }
         }
-        for &(local, ..) in own {
+        for (local, ..) in own() {
             let end = std::mem::take(&mut open[local as usize]);
             if end != 0 {
                 found.push((local, start, end));
@@ -396,20 +433,17 @@ pub(crate) fn assign(
         }
     }
     // Arguments arrive before the first block.
-    for arg in body.args() {
+    for arg in body.args().filter(|arg| wanted(arg.index())) {
         let read = has(live.row(0), arg.index());
         found.push((arg.0, 0, if read { starts[0] } else { 0 }));
     }
-    found.sort_unstable();
+    sort(&mut found, count);
     // Joined where they touch.
     let mut ranges: Vec<(u32, u32)> = Vec::with_capacity(found.len());
     let mut intervals: Vec<Interval> = Vec::new();
     for of in found.chunk_by(|a, b| a.0 == b.0) {
         let local = of[0].0 as usize;
         let Some(shape) = shapes[local] else { continue };
-        if weight[local] < 2 {
-            continue;
-        }
         let first = ranges.len();
         let mut length = 0;
         let mut crosses = crosses[local];
