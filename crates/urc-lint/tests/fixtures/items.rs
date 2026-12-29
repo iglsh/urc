@@ -130,3 +130,7 @@ pub fn shows<T: Shown>(_: T) {}
 
 
 fn main() {}
+
+pub async fn length(list: &List) -> usize {
+    list.0.len()
+}

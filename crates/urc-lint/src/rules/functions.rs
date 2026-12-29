@@ -281,6 +281,7 @@ fn must_use_candidate(cx: &Cx<'_>, decl: &Decl<'_>, output: Type) {
     if !cx.wants(MUST_USE_CANDIDATE)
         || !decl.is_exported
         || decl.of_trait()
+        || decl.f.sig.is_async
         || is_macro
         || decl.f.container.is_none() && attrs::has(decl.attributes, "no_mangle")
         || returns_unit(decl.f)
