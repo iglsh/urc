@@ -22,7 +22,7 @@ jobs:
           if [[ "$GITHUB_REF_TYPE" == tag ]]; then
             test "$GITHUB_REF_NAME" = "v$version"
           fi
-          for package in urc-span urc-syntax urc-resolve urc-hir urc-ty urc-mir hyprlift urc-codegen igel-urc; do
+          for package in urc-span urc-syntax urc-resolve urc-hir urc-ty urc-mir urc-lint hyprlift urc-codegen igel-urc; do
             if ! cargo info --registry crates-io "$package@$version" >/dev/null 2>&1; then
               cargo publish --locked -p "$package"
             fi
