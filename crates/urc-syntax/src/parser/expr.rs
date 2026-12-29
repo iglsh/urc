@@ -1545,12 +1545,13 @@ impl Parser<'_> {
             }
             // `m!(…).method()`, `m!(…) + 1`: an expression.
             let span = mac.path.span.to(self.prev_token.span);
-            let mut e = mk(ExprKind::MacCall(Box::new(mac)), span);
-            e.attrs = attrs;
-            let e = self.with_res(Restrictions::STMT_EXPR, |p| -> PResult<P<Expr>> {
+            let e = mk(ExprKind::MacCall(Box::new(mac)), span);
+            let mut e = self.with_res(Restrictions::STMT_EXPR, |p| -> PResult<P<Expr>> {
                 let e = p.parse_expr_dot_or_call_with(e)?;
                 p.parse_expr_assoc_rest(None, e)
             })?;
+            // They are the statement's: `#[cfg(…)] m!(…)?;` goes away as a whole.
+            e.attrs.splice(0..0, attrs);
             return self.finish_expr_stmt(e, lo).map(Some);
         }
 
