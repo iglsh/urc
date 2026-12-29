@@ -1527,21 +1527,25 @@ impl TyCtxt<'_> {
                 value
             }
             Some(Val::Param(c)) => c,
-            _ if let Some(value) = self.enum_const(b, b.value, ty, args, 0) => value,
-            _ if entered && let Some(value) = self.interpret_const(body, ty, args) => {
-                if cacheable {
-                    self.const_values.write().unwrap().insert(key, value);
+            _ => 'value: {
+                if let Some(value) = self.enum_const(b, b.value, ty, args, 0) {
+                    break 'value value;
                 }
-                value
+                if entered && let Some(value) = self.interpret_const(body, ty, args) {
+                    if cacheable {
+                        self.const_values.write().unwrap().insert(key, value);
+                    }
+                    break 'value value;
+                }
+                Const::new(
+                    ty,
+                    ConstKind::Unevaluated {
+                        def: owner,
+                        body: body.0,
+                        args,
+                    },
+                )
             }
-            _ => Const::new(
-                ty,
-                ConstKind::Unevaluated {
-                    def: owner,
-                    body: body.0,
-                    args,
-                },
-            ),
         }
     }
 

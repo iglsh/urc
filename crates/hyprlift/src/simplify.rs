@@ -1334,10 +1334,14 @@ impl Rewriter<'_, '_, '_, '_> {
                 .or_else(|| fold(self.cx, body, value)),
             Rvalue::BinaryOp(op, Operand::Copy(place) | Operand::Move(place), b)
                 if place.is_local()
-                    && let Some(Value::Order(first, second)) =
-                        &self.values[place.local.index()]
-                    && let Some((Ty::I8, value)) = known_scalar(b) =>
+                    && matches!(self.values[place.local.index()], Some(Value::Order(..)))
+                    && matches!(known_scalar(b), Some((Ty::I8, _))) =>
             {
+                let (Some(Value::Order(first, second)), Some((_, value))) =
+                    (&self.values[place.local.index()], known_scalar(b))
+                else {
+                    return;
+                };
                 order_test(*op, value as u8 as i8)
                     .map(|op| Rvalue::BinaryOp(op, first.clone(), second.clone()))
             }

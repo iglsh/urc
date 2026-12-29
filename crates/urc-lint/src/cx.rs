@@ -1269,8 +1269,10 @@ impl<'a> BodyCx<'a> {
             ExprKind::If { then, els, .. } => {
                 self.is_certain(*then) || els.is_some_and(|els| self.is_certain(els))
             }
-            ExprKind::Match { .. } if let Some(e) = self.tried(e) => self.is_certain(e),
-            ExprKind::Match { arms, .. } => arms.iter().any(|arm| self.is_certain(arm.body)),
+            ExprKind::Match { arms, .. } => match self.tried(e) {
+                Some(e) => self.is_certain(e),
+                None => arms.iter().any(|arm| self.is_certain(arm.body)),
+            },
             _ => false,
         }
     }

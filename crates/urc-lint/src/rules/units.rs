@@ -574,25 +574,22 @@ pub fn unused(cx: &BodyCx<'_>, stmt: &Stmt) {
 
 /// The last statement of a branch, if it's what sets the variable.
 fn last_assignment(cx: &BodyCx<'_>, e: ExprId, local: LocalId) -> Option<(Span, ExprId)> {
-    let (set, span) = match cx.kind(e) {
-        // Several variables could be set at once.
-        ExprKind::Block(
-            Block {
-                stmts, tail: None, ..
-            },
-            None,
-        ) if let [
+    // Several variables could be set at once.
+    if let ExprKind::Block(block, None) = cx.kind(e)
+        && block.tail.is_none()
+        && let [
             ..,
             Stmt {
                 kind: StmtKind::Expr(before),
                 ..
             },
             _,
-        ] = stmts.as_slice()
-            && matches!(cx.kind(*before), ExprKind::Assign(to, _) if cx.local(*to).is_some()) =>
-        {
-            return None;
-        }
+        ] = block.stmts.as_slice()
+        && matches!(cx.kind(*before), ExprKind::Assign(to, _) if cx.local(*to).is_some())
+    {
+        return None;
+    }
+    let (set, span) = match cx.kind(e) {
         ExprKind::Block(block, None) => match (block.stmts.last(), block.tail) {
             (_, Some(tail)) => (tail, cx.span(tail)),
             (

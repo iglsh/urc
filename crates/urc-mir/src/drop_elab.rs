@@ -293,9 +293,9 @@ fn leaves(
             urc_ty::traits::closure_upvars_from_args(args)
         }
         TyKind::Array(element, length)
-            if moves.below(&place, true)
-                && let Some(length) = length.try_to_usize() =>
+            if moves.below(&place, true) && length.try_to_usize().is_some() =>
         {
+            let length = length.try_to_usize().unwrap_or_default();
             let element_at = |offset| {
                 place.project(PlaceElem::ConstantIndex {
                     offset,

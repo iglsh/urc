@@ -870,15 +870,15 @@ impl<'a> InferCtxt<'a> {
             | (ConstKind::Unevaluated { .. }, ConstKind::Param(..)) => {
                 Err(TypeError::ConstMismatch(a, b))
             }
-            (ConstKind::Unevaluated { .. }, _) | (_, ConstKind::Unevaluated { .. })
-                if let (x, y) = (self.eval_const(a), self.eval_const(b))
-                    && (x, y) != (a, b) =>
-            {
+            (ConstKind::Unevaluated { .. }, _) | (_, ConstKind::Unevaluated { .. }) => {
+                let (x, y) = (self.eval_const(a), self.eval_const(b));
+                // Defer comparison of const expressions until evaluation can
+                // provide a concrete value.
+                if (x, y) == (a, b) {
+                    return Ok(());
+                }
                 self.unify_const(x, y)
             }
-            // Defer comparison of const expressions until evaluation can
-            // provide a concrete value.
-            (ConstKind::Unevaluated { .. }, _) | (_, ConstKind::Unevaluated { .. }) => Ok(()),
             _ => Err(TypeError::ConstMismatch(a, b)),
         }
     }

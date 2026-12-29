@@ -281,8 +281,10 @@ fn format_type(t: Ty, names: Option<Names<'_, '_>>) -> String {
             }
             s
         }
-        TyKind::Dynamic(preds) if let Some(names) = names => names.dynamic(preds.as_slice()),
         TyKind::Dynamic(preds) => {
+            if let Some(names) = names {
+                return names.dynamic(preds.as_slice());
+            }
             let parts: Vec<String> = preds
                 .as_slice()
                 .iter()

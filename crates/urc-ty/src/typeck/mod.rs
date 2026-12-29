@@ -1018,19 +1018,21 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                 self.ret_tys.borrow_mut().push(ty);
                 self.check_expr_coercible_to(body.value, ty);
             }
-            hir::BodyKind::AnonConst if let Some(ty) = self.tcx.anon_const_type(self.body_id) => {
-                self.ret_tys.borrow_mut().push(ty);
-                self.check_expr_coercible_to(body.value, ty);
-            }
-            hir::BodyKind::AnonConst => {
-                // Its type wasn't come across: `usize` when nothing says otherwise.
-                self.ret_tys.borrow_mut().push(Ty::USIZE);
-                let ty = self.check_expr_with(body.value, Expectation::None);
-                let ty = self.shallow(ty);
-                if ty.is_ty_var() || matches!(ty.kind(), TyKind::Infer(InferTy::IntVar(_))) {
-                    let _ = self.infcx.unify(ty, Ty::USIZE);
+            hir::BodyKind::AnonConst => match self.tcx.anon_const_type(self.body_id) {
+                Some(ty) => {
+                    self.ret_tys.borrow_mut().push(ty);
+                    self.check_expr_coercible_to(body.value, ty);
                 }
-            }
+                None => {
+                    // Its type wasn't come across: `usize` when nothing says otherwise.
+                    self.ret_tys.borrow_mut().push(Ty::USIZE);
+                    let ty = self.check_expr_with(body.value, Expectation::None);
+                    let ty = self.shallow(ty);
+                    if ty.is_ty_var() || matches!(ty.kind(), TyKind::Infer(InferTy::IntVar(_))) {
+                        let _ = self.infcx.unify(ty, Ty::USIZE);
+                    }
+                }
+            },
         }
         self.select_where_possible();
         self.analyze_closures(false);

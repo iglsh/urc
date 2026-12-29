@@ -927,23 +927,22 @@ impl FnGen<'_, '_, '_> {
         if tested.local != place.local {
             return Ok(false);
         }
+        let held = match self.held(place) {
+            Some(Held::Int(part)) => Some(part.reg),
+            _ => None,
+        };
         let condition = match value {
-            // Something else reads it too: writing a register leaves the flags alone.
             Rvalue::BinaryOp(op, a, b)
-                if op.is_comparison()
-                    && tested.is_local()
-                    && let Some(Held::Int(part)) = self.held(place) =>
+                if op.is_comparison() && tested.is_local() && (held.is_some() || reads == 1) =>
             {
                 let condition = self.compare(*op, a, b)?;
-                if let Some(condition) = condition
+                // Something else reads it too: writing a register leaves the flags alone.
+                if let (Some(condition), Some(register)) = (condition, held)
                     && reads != 1
                 {
-                    self.a.setcc(condition, part.reg);
+                    self.a.setcc(condition, register);
                 }
                 condition
-            }
-            Rvalue::BinaryOp(op, a, b) if op.is_comparison() && tested.is_local() && reads == 1 => {
-                self.compare(*op, a, b)?
             }
             Rvalue::CheckedBinaryOp(op, a, b)
                 if matches!(tested.projection.as_slice(), [PlaceElem::Field(1, _)])

@@ -948,15 +948,12 @@ fn map_parts(cx: &BodyCx<'_>, found: &ForLoop) {
     let &[key, value] = pats.as_slice() else {
         return;
     };
-    let (map, ty) = match cx.kind(found.iter) {
-        ExprKind::AddrOf(BorrowKind::Ref, _, map) => (*map, cx.ty(found.iter)),
-        ExprKind::MethodCall { .. }
-            if let Some(m) = cx.method(found.iter)
-                && m.args.is_empty()
-                && matches!(m.name, "iter" | "iter_mut") =>
-        {
-            (m.receiver, cx.ty_adjusted(m.receiver))
-        }
+    let method = cx
+        .method(found.iter)
+        .filter(|m| m.args.is_empty() && matches!(m.name, "iter" | "iter_mut"));
+    let (map, ty) = match (cx.kind(found.iter), method) {
+        (ExprKind::AddrOf(BorrowKind::Ref, _, map), _) => (*map, cx.ty(found.iter)),
+        (_, Some(m)) => (m.receiver, cx.ty_adjusted(m.receiver)),
         _ => (found.iter, cx.ty(found.iter)),
     };
     let Kind::Ref(over, mutability) = *ty.kind() else {
