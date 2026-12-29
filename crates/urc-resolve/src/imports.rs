@@ -50,6 +50,20 @@ pub(crate) fn ns_index(ns: Ns) -> usize {
 }
 
 impl Resolver<'_> {
+    /// What `pub use … as _;` makes known to other crates.
+    pub fn nameless_exports(&self) -> Vec<DefId> {
+        let mut found = Vec::new();
+        for import in &self.imports[self.base.imports..] {
+            if let ImportKind::Single { target, results, .. } = &import.kind
+                && target.as_str() == "_"
+                && import.vis == Vis::Public
+            {
+                found.extend(results.iter().flatten().filter_map(|res| res.def_id()));
+            }
+        }
+        found
+    }
+
     /// One pass over the unresolved imports. Returns whether anything changed.
     pub(crate) fn resolve_imports_round(&mut self) -> bool {
         self.resolve_imports_round_with_cycles(false)
@@ -278,7 +292,7 @@ impl Resolver<'_> {
                     if let ImportKind::Single { results, .. } = &mut self.imports[idx].kind {
                         results[ns_index(ns)] = Some(b.res);
                     }
-                    if target.name == kw::Underscore {
+                    if target.as_str() == "_" {
                         // `use Trait as _;`: the trait is in scope for method calls.
                         if let Res::Def(crate::DefKind::Trait | crate::DefKind::TraitAlias, t) =
                             b.res

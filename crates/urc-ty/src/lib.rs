@@ -6,6 +6,7 @@
 //! on all cores, each body independently.
 
 mod check;
+pub use check::patterns::reach::unreachable as unreachable_patterns;
 pub use check::entry::check_entry;
 pub mod collect;
 pub mod consteval;

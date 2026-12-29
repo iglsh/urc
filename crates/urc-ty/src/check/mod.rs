@@ -7,7 +7,7 @@ pub(crate) mod coherence;
 mod consts;
 pub(crate) mod entry;
 mod impls;
-mod patterns;
+pub mod patterns;
 mod types;
 pub(crate) mod wf;
 

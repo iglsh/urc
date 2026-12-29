@@ -85,6 +85,8 @@ fn empty_resolver(sess: &Session, crate_name: Symbol) -> Resolver<'_> {
         crate_editions: Default::default(),
         crate_preludes: Default::default(),
         crate_has_prelude_import: Default::default(),
+        uses: Vec::new(),
+        used: Default::default(),
         current_import: std::sync::atomic::AtomicUsize::new(usize::MAX),
     };
     r.crate_editions.insert(crate::CrateNum::LOCAL, edition);
@@ -947,6 +949,9 @@ impl<'s> Resolver<'s> {
                     self.crate_has_prelude_import.insert(self.current_krate);
                 }
                 self.collect_use_tree(module, tree, &[], vis, is_prelude, expn, scope);
+                if self.sess.opts.lint {
+                    self.uses.push((module, item));
+                }
                 return scope;
             }
             ItemKind::ExternCrate(orig) => {

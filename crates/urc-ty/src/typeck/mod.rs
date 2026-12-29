@@ -162,6 +162,8 @@ pub struct TypeckResults {
     /// Patterns that are constants (`FOO`, `Self::MAX`, `Alignment::MIN`): the item and
     /// its arguments.
     pub pat_consts: FxHashMap<PatId, (DefId, Args)>,
+    /// Unsafe blocks with nothing in them that asks for one, by their spans.
+    pub idle_unsafe: Vec<Span>,
     pub tainted_by_errors: bool,
 }
 
@@ -329,6 +331,8 @@ pub(crate) struct FnCtxt<'a, 'h> {
     diverges: Cell<bool>,
     /// Inside `unsafe` (blocks or functions).
     in_unsafe: Cell<u32>,
+    /// How often something was unsafe so far.
+    unsafe_operations: Cell<u32>,
     /// The exact place being written or addressed, rather than read. This must
     /// not suppress checks on other expressions used to compute that place.
     union_place: Cell<Option<ExprId>>,
@@ -416,6 +420,7 @@ pub fn check_body(tcx: &TyCtxt<'_>, body_id: BodyId) -> TypeckResults {
         loops: RefCell::new((0..body.loops.len()).map(|_| None).collect()),
         diverges: Cell::new(false),
         in_unsafe: Cell::new(0),
+        unsafe_operations: Cell::new(0),
         union_place: Cell::new(None),
         raw_borrow_place: Cell::new(None),
         closure_info: RefCell::new(vec![None; body.closures.len()]),
@@ -1173,10 +1178,16 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
         }
     }
 
-    pub(crate) fn enter_unsafe<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.in_unsafe.set(self.in_unsafe.get() + 1);
+    pub(crate) fn enter_unsafe<R>(&self, block: Span, f: impl FnOnce() -> R) -> R {
+        // An unsafe function's own is 1.
+        const BLOCK: u32 = 2;
+        let (around, before) = (self.in_unsafe.get(), self.unsafe_operations.get());
+        self.in_unsafe.set(around + BLOCK);
         let r = f();
-        self.in_unsafe.set(self.in_unsafe.get() - 1);
+        self.in_unsafe.set(around);
+        if around >= BLOCK || self.unsafe_operations.get() == before {
+            self.r.borrow_mut().idle_unsafe.push(block);
+        }
         r
     }
 
@@ -1189,12 +1200,14 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
                     .any(|name| name.as_str() == "rustc_deprecated_safe_2024")
             })
         {
+            self.unsafe_operations.set(self.unsafe_operations.get() + 1);
             return;
         }
         self.require_unsafe(span, "call to unsafe function");
     }
 
     pub(crate) fn require_unsafe(&self, span: Span, what: &str) {
+        self.unsafe_operations.set(self.unsafe_operations.get() + 1);
         if self.in_unsafe.get() == 0 {
             self.emit(
                 Diag::error(format!(

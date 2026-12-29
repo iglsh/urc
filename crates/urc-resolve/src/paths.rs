@@ -188,7 +188,10 @@ impl Resolver<'_> {
         let mut ctxt = ident.span.ctxt.normalize_to_macros_2_0();
         loop {
             match self.lookup_in_module_ext(cur, ident.name, ns, ctxt) {
-                Ok(Some(b)) if self.is_called_like(&b.res, bang) => return Lookup::Found(b),
+                Ok(Some(b)) if self.is_called_like(&b.res, bang) => {
+                    self.note_use(&b, ident, ns);
+                    return Lookup::Found(b);
+                }
                 Ok(_) => {}
                 Err(Undetermined::Weak) => weak = true,
                 Err(Undetermined::Strong) => return Lookup::Indeterminate,
@@ -438,7 +441,10 @@ impl Resolver<'_> {
                 }
             };
             let res = match lookup {
-                Lookup::Found(b) => b.res,
+                Lookup::Found(b) => {
+                    self.note_use(&b, seg, seg_ns);
+                    b.res
+                }
                 Lookup::Indeterminate => return PathResult::Indeterminate,
                 // `Enum::method`, `Trait::CONST`: not a variant or a trait item by name, so
                 // an associated item of the type, found with types (as in rustc).

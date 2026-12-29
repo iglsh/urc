@@ -136,6 +136,8 @@ pub struct Options {
     pub threads: usize,
     /// Whether the command line says how many.
     pub threads_given: bool,
+    /// Lints run: keep what only they need of the source.
+    pub lint: bool,
     /// `--urc-time`: print how long each stage took.
     pub time_passes: bool,
     pub batch_check: bool,
@@ -183,6 +185,7 @@ impl Default for Options {
             ignored: Vec::new(),
             threads: 0,
             threads_given: false,
+            lint: false,
             time_passes: false,
             batch_check: false,
             batch_native: false,

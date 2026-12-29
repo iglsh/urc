@@ -332,11 +332,27 @@ impl Reply<'_> {
             .ok_or_else(|| "invalid macro token text".into())
     }
 
-    /// Only the context: the position is that in the output.
+    /// Tokens the macro passes on keep their place, others only have a context.
     fn span(&self, value: &Value, index: usize) -> Result<Span, String> {
-        let context = self.spans[Self::number(value, index)? * 5 + 4].as_u64();
-        let context = context.ok_or("invalid macro token span")?;
-        Ok(Span::DUMMY.with_ctxt(SyntaxContext(context as u32)))
+        self.place(Self::number(value, index)?)
+    }
+
+    fn place(&self, index: usize) -> Result<Span, String> {
+        let mut entry = [0; 5];
+        for (i, part) in entry.iter_mut().enumerate() {
+            let number = self.spans[index * 5 + i].as_u64();
+            *part = number.ok_or("invalid macro token span")? as u32;
+        }
+        let [file, _, lo, hi, context] = entry;
+        let start = match self.given.indices.contains_key(&entry) {
+            true => urc_span::source_map().file(urc_span::FileId(file)).start,
+            false => return Ok(Span::DUMMY.with_ctxt(SyntaxContext(context))),
+        };
+        Ok(Span {
+            lo: start + lo,
+            hi: start + hi,
+            ctxt: SyntaxContext(context),
+        })
     }
 
     fn group(&self, group: usize) -> Result<Vec<Tree>, String> {
@@ -374,8 +390,8 @@ impl Reply<'_> {
             delim,
             fragment: Symbol::intern(if skipped { Token::SKIPPED } else { "" }),
             stream: Rc::new(stream),
-            open: Span::DUMMY,
-            close: Span::DUMMY,
+            open: self.place(Self::number(&self.tree["subtree"], group * 5)?)?,
+            close: self.place(Self::number(&self.tree["subtree"], group * 5 + 1)?)?,
             tight: (false, false),
         })
     }

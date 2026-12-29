@@ -683,7 +683,7 @@ impl<'a, 'h> FnCtxt<'a, 'h> {
             self.block_scopes.borrow_mut().push(s);
         }
         let t = if b.unsafe_ {
-            self.enter_unsafe(check)
+            self.enter_unsafe(b.span, check)
         } else {
             check()
         };

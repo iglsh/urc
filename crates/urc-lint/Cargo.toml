@@ -1,0 +1,19 @@
+[package]
+name = "urc-lint"
+description = "The linter of URC: rustc's and clippy's lints on URC's own syntax tree, HIR and types"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+urc-span = { path = "../urc-span", version = "=0.1.1" }
+urc-syntax = { path = "../urc-syntax", version = "=0.1.1" }
+urc-resolve = { path = "../urc-resolve", version = "=0.1.1" }
+urc-hir = { path = "../urc-hir", version = "=0.1.1" }
+urc-ty = { path = "../urc-ty", version = "=0.1.1" }
+urc-mir = { path = "../urc-mir", version = "=0.1.1" }
+rayon.workspace = true
+serde_json = "1"
