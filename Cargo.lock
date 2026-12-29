@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "hyprlift"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "urc-hir",
  "urc-mir",
@@ -93,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "igel-urc"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "jobserver",
  "libc",
@@ -288,7 +288,7 @@ dependencies = [
 
 [[package]]
 name = "urc-codegen"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hyprlift",
  "rayon",
@@ -302,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "urc-hir"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rayon",
  "urc-resolve",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "urc-lint"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rayon",
  "serde_json",
@@ -326,7 +326,7 @@ dependencies = [
 
 [[package]]
 name = "urc-mir"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rayon",
  "urc-hir",
@@ -337,7 +337,7 @@ dependencies = [
 
 [[package]]
 name = "urc-resolve"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "memchr",
  "rayon",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "urc-span"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hashbrown",
  "libc",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "urc-syntax"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "jobserver",
  "memchr",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "urc-ty"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "hashbrown",
  "rayon",
