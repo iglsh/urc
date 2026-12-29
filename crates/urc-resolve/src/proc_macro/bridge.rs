@@ -7,7 +7,7 @@
 use super::export::{ENTRY, LIST};
 use super::tree::{Literal, Stream, Tree};
 use super::{Call, Macros, Reads};
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Mutex, PoisonError};
@@ -85,14 +85,73 @@ impl Buffer {
 // -----------------------------------------------------------------------------------------------
 // Libraries
 
-unsafe extern "C" {
-    fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
-    fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
-    fn dlclose(library: *mut c_void) -> c_int;
-    fn dlerror() -> *const c_char;
+/// Loads a dynamic library and finds the addresses of these symbols in it.
+#[cfg(unix)]
+fn open(path: &Path, symbols: [&str; 2]) -> Result<[*mut c_void; 2], String> {
+    use std::ffi::{CStr, CString, c_char, c_int};
+    unsafe extern "C" {
+        fn dlopen(path: *const c_char, mode: c_int) -> *mut c_void;
+        fn dlsym(library: *mut c_void, name: *const c_char) -> *mut c_void;
+        fn dlclose(library: *mut c_void) -> c_int;
+        fn dlerror() -> *const c_char;
+    }
+    const RTLD_NOW: c_int = 2;
+
+    let failed = || {
+        let message = unsafe { dlerror() };
+        let message = (!message.is_null()).then(|| unsafe { CStr::from_ptr(message) });
+        message.map_or("unknown error".into(), |message| {
+            message.to_string_lossy().into_owned()
+        })
+    };
+    let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
+    let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
+    if handle.is_null() {
+        return Err(failed());
+    }
+    let mut found = [std::ptr::null_mut(); 2];
+    for (address, symbol) in found.iter_mut().zip(symbols) {
+        let name = CString::new(symbol).unwrap();
+        *address = unsafe { dlsym(handle, name.as_ptr()) };
+        if address.is_null() {
+            let error = failed();
+            unsafe { dlclose(handle) };
+            return Err(error);
+        }
+    }
+    Ok(found)
 }
 
-const RTLD_NOW: c_int = 2;
+/// Loads a dynamic library and finds the addresses of these symbols in it.
+#[cfg(windows)]
+fn open(path: &Path, symbols: [&str; 2]) -> Result<[*mut c_void; 2], String> {
+    use std::ffi::CString;
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryW(path: *const u16) -> *mut c_void;
+        fn GetProcAddress(library: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void;
+        fn FreeLibrary(library: *mut c_void) -> i32;
+    }
+
+    let failed = || std::io::Error::last_os_error().to_string();
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let handle = unsafe { LoadLibraryW(name.as_ptr()) };
+    if handle.is_null() {
+        return Err(failed());
+    }
+    let mut found = [std::ptr::null_mut(); 2];
+    for (address, symbol) in found.iter_mut().zip(symbols) {
+        let name = CString::new(symbol).unwrap();
+        *address = unsafe { GetProcAddress(handle, name.as_ptr()) };
+        if address.is_null() {
+            let error = failed();
+            unsafe { FreeLibrary(handle) };
+            return Err(error);
+        }
+    }
+    Ok(found)
+}
 
 pub(super) struct Library {
     /// Name, kind and helper attributes.
@@ -131,28 +190,8 @@ fn load(path: &Path) -> Result<Option<Library>, String> {
     if !ours {
         return Ok(None);
     }
-    let failed = || {
-        let message = unsafe { dlerror() };
-        let message = (!message.is_null()).then(|| unsafe { CStr::from_ptr(message) });
-        let message = message.map_or("unknown error".into(), CStr::to_string_lossy);
-        format!("cannot load procedural macros: {message}")
-    };
-    let name = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|e| e.to_string())?;
-    let handle = unsafe { dlopen(name.as_ptr(), RTLD_NOW) };
-    if handle.is_null() {
-        return Err(failed());
-    }
-    let symbol = |name: &str| {
-        let name = CString::new(name).unwrap();
-        let address = unsafe { dlsym(handle, name.as_ptr()) };
-        if address.is_null() {
-            let error = failed();
-            unsafe { dlclose(handle) };
-            return Err(error);
-        }
-        Ok(address)
-    };
-    let (list, entry) = (symbol(LIST)?, symbol(ENTRY)?);
+    let [list, entry] = open(path, [LIST, ENTRY])
+        .map_err(|error| format!("cannot load procedural macros: {error}"))?;
     let list: extern "C" fn(&mut usize) -> *const u8 = unsafe { std::mem::transmute(list) };
     let mut length = 0;
     let start = list(&mut length);
