@@ -23,6 +23,18 @@ fn lanewise_binary(name: &str) -> Option<BinOp> {
     })
 }
 
+fn lanewise_comparison(name: &str) -> Option<BinOp> {
+    Some(match name {
+        "simd_eq" => BinOp::Eq,
+        "simd_ne" => BinOp::Ne,
+        "simd_lt" => BinOp::Lt,
+        "simd_le" => BinOp::Le,
+        "simd_gt" => BinOp::Gt,
+        "simd_ge" => BinOp::Ge,
+        _ => return None,
+    })
+}
+
 /// The scalar intrinsic a vector operation applies to every lane, for float lanes with the
 /// lane's type to be appended.
 fn lanewise_intrinsic(name: &str) -> Option<(&'static str, bool)> {
@@ -51,6 +63,126 @@ fn lanewise_intrinsic(name: &str) -> Option<(&'static str, bool)> {
         "simd_ctpop" => ("ctpop", false),
         _ => return None,
     })
+}
+
+/// Intrinsics that never call a function, for operands of up to 64 bits.
+pub(crate) fn is_plain(name: &str) -> bool {
+    matches!(
+        name,
+        "ctlz"
+            | "ctlz_nonzero"
+            | "cttz"
+            | "cttz_nonzero"
+            | "ctpop"
+            | "bswap"
+            | "bitreverse"
+            | "rotate_left"
+            | "rotate_right"
+            | "saturating_add"
+            | "saturating_sub"
+            | "select_unpredictable"
+            | "ptr_offset_from"
+            | "ptr_offset_from_unsigned"
+            | "black_box"
+            | "volatile_load"
+            | "volatile_store"
+            | "carrying_mul_add"
+            | "atomic_load"
+            | "atomic_store"
+            | "atomic_cxchg"
+            | "atomic_cxchgweak"
+            | "atomic_or"
+            | "atomic_and"
+            | "atomic_xor"
+            | "atomic_nand"
+            | "atomic_xadd"
+            | "atomic_xsub"
+            | "atomic_xchg"
+            | "atomic_fence"
+            | "sqrtf32"
+            | "sqrtf64"
+            | "fabsf32"
+            | "fabsf64"
+            | "ceilf32"
+            | "ceilf64"
+            | "floorf32"
+            | "floorf64"
+            | "truncf32"
+            | "truncf64"
+            | "roundf32"
+            | "roundf64"
+            | "round_ties_even_f32"
+            | "round_ties_even_f64"
+            | "fmaf32"
+            | "fmaf64"
+            | "minimum_number_nsz_f32"
+            | "minimum_number_nsz_f64"
+            | "maximum_number_nsz_f32"
+            | "maximum_number_nsz_f64"
+            | "simd_add"
+            | "simd_sub"
+            | "simd_mul"
+            | "simd_and"
+            | "simd_or"
+            | "simd_xor"
+            | "simd_eq"
+            | "simd_ne"
+            | "simd_lt"
+            | "simd_le"
+            | "simd_gt"
+            | "simd_ge"
+            | "simd_shl"
+            | "simd_shr"
+            | "simd_cast"
+            | "simd_neg"
+            | "simd_div"
+            | "simd_fma"
+            | "simd_relaxed_fma"
+            | "simd_fabs"
+            | "simd_ceil"
+            | "simd_floor"
+            | "simd_trunc"
+            | "simd_round"
+            | "simd_round_ties_even"
+            | "simd_fsqrt"
+            | "simd_maximum_number_nsz"
+            | "simd_minimum_number_nsz"
+            | "simd_bswap"
+            | "simd_bitreverse"
+            | "simd_ctlz"
+            | "simd_cttz"
+            | "simd_ctpop"
+            | "simd_select"
+            | "simd_splat"
+            | "simd_extract"
+            | "simd_insert"
+            | "simd_shuffle"
+            | "simd_saturating_add"
+            | "simd_saturating_sub"
+            | "simd_reduce_min"
+            | "simd_reduce_max"
+            | "simd_reduce_any"
+            | "simd_reduce_all"
+            | "simd_reduce_add_ordered"
+            | "simd_reduce_add_unordered"
+    )
+}
+
+/// Those of them that neither read nor write memory.
+pub(crate) fn only_computes(name: &str) -> bool {
+    is_plain(name)
+        && name != "black_box"
+        && !name.starts_with("volatile_")
+        && !name.starts_with("atomic_")
+}
+
+/// Which argument of an intrinsic is a constant it is made with.
+pub(crate) fn constant_argument(name: &str) -> Option<usize> {
+    match name {
+        "simd_shuffle" => Some(2),
+        "simd_extract" | "simd_insert" => Some(1),
+        _ => None,
+    }
 }
 
 /// Intrinsics whose declaration's own body does what they need.
@@ -204,6 +336,22 @@ impl FnGen<'_, '_, '_> {
                 self.load_lane(b, &right, lane)?;
                 self.assign(&Place::local(r), &Rvalue::BinaryOp(op, copy(a), copy(b)))?;
                 self.store_lane(&result, lane, r)?;
+            }
+            return self.finish_vector(dest, &result);
+        }
+        if let Some(op) = lanewise_comparison(name) {
+            let (left, right) = (self.vector(&args[0])?, self.vector(&args[1])?);
+            let result = self.new_vector(output)?;
+            let (a, b) = (self.new_local(left.element)?, self.new_local(left.element)?);
+            let is = self.new_local(Ty::BOOL)?;
+            for lane in 0..left.count {
+                self.load_lane(a, &left, lane)?;
+                self.load_lane(b, &right, lane)?;
+                self.assign(&Place::local(is), &Rvalue::BinaryOp(op, copy(a), copy(b)))?;
+                self.load_scalar(&copy(is), Reg::Rax)?;
+                self.a.neg(Size::B64, Reg::Rax);
+                self.a
+                    .store(Size::from_bytes(result.size), result.lane(lane), Reg::Rax);
             }
             return self.finish_vector(dest, &result);
         }

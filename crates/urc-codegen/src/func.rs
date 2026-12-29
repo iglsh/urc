@@ -182,6 +182,10 @@ pub(crate) struct FnGen<'c, 'a, 'h> {
     pub(crate) dirty: Vec<Local>,
     /// How often each local is read as a whole, and its second field.
     pub(crate) reads: Vec<[u32; 2]>,
+    /// What the last statement compared, if the flags still tell.
+    pub(crate) tested: Option<(Local, Cond)>,
+    /// The local that all of is about to be written, if what it has now doesn't matter.
+    pub(crate) fresh: Option<Local>,
     /// Failed assertions, to be emitted after everything else.
     pub(crate) cold: Vec<(Label, Terminator, Scope)>,
     saved: (u8, u8),
@@ -220,6 +224,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             shadows: Vec::new(),
             dirty: Vec::new(),
             reads: Vec::new(),
+            tested: None,
+            fresh: None,
             cold: Vec::new(),
             saved: (0, 0),
             mono_types: RefCell::new(urc_span::FxHashMap::default()),
@@ -433,6 +439,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 }
             }
         }
+        if self.cx.release && self.arm() {
+            let size = |ty| self.layout(ty).map(|layout| layout.size).ok();
+            if let Some(shaped) = hyprlift::shape(&self.body, &size) {
+                self.body = Arc::new(shaped);
+            }
+        }
         let body = self.body.clone();
         let symbol = self.cx.symbol_for(self.inst);
         let global = self.cx.is_exported(self.inst);
@@ -451,10 +463,20 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let homes = if self.arm() {
-            homes::assign(&body, &self.tys, &layouts)
+            let plain = |call: &TerminatorKind| self.cx.is_plain_intrinsic(&body, call);
+            let vector = |ty: Ty| self.vector_bytes(ty);
+            homes::assign(&body, &self.tys, &layouts, &plain, &vector)
         } else {
             homes::Homes::default()
         };
+        if let Ok(filter) = std::env::var("URC_DEBUG_LIFT")
+            && symbol.as_str().contains(&filter)
+        {
+            eprintln!("// {symbol}\n{}", urc_mir::print::body_to_string(&body));
+            for (local, home) in homes.of.iter().enumerate() {
+                eprintln!("// _{local}: {home:?}");
+            }
+        }
         self.shadows = vec![None; self.tys.len()];
         self.saved = (homes.saved as u8, homes.saved_floats as u8);
         // Prologue; the frame size is patched in at the end.
@@ -504,6 +526,8 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
             let last = bb.stmts.len().wrapping_sub(1);
             let mut fused = false;
+            // A block can be reached with any flags.
+            self.tested = None;
             for (at, s) in bb.stmts.iter().enumerate() {
                 // MIR locals own all values that survive a statement. Emitter
                 // spills, aggregate copies and call snapshots can reuse space.
@@ -985,6 +1009,19 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     };
                     let pointee = self.pointee(ty)?;
                     projection = &projection[at + 1..];
+                    // Elements don't have any.
+                    let element = matches!(
+                        projection,
+                        [
+                            PlaceElem::Index(_)
+                                | PlaceElem::ConstantIndex {
+                                    from_end: false,
+                                    ..
+                                },
+                            ..
+                        ]
+                    );
+                    let meta = meta.filter(|_| !element);
                     if let Some(meta) = meta {
                         // Taking a subslice changes it.
                         self.a.mov_rr(Size::B64, regs.meta, meta);
@@ -1118,7 +1155,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         }
                         _ => return Err("index local without a slot".into()),
                     };
-                    if self.arm() && stride.count_ones() == 1 {
+                    if self.arm() && stride > 0 {
                         let base = match pr.base {
                             Base::Reg(base) => base,
                             Base::Rbp => {
@@ -1127,7 +1164,11 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                             }
                         };
                         let shift = stride.trailing_zeros();
-                        self.arm_asm().add_shifted(regs.addr, base, index, shift);
+                        if stride.count_ones() == 1 {
+                            self.arm_asm().add_shifted(regs.addr, base, index, shift);
+                        } else {
+                            self.arm_asm().scaled(regs.addr, index, stride as u64, base);
+                        }
                     } else {
                         self.make_reg_based(&mut pr, regs);
                         if index != regs.scratch {
@@ -1303,6 +1344,10 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         }
                         Some(Held::Float(x, double)) => {
                             self.a.store_f(double, dst, x);
+                            return Ok(());
+                        }
+                        Some(Held::Vector(x, bytes)) => {
+                            self.arm_asm().store_vector(dst, x, bytes);
                             return Ok(());
                         }
                         None if p.is_local() => {
@@ -1572,6 +1617,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         match op {
             Operand::Constant(_) => {
                 let v = self.constant_bits(op)?;
+                if self.arm() && self.arm_asm().float_imm(double, x, v as u64) {
+                    return Ok(double);
+                }
                 self.a.mov_ri(Reg::Rax, v as u64);
                 self.a.movq_to_xmm(double, x, Reg::Rax);
             }
@@ -1581,6 +1629,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                         Held::Float(from, _) if from == x => {}
                         Held::Float(from, _) => self.arm_asm().mov_f(double, x, from),
                         Held::Int(part) => self.a.movq_to_xmm(double, x, part.reg),
+                        Held::Vector(from, _) => self.arm_asm().mov_vector(x, from),
                     }
                     return Ok(double);
                 }
@@ -1595,7 +1644,18 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     // Statements
 
     fn statement(&mut self, s: &Statement) -> Result<(), String> {
+        let tested = self.tested.take();
+        if let StatementKind::Assign(place, value) = &s.kind
+            && place.is_local()
+        {
+            let mut read = false;
+            urc_mir::visit::rvalue_places(value, &mut |from, _| read |= from.mentions(place.local));
+            self.fresh = (!read).then_some(place.local);
+        }
         match &s.kind {
+            StatementKind::Assign(p, Rvalue::Select(operands)) => {
+                self.scalar_select(p, operands, tested)?;
+            }
             StatementKind::Assign(p, rv) => self.assign(p, rv)?,
             StatementKind::SetDiscriminant(p, v) => {
                 let d = self.place(p, DEST)?;
@@ -1603,6 +1663,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
             StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => {}
         }
+        self.fresh = None;
         self.settle();
         Ok(())
     }
@@ -1647,6 +1708,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 Ok(())
             }
             Rvalue::BinaryOp(op, a, b) => self.binary(p, *op, a, b, dl.size, false),
+            Rvalue::Select(_) => Err("select outside of a statement".into()),
             Rvalue::BytesEq(a, b) => self.bytes_eq(p, a, b),
             Rvalue::CheckedBinaryOp(op, a, b) => self.binary(p, *op, a, b, dl.size, true),
             Rvalue::UnaryOp(op, a) => self.unary(p, *op, a, dty),
@@ -1680,6 +1742,22 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 Ok(())
             }
             Rvalue::Len(sp) => {
+                // The length of a slice is there already.
+                if let [PlaceElem::Deref] = sp.projection.as_slice()
+                    && let Loc::Home(Home::Two(_, length)) = self.loc[sp.local.index()]
+                {
+                    return match self.held(p) {
+                        Some(held) => {
+                            self.store_held(held, length.reg);
+                            Ok(())
+                        }
+                        None => {
+                            let d = self.place(p, DEST)?;
+                            self.a.store(Size::B64, d.mem(0), length.reg);
+                            Ok(())
+                        }
+                    };
+                }
                 let src = self.place(sp, SRC)?;
                 match (*src.ty.kind(), src.meta) {
                     (TyKind::Array(_, n), _) => {
@@ -2345,6 +2423,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
 
     fn unary(&mut self, p: &Place, op: UnOp, a: &Operand, ty: Ty) -> Result<(), String> {
         if ty.is_float() {
+            if self.arm() && op == UnOp::Neg && matches!(ty, Ty::F32 | Ty::F64) {
+                return self.negate_float(p, a);
+            }
             let double = self.load_float(a, Xmm(0))?;
             if op == UnOp::Neg {
                 // Flip the sign bit.
@@ -2357,8 +2438,18 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             return Err("`!` on a float".into());
         }
         if op == UnOp::PtrMetadata {
+            if let Some(from) = a.place().filter(|from| from.is_local())
+                && let Loc::Home(Home::Two(_, metadata)) = self.loc[from.local.index()]
+                && let Some(held) = self.held(p)
+            {
+                self.store_held(held, metadata.reg);
+                return Ok(());
+            }
             let (Operand::Copy(sp) | Operand::Move(sp)) = a else {
-                return Err("metadata of a constant".into());
+                let slot = self.alloc(16, 8);
+                self.store_operand(mem(Reg::Rbp, slot), a, 16)?;
+                self.a.load(Size::B64, Reg::Rax, mem(Reg::Rbp, slot + 8));
+                return self.store_result(p, 8);
             };
             if let (Loc::Home(Home::Two(_, metadata)), true) =
                 (self.loc[sp.local.index()], sp.is_local())
@@ -2410,7 +2501,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     fn cast(&mut self, p: &Place, kind: CastKind, a: &Operand, to: Ty) -> Result<(), String> {
         let from = self.operand_ty(a);
         let tl = self.layout(to)?;
-        if self.arm() && self.scalar_cast(p, kind, a, &tl)? {
+        if self.arm() && self.scalar_cast(p, kind, a, (to, &tl))? {
             return Ok(());
         }
         match kind {
@@ -2629,12 +2720,51 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     fn unsize(&mut self, p: &Place, a: &Operand, from: Ty, to: Ty) -> Result<(), String> {
         let from_layout = self.layout(from)?;
         let to_layout = self.layout(to)?;
+        let pointee = |ty: Ty| match *ty.kind() {
+            TyKind::Ref(inner, _) | TyKind::RawPtr(inner, _) => Some(inner),
+            _ => None,
+        };
+        if self.arm()
+            && from_layout.size == 8
+            && let (Some(old), Some(new)) = (pointee(from), pointee(to))
+            && let TyKind::Slice(_) | TyKind::Dynamic(_) = new.kind()
+        {
+            let address = self.int(a, Reg::Rax)?;
+            if let Some(Home::Two(first, second)) = self.home(p).filter(|_| p.is_local()) {
+                self.a.mov_rr(Size::B64, first.reg, address);
+                return self.unsized_part(second.reg, old, new);
+            }
+            let d = self.place(p, DEST)?;
+            self.a.store(Size::B64, d.mem(0), address);
+            self.unsized_part(Reg::Rax, old, new)?;
+            self.a.store(Size::B64, d.mem(8), Reg::Rax);
+            return Ok(());
+        }
         let src = self.alloc(from_layout.size, from_layout.align);
         self.store_operand(mem(Reg::Rbp, src), a, from_layout.size)?;
         let dst = self.alloc(to_layout.size, to_layout.align);
         self.unsize_value(mem(Reg::Rbp, dst), mem(Reg::Rbp, src), from, to)?;
         let d = self.place(p, DEST)?;
         self.copy_mem(d.mem(0), mem(Reg::Rbp, dst), to_layout.size);
+        Ok(())
+    }
+
+    /// The length or the vtable that a pointer gets with an unsized type.
+    fn unsized_part(&mut self, to: Reg, from_ty: Ty, to_ty: Ty) -> Result<(), String> {
+        match (*from_ty.kind(), *to_ty.kind()) {
+            (TyKind::Array(_, n), TyKind::Slice(_)) => {
+                self.a.mov_ri(to, self.cx.eval_const(n)? as u64);
+            }
+            (_, TyKind::Dynamic(object)) if !matches!(from_ty.kind(), TyKind::Dynamic(_)) => {
+                let symbol = self.cx.vtable_symbol(from_ty, object)?;
+                self.a.lea_rip(to, symbol, 0);
+            }
+            _ => {
+                return Err(format!(
+                    "unsizing to `{to_ty}` isn't supported yet (trait objects)"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -2779,20 +2909,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         }
         self.a.load(Size::B64, Reg::Rax, src);
         self.a.store(Size::B64, dst, Reg::Rax);
-        match (*src_pointee.kind(), *dst_pointee.kind()) {
-            (TyKind::Array(_, n), TyKind::Slice(_)) => {
-                self.a.mov_ri(Reg::Rax, self.cx.eval_const(n)? as u64);
-            }
-            (_, TyKind::Dynamic(object)) if !matches!(src_pointee.kind(), TyKind::Dynamic(_)) => {
-                let symbol = self.cx.vtable_symbol(src_pointee, object)?;
-                self.a.lea_rip(Reg::Rax, symbol, 0);
-            }
-            _ => {
-                return Err(format!(
-                    "unsizing to `{dst_pointee}` isn't supported yet (trait objects)"
-                ));
-            }
-        }
+        self.unsized_part(Reg::Rax, src_pointee, dst_pointee)?;
         self.a.store(
             Size::B64,
             Mem {
@@ -2974,6 +3091,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     };
                     let ft = self.operand_ty(op);
                     let size = self.layout(ft)?.size;
+                    if self.arm() && self.store_part(p, off, op, size)? {
+                        continue;
+                    }
                     let tmp = self.alloc(size, 8);
                     self.store_operand(mem(Reg::Rbp, tmp), op, size)?;
                     let d = self.place(p, DEST)?;
@@ -2989,6 +3109,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 let el = self.layout(self.mono(*elem))?;
                 let stride = el.size.next_multiple_of(el.align) as i32;
                 for (i, op) in ops.iter().enumerate() {
+                    if self.arm() && self.store_part(p, i as i32 * stride, op, el.size)? {
+                        continue;
+                    }
                     let tmp = self.alloc(el.size, el.align);
                     self.store_operand(mem(Reg::Rbp, tmp), op, el.size)?;
                     let d = self.place(p, DEST)?;
@@ -3026,6 +3149,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     let off = dl.field_offset(i) as i32;
                     let ft = self.operand_ty(op);
                     let size = self.layout(ft)?.size;
+                    if self.arm() && self.store_part(p, off, op, size)? {
+                        continue;
+                    }
                     let tmp = self.alloc(size, 8);
                     self.store_operand(mem(Reg::Rbp, tmp), op, size)?;
                     let d = self.place(p, DEST)?;
@@ -3046,6 +3172,18 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
     }
 
     fn terminator(&mut self, t: &Terminator) -> Result<(), String> {
+        self.fresh = match &t.kind {
+            TerminatorKind::Call {
+                destination, args, ..
+            } if destination.is_local() => {
+                let read = |arg: &Operand| {
+                    let place = arg.place();
+                    place.is_some_and(|place| place.mentions(destination.local))
+                };
+                (!args.iter().any(read)).then_some(destination.local)
+            }
+            _ => None,
+        };
         match &t.kind {
             TerminatorKind::Goto(b) => self.jump(*b),
             TerminatorKind::SwitchInt {
@@ -3359,6 +3497,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             Loc::Home(Home::One(a)) => fits(a),
             Loc::Home(Home::Two(a, b)) => fits(a) || fits(b),
             Loc::Home(Home::Float(_, double)) => (offset, size) == (0, if double { 8 } else { 4 }),
+            Loc::Home(Home::Vector(_, bytes)) => crate::vector::is_half(bytes, offset, size),
             _ => false,
         }
     }
@@ -3482,6 +3621,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 }
                 if let InstanceKind::Foreign(_) = inst.kind {
                     let symbol = self.cx.symbol_for(inst);
+                    if self.arm()
+                        && symbol.as_str().starts_with("llvm.")
+                        && self.neon_call(symbol.as_str(), args, dest)?
+                    {
+                        return Ok(());
+                    }
                     match symbol.as_str() {
                         "llvm.aarch64.crc32b"
                         | "llvm.aarch64.crc32h"
@@ -3525,129 +3670,6 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                                 symbol.as_str().starts_with("llvm.aarch64.crc32c"),
                             );
                             return self.store_result(dest, 4);
-                        }
-                        "llvm.aarch64.crypto.sha1c"
-                        | "llvm.aarch64.crypto.sha1h"
-                        | "llvm.aarch64.crypto.sha1m"
-                        | "llvm.aarch64.crypto.sha1p"
-                        | "llvm.aarch64.crypto.sha1su0"
-                        | "llvm.aarch64.crypto.sha1su1"
-                        | "llvm.aarch64.crypto.sha256h"
-                        | "llvm.aarch64.crypto.sha256h2"
-                        | "llvm.aarch64.crypto.sha256su0"
-                        | "llvm.aarch64.crypto.sha256su1"
-                        | "llvm.aarch64.crypto.sha512h"
-                        | "llvm.aarch64.crypto.sha512h2"
-                        | "llvm.aarch64.crypto.sha512su0"
-                        | "llvm.aarch64.crypto.sha512su1"
-                        | "llvm.aarch64.neon.addp.v2i32"
-                        | "llvm.aarch64.neon.uaddlp.v4i32.v8i16"
-                        | "llvm.aarch64.neon.uaddlp.v8i16.v16i8"
-                        | "llvm.aarch64.neon.tbl1.v16i8"
-                        | "llvm.aarch64.neon.pmull64" => {
-                            let (size, count, instruction) = match symbol.as_str() {
-                                "llvm.aarch64.crypto.sha1c" => (16, 3, 0x5e1d03fe),
-                                "llvm.aarch64.crypto.sha1h" => (4, 1, 0x5e280bde),
-                                "llvm.aarch64.crypto.sha1m" => (16, 3, 0x5e1d23fe),
-                                "llvm.aarch64.crypto.sha1p" => (16, 3, 0x5e1d13fe),
-                                "llvm.aarch64.crypto.sha1su0" => (16, 3, 0x5e1d33fe),
-                                "llvm.aarch64.crypto.sha1su1" => (16, 2, 0x5e281bfe),
-                                "llvm.aarch64.crypto.sha256h" => (16, 3, 0x5e1d43fe),
-                                "llvm.aarch64.crypto.sha256h2" => (16, 3, 0x5e1d53fe),
-                                "llvm.aarch64.crypto.sha256su0" => (16, 2, 0x5e282bfe),
-                                "llvm.aarch64.crypto.sha256su1" => (16, 3, 0x5e1d63fe),
-                                "llvm.aarch64.crypto.sha512h" => (16, 3, 0xce7d83fe),
-                                "llvm.aarch64.crypto.sha512h2" => (16, 3, 0xce7d87fe),
-                                "llvm.aarch64.crypto.sha512su0" => (16, 2, 0xcec083fe),
-                                "llvm.aarch64.crypto.sha512su1" => (16, 3, 0xce7d8bfe),
-                                "llvm.aarch64.neon.addp.v2i32" => (8, 2, 0x0ebfbfde),
-                                "llvm.aarch64.neon.uaddlp.v4i32.v8i16" => (16, 1, 0x6e602bde),
-                                "llvm.aarch64.neon.tbl1.v16i8" => (16, 2, 0x4e1f03de),
-                                "llvm.aarch64.neon.pmull64" => (16, 2, 0x0effe3de),
-                                _ => (16, 1, 0x6e202bde),
-                            };
-                            let input_size = |index: usize| match symbol.as_str() {
-                                "llvm.aarch64.neon.pmull64" => 8,
-                                // The hash's fifth word.
-                                "llvm.aarch64.crypto.sha1c"
-                                | "llvm.aarch64.crypto.sha1m"
-                                | "llvm.aarch64.crypto.sha1p"
-                                    if index == 1 =>
-                                {
-                                    4
-                                }
-                                _ => size,
-                            };
-                            let output_ty =
-                                self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, dest));
-                            if !self.arm()
-                                || args.len() != count
-                                || self.layout(output_ty)?.size != size
-                                || args.iter().enumerate().any(|(index, arg)| {
-                                    !self
-                                        .layout(self.operand_ty(arg))
-                                        .is_ok_and(|layout| layout.size == input_size(index))
-                                })
-                            {
-                                return Err("invalid ARM NEON intrinsic signature".into());
-                            }
-                            let mut sources = Vec::with_capacity(count);
-                            for (index, argument) in args.iter().enumerate() {
-                                let bytes = input_size(index);
-                                let slot = self.alloc(bytes, 16);
-                                self.store_operand(mem(Reg::Rbp, slot), argument, bytes)?;
-                                sources.push((mem(Reg::Rbp, slot), bytes));
-                            }
-                            let result = self.alloc(size, 16);
-                            let Asm::Arm(a) = &mut self.a else {
-                                unreachable!()
-                            };
-                            a.neon_operation(mem(Reg::Rbp, result), &sources, size, instruction);
-                            let destination = self.place(dest, DEST)?;
-                            self.copy_mem(destination.mem(0), mem(Reg::Rbp, result), size);
-                            return Ok(());
-                        }
-                        "llvm.aarch64.neon.sqdmulh.v2i32"
-                        | "llvm.aarch64.neon.sqdmulh.v4i32"
-                        | "llvm.aarch64.neon.sqdmulh.v8i16"
-                        | "llvm.aarch64.neon.umaxp.v16i8" => {
-                            let (size, opcode) = match symbol.as_str() {
-                                "llvm.aarch64.neon.sqdmulh.v2i32" => (8, 0x0ea0b400),
-                                "llvm.aarch64.neon.sqdmulh.v4i32" => (16, 0x4ea0b400),
-                                "llvm.aarch64.neon.sqdmulh.v8i16" => (16, 0x4e60b400),
-                                _ => (16, 0x6e20a400),
-                            };
-                            let output_ty =
-                                self.mono(urc_mir::mono::place_ty(self.cx.tcx, &self.body, dest));
-                            if !self.arm()
-                                || args.len() != 2
-                                || self.layout(output_ty)?.size != size
-                                || args.iter().any(|arg| {
-                                    !self
-                                        .layout(self.operand_ty(arg))
-                                        .is_ok_and(|layout| layout.size == size)
-                                })
-                            {
-                                return Err("invalid ARM NEON binary intrinsic signature".into());
-                            }
-                            let left = self.alloc(size, 16);
-                            let right = self.alloc(size, 16);
-                            let result = self.alloc(size, 16);
-                            self.store_operand(mem(Reg::Rbp, left), &args[0], size)?;
-                            self.store_operand(mem(Reg::Rbp, right), &args[1], size)?;
-                            let Asm::Arm(a) = &mut self.a else {
-                                unreachable!()
-                            };
-                            a.neon_binary(
-                                mem(Reg::Rbp, result),
-                                mem(Reg::Rbp, left),
-                                mem(Reg::Rbp, right),
-                                size,
-                                opcode,
-                            );
-                            let destination = self.place(dest, DEST)?;
-                            self.copy_mem(destination.mem(0), mem(Reg::Rbp, result), size);
-                            return Ok(());
                         }
                         "llvm.aarch64.isb" | "llvm.aarch64.dmb" | "llvm.aarch64.dsb" => {
                             if args.len() != 1 {
@@ -4118,7 +4140,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     if matches!(size, 1 | 2 | 4 | 8)
                         && count > 0
                         && count <= 64
-                        && self.layout(ty)?.size == size * count
+                        && self.layout(ty)?.size >= size * count
                     {
                         return Ok((element, count, size));
                     }
@@ -4126,6 +4148,37 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             }
         }
         Err(format!("unsupported SIMD layout `{ty}`"))
+    }
+
+    /// The bytes of a vector that has to be a constant.
+    pub(crate) fn constant_vector(&self, operand: &Operand) -> Result<Vec<u8>, String> {
+        const NOT_CONSTANT: &str = "argument must be a constant vector";
+        let Operand::Constant(constant) = operand else {
+            return Err(NOT_CONSTANT.into());
+        };
+        let ty = self.mono(constant.ty);
+        let image = match &constant.kind {
+            ConstValue::Expr(body, expr, args) => {
+                let args = args.unwrap_or(self.inst.args);
+                self.cx.const_expr_image(*body, *expr, ty, args)?
+            }
+            ConstValue::Item(def, args) => {
+                let args = args.subst(self.inst.args);
+                let (def, args) = match self.cx.resolve(*def, args) {
+                    Some(Instance {
+                        kind: InstanceKind::Item(def),
+                        args,
+                    }) => (def, args),
+                    _ => (*def, args),
+                };
+                self.cx.const_item_image(def, args, ty)?
+            }
+            _ => return Err(NOT_CONSTANT.into()),
+        };
+        if !image.relocs.is_empty() {
+            return Err(NOT_CONSTANT.into());
+        }
+        Ok(image.bytes.to_vec())
     }
 
     /// Constant-required intrinsics accept literals, const items and inline consts.
@@ -4405,6 +4458,12 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
         dest: &Place,
         span: Span,
     ) -> Result<(), String> {
+        if self.arm()
+            && (self.scalar_intrinsic(name, iargs, args, dest)?
+                || self.vector_intrinsic(name, args, dest)?)
+        {
+            return Ok(());
+        }
         let function = name
             .strip_suffix("f32")
             .or_else(|| name.strip_suffix("f64"))
@@ -4882,6 +4941,9 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             | "simd_gt" | "simd_ge" => {
                 let source_ty = self.operand_ty(&args[0]);
                 let (element, count, size) = self.simd_shape(source_ty)?;
+                if element.is_float() {
+                    return self.composed_intrinsic(name, def, iargs, args, dest, span);
+                }
                 if !element.is_integral() {
                     return Err(format!("{name} with non-integer lanes"));
                 }
@@ -4962,37 +5024,20 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 {
                     return Err("SIMD shuffle input/output shape mismatch".into());
                 }
-                let Operand::Constant(index) = &args[2] else {
-                    return Err("SIMD shuffle indices must be a constant vector".into());
-                };
-                let indices = match &index.kind {
-                    ConstValue::Expr(body, expr, args) => {
-                        let args = args.unwrap_or(self.inst.args);
-                        self.cx.const_expr_image(*body, *expr, index_ty, args)?
-                    }
-                    ConstValue::Item(def, args) => {
-                        let args = args.subst(self.inst.args);
-                        let (def, args) = match self.cx.resolve(*def, args) {
-                            Some(Instance {
-                                kind: InstanceKind::Item(def),
-                                args,
-                            }) => (def, args),
-                            _ => (*def, args),
-                        };
-                        self.cx.const_item_image(def, args, index_ty)?
-                    }
-                    _ => return Err("SIMD shuffle indices must be a constant vector".into()),
-                };
-                if !indices.relocs.is_empty() || indices.bytes.len() as u64 != output_count * 4 {
+                let indices = self.constant_vector(&args[2])?;
+                if (indices.len() as u64) < output_count * 4 {
                     return Err("invalid SIMD shuffle index representation".into());
                 }
                 let indices: Vec<_> = indices
-                    .bytes
                     .chunks_exact(4)
+                    .take(output_count as usize)
                     .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64)
                     .collect();
                 if indices.iter().any(|&index| index >= input_count * 2) {
                     return Err("SIMD shuffle index out of bounds".into());
+                }
+                if self.arm() && self.vector_shuffle(args, dest, output_ty, &indices)? {
+                    return Ok(());
                 }
                 let input = self.alloc(input_count * size * 2, 16);
                 let output = self.alloc(output_count * size, 16);
@@ -5695,6 +5740,7 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
             "write_bytes" => {
                 // Save all operands before loading ABI registers: an operand's
                 // address calculation may itself use those registers.
+                let size = self.layout(iargs.ty(0))?.size;
                 let mut slots = Vec::new();
                 for arg in args {
                     let slot = self.alloc(8, 8);
@@ -5702,7 +5748,6 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     self.a.store(Size::B64, mem(Reg::Rbp, slot), Reg::Rax);
                     slots.push(slot);
                 }
-                let size = self.layout(iargs.ty(0))?.size;
                 let registers = self.arg_regs();
                 self.a
                     .load(Size::B64, registers[2], mem(Reg::Rbp, slots[2]));
@@ -5716,6 +5761,16 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                 Ok(())
             }
             "copy" | "copy_nonoverlapping" => {
+                let size = self.layout(iargs.ty(0))?.size;
+                if self.arm()
+                    && name == "copy_nonoverlapping"
+                    && let Some(bytes) = crate::inline::small_copy(&args[2], size)
+                {
+                    let (from, to) = self.ints(&args[0], &args[1])?;
+                    self.a.mov_rr(Size::B64, Reg::Rdx, from);
+                    self.copy_mem(mem(to, 0), mem(Reg::Rdx, 0), bytes);
+                    return Ok(());
+                }
                 let mut slots = Vec::new();
                 for arg in args {
                     let slot = self.alloc(8, 8);
@@ -5723,7 +5778,6 @@ impl<'c, 'a, 'h> FnGen<'c, 'a, 'h> {
                     self.a.store(Size::B64, mem(Reg::Rbp, slot), Reg::Rax);
                     slots.push(slot);
                 }
-                let size = self.layout(iargs.ty(0))?.size;
                 let registers = self.arg_regs();
                 self.a
                     .load(Size::B64, registers[2], mem(Reg::Rbp, slots[2]));

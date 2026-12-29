@@ -8,6 +8,7 @@
 use crate::CodegenCx;
 use std::sync::Arc;
 use urc_hir as hir;
+use urc_mir::layout::Abi;
 use urc_mir::mir::*;
 use urc_mir::mono::{Instance, InstanceKind};
 use urc_mir::visit;
@@ -173,12 +174,8 @@ impl CodegenCx<'_, '_> {
                     && let hir::ItemKind::Fn(function) = &item.kind
                 {
                     let attrs = &item.attrs;
-                    let internal = |attr: &urc_span::Symbol| {
-                        matches!(
-                            attr.as_str(),
-                            "rustc_std_internal_symbol" | "rustc_nounwind"
-                        )
-                    };
+                    let internal =
+                        |attr: &urc_span::Symbol| attr.as_str() == "rustc_std_internal_symbol";
                     if attrs.inline == Some(hir::InlineAttr::Never)
                         || attrs.cold
                         || attrs.naked
@@ -186,7 +183,6 @@ impl CodegenCx<'_, '_> {
                         || attrs.export_name.is_some()
                         || attrs.rustc.iter().any(internal)
                         || function.sig.c_variadic
-                        || self.nounwind(inst)
                         || self.instance_abi(inst).uses_c_calling_convention()
                         || matches!(
                             self.tcx.hir.name(def).as_str(),
@@ -236,6 +232,16 @@ impl CodegenCx<'_, '_> {
         if body.blocks.iter().any(asm) {
             return false;
         }
+        // Its own frame is what stops a panic.
+        let panics = |block: &BasicBlockData| {
+            let terminator = block.terminator.as_ref();
+            terminator.is_some_and(|terminator| {
+                terminator.kind.may_unwind() && !self.is_plain_intrinsic(body, &terminator.kind)
+            })
+        };
+        if self.nounwind(inst) && body.blocks.iter().any(panics) {
+            return false;
+        }
         let hint = match inst.kind {
             InstanceKind::Item(def) => {
                 let item = self.tcx.hir.get_item(def);
@@ -252,6 +258,134 @@ impl CodegenCx<'_, '_> {
             (_, false) => 20,
         };
         cost(body) <= limit
+    }
+
+    /// Whether a call is of an intrinsic that is a few instructions without a call. Nothing
+    /// panics there, and all registers but those of the emitter stay as they are.
+    pub(crate) fn is_plain_intrinsic(&self, body: &Body, call: &TerminatorKind) -> bool {
+        let TerminatorKind::Call {
+            func: Operand::Constant(func),
+            args,
+            ..
+        } = call
+        else {
+            return false;
+        };
+        let TyKind::FnDef(def, fn_args) = *func.ty.kind() else {
+            return false;
+        };
+        let small = |operand: &Operand| match operand {
+            Operand::Constant(constant) => {
+                matches!(constant.kind, ConstValue::Scalar(_) | ConstValue::ZeroSized)
+            }
+            Operand::Copy(place) | Operand::Move(place) => {
+                let ty = urc_mir::mono::place_ty(self.tcx, body, place);
+                !matches!(ty, Ty::I128 | Ty::U128)
+            }
+        };
+        let constant = match self.resolve(def, fn_args) {
+            Some(Instance {
+                kind: InstanceKind::Intrinsic(def),
+                ..
+            }) => {
+                let name = self.tcx.hir.name(def);
+                if name.as_str() == "copy_nonoverlapping" {
+                    let size = self.lcx.layout_of(fn_args.ty(0)).map(|layout| layout.size);
+                    return size.is_ok_and(|size| small_copy(&args[2], size).is_some());
+                }
+                if !crate::intrinsics::is_plain(name.as_str()) {
+                    return false;
+                }
+                // Some of those from and to floats are calls.
+                let ints = || (0..2).all(|index| self.is_vector_of_ints(fn_args.ty(index)));
+                if name.as_str() == "simd_cast" && !ints() {
+                    return false;
+                }
+                crate::intrinsics::constant_argument(name.as_str())
+            }
+            Some(
+                inst @ Instance {
+                    kind: InstanceKind::Foreign(_),
+                    ..
+                },
+            ) => {
+                let symbol = self.symbol_for(inst);
+                if !crate::neon::is_instruction(symbol.as_str()) {
+                    return false;
+                }
+                None
+            }
+            _ => return false,
+        };
+        let mut args = args.iter().enumerate();
+        args.all(|(index, arg)| Some(index) == constant || small(arg))
+    }
+
+    fn only_computes(&self, call: &TerminatorKind) -> bool {
+        let TerminatorKind::Call {
+            func: Operand::Constant(func),
+            ..
+        } = call
+        else {
+            return false;
+        };
+        let TyKind::FnDef(def, fn_args) = *func.ty.kind() else {
+            return false;
+        };
+        matches!(
+            self.resolve(def, fn_args),
+            Some(Instance { kind: InstanceKind::Intrinsic(def), .. })
+                if crate::intrinsics::only_computes(self.tcx.hir.name(def).as_str())
+        )
+    }
+
+    fn is_vector_of_ints(&self, ty: Ty) -> bool {
+        let TyKind::Adt(def, args) = *ty.kind() else {
+            return false;
+        };
+        let adt = self.tcx.adt_def(def);
+        adt.repr.simd
+            && adt.non_enum_variant().fields.first().is_some_and(|field| {
+                let field = field.ty.subst(args);
+                matches!(*field.kind(), TyKind::Array(element, _) if element.is_integral())
+            })
+    }
+
+    /// The statement for a copy of one value, or none.
+    fn replace_call(&self, call: &TerminatorKind) -> Option<Option<StatementKind>> {
+        let TerminatorKind::Call {
+            func: Operand::Constant(func),
+            args,
+            ..
+        } = call
+        else {
+            return None;
+        };
+        let [from, to, Operand::Constant(count)] = args.as_slice() else {
+            return None;
+        };
+        let ConstValue::Scalar(count @ (0 | 1)) = count.kind else {
+            return None;
+        };
+        let TyKind::FnDef(def, fn_args) = *func.ty.kind() else {
+            return None;
+        };
+        let Some(Instance {
+            kind: InstanceKind::Intrinsic(def),
+            ..
+        }) = self.resolve(def, fn_args)
+        else {
+            return None;
+        };
+        if self.tcx.hir.name(def).as_str() != "copy_nonoverlapping" {
+            return None;
+        }
+        if count == 0 {
+            return Some(None);
+        }
+        // Between two places in memory this copies all bytes, also those between fields.
+        let value = Rvalue::Use(Operand::Copy(from.place()?.deref()));
+        Some(Some(StatementKind::Assign(to.place()?.deref(), value)))
     }
 
     fn inline_calls(&self, body: &mut Body, calls: &[(BasicBlock, Instance)]) {
@@ -274,6 +408,9 @@ impl CodegenCx<'_, '_> {
         let context = hyprlift::simplify::Context {
             tcx: self.tcx,
             pointer_width: self.tcx.pointer_width,
+            size: &|ty| self.lcx.layout_of(ty).map(|layout| layout.size).ok(),
+            replace_call: &|call| self.replace_call(call),
+            only_computes: &|call| self.only_computes(call),
         };
         hyprlift::simplify::simplify(body, &context, self.release);
     }
@@ -438,24 +575,27 @@ impl CodegenCx<'_, '_> {
                         continue;
                     }
                     // Before anything else turns into a constant.
-                    let index_argument = match name.as_str() {
-                        "simd_shuffle" => 2,
-                        "simd_extract" | "simd_insert" => 1,
-                        _ => usize::MAX,
-                    };
-                    if args
-                        .get(index_argument)
+                    if crate::intrinsics::constant_argument(name.as_str())
+                        .and_then(|index| args.get(index))
                         .is_some_and(|arg| arg.place().is_some())
                     {
                         return Err("intrinsic argument must be constant".into());
                     }
-                    let Some(target) = *target else { continue };
+                    let Some(target) = *target else {
+                        if name.as_str() == "unreachable" && self.release {
+                            let kind = TerminatorKind::Unreachable;
+                            body.blocks[index].terminator = Some(Terminator { kind, span });
+                        }
+                        continue;
+                    };
+                    let (args, destination) = (args.clone(), destination.clone());
                     let lowered =
-                        self.intrinsic_statement(body, name.as_str(), fn_args, args, destination);
-                    if let Some(statement) = lowered {
+                        self.intrinsic_statements(body, name.as_str(), fn_args, &args, destination);
+                    if let Some(statements) = lowered {
                         let block = &mut body.blocks[index];
-                        let statement = statement.map(|kind| Statement { kind, span });
-                        block.stmts.extend(statement);
+                        let statements = statements.into_iter();
+                        let statements = statements.map(|kind| Statement { kind, span });
+                        block.stmts.extend(statements);
                         let kind = TerminatorKind::Goto(target);
                         block.terminator = Some(Terminator { kind, span });
                     }
@@ -502,6 +642,108 @@ impl CodegenCx<'_, '_> {
         })
     }
 
+    /// The statements an intrinsic is equal to.
+    fn intrinsic_statements(
+        &self,
+        body: &mut Body,
+        name: &str,
+        fn_args: Args,
+        args: &[Operand],
+        destination: Place,
+    ) -> Option<Vec<StatementKind>> {
+        match name {
+            // The values are easier to follow than what is behind pointers.
+            "three_way_compare" => {
+                let mut out = Vec::new();
+                let mut value = |operand: &Operand| match operand {
+                    Operand::Copy(place) | Operand::Move(place) if !place.is_local() => {
+                        let ty = urc_mir::mono::place_ty(self.tcx, body, place);
+                        let local = new_local(body, ty);
+                        let value = Rvalue::Use(operand.clone());
+                        out.push(StatementKind::Assign(local.clone(), value));
+                        Operand::Copy(local)
+                    }
+                    _ => operand.clone(),
+                };
+                let (a, b) = (value(&args[0]), value(&args[1]));
+                let value = Rvalue::BinaryOp(BinOp::Cmp, a, b);
+                out.push(StatementKind::Assign(destination, value));
+                Some(out)
+            }
+            "ptr_offset_from" | "ptr_offset_from_unsigned" => {
+                let size = self.lcx.layout_of(fn_args.ty(0)).ok()?.size;
+                if size == 0 {
+                    return None;
+                }
+                let ty = if name == "ptr_offset_from" {
+                    Ty::ISIZE
+                } else {
+                    Ty::USIZE
+                };
+                let mut new = |ty| new_local(body, ty);
+                let (end, start) = (new(Ty::USIZE), new(Ty::USIZE));
+                let address = |to: &Place, pointer: &Operand| {
+                    let value = Rvalue::Cast(CastKind::PtrToAddr, pointer.clone(), Ty::USIZE);
+                    StatementKind::Assign(to.clone(), value)
+                };
+                let mut out = vec![address(&end, &args[0]), address(&start, &args[1])];
+                let bytes = if ty == Ty::USIZE && size == 1 {
+                    destination.clone()
+                } else {
+                    new(Ty::USIZE)
+                };
+                let value = Rvalue::BinaryOp(BinOp::Sub, Operand::Copy(end), Operand::Copy(start));
+                out.push(StatementKind::Assign(bytes.clone(), value));
+                if bytes == destination {
+                    return Some(out);
+                }
+                let bytes = if ty == Ty::USIZE {
+                    bytes
+                } else {
+                    let signed = new(ty);
+                    let value = Rvalue::Cast(CastKind::IntToInt, Operand::Copy(bytes), ty);
+                    out.push(StatementKind::Assign(signed.clone(), value));
+                    signed
+                };
+                let constant =
+                    |value: u64| Operand::constant(ty, ConstValue::Scalar(value as u128));
+                // It is a multiple of the size.
+                let value = if size.is_power_of_two() {
+                    let count = constant(size.trailing_zeros() as u64);
+                    Rvalue::BinaryOp(BinOp::Shr, Operand::Copy(bytes), count)
+                } else {
+                    Rvalue::BinaryOp(BinOp::Div, Operand::Copy(bytes), constant(size))
+                };
+                out.push(StatementKind::Assign(destination, value));
+                Some(out)
+            }
+            "slice_get_unchecked" => {
+                let pointer = args[0].place()?;
+                let from = urc_mir::mono::place_ty(self.tcx, body, pointer);
+                if matches!(from.kind(), TyKind::RawPtr(..)) && self.mcx.ub_checks {
+                    return None;
+                }
+                let index = new_local(body, Ty::USIZE);
+                let mut element = pointer.deref();
+                element.projection.push(PlaceElem::Index(index.local));
+                let value = match *urc_mir::mono::place_ty(self.tcx, body, &destination).kind() {
+                    TyKind::Ref(_, mutability) => Rvalue::Ref(mutability, element),
+                    TyKind::RawPtr(_, mutability) => Rvalue::RawPtr(mutability, element),
+                    _ => return None,
+                };
+                Some(vec![
+                    StatementKind::Assign(index, Rvalue::Use(args[1].clone())),
+                    StatementKind::Assign(destination, value),
+                ])
+            }
+            _ => {
+                let statement =
+                    self.intrinsic_statement(body, name, fn_args, args, &destination)?;
+                Some(statement.into_iter().collect())
+            }
+        }
+    }
+
     /// The statement an intrinsic is equal to: `Some(None)` if it does nothing.
     fn intrinsic_statement(
         &self,
@@ -531,6 +773,19 @@ impl CodegenCx<'_, '_> {
         let checked = |op| Rvalue::CheckedBinaryOp(op, args[0].clone(), args[1].clone());
         let value = match name {
             "assume" | "cold_path" | "forget" => return Some(None),
+            "assert_inhabited" => {
+                let layout = self.lcx.layout_of(fn_args.ty(0)).ok()?;
+                let inhabited = !matches!(layout.abi, Abi::Uninhabited);
+                return inhabited.then_some(None);
+            }
+            "aggregate_raw_ptr" => match *output.kind() {
+                TyKind::RawPtr(pointee, mutability) if !ty(&args[1]).is_unit() => {
+                    let kind = AggregateKind::RawPtr(pointee, mutability);
+                    Rvalue::Aggregate(kind, args.to_vec())
+                }
+                TyKind::RawPtr(..) => Rvalue::Cast(CastKind::PtrToPtr, args[0].clone(), output),
+                _ => return None,
+            },
             "ub_checks" => scalar(self.mcx.ub_checks as u128),
             "contract_checks" | "is_val_statically_known" => scalar(0),
             "overflow_checks" => scalar(self.mcx.overflow_checks as u128),
@@ -559,7 +814,6 @@ impl CodegenCx<'_, '_> {
             "unchecked_shl" => binary(BinOp::Shl),
             "unchecked_shr" => binary(BinOp::Shr),
             "disjoint_bitor" => binary(BinOp::BitOr),
-            "three_way_compare" => binary(BinOp::Cmp),
             "offset" | "arith_offset" => binary(BinOp::Offset),
             "add_with_overflow" => checked(BinOp::Add),
             "sub_with_overflow" => checked(BinOp::Sub),
@@ -622,6 +876,17 @@ impl CodegenCx<'_, '_> {
         };
         self.const_item_image(def, args, ty)
     }
+}
+
+fn new_local(body: &mut Body, ty: Ty) -> Place {
+    let local = Local(body.locals.len() as u32);
+    body.locals.push(LocalDecl {
+        ty,
+        mutable: true,
+        name: None,
+        span: body.span,
+    });
+    Place::local(local)
 }
 
 /// Roughly how much code a body becomes.
@@ -739,4 +1004,16 @@ fn inlined_caller(own: Caller, outer: Caller, span: Span) -> Caller {
         },
         own => own,
     }
+}
+
+/// How many bytes to copy, if it's known and so few that it takes no function.
+pub(crate) fn small_copy(count: &Operand, size: u64) -> Option<u64> {
+    let Operand::Constant(count) = count else {
+        return None;
+    };
+    let ConstValue::Scalar(count) = count.kind else {
+        return None;
+    };
+    let bytes = u64::try_from(count).ok()?.checked_mul(size)?;
+    (bytes <= 64).then_some(bytes)
 }

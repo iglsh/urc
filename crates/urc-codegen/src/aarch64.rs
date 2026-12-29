@@ -1,5 +1,5 @@
 //! Baseline ARMv8-A encoder. Works on Apple Silicon without CPU-specific ISA
-//! extensions. x14..x17 are private scratch registers; x18 is never touched.
+//! extensions. x16 and x17 are private scratch registers; x18 is never touched.
 use crate::machine::{Alu, Cond, Label, Mem, Reg, Reloc, Shift, Size, Xmm};
 use crate::x86_64::asm::RelocKind;
 use urc_span::Symbol as Name;
@@ -153,6 +153,30 @@ mod range_tests {
     }
 
     #[test]
+    fn constants_of_logical_instructions() {
+        // What the assembler makes of `and x0, x1, #...`.
+        for (value, code) in [
+            (0xffu64, 0x92401c20u32),
+            (1, 0x92400020),
+            (0xffff_ffff_ffff_fffe, 0x927ff820),
+            (0x5555_5555_5555_5555, 0x9200f020),
+            (0x3f3f_3f3f_3f3f_3f3f, 0x9200d420),
+            (0x8000_0000_0000_0001, 0x92410420),
+            (0x0f0f_0f0f_0f0f_0f0f, 0x9200cc20),
+            (0xff00, 0x92781c20),
+        ] {
+            let bits = bitmask(value).unwrap();
+            assert_eq!(0x92000000 | bits << 10 | 1 << 5, code, "{value:#x}");
+        }
+        // Those are all there are.
+        let count = (0..1 << 16)
+            .filter(|&value| bitmask(value).is_some())
+            .count();
+        assert_eq!(count, 16 * 17 / 2);
+        assert!(bitmask(0).is_none() && bitmask(u64::MAX).is_none());
+    }
+
+    #[test]
     fn long_conditions_cover_forward_and_backward_targets() {
         let mut a = Asm::default();
         let start = a.new_label();
@@ -230,7 +254,7 @@ pub(crate) fn extend_call_range(code: &mut Vec<u8>, relocs: &mut Vec<Reloc>) -> 
     Ok(())
 }
 
-fn reg(r: Reg) -> u32 {
+pub(crate) fn reg(r: Reg) -> u32 {
     match r {
         Reg::Rax => 0,
         Reg::Rdx => 1,
@@ -246,6 +270,8 @@ fn reg(r: Reg) -> u32 {
         Reg::R13 => 11,
         Reg::R14 => 12,
         Reg::R15 => 13,
+        Reg::T0 => 14,
+        Reg::T1 => 15,
         Reg::Rbp => 29,
         Reg::Rsp => 31,
         Reg::S0 => 19,
@@ -300,6 +326,45 @@ struct Far {
     size: u32,
 }
 
+/// How instructions name a constant that repeats a run of ones: N, immr and imms.
+fn bitmask(value: u64) -> Option<u32> {
+    if value == 0 || value == u64::MAX {
+        return None;
+    }
+    let mut size = 64;
+    while size > 2 {
+        let half = size / 2;
+        let mask = (1 << half) - 1;
+        if value & mask != value >> half & mask {
+            break;
+        }
+        size = half;
+    }
+    let mask = u64::MAX >> (64 - size);
+    let part = value & mask;
+    let ones = part.count_ones();
+    // Rotated so that the run starts at the lowest bit.
+    let run = u64::MAX >> (64 - ones);
+    let rotate = |by: u32| (part >> by | part << (size - by) % 64) & mask;
+    let start = (0..size).find(|&by| (if by == 0 { part } else { rotate(by) }) == run)?;
+    let immr = (size - start) % size;
+    let imms = !(2 * size - 1) & 0x3f | (ones - 1);
+    Some(u32::from(size == 64) << 12 | immr << 6 | imms)
+}
+
+/// How `fmov` spells a float: three bits of exponent, and four after the point.
+fn float_imm(double: bool, bits: u64) -> Option<u32> {
+    // As an `f64`, which has more bits of both.
+    let bits = if double {
+        bits
+    } else {
+        f64::from(f32::from_bits(bits as u32)).to_bits()
+    };
+    let exponent = bits >> 54 & 0x1ff;
+    let fits = bits & (u64::MAX >> 16) == 0 && matches!(exponent, 0x100 | 0x0ff);
+    fits.then_some((bits >> 56 & 0x80 | bits >> 48 & 0x7f) as u32)
+}
+
 impl Asm {
     pub fn crc32(&mut self, dst: Reg, accumulator: Reg, data: Reg, bytes: u64, castagnoli: bool) {
         debug_assert!(matches!(bytes, 1 | 2 | 4 | 8));
@@ -330,44 +395,6 @@ impl Asm {
         self.emit(encoded | register);
     }
 
-    pub fn neon_operation(
-        &mut self,
-        dst: Mem,
-        inputs: &[(Mem, u64)],
-        output_bytes: u64,
-        instruction: u32,
-    ) {
-        for (&(source, input_bytes), register) in inputs.iter().zip([30, 31, 29]) {
-            let load = match input_bytes {
-                16 => 0x3dc00000,
-                8 => 0xfd400000,
-                _ => 0xbd400000,
-            };
-            let encoded = self.memory(load, input_bytes, source);
-            self.emit(encoded | register);
-        }
-        self.emit(instruction);
-        let store = match output_bytes {
-            16 => 0x3d800000,
-            8 => 0xfd000000,
-            _ => 0xbd000000,
-        };
-        let encoded = self.memory(store, output_bytes, dst);
-        self.emit(encoded | 30);
-    }
-
-    pub fn neon_binary(&mut self, dst: Mem, left: Mem, right: Mem, bytes: u64, opcode: u32) {
-        let wide = bytes == 16;
-        let load = if wide { 0x3dc00000 } else { 0xfd400000 };
-        let instruction = self.memory(load, bytes, left);
-        self.emit(instruction | 30);
-        let instruction = self.memory(load, bytes, right);
-        self.emit(instruction | 31);
-        self.emit(opcode | (31 << 16) | (30 << 5) | 30);
-        let store = if wide { 0x3d800000 } else { 0xfd000000 };
-        let instruction = self.memory(store, bytes, dst);
-        self.emit(instruction | 30);
-    }
     pub fn simd_shift(
         &mut self,
         dst: Mem,
@@ -706,6 +733,103 @@ impl Asm {
                 | dst.0 as u32,
         );
     }
+    /// And, or, exclusive or with a constant. `false` if there is no such instruction.
+    pub fn logical_imm(&mut self, op: Alu, dst: Reg, a: Reg, imm: u64) -> bool {
+        let code = match op {
+            Alu::And => 0x92000000,
+            Alu::Or => 0xb2000000,
+            Alu::Xor => 0xd2000000,
+            _ => return false,
+        };
+        let Some(bits) = bitmask(imm) else {
+            return false;
+        };
+        self.emit(code | (bits << 10) | (reg(a) << 5) | reg(dst));
+        true
+    }
+    /// `dst = a` rotated right.
+    pub fn rotate(&mut self, wide: bool, dst: Reg, a: Reg, count: Reg) {
+        let sf = u32::from(wide) << 31;
+        self.emit(sf | 0x1ac02c00 | (reg(count) << 16) | (reg(a) << 5) | reg(dst));
+    }
+    pub fn rotate_imm(&mut self, wide: bool, dst: Reg, a: Reg, imm: u32) {
+        let code = if wide { 0x93c00000 } else { 0x13800000 };
+        self.emit(code | (reg(a) << 16) | (imm << 10) | (reg(a) << 5) | reg(dst));
+    }
+    /// An operation on one register: `opcode` is that for 32 bits.
+    pub fn unary(&mut self, opcode: u32, wide: bool, dst: Reg, a: Reg) {
+        self.emit(opcode | (u32::from(wide) << 31) | (reg(a) << 5) | reg(dst));
+    }
+    /// The lowest `bits` of a register.
+    pub fn low_bits(&mut self, dst: Reg, a: Reg, bits: u32) {
+        debug_assert!((1..64).contains(&bits));
+        self.emit(0xd3400000 | ((bits - 1) << 10) | (reg(a) << 5) | reg(dst));
+    }
+    /// `dst = if c { yes } else { no }`
+    pub fn select(&mut self, c: Cond, dst: Reg, yes: Reg, no: Reg) {
+        self.emit(
+            0x9a800000 | (reg(no) << 16) | (self.condition(c) << 12) | (reg(yes) << 5) | reg(dst),
+        );
+    }
+    pub fn select_float(&mut self, c: Cond, double: bool, dst: Xmm, yes: Xmm, no: Xmm) {
+        self.emit(
+            0x1e200c00
+                | (u32::from(double) << 22)
+                | ((no.0 as u32) << 16)
+                | (self.condition(c) << 12)
+                | ((yes.0 as u32) << 5)
+                | dst.0 as u32,
+        );
+    }
+    /// `dst = if c { a } else { all ones, or zero }`
+    pub fn select_or_fill(&mut self, c: Cond, wide: bool, dst: Reg, a: Reg, ones: bool) {
+        let code = if ones { 0x5a800000 } else { 0x1a800000 };
+        let sf = u32::from(wide) << 31;
+        self.emit(sf | code | (31 << 16) | (self.condition(c) << 12) | (reg(a) << 5) | reg(dst));
+    }
+    /// `dst = a * factor + base`
+    pub fn scaled(&mut self, dst: Reg, a: Reg, factor: u64, base: Reg) {
+        self.imm(17, factor);
+        self.emit(0x9b000000 | (17 << 16) | (reg(base) << 10) | (reg(a) << 5) | reg(dst));
+    }
+    /// A constant that fits in one instruction, or `false`.
+    pub fn float_imm(&mut self, double: bool, dst: Xmm, bits: u64) -> bool {
+        if bits == 0 {
+            self.emit(if double { 0x9e6703e0 } else { 0x1e2703e0 } | dst.0 as u32);
+            return true;
+        }
+        let Some(imm) = float_imm(double, bits) else {
+            return false;
+        };
+        self.emit(0x1e201000 | (u32::from(double) << 22) | (imm << 13) | dst.0 as u32);
+        true
+    }
+    /// Rounds to the nearest.
+    pub fn int_to_float(&mut self, double: bool, signed: bool, dst: Xmm, src: Reg) {
+        let opcode = if signed { 0x9e220000 } else { 0x9e230000 };
+        self.emit(opcode | (u32::from(double) << 22) | (reg(src) << 5) | dst.0 as u32);
+    }
+    /// Saturates, and makes zero of what isn't a number.
+    pub fn float_to_int(&mut self, double: bool, signed: bool, wide: bool, dst: Reg, src: Xmm) {
+        let opcode = if signed { 0x1e380000 } else { 0x1e390000 };
+        let sizes = (u32::from(wide) << 31) | (u32::from(double) << 22);
+        self.emit(opcode | sizes | ((src.0 as u32) << 5) | reg(dst));
+    }
+    /// An operation on one float: `opcode` is that for `f32`.
+    pub fn fp1(&mut self, opcode: u32, double: bool, dst: Xmm, a: Xmm) {
+        self.emit(opcode | (u32::from(double) << 22) | ((a.0 as u32) << 5) | dst.0 as u32);
+    }
+    /// `dst = a * b + c`, rounded once.
+    pub fn fma(&mut self, double: bool, dst: Xmm, [a, b, c]: [Xmm; 3]) {
+        self.emit(
+            0x1f000000
+                | (u32::from(double) << 22)
+                | ((b.0 as u32) << 16)
+                | ((c.0 as u32) << 10)
+                | ((a.0 as u32) << 5)
+                | dst.0 as u32,
+        );
+    }
     pub fn mov_f(&mut self, double: bool, dst: Xmm, src: Xmm) {
         self.emit(0x1e204000 | (u32::from(double) << 22) | ((src.0 as u32) << 5) | dst.0 as u32);
     }
@@ -903,13 +1027,16 @@ impl Asm {
     }
 
     pub fn copy_128(&mut self, dst: Mem, src: Mem) {
+        let near = |m: Mem| m.disp % 8 == 0 && (-512..512).contains(&m.disp);
+        if !near(dst) || !near(src) {
+            // Addresses need x16 and x17. Nothing else uses v28.
+            self.transfer(28, true, src, 16, true);
+            self.transfer(28, true, dst, 16, false);
+            return;
+        }
         for (opcode, m) in [(0xa9400000, src), (0xa9000000, dst)] {
-            let address = if m.disp % 8 == 0 && (-512..512).contains(&m.disp) {
-                (((m.disp / 8) as u32 & 0x7f) << 15) | (reg(m.base) << 5)
-            } else {
-                self.address(m) << 5
-            };
-            self.emit(opcode | address | (15 << 10) | 14); // LDP/STP x14,x15
+            let address = (((m.disp / 8) as u32 & 0x7f) << 15) | (reg(m.base) << 5);
+            self.emit(opcode | address | (17 << 10) | 16); // LDP/STP x16,x17
         }
     }
 
@@ -917,7 +1044,7 @@ impl Asm {
     /// LDAXR/STLXR provide acquire/release ordering, including SeqCst RMWs.
     pub fn atomic_cmpxchg(&mut self, s: Size, ptr: Reg, value: Reg, success: Reg) {
         self.zx_rr(s, Reg::Rax, Reg::Rax);
-        self.mov(14, reg(Reg::Rax));
+        self.mov(16, reg(Reg::Rax));
         let retry = self.new_label();
         let mismatch = self.new_label();
         let done = self.new_label();
@@ -929,7 +1056,7 @@ impl Asm {
             Size::B64 => 0xc85ffc00,
         };
         self.emit(load | (reg(ptr) << 5) | reg(Reg::Rax));
-        self.alu(Alu::Cmp, s == Size::B64, reg(Reg::Rax), 14);
+        self.alu(Alu::Cmp, s == Size::B64, reg(Reg::Rax), 16);
         self.jcc(Cond::Ne, mismatch);
         let store = match s {
             Size::B8 => 0x0800fc00,
@@ -937,8 +1064,8 @@ impl Asm {
             Size::B32 => 0x8800fc00,
             Size::B64 => 0xc800fc00,
         };
-        self.emit(store | (15 << 16) | (reg(ptr) << 5) | reg(value));
-        self.alu(Alu::Cmp, false, 15, 31);
+        self.emit(store | (17 << 16) | (reg(ptr) << 5) | reg(value));
+        self.alu(Alu::Cmp, false, 17, 31);
         self.jcc(Cond::Ne, retry);
         self.imm(reg(success), 1);
         self.jmp(done);
@@ -958,16 +1085,28 @@ impl Asm {
         self.emit(op | reg(src));
     }
     pub fn store_imm(&mut self, s: Size, m: Mem, imm: i32) {
-        // x15 survives address materialization in x16/x17.
-        self.imm(15, imm as i64 as u64);
         let op = match s {
             Size::B8 => 0x39000000,
             Size::B16 => 0x79000000,
             Size::B32 => 0xb9000000,
             Size::B64 => 0xf9000000,
         };
-        let op = self.memory(op, s.bytes(), m);
-        self.emit(op | 15);
+        if imm == 0 {
+            let op = self.memory(op, s.bytes(), m);
+            self.emit(op | 31); // XZR
+            return;
+        }
+        let distance = m.disp.unsigned_abs();
+        if distance <= 4095 || distance.is_multiple_of(4096) && distance / 4096 <= 4095 {
+            // An address takes only x16.
+            self.imm(17, imm as i64 as u64);
+            let op = self.memory(op, s.bytes(), m);
+            self.emit(op | 17);
+        } else {
+            self.address_into(16, m);
+            self.imm(17, imm as i64 as u64);
+            self.emit(op | (16 << 5) | 17);
+        }
     }
     pub fn load_zx(&mut self, from: Size, dst: Reg, m: Mem) {
         self.load(from, dst, m);
@@ -1072,14 +1211,14 @@ impl Asm {
         if matches!(s, Size::B8 | Size::B16) {
             let shift = 32 - s.bytes() as u32 * 8;
             self.emit(
-                0x53000000 | ((32 - shift) << 16) | ((31 - shift) << 10) | (reg(dst) << 5) | 14,
+                0x53000000 | ((32 - shift) << 16) | ((31 - shift) << 10) | (reg(dst) << 5) | 16,
             );
             self.emit(
-                0x53000000 | ((32 - shift) << 16) | ((31 - shift) << 10) | (reg(src) << 5) | 15,
+                0x53000000 | ((32 - shift) << 16) | ((31 - shift) << 10) | (reg(src) << 5) | 17,
             );
-            self.alu(op, false, 14, 15);
+            self.alu(op, false, 16, 17);
             if op != Alu::Cmp {
-                self.emit(0x53000000 | (shift << 16) | (31 << 10) | (14 << 5) | reg(dst));
+                self.emit(0x53000000 | (shift << 16) | (31 << 10) | (16 << 5) | reg(dst));
             }
         } else {
             self.alu(op, s == Size::B64, reg(dst), reg(src));
@@ -1097,12 +1236,12 @@ impl Asm {
         if matches!(s, Size::B8 | Size::B16) {
             let shift = 32 - s.bytes() as u32 * 8;
             self.emit(
-                0x53000000 | ((32 - shift) << 16) | ((31 - shift) << 10) | (reg(dst) << 5) | 14,
+                0x53000000 | ((32 - shift) << 16) | ((31 - shift) << 10) | (reg(dst) << 5) | 16,
             );
-            self.emit(0x53000000 | ((32 - shift) << 16) | ((31 - shift) << 10) | (17 << 5) | 15);
-            self.alu(op, false, 14, 15);
+            self.emit(0x53000000 | ((32 - shift) << 16) | ((31 - shift) << 10) | (17 << 5) | 17);
+            self.alu(op, false, 16, 17);
             if op != Alu::Cmp {
-                self.emit(0x53000000 | (shift << 16) | (31 << 10) | (14 << 5) | reg(dst));
+                self.emit(0x53000000 | (shift << 16) | (31 << 10) | (16 << 5) | reg(dst));
             }
         } else {
             self.alu(op, s == Size::B64, reg(dst), 17);
@@ -1121,15 +1260,15 @@ impl Asm {
     }
     pub fn imul_rr(&mut self, s: Size, dst: Reg, src: Reg) {
         if s == Size::B64 {
-            self.emit(0x9b407c00 | (reg(src) << 16) | (reg(dst) << 5) | 14); // smulh
+            self.emit(0x9b407c00 | (reg(src) << 16) | (reg(dst) << 5) | 16); // smulh
             self.emit(0x9b007c00 | (reg(src) << 16) | (reg(dst) << 5) | reg(dst));
-            self.emit(0x937ffc00 | (reg(dst) << 5) | 15); // asr #63
+            self.emit(0x937ffc00 | (reg(dst) << 5) | 17); // asr #63
         } else {
-            self.emit(0x9b207c00 | (reg(src) << 16) | (reg(dst) << 5) | 14); // smull
-            self.mov(reg(dst), 14);
-            self.emit(0x93407c00 | (reg(dst) << 5) | 15); // sxtw
+            self.emit(0x9b207c00 | (reg(src) << 16) | (reg(dst) << 5) | 16); // smull
+            self.mov(reg(dst), 16);
+            self.emit(0x93407c00 | (reg(dst) << 5) | 17); // sxtw
         }
-        self.emit(0xeb00001f | (15 << 16) | (14 << 5));
+        self.emit(0xeb00001f | (17 << 16) | (16 << 5));
         self.flags = Flags::Mul;
     }
     pub fn mul_low(&mut self, s: Size, dst: Reg, src: Reg) {
@@ -1153,9 +1292,9 @@ impl Asm {
             self.emit(0x9b007c00 | (reg(r) << 16));
             self.emit(0xf100003f); // cmp x1, #0
         } else {
-            self.emit(0x9ba07c0e | (reg(r) << 16));
-            self.emit(0x2a0e03e0);
-            self.emit(0xd360fdc1); // lsr x1, x14, #32
+            self.emit(0x9ba07c10 | (reg(r) << 16));
+            self.emit(0x2a1003e0);
+            self.emit(0xd360fe01); // lsr x1, x16, #32
             self.emit(0xf100003f);
         }
         self.flags = Flags::Mul;
@@ -1312,8 +1451,8 @@ impl Asm {
         self.bind(chunks);
         self.alu_ri(Alu::Cmp, Size::B64, Reg::Rcx, 16);
         self.jcc(Cond::B, tail);
-        self.emit(0xa8c13c6e); // ldp x14,x15,[x3],#16
-        self.emit(0xa8813c4e); // stp x14,x15,[x2],#16
+        self.emit(0xa8c14470); // ldp x16,x17,[x3],#16
+        self.emit(0xa8814450); // stp x16,x17,[x2],#16
         self.alu_ri(Alu::Sub, Size::B64, Reg::Rcx, 16);
         self.jmp(chunks);
         self.bind(tail);

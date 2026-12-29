@@ -161,33 +161,11 @@ impl Asm {
         if !(bytes.is_multiple_of(16) || (bytes == 8 && lane.size < 8)) {
             return false;
         }
-        let of = |signed: u32, unsigned: u32| if lane.signed { signed } else { unsigned };
-        let (opcode, sized, swap) = match (name, lane.float) {
-            ("simd_and", false) => (0x0e201c00, false, false),
-            ("simd_or", false) => (0x0ea01c00, false, false),
-            ("simd_xor", false) => (0x2e201c00, false, false),
-            ("simd_add", false) => (0x0e208400, true, false),
-            ("simd_sub", false) => (0x2e208400, true, false),
-            ("simd_mul", false) if lane.size < 8 => (0x0e209c00, true, false),
-            ("simd_eq" | "simd_ne", false) => (0x2e208c00, true, false),
-            ("simd_gt", false) => (of(0x0e203400, 0x2e203400), true, false),
-            ("simd_ge", false) => (of(0x0e203c00, 0x2e203c00), true, false),
-            ("simd_lt", false) => (of(0x0e203400, 0x2e203400), true, true),
-            ("simd_le", false) => (of(0x0e203c00, 0x2e203c00), true, true),
-            ("simd_saturating_add", false) => (of(0x0e200c00, 0x2e200c00), true, false),
-            ("simd_saturating_sub", false) => (of(0x0e202c00, 0x2e202c00), true, false),
-            ("simd_add", true) => (0x0e20d400, false, false),
-            ("simd_sub", true) => (0x0ea0d400, false, false),
-            ("simd_mul", true) => (0x2e20dc00, false, false),
-            _ => return false,
-        };
-        let width = match lane.float {
-            true => u32::from(lane.size == 8) << 22,
-            false if sized => lane.size.trailing_zeros() << 22,
-            false => 0,
+        let Some((opcode, swap)) = lane.operation(name) else {
+            return false;
         };
         let (left, right) = if swap { (right, left) } else { (left, right) };
-        a.simd_lanes((dst, left, right), bytes, opcode | width, name == "simd_ne");
+        a.simd_lanes((dst, left, right), bytes, opcode, name == "simd_ne");
         true
     }
     pub fn simd_splat(&mut self, dst: Mem, src: Reg, bytes: u64, lane: u64) -> bool {
@@ -290,4 +268,45 @@ pub struct Lane {
     pub size: u64,
     pub signed: bool,
     pub float: bool,
+}
+
+impl Lane {
+    /// The instruction for an intrinsic on vectors of these, without their width, and whether it
+    /// takes them the other way round. `simd_ne` is that for `simd_eq`.
+    pub fn operation(self, name: &str) -> Option<(u32, bool)> {
+        let of = |signed: u32, unsigned: u32| if self.signed { signed } else { unsigned };
+        let (opcode, sized, swap) = match (name, self.float) {
+            ("simd_and", false) => (0x0e201c00, false, false),
+            ("simd_or", false) => (0x0ea01c00, false, false),
+            ("simd_xor", false) => (0x2e201c00, false, false),
+            ("simd_add", false) => (0x0e208400, true, false),
+            ("simd_sub", false) => (0x2e208400, true, false),
+            ("simd_mul", false) if self.size < 8 => (0x0e209c00, true, false),
+            ("simd_eq" | "simd_ne", false) => (0x2e208c00, true, false),
+            ("simd_gt", false) => (of(0x0e203400, 0x2e203400), true, false),
+            ("simd_ge", false) => (of(0x0e203c00, 0x2e203c00), true, false),
+            ("simd_lt", false) => (of(0x0e203400, 0x2e203400), true, true),
+            ("simd_le", false) => (of(0x0e203c00, 0x2e203c00), true, true),
+            ("simd_saturating_add", false) => (of(0x0e200c00, 0x2e200c00), true, false),
+            ("simd_saturating_sub", false) => (of(0x0e202c00, 0x2e202c00), true, false),
+            ("simd_add", true) => (0x0e20d400, false, false),
+            ("simd_sub", true) => (0x0ea0d400, false, false),
+            ("simd_mul", true) => (0x2e20dc00, false, false),
+            ("simd_div", true) => (0x2e20fc00, false, false),
+            ("simd_maximum_number_nsz", true) => (0x0e20c400, false, false),
+            ("simd_minimum_number_nsz", true) => (0x0ea0c400, false, false),
+            ("simd_eq" | "simd_ne", true) => (0x0e20e400, false, false),
+            ("simd_gt", true) => (0x2ea0e400, false, false),
+            ("simd_ge", true) => (0x2e20e400, false, false),
+            ("simd_lt", true) => (0x2ea0e400, false, true),
+            ("simd_le", true) => (0x2e20e400, false, true),
+            _ => return None,
+        };
+        let width = match self.float {
+            true => u32::from(self.size == 8) << 22,
+            false if sized => self.size.trailing_zeros() << 22,
+            false => 0,
+        };
+        Some((opcode | width, swap))
+    }
 }

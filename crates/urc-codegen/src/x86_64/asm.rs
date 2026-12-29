@@ -22,7 +22,10 @@ pub enum Reg {
     R13 = 13,
     R14 = 14,
     R15 = 15,
-    /// Registers that calls preserve, for locals: AArch64 only.
+    /// Registers that calls lose, for locals: AArch64 only.
+    T0,
+    T1,
+    /// Those that calls preserve.
     S0,
     S1,
     S2,

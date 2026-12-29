@@ -15,10 +15,12 @@ pub mod link;
 mod machine;
 pub mod macho;
 mod mangle;
+mod neon;
 mod prebuilt;
 mod scalar;
 mod type_id;
 mod unwind;
+mod vector;
 pub mod x86_64;
 
 pub use prebuilt::{Cache, Prebuilt};

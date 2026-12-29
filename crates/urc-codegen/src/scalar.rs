@@ -8,7 +8,8 @@ use crate::aarch64::{self, BinaryFloat};
 use crate::func::{DEST, FnGen, Loc};
 use crate::homes::{Home, Part};
 use crate::machine::*;
-use urc_mir::layout::{Layout, Primitive, TagEncoding, Variants};
+use crate::vector::is_half;
+use urc_mir::layout::{Abi, Layout, Primitive, TagEncoding, Variants};
 use urc_mir::mir::*;
 use urc_ty::{Ty, TyKind};
 
@@ -17,6 +18,8 @@ use urc_ty::{Ty, TyKind};
 pub(crate) enum Held {
     Int(Part),
     Float(Xmm, bool),
+    /// A vector, and its 8 or 16 bytes.
+    Vector(Xmm, u64),
 }
 
 /// What becomes of the overflow flag of a checked operation.
@@ -76,7 +79,7 @@ impl FnGen<'_, '_, '_> {
     }
 
     /// The parts of a local in registers.
-    fn home(&self, place: &Place) -> Option<Home> {
+    pub(crate) fn home(&self, place: &Place) -> Option<Home> {
         match self.loc[place.local.index()] {
             Loc::Home(home) => Some(home),
             _ => None,
@@ -117,6 +120,7 @@ impl FnGen<'_, '_, '_> {
             return match home {
                 Home::One(part) => Some(Held::Int(part)),
                 Home::Float(x, double) => Some(Held::Float(x, double)),
+                Home::Vector(x, bytes) => Some(Held::Vector(x, bytes)),
                 Home::Two(..) => None,
             };
         }
@@ -127,6 +131,9 @@ impl FnGen<'_, '_, '_> {
         let part = match home {
             Home::One(part) => [Some(part), None],
             Home::Two(a, b) => [Some(a), Some(b)],
+            Home::Vector(x, bytes) => {
+                return ((offset, size) == (0, bytes)).then_some(Held::Vector(x, bytes));
+            }
             Home::Float(x, double) => {
                 let whole = offset == 0 && size == if double { 8 } else { 4 };
                 return (whole && ty.is_float()).then_some(Held::Float(x, double));
@@ -169,7 +176,9 @@ impl FnGen<'_, '_, '_> {
             }
         };
         if !self.dirty.contains(&local) {
-            self.store_home(mem(Reg::Rbp, slot), home);
+            if !write || self.fresh != Some(local) {
+                self.store_home(mem(Reg::Rbp, slot), home);
+            }
             if write {
                 self.dirty.push(local);
             }
@@ -191,6 +200,9 @@ impl FnGen<'_, '_, '_> {
                     self.load_part(b, mem(Reg::Rbp, slot));
                 }
                 Home::Float(x, double) => self.a.load_f(double, x, mem(Reg::Rbp, slot)),
+                Home::Vector(x, bytes) => {
+                    self.arm_asm().load_vector(x, mem(Reg::Rbp, slot), bytes);
+                }
             }
         }
     }
@@ -218,6 +230,7 @@ impl FnGen<'_, '_, '_> {
                 part(b);
             }
             Home::Float(x, double) => self.a.store_f(double, at, x),
+            Home::Vector(x, bytes) => self.arm_asm().store_vector(at, x, bytes),
         }
     }
 
@@ -246,6 +259,7 @@ impl FnGen<'_, '_, '_> {
                     self.extend(dst, dst, 4, true);
                 }
             }
+            Held::Vector(x, _) => self.a.movq_from_xmm(true, dst, x),
         }
     }
 
@@ -254,6 +268,7 @@ impl FnGen<'_, '_, '_> {
         match held {
             Held::Int(part) => self.extend(part.reg, src, part.size, part.signed),
             Held::Float(x, double) => self.a.movq_to_xmm(double, x, src),
+            Held::Vector(x, _) => self.a.movq_to_xmm(true, x, src),
         }
     }
 
@@ -270,7 +285,7 @@ impl FnGen<'_, '_, '_> {
     }
 
     /// Registers with two operands: `Rax` and `Rcx` unless they have their own.
-    fn ints(&mut self, a: &Operand, b: &Operand) -> Result<(Reg, Reg), String> {
+    pub(crate) fn ints(&mut self, a: &Operand, b: &Operand) -> Result<(Reg, Reg), String> {
         if made_in_memory(b) {
             self.load_scalars([(a, Reg::Rax), (b, Reg::Rcx)])?;
             return Ok((Reg::Rax, Reg::Rcx));
@@ -294,7 +309,7 @@ impl FnGen<'_, '_, '_> {
         Ok(())
     }
 
-    fn float(&mut self, operand: &Operand, scratch: Xmm) -> Result<Xmm, String> {
+    pub(crate) fn float(&mut self, operand: &Operand, scratch: Xmm) -> Result<Xmm, String> {
         if let Some(place) = operand.place()
             && let Some(Held::Float(x, _)) = self.held(place)
         {
@@ -302,6 +317,159 @@ impl FnGen<'_, '_, '_> {
         }
         self.load_float(operand, scratch)?;
         Ok(scratch)
+    }
+
+    /// The common intrinsics on scalars. `false` if it isn't one of them.
+    pub(crate) fn scalar_intrinsic(
+        &mut self,
+        name: &str,
+        iargs: urc_ty::Args,
+        args: &[Operand],
+        place: &Place,
+    ) -> Result<bool, String> {
+        let Some(first) = args.first() else {
+            return Ok(false);
+        };
+        let ty = self.operand_ty(first);
+        if matches!(ty, Ty::F32 | Ty::F64) {
+            let double = ty == Ty::F64;
+            let opcode = match name.trim_end_matches(['3', '2', '6', '4']) {
+                "sqrtf" => 0x1e21c000,
+                "fabsf" | "fabs" => 0x1e20c000,
+                "round_ties_even_f" => 0x1e244000,
+                "ceilf" => 0x1e24c000,
+                "floorf" => 0x1e254000,
+                "truncf" => 0x1e25c000,
+                "roundf" => 0x1e264000,
+                "fmaf" => {
+                    let inputs = [
+                        self.float(&args[0], Xmm(0))?,
+                        self.float(&args[1], Xmm(1))?,
+                        self.float(&args[2], Xmm(2))?,
+                    ];
+                    let to = self.float_target(place);
+                    self.arm_asm().fma(double, to, inputs);
+                    self.finish_float(place, to, double)?;
+                    return Ok(true);
+                }
+                _ => return Ok(false),
+            };
+            let from = self.float(first, Xmm(0))?;
+            let to = self.float_target(place);
+            self.arm_asm().fp1(opcode, double, to, from);
+            self.finish_float(place, to, double)?;
+            return Ok(true);
+        }
+        if name == "select_unpredictable" {
+            let layout = self.layout(iargs.ty(0))?;
+            let Abi::Scalar(scalar) = &layout.abi else {
+                return Ok(false);
+            };
+            if scalar.prim.is_float() || !matches!(layout.size, 1 | 2 | 4 | 8) {
+                return Ok(false);
+            }
+            let (yes, no) = self.ints(&args[1], &args[2])?;
+            let condition = self.int(&args[0], Reg::R8)?;
+            let a = self.arm_asm();
+            a.op3_imm(Alu::Cmp, false, condition, condition, 0);
+            a.select(Cond::Ne, Reg::Rax, yes, no);
+            self.store_result(place, layout.size)?;
+            return Ok(true);
+        }
+        let size = self.layout(ty)?.size;
+        if !ty.is_integral() || !matches!(size, 1 | 2 | 4 | 8) {
+            return Ok(false);
+        }
+        let wide = size == 8;
+        let bits = size as u32 * 8;
+        match name {
+            "rotate_left" | "rotate_right" if size >= 4 => {
+                let left = name == "rotate_left";
+                let dst = self.target(place);
+                if let Some(count) = self.small(&args[1]) {
+                    let from = self.int(first, Reg::Rax)?;
+                    let count = if left { bits - count % bits } else { count } % bits;
+                    self.arm_asm().rotate_imm(wide, dst, from, count);
+                } else {
+                    let (from, mut count) = self.ints(first, &args[1])?;
+                    if left {
+                        self.a.mov_rr(Size::B64, Reg::Rcx, count);
+                        self.a.neg(Size::B32, Reg::Rcx);
+                        count = Reg::Rcx;
+                    }
+                    self.arm_asm().rotate(wide, dst, from, count);
+                }
+                self.finish(place, dst, size, !ty.is_signed())?;
+            }
+            "ctlz" | "ctlz_nonzero" | "cttz" | "cttz_nonzero" if size >= 4 => {
+                let mut from = self.int(first, Reg::Rax)?;
+                let dst = self.target(place);
+                let a = self.arm_asm();
+                if name.starts_with("cttz") {
+                    a.unary(0x5ac00000, wide, Reg::Rax, from);
+                    from = Reg::Rax;
+                }
+                a.unary(0x5ac01000, wide, dst, from);
+                self.finish(place, dst, 4, true)?;
+            }
+            "bswap" if size >= 4 => {
+                let from = self.int(first, Reg::Rax)?;
+                let dst = self.target(place);
+                let opcode = if wide { 0x5ac00c00 } else { 0x5ac00800 };
+                self.arm_asm().unary(opcode, wide, dst, from);
+                self.finish(place, dst, size, !ty.is_signed())?;
+            }
+            "saturating_add" | "saturating_sub" if size >= 4 && !ty.is_signed() => {
+                let add = name == "saturating_add";
+                let alu = if add { Alu::Add } else { Alu::Sub };
+                if let Some(imm) = self.small(&args[1]) {
+                    let left = self.int(first, Reg::Rax)?;
+                    self.arm_asm().op3_imm(alu, wide, Reg::Rax, left, imm);
+                } else {
+                    let (left, right) = self.ints(first, &args[1])?;
+                    self.arm_asm().op3(alu, wide, Reg::Rax, left, right);
+                }
+                let dst = self.target(place);
+                let a = self.arm_asm();
+                a.select_or_fill(Cond::Ae, wide, dst, Reg::Rax, add);
+                self.finish(place, dst, size, true)?;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn float_target(&self, place: &Place) -> Xmm {
+        match self.held(place) {
+            Some(Held::Float(x, _)) => x,
+            _ => Xmm(0),
+        }
+    }
+
+    pub(crate) fn finish_float(
+        &mut self,
+        place: &Place,
+        from: Xmm,
+        double: bool,
+    ) -> Result<(), String> {
+        if !matches!(self.held(place), Some(Held::Float(..))) {
+            let d = self.place(place, DEST)?;
+            self.a.store_f(double, d.mem(0), from);
+        }
+        Ok(())
+    }
+
+    /// The exponent of a constant power of two.
+    fn power_of_two(&self, operand: &Operand) -> Option<u32> {
+        let Operand::Constant(constant) = operand else {
+            return None;
+        };
+        match constant.kind {
+            ConstValue::Scalar(value) if value.is_power_of_two() && value < 1 << 63 => {
+                Some(value.trailing_zeros())
+            }
+            _ => None,
+        }
     }
 
     /// A small constant.
@@ -355,7 +523,7 @@ impl FnGen<'_, '_, '_> {
     }
 
     /// The registers a result goes to: its own if it has one, else `Rax` for now.
-    fn target(&self, place: &Place) -> Reg {
+    pub(crate) fn target(&self, place: &Place) -> Reg {
         match self.held(place) {
             Some(Held::Int(part)) => part.reg,
             _ => Reg::Rax,
@@ -363,7 +531,13 @@ impl FnGen<'_, '_, '_> {
     }
 
     /// Finishes what [`Self::target`] started. `clean` results are extended already.
-    fn finish(&mut self, place: &Place, reg: Reg, size: u64, clean: bool) -> Result<(), String> {
+    pub(crate) fn finish(
+        &mut self,
+        place: &Place,
+        reg: Reg,
+        size: u64,
+        clean: bool,
+    ) -> Result<(), String> {
         match self.held(place) {
             Some(Held::Int(part)) if part.reg == reg => {
                 if !clean {
@@ -415,10 +589,41 @@ impl FnGen<'_, '_, '_> {
         if op.is_comparison() {
             return self.comparison(place, op, a, b);
         }
+        if op == BinOp::Cmp {
+            // The condition of `>` tells how the type is compared.
+            if self.compare(BinOp::Gt, a, b)?.is_none() {
+                return Ok(false);
+            }
+            let (more, not_less) = if ty.is_signed() {
+                (Cond::G, Cond::Ge)
+            } else {
+                (Cond::A, Cond::Ae)
+            };
+            let dst = self.target(place);
+            self.a.setcc(more, dst);
+            self.arm_asm()
+                .select_or_fill(not_less, false, dst, dst, true);
+            self.finish(place, dst, 1, false)?;
+            return Ok(true);
+        }
         let signed = ty.is_signed();
         let bits = size as u32 * 8;
         let dst = self.target(place);
         let mut clean = size == 8;
+        if let BinOp::Mul | BinOp::Div | BinOp::Rem = op
+            && (op == BinOp::Mul || !signed)
+            && let Some(shift) = self.power_of_two(b).filter(|&shift| shift != 0)
+        {
+            let left = self.int(a, Reg::Rax)?;
+            let asm = self.arm_asm();
+            match op {
+                BinOp::Mul => asm.shift3_imm(Shift::Shl, true, dst, left, shift),
+                BinOp::Div => asm.shift3_imm(Shift::Shr, true, dst, left, shift),
+                _ => asm.low_bits(dst, left, shift),
+            }
+            self.finish(place, dst, size, clean || op != BinOp::Mul)?;
+            return Ok(true);
+        }
         match op {
             BinOp::Add | BinOp::Sub => {
                 let alu = alu(op).unwrap();
@@ -431,8 +636,26 @@ impl FnGen<'_, '_, '_> {
                 }
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                let (left, right) = self.ints(a, b)?;
-                self.arm_asm().op3(alu(op).unwrap(), true, dst, left, right);
+                let alu = alu(op).unwrap();
+                let mut done = false;
+                if let Operand::Constant(constant) = b
+                    && let ConstValue::Scalar(value) = constant.kind
+                {
+                    // Extended like the other one, for a result that is too.
+                    let shift = 64 - bits;
+                    let value = (value as u64) << shift;
+                    let value = if signed {
+                        ((value as i64) >> shift) as u64
+                    } else {
+                        value >> shift
+                    };
+                    let left = self.int(a, Reg::Rax)?;
+                    done = self.arm_asm().logical_imm(alu, dst, left, value);
+                }
+                if !done {
+                    let (left, right) = self.ints(a, b)?;
+                    self.arm_asm().op3(alu, true, dst, left, right);
+                }
                 clean = true;
             }
             BinOp::Mul => {
@@ -487,22 +710,69 @@ impl FnGen<'_, '_, '_> {
                 {
                     let left = self.int(a, Reg::Rax)?;
                     self.arm_asm().op3_imm(Alu::Add, true, dst, left, offset);
+                } else if let Operand::Constant(count) = b
+                    && let ConstValue::Scalar(count) = count.kind
+                    && let Some(back) = (count as u64).wrapping_neg().checked_mul(stride)
+                    && back < 4096
+                {
+                    let left = self.int(a, Reg::Rax)?;
+                    self.arm_asm()
+                        .op3_imm(Alu::Sub, true, dst, left, back as u32);
                 } else {
-                    let (left, mut count) = self.ints(a, b)?;
-                    let shift = if stride.is_power_of_two() {
-                        stride.trailing_zeros()
+                    let (left, count) = self.ints(a, b)?;
+                    if stride.is_power_of_two() {
+                        let shift = stride.trailing_zeros();
+                        self.arm_asm().add_shifted(dst, left, count, shift);
                     } else {
-                        self.a.imul_rri(Reg::Rcx, count, stride as i32);
-                        count = Reg::Rcx;
-                        0
-                    };
-                    self.arm_asm().add_shifted(dst, left, count, shift);
+                        self.arm_asm().scaled(dst, count, stride, left);
+                    }
                 }
             }
             _ => return Ok(false),
         }
         self.finish(place, dst, size, clean)?;
         Ok(true)
+    }
+
+    /// Chooses between two scalars.
+    pub(crate) fn scalar_select(
+        &mut self,
+        place: &Place,
+        [condition, a, b]: &[Operand; 3],
+        tested: Option<(Local, Cond)>,
+    ) -> Result<(), String> {
+        let ty = self.operand_ty(a);
+        // The comparison may have been just now.
+        let tested = tested.filter(|(local, _)| {
+            condition
+                .place()
+                .is_some_and(|place| place.is_local() && place.local == *local)
+        });
+        let test = |this: &mut Self| -> Result<Cond, String> {
+            if let Some((_, condition)) = tested {
+                return Ok(condition);
+            }
+            let condition = this.int(condition, Reg::R8)?;
+            this.arm_asm()
+                .op3_imm(Alu::Cmp, false, condition, condition, 0);
+            Ok(Cond::Ne)
+        };
+        if matches!(ty, Ty::F32 | Ty::F64) {
+            let double = ty == Ty::F64;
+            let a = self.float(a, Xmm(0))?;
+            let b = self.float(b, Xmm(1))?;
+            let condition = test(self)?;
+            let to = self.float_target(place);
+            self.arm_asm().select_float(condition, double, to, a, b);
+            return self.finish_float(place, to, double);
+        }
+        let size = self.layout(ty)?.size;
+        let (a, b) = self.ints(a, b)?;
+        let condition = test(self)?;
+        let to = self.target(place);
+        self.arm_asm().select(condition, to, a, b);
+        // Both are extended by their type, which is that of the place.
+        self.finish(place, to, size, true)
     }
 
     fn comparison(
@@ -518,6 +788,9 @@ impl FnGen<'_, '_, '_> {
         let dst = self.target(place);
         self.a.setcc(condition, dst);
         self.finish(place, dst, 1, true)?;
+        if place.is_local() && self.dirty.is_empty() {
+            self.tested = Some((place.local, condition));
+        }
         Ok(true)
     }
 
@@ -655,6 +928,20 @@ impl FnGen<'_, '_, '_> {
             return Ok(false);
         }
         let condition = match value {
+            // Something else reads it too: writing a register leaves the flags alone.
+            Rvalue::BinaryOp(op, a, b)
+                if op.is_comparison()
+                    && tested.is_local()
+                    && let Some(Held::Int(part)) = self.held(place) =>
+            {
+                let condition = self.compare(*op, a, b)?;
+                if let Some(condition) = condition
+                    && reads != 1
+                {
+                    self.a.setcc(condition, part.reg);
+                }
+                condition
+            }
             Rvalue::BinaryOp(op, a, b) if op.is_comparison() && tested.is_local() && reads == 1 => {
                 self.compare(*op, a, b)?
             }
@@ -749,7 +1036,7 @@ impl FnGen<'_, '_, '_> {
             let parts = match home {
                 Home::One(a) => [Some(a), None],
                 Home::Two(a, b) => [Some(a), Some(b)],
-                Home::Float(..) => [None, None],
+                Home::Float(..) | Home::Vector(..) => [None, None],
             };
             let mut parts = parts.into_iter().flatten();
             if let Some(part) =
@@ -864,7 +1151,7 @@ impl FnGen<'_, '_, '_> {
         place: &Place,
         kind: CastKind,
         operand: &Operand,
-        to: &Layout,
+        (to_ty, to): (Ty, &Layout),
     ) -> Result<bool, String> {
         let ty = self.operand_ty(operand);
         let from = self.layout(ty)?;
@@ -878,8 +1165,12 @@ impl FnGen<'_, '_, '_> {
                     && let Some(Home::Two(address, _)) = self.home(from)
                     && to.size == 8
                 {
-                    self.a.mov_rr(Size::B64, Reg::Rax, address.reg);
-                    self.store_result(place, 8)?;
+                    if let Some(held) = self.held(place) {
+                        self.store_held(held, address.reg);
+                    } else {
+                        let d = self.place(place, DEST)?;
+                        self.a.store(Size::B64, d.mem(0), address.reg);
+                    }
                     return Ok(true);
                 }
                 Ok(false)
@@ -889,7 +1180,15 @@ impl FnGen<'_, '_, '_> {
                     return Ok(false);
                 }
                 let source = self.int(operand, Reg::Rax)?;
-                if let Some(held) = self.held(place) {
+                if let Some(Held::Int(part)) = self.held(place)
+                    && from.size <= to.size
+                    && (part.signed == ty.is_signed() || !ty.is_signed() && from.size < to.size)
+                {
+                    // It's extended in the same way already.
+                    if part.reg != source {
+                        self.a.mov_rr(Size::B64, part.reg, source);
+                    }
+                } else if let Some(held) = self.held(place) {
                     self.store_held(held, source);
                 } else {
                     let d = self.place(place, DEST)?;
@@ -897,8 +1196,50 @@ impl FnGen<'_, '_, '_> {
                 }
                 Ok(true)
             }
+            CastKind::IntToFloat if from.size <= 8 && matches!(to_ty, Ty::F32 | Ty::F64) => {
+                let source = self.int(operand, Reg::Rax)?;
+                let double = to_ty == Ty::F64;
+                let x = self.float_target(place);
+                self.arm_asm()
+                    .int_to_float(double, ty.is_signed(), x, source);
+                self.finish_float(place, x, double)?;
+                Ok(true)
+            }
+            CastKind::FloatToInt if matches!(to.size, 4 | 8) && matches!(ty, Ty::F32 | Ty::F64) => {
+                let source = self.float(operand, Xmm(0))?;
+                let (double, signed) = (ty == Ty::F64, to_ty.is_signed());
+                let dst = self.target(place);
+                self.arm_asm()
+                    .float_to_int(double, signed, to.size == 8, dst, source);
+                self.finish(place, dst, to.size, to.size == 8 || !signed)?;
+                Ok(true)
+            }
+            CastKind::FloatToFloat
+                if matches!(ty, Ty::F32 | Ty::F64) && matches!(to_ty, Ty::F32 | Ty::F64) =>
+            {
+                let mut source = self.float(operand, Xmm(0))?;
+                let double = to_ty == Ty::F64;
+                if ty != to_ty {
+                    let x = self.float_target(place);
+                    self.a.cvt_f_f(double, x, source);
+                    source = x;
+                } else if let Some(Held::Float(x, _)) = self.held(place) {
+                    self.arm_asm().mov_f(double, x, source);
+                }
+                self.finish_float(place, source, double)?;
+                Ok(true)
+            }
             _ => Ok(false),
         }
+    }
+
+    /// `-a` for a float.
+    pub(crate) fn negate_float(&mut self, place: &Place, a: &Operand) -> Result<(), String> {
+        let double = self.operand_ty(a) == Ty::F64;
+        let from = self.float(a, Xmm(0))?;
+        let to = self.float_target(place);
+        self.arm_asm().fp1(0x1e214000, double, to, from);
+        self.finish_float(place, to, double)
     }
 
     /// Copies a value to or from registers. `false` if neither side is in any.
@@ -926,11 +1267,15 @@ impl FnGen<'_, '_, '_> {
                     self.a.movq_to_xmm(double, x, Reg::Rax);
                     true
                 }
-                None => false,
+                Some(Held::Vector(..)) | None => false,
             });
         }
         let from = from.place().unwrap();
         match (single, self.held(from)) {
+            (Some(Held::Vector(to, _)), Some(Held::Vector(from, _))) => {
+                self.arm_asm().mov_vector(to, from);
+                return Ok(true);
+            }
             (Some(Held::Float(to, double)), Some(Held::Float(from, _))) => {
                 if to != from {
                     self.arm_asm().mov_f(double, to, from);
@@ -941,7 +1286,7 @@ impl FnGen<'_, '_, '_> {
                 self.load_held(to.reg, held, to.signed);
                 return Ok(true);
             }
-            (Some(Held::Float(..)), Some(held)) => {
+            (Some(Held::Float(..) | Held::Vector(..)), Some(held)) => {
                 self.load_held(Reg::Rax, held, false);
                 self.store_held(single.unwrap(), Reg::Rax);
                 return Ok(true);
@@ -953,6 +1298,7 @@ impl FnGen<'_, '_, '_> {
                         self.load_ext(part.reg, source.mem(0), part.size, part.signed)
                     }
                     Held::Float(x, double) => self.a.load_f(double, x, source.mem(0)),
+                    Held::Vector(x, bytes) => self.arm_asm().load_vector(x, source.mem(0), bytes),
                 }
                 return Ok(true);
             }
@@ -964,6 +1310,7 @@ impl FnGen<'_, '_, '_> {
                         self.a.store(size, d.mem(0), part.reg);
                     }
                     Held::Float(x, double) => self.a.store_f(double, d.mem(0), x),
+                    Held::Vector(x, bytes) => self.arm_asm().store_vector(d.mem(0), x, bytes),
                 }
                 return Ok(true);
             }
@@ -1016,6 +1363,15 @@ impl FnGen<'_, '_, '_> {
         let Some(home) = self.home(to).filter(|_| to.is_local()) else {
             return Ok(false);
         };
+        if let Home::Vector(_, bytes) = home {
+            for operand in operands {
+                let ty = self.operand_ty(operand);
+                if self.layout(ty)?.size == bytes {
+                    return self.copy_held(to, operand);
+                }
+            }
+            return Ok(false);
+        }
         let mut found: [Option<(&Operand, Held)>; 2] = [None, None];
         for (i, operand) in operands.iter().enumerate() {
             let ty = self.operand_ty(operand);
@@ -1057,6 +1413,45 @@ impl FnGen<'_, '_, '_> {
             }
         }
         match found {
+            [Some((a, Held::Int(to_a))), Some((b, Held::Int(to_b)))]
+                if !made_in_memory(a) && !made_in_memory(b) =>
+            {
+                // Write first what the other one doesn't read.
+                let reads = |operand: &Operand, reg: Reg| {
+                    operand.place().is_some_and(|place| {
+                        let home = |local: Local| match self.loc[local.index()] {
+                            Loc::Home(Home::One(a)) => a.reg == reg,
+                            Loc::Home(Home::Two(a, b)) => a.reg == reg || b.reg == reg,
+                            _ => false,
+                        };
+                        // Finding an element takes only the address of a slice.
+                        let element = matches!(
+                            place.projection.as_slice(),
+                            [PlaceElem::Deref, PlaceElem::Index(_), ..]
+                        );
+                        let base = match self.loc[place.local.index()] {
+                            Loc::Home(Home::Two(address, _)) if element => address.reg == reg,
+                            _ => home(place.local),
+                        };
+                        base || place.projection.iter().any(
+                            |element| matches!(element, PlaceElem::Index(local) if home(*local)),
+                        )
+                    })
+                };
+                let (a_free, b_free) = (!reads(b, to_a.reg), !reads(a, to_b.reg));
+                if a_free {
+                    self.load_part_of(to_a, a)?;
+                    self.load_part_of(to_b, b)?;
+                } else if b_free {
+                    self.load_part_of(to_b, b)?;
+                    self.load_part_of(to_a, a)?;
+                } else {
+                    self.load_scalar(a, Reg::Rax)?;
+                    self.load_part_of(to_b, b)?;
+                    self.store_held(Held::Int(to_a), Reg::Rax);
+                }
+            }
+            [Some((a, Held::Int(to_a))), None] => self.load_part_of(to_a, a)?,
             [Some((a, to_a)), Some((b, to_b))] => {
                 self.load_scalars([(a, Reg::Rax), (b, Reg::Rdx)])?;
                 self.store_held(to_a, Reg::Rax);
@@ -1073,6 +1468,63 @@ impl FnGen<'_, '_, '_> {
             _ => unreachable!(),
         }
         Ok(true)
+    }
+
+    /// Writes an operand to a part of a place. `false` if that takes a copy first.
+    pub(crate) fn store_part(
+        &mut self,
+        place: &Place,
+        offset: i32,
+        operand: &Operand,
+        size: u64,
+    ) -> Result<bool, String> {
+        if size == 0 {
+            return Ok(true);
+        }
+        if let Some(from) = operand.place() {
+            match self.held(from) {
+                Some(Held::Int(part)) => {
+                    let d = self.place(place, DEST)?;
+                    let size = Size::from_bytes(part.size);
+                    self.a.store(size, d.mem(offset), part.reg);
+                    return Ok(true);
+                }
+                Some(Held::Float(x, double)) => {
+                    let d = self.place(place, DEST)?;
+                    self.a.store_f(double, d.mem(offset), x);
+                    return Ok(true);
+                }
+                Some(Held::Vector(x, bytes)) => {
+                    let d = self.place(place, DEST)?;
+                    self.arm_asm().store_vector(d.mem(offset), x, bytes);
+                    return Ok(true);
+                }
+                None => {}
+            }
+            if from.is_local()
+                && let Some(home @ Home::Two(..)) = self.home(from)
+            {
+                let d = self.place(place, DEST)?;
+                self.store_home(d.mem(offset), home);
+                return Ok(true);
+            }
+        }
+        if matches!(size, 1 | 2 | 4 | 8) {
+            self.load_scalar(operand, Reg::Rax)?;
+            let d = self.place(place, DEST)?;
+            self.store_sized(d.mem(offset), Reg::Rax, size);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Loads a scalar into the register of a part.
+    fn load_part_of(&mut self, part: Part, operand: &Operand) -> Result<(), String> {
+        self.load_scalar(operand, part.reg)?;
+        if self.operand_ty(operand).is_signed() != part.signed {
+            self.extend(part.reg, part.reg, part.size, part.signed);
+        }
+        Ok(())
     }
 
     /// Whether the parts of an argument can go to their registers right before the call,
@@ -1106,6 +1558,7 @@ impl FnGen<'_, '_, '_> {
         let parts = match self.loc[place.local.index()] {
             Loc::Home(Home::One(a)) if place.is_local() => [Some(a), None],
             Loc::Home(Home::Two(a, b)) if place.is_local() => [Some(a), Some(b)],
+            Loc::Home(Home::Vector(_, bytes)) => return is_half(bytes, offset, size),
             _ => return true,
         };
         let inside = |part: &Part| (offset..offset + size as i32).contains(&part.offset);
@@ -1165,6 +1618,12 @@ impl FnGen<'_, '_, '_> {
                 self.a.movq_from_xmm(double, reg, from)
             }
             (Held::Int(part), ArgReg::Float(x)) => self.a.movq_to_xmm(part.size == 8, x, part.reg),
+            (Held::Vector(from, _), ArgReg::Int(reg)) => {
+                self.arm_asm().load_half(reg, from, offset == 8);
+            }
+            (Held::Vector(from, _), ArgReg::Float(x)) => {
+                self.arm_asm().move_half(x, from, offset == 8);
+            }
         }
         Ok(())
     }
@@ -1172,6 +1631,24 @@ impl FnGen<'_, '_, '_> {
     /// Stores a piece of a value that came in a register. `false` if the home has no such part.
     pub(crate) fn receive(&mut self, home: Home, offset: i32, size: u64, from: ArgReg) -> bool {
         let part = match home {
+            Home::Vector(x, bytes) if is_half(bytes, offset, size) => {
+                let value = match from {
+                    ArgReg::Int(reg) => reg,
+                    ArgReg::Float(from) if offset == 0 => {
+                        self.arm_asm().mov_vector(x, from);
+                        return true;
+                    }
+                    ArgReg::Float(from) => {
+                        self.a.movq_from_xmm(true, Reg::Rax, from);
+                        Reg::Rax
+                    }
+                };
+                match offset {
+                    0 => self.a.movq_to_xmm(true, x, value),
+                    _ => self.arm_asm().insert_upper(x, value),
+                }
+                return true;
+            }
             Home::One(a) | Home::Two(a, _) if (a.offset, a.size) == (offset, size) => Held::Int(a),
             Home::Two(_, b) if (b.offset, b.size) == (offset, size) => Held::Int(b),
             Home::Float(x, double) if offset == 0 && size == if double { 8 } else { 4 } => {
@@ -1182,6 +1659,7 @@ impl FnGen<'_, '_, '_> {
         match (part, from) {
             (held, ArgReg::Int(reg)) => self.store_held(held, reg),
             (Held::Float(x, double), ArgReg::Float(from)) => self.arm_asm().mov_f(double, x, from),
+            (Held::Vector(..), ArgReg::Float(_)) => unreachable!(),
             (Held::Int(part), ArgReg::Float(from)) => {
                 self.a.movq_from_xmm(part.size == 8, part.reg, from)
             }
