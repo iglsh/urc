@@ -1887,7 +1887,7 @@ impl<'a, 's> LowerCtx<'a, 's> {
                     }
                     (PathResult::Indeterminate | PathResult::Failed { .. }, _) => {
                         let (code, what) = match ns {
-                            Ns::Type => ("E0412", "type"),
+                            Ns::Type => ("E0425", "type"),
                             Ns::Value => ("E0425", "value"),
                             Ns::Macro => ("E0433", "macro"),
                         };
